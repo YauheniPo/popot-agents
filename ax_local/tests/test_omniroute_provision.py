@@ -17,6 +17,13 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ManagedConfigTests(unittest.TestCase):
+    def test_eval_permissions_do_not_duplicate_manual_grants(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        variants = json.loads((root / 'evals/config.json').read_text())['x-evals']['variants']
+        manual = set(config['apiKey']['permissions'].get('allowedModels', []))
+        self.assertFalse(manual & {variant['model'] for variant in variants})
+
     def test_gateway_provisions_unmasked_credentials(self):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
@@ -156,6 +163,30 @@ class ProvisionTests(unittest.TestCase):
 
     def apply(self):
         return provision(self.gateway, self.config, self.combos, self.env)
+
+    def test_eval_models_extend_permissions_and_reconcile_removal_without_changing_combos(self):
+        self.config['apiKey']['permissions']['allowedModels'] = ['nvidia/manual']
+        models = ['nvidia/eval-only', 'openrouter/code:free', 'nvidia/eval-only']
+        provision(self.gateway, self.config, self.combos, self.env, eval_models=models)
+        key = self.gateway.state['apiKeys'][0]
+        self.assertEqual(key['allowedModels'], ['openrouter/code:free', 'nvidia/backup',
+                                                'nvidia/manual', 'nvidia/eval-only'])
+        self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertEqual([t['model'] for t in self.gateway.state['combos'][0]['models']],
+                         ['openrouter/code:free', 'nvidia/backup'])
+        writes = len(self.gateway.writes)
+        provision(self.gateway, self.config, self.combos, self.env, eval_models=models)
+        self.assertEqual(len(self.gateway.writes), writes)
+        provision(self.gateway, self.config, self.combos, self.env, eval_models=['nvidia/new-eval'])
+        self.assertEqual(key['allowedModels'], ['openrouter/code:free', 'nvidia/backup',
+                                                'nvidia/manual', 'nvidia/new-eval'])
+
+    def test_invalid_eval_routes_are_rejected_before_any_gateway_request(self):
+        for models in (['*'], ['unknown/model'], ['nvidia/'], ['nvidia/model with spaces'], [None], 'nvidia/model'):
+            with self.subTest(models=models), patch.object(self.gateway, 'request') as request:
+                with self.assertRaises(ProvisionError):
+                    provision(self.gateway, self.config, self.combos, self.env, eval_models=models)
+                request.assert_not_called()
 
     def test_explicit_direct_models_extend_allowlist_without_changing_fallbacks(self):
         self.config['apiKey']['permissions']['allowedModels'] = ['nvidia/eval-only', 'nvidia/backup']
@@ -305,13 +336,16 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings = Path(directory) / 'settings.json'
             combos = Path(directory) / 'combos.json'
+            evals = Path(directory) / 'evals.json'
             settings.write_text('{"settings":"custom"}')
             combos.write_text('{"combos":"custom"}')
-            args = ['omniroute', '--config', str(settings), '--combos', str(combos)]
+            evals.write_text('{"x-evals":{"variants":[{"model":"nvidia/eval-only"}]}}')
+            args = ['omniroute', '--config', str(settings), '--combos', str(combos), '--evals-config', str(evals)]
             with patch('sys.argv', args), patch('ax_local.omniroute.provision', return_value={'apiKeys': 1}) as apply, \
                  redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(main(), 0)
             self.assertEqual(apply.call_args.args[1:3], ({'settings': 'custom'}, {'combos': 'custom'}))
+            self.assertEqual(apply.call_args.kwargs['eval_models'], ['nvidia/eval-only'])
             self.assertIn('configuration verified', output.getvalue())
             settings.write_text('not JSON')
             with patch('sys.argv', args), patch('ax_local.omniroute.provision') as apply, \
@@ -319,6 +353,17 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
             apply.assert_not_called()
             self.assertIn('check configuration files', output.getvalue())
+
+    def test_invalid_eval_configuration_fails_before_provisioning(self):
+        from ax_local.omniroute import main
+        with tempfile.TemporaryDirectory() as directory:
+            evals = Path(directory) / 'evals.json'
+            for variants in ([], {}, [None], [{}]):
+                evals.write_text(json.dumps({'x-evals': {'variants': variants}}))
+                with self.subTest(variants=variants), patch('sys.argv', ['omniroute', '--evals-config', str(evals)]), \
+                        patch('ax_local.omniroute.provision') as provision, redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(), 1)
+                provision.assert_not_called()
 
     def test_provisioning_failure_is_reported_as_a_failed_command(self):
         from ax_local.omniroute import main

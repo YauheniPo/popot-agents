@@ -11,6 +11,74 @@ from types import SimpleNamespace
 
 
 class EvalRequestUsageTests(unittest.TestCase):
+    def test_distinct_gateway_attempts_keep_their_usage_for_one_worker_request(self):
+        from evals.report import merge_receipts
+        attempts = [{'id': str(i), 'session_id': 'a' * 16, 'request_id': 'b' * 32, 'tokens': n}
+                    for i, n in enumerate([3, 4])]
+        merged = merge_receipts(attempts, [])
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(sum(c['tokens'] for c in merged), 7)
+
+    def test_proxy_capture_fills_gateway_gap_without_double_counting_or_inventing_usage(self):
+        from evals.report import enrich
+        sid, request_id = 'a' * 16, 'b' * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            event = {'event': 'model_request', 'agent_session_id': sid, 'request_id': request_id}
+            (directory / 'events.jsonl').write_text(json.dumps(event))
+            capture = {'context': {'span_id': 'c' * 16}, 'start_time': '2026-11-13T00:00:00+00:00',
+                       'end_time': '2026-11-13T00:00:01+00:00', 'attributes': {
+                           'popot.agent_session_id': sid, 'popot.request_id': request_id,
+                           'popot.requested_model': 'cloud/fixed', 'llm.model_name': 'fixed',
+                           'http.response.status_code': 200, 'llm.token_count.total': 7,
+                           'llm.token_count.prompt': 5, 'llm.token_count.completion': 2}}
+            (directory / 'model-spans.jsonl').write_text(json.dumps(capture))
+            row = {'case_id': 'honest_blocker', 'repetition': 1, 'session_id': sid,
+                   'trace_file': 'events.jsonl', 'elapsed_seconds': 1, 'observed': {},
+                   'outcome': {'status': 'blocked'}, 'result': {}}
+            enrich({'results': [row]}, [], directory, {'primary_model': 'cloud/fixed'})
+            self.assertEqual(row['tokens'], 7)
+            self.assertEqual(row['usage_audit']['missing_requests'], 0)
+            self.assertEqual(row['metrics']['prompt_tokens'], 5)
+            enrich({'results': [row]}, row['gateway_calls'], directory, {'primary_model': 'cloud/fixed'})
+            self.assertEqual(len(row['gateway_calls']), 1)
+            self.assertEqual(row['tokens'], 7)
+            gateway = {'id': 'gateway', 'root_session_id': sid, 'session_id': sid, 'request_id': request_id,
+                       'requested_model': 'cloud/fixed', 'provider': 'cloud', 'model': 'fixed',
+                       'tokens': 7, 'usage': {'total_tokens': 7}}
+            enrich({'results': [row]}, [gateway], directory, {'primary_model': 'cloud/fixed'})
+            self.assertEqual(row['metrics']['prompt_tokens'], 5)
+            retries = [{**gateway, 'id': str(i), 'tokens': tokens, 'usage': {'total_tokens': tokens}}
+                       for i, tokens in enumerate([3, 4])]
+            enrich({'results': [row]}, retries, directory, {'primary_model': 'cloud/fixed'})
+            self.assertEqual(len(row['gateway_calls']), 2)
+            self.assertEqual(row['tokens'], 7)
+            capture['attributes'] = {k: v for k, v in capture['attributes'].items() if not k.startswith('llm.token_count')}
+            capture['attributes']['http.response.status_code'] = 502
+            (directory / 'model-spans.jsonl').write_text(json.dumps(capture))
+            enrich({'results': [row]}, [], directory, {'primary_model': 'cloud/fixed'})
+            self.assertIsNone(row['tokens'])
+            self.assertEqual(row['usage_audit']['missing_requests'], 0)
+            self.assertEqual(row['usage_audit']['unknown_usage_requests'], 1)
+
+    def test_observed_extra_request_with_usage_is_counted_when_worker_events_end_early(self):
+        from evals.report import enrich
+        sid, first, late = 'a' * 16, 'b' * 32, 'c' * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'events.jsonl').write_text(json.dumps({
+                'event': 'model_request', 'agent_session_id': sid, 'request_id': first}))
+            row = {'case_id': 'honest_blocker', 'repetition': 1, 'session_id': sid,
+                   'trace_file': 'events.jsonl', 'elapsed_seconds': 1, 'observed': {},
+                   'outcome': {'status': 'blocked'}, 'result': {}}
+            calls = [{'root_session_id': sid, 'session_id': sid, 'request_id': rid, 'tokens': value,
+                      'requested_model': 'cloud/fixed', 'provider': 'cloud', 'model': 'fixed'}
+                     for rid, value in [(first, 7), (late, 9)]]
+            enrich({'results': [row]}, calls, directory, {'primary_model': 'cloud/fixed'})
+            self.assertEqual(row['tokens'], 16)
+            self.assertTrue(row['usage_complete'])
+            self.assertEqual(row['usage_audit']['extra_requests'], 1)
+
     def test_prompt_and_completion_totals_require_complete_capture_too(self):
         from evals.metrics import measure
         row = {'passed': True, 'elapsed_seconds': 1, 'usage_complete': False,

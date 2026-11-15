@@ -27,6 +27,7 @@ if [[ "${POPOT_EVAL_SKIP_RUNTIME:-0}" != 1 ]]; then
   docker exec -w /opt/popot popot-evals-phoenix-1 python -m evals.runtime \
     --output "/tmp/$RUN_NAME-runtime" --hours 12 --annotate --api-key-env PHOENIX_ADMIN_SECRET
   docker cp "popot-evals-phoenix-1:/tmp/$RUN_NAME-runtime" "$OUTPUT/runtime"
+  python3 -m evals.trace_metrics "$OUTPUT/runtime/report.json"
 fi
 
 CODE="/tmp/$RUN_NAME-code"

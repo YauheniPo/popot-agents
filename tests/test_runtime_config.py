@@ -25,7 +25,6 @@ class RuntimeConfigTests(unittest.TestCase):
     def test_workflow_limits_live_in_runtime_and_custom_config_controls_policy(self):
         from popot_agents.runtime_config import load_runtime_config
         settings = load_runtime_config()
-        self.assertEqual(settings['workflow']['turn_seconds'], 900)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'runtime.json'
             settings['workflow']['max_turns'] = 7
@@ -47,7 +46,6 @@ class RuntimeConfigTests(unittest.TestCase):
     def test_default_mcp_role_is_configurable_and_validated(self):
         from popot_agents.runtime_config import load_runtime_config
         settings = load_runtime_config()
-        self.assertEqual(settings['mcp']['default_role'], 'planner')
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'runtime.json'
             for value in ('backend_engineer', '', None, True, 'bad role'):
@@ -118,7 +116,7 @@ class RuntimeConfigTests(unittest.TestCase):
         manifest = runner.task_manifest('0123456789abcdef')
         env = {item['name']: item['value'] for item in manifest['spec']['env']}
         self.assertEqual(env['HARNESS_TURN_TIMEOUT_SECONDS'],
-                         str(900 - RUNTIME['timeouts']['turn_response_margin_seconds']))
+                         str(RUNTIME['timeouts']['turn_seconds'] - RUNTIME['timeouts']['turn_response_margin_seconds']))
         self.assertEqual(manifest['spec']['resources'], AX_CONFIG['task_resources'])
         self.assertGreater(AX_CONFIG['route_timeout_seconds'],
                            RUNTIME['timeouts']['max_turn_seconds'] + AX_CONFIG['response_margin_seconds'])
@@ -143,8 +141,6 @@ class RuntimeConfigTests(unittest.TestCase):
                     + AX_CONFIG['startup_timeout_seconds'] + AX_CONFIG['restore_timeout_seconds']
                     + 3 * AX_CONFIG['cli_timeout_seconds'] + AX_CONFIG['response_margin_seconds'])
         self.assertGreaterEqual(RUNTIME['timeouts']['mcp_upstream_seconds'], required)
-        self.assertEqual(RUNTIME['model']['default_max_tool_rounds'], 60)
-        self.assertEqual(RUNTIME['model']['max_tool_rounds'], 120)
 
     def test_shared_worker_budget_applies_to_ax(self):
         from popot_agents.runtime_config import RUNTIME

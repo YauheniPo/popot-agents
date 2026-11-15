@@ -23,7 +23,7 @@ class BaselineTests(unittest.TestCase):
         from evals import baseline
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for name in ('config.json', 'cases.json'):
+            for name in ('config.json', 'cases.json', 'rating-policy.json'):
                 (directory / name).write_bytes((baseline.ROOT / 'evals' / name).read_bytes())
             staged = directory / 'baseline.py'
             staged.write_text('# isolated evaluator snapshot\n')

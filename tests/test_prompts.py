@@ -11,6 +11,7 @@ class PromptConfigTests(unittest.TestCase):
     def test_local_handoff_preserves_commit_identity_and_recovered_errors_are_evidence(self):
         from popot_agents.prompts import render_prompt
         handoff = render_prompt('delegation/handoff', handoff='source', context='task')
+        self.assertIn('repository_path', handoff)
         self.assertIn('git bundle', handoff)
         contract = render_prompt('reporting/result_contract', artifact_count_limit=16,
                                  artifact_byte_limit=24000, artifact_total_byte_limit=1000000)

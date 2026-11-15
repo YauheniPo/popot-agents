@@ -1,7 +1,7 @@
-"""Snapshot existing Phoenix traces and attach deterministic harness observations.
+"""Capture Phoenix traces and explain recorded workflow evidence without replay.
 
 No agent execution or model judge. Unknown quality, cost and incomplete usage
-stay unknown. CODE annotations describe runtime behavior, not task correctness.
+stay unknown. Functional checks require runner-owned evidence in the trace.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -16,7 +16,7 @@ from urllib import error, parse, request
 from evals import save
 
 
-VERSION = 'harness-baseline-v1'
+VERSION = 'harness-traces-v2'
 ATTRIBUTES = {
     'session.id', 'popot.root_session_id', 'popot.parent_session_id',
     'popot.agent_session_id', 'popot.role', 'popot.agent_profile',
@@ -30,14 +30,19 @@ ATTRIBUTES = {
     'popot.input.available', 'popot.output.available',
     'popot.input.truncated', 'popot.output.truncated',
     'popot.input.bytes', 'popot.output.bytes',
+    'input.value', 'output.value', 'input.mime_type', 'output.mime_type',
+    'llm.invocation_parameters', 'llm.finish_reason', 'popot.request_id',
+    'popot.role.sha256', 'popot.harness.config', 'popot.evaluation',
+    'baseline.case_id', 'baseline.passed', 'baseline.incomplete',
+    'baseline.gateway_call_id', 'baseline.gateway_call_ids', 'baseline.gateway_attempts',
 }
 LIMITATIONS = [
-    'completed — заявление агента; качество задачи и false completion по этим spans неизвестны.',
-    'Этот отчёт сохраняет только метаданные. В Phoenix v2 payload содержит исходные запросы/ответы и tool IO; исторические spans могут содержать маскирование или не иметь содержимого.',
+    'completed — заявление агента; качество устанавливают только сохранённые объективные проверки, а не текст ответа.',
+    'Приватный snapshot сохраняет исходные payload и структурированные события. Отчёт содержит выводы и ссылки на evidence, без копирования содержимого запросов.',
     'V2 фиксирует параметры запроса, хеш harness и загруженных skills; полный source/role provenance заморожен в controlled eval config, а не во всех рабочих traces.',
     'Нет подтверждённой стоимости, TTFT, причин fallback и отдельных budget/retry settings.',
     'Legacy AGENT хранит последние 64 события; v2 выносит предыдущие блоки в CHAIN Harness events. Окно и потерянные при аварии события всё ещё ограничивают счётчики.',
-    'Срез по start_time содержит только уже экспортированные закрытые spans. Активные и потерянные при аварии spans могут отсутствовать.',
+    'Окно выбирает исходные spans; дополнительно загружается доступная история их root sessions/trace. Активные и потерянные при аварии spans могут отсутствовать.',
     'Отсутствующий parent/root в окне не доказывает потерю: он мог начаться вне окна или ещё выполняться.',
     'Разные рабочие задачи не образуют контролируемый A/B тест. Для сравнения качества нужен cases.json на одинаковой модели и бюджетах.',
 ]
@@ -59,7 +64,7 @@ class API:
         self.opener = request.build_opener(NoRedirect())
 
     def call(self, path, *, params=None, payload=None):
-        url = self.endpoint + path + ('?' + parse.urlencode(params) if params else '')
+        url = self.endpoint + path + ('?' + parse.urlencode(params, doseq=True) if params else '')
         req = request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
                               headers={'Authorization': 'Bearer ' + self.api_key,
                                        'Content-Type': 'application/json'})
@@ -76,7 +81,8 @@ class API:
 
 
 def sanitize_span(span):
-    attributes = {k: v for k, v in span.get('attributes', {}).items() if k in ATTRIBUTES}
+    attributes = {k: v for k, v in span.get('attributes', {}).items()
+                  if k in ATTRIBUTES or k.startswith(('popot.', 'baseline.', 'llm.'))}
     for side in ('input', 'output'):
         if side + '.value' in span.get('attributes', {}):
             attributes.setdefault('popot.' + side + '.available', True)
@@ -92,11 +98,39 @@ def sanitize_span(span):
     return {**{k: span.get(k) for k in ('context', 'name', 'span_kind', 'parent_id',
                                        'start_time', 'end_time', 'status_code')},
             'attributes': attributes,
-            'events': [{'name': e['name']} for e in span.get('events', [])]}
+            'events': [{'name': e['name'], **({'timestamp': e['timestamp']} if 'timestamp' in e else {}),
+                        **({'attributes': {k: v for k, v in e.get('attributes', {}).items()
+                            if k in {'popot.event.value', 'popot.event.truncated'}}}
+                           if e.get('attributes') else {})} for e in span.get('events', [])]}
 
 
-def fetch_spans(api, project, start, end):
-    params = {'limit': 1000, 'sort': 'id', 'order': 'asc', 'start_time': start, 'end_time': end}
+def evaluator_fingerprint():
+    return hashlib.sha256(b'\0'.join(Path(__file__).with_name(name).read_bytes()
+        for name in ('runtime.py', 'trace_analysis.py', 'rating_policy.py', 'rating-policy.json'))).hexdigest()
+
+
+def project_id(api, project):
+    value = api.call('/v1/projects/' + parse.quote(project, safe=''))['data']
+    return value.get('id') if isinstance(value, dict) else None
+
+
+def fetch_spans(api, project, start, end, *, complete=False):
+    params = {'limit': 100, 'sort': 'id', 'order': 'asc', 'start_time': start, 'end_time': end}
+    spans = _span_pages(api, project, params)
+    if complete:
+        roots = sorted({s['attributes']['popot.root_session_id'] for s in spans
+                        if s['attributes'].get('popot.root_session_id')})
+        for root in roots:
+            spans.extend(_span_pages(api, project, {'limit': 100, 'sort': 'id', 'order': 'asc',
+                'attribute': 'popot.root_session_id:' + json.dumps(root)}))
+        traces = sorted({s['context']['trace_id'] for s in spans if not s['attributes'].get('popot.root_session_id')})
+        for offset in range(0, len(traces), 100):
+            spans.extend(_span_pages(api, project, {'limit': 100, 'sort': 'id', 'order': 'asc',
+                                                   'trace_id': traces[offset:offset + 100]}))
+    return list({s['context']['span_id']: s for s in spans}.values())
+
+
+def _span_pages(api, project, params):
     spans, cursors = {}, set()
     while True:
         page = api.call('/v1/projects/' + parse.quote(project, safe='') + '/spans', params=dict(params))
@@ -198,7 +232,10 @@ def grouped(spans, key):
     return {name: metrics(rows) for name, rows in sorted(groups.items())}
 
 
-def build_report(spans, provenance):
+def build_report(spans, provenance, *, baseline=None):
+    from evals.trace_analysis import analyze
+
+    analysis = analyze(spans, provenance, baseline=baseline)
     agents = [s for s in spans if s['span_kind'] == 'AGENT']
     ids = {s['context']['span_id'] for s in spans}
     sessions = defaultdict(list)
@@ -228,13 +265,19 @@ def build_report(spans, provenance):
              'truncated_payloads': sum(s['attributes'].get('popot.' + side + '.truncated') is True
                  for s in spans for side in ('input', 'output')),
              'incomplete_tools': sum(s['attributes'].get('popot.incomplete') is True for s in spans if s['span_kind'] == 'TOOL')}
+    known_quality = [r['quality'] for r in analysis['workflows'] if r['quality'] is not None]
+    known_false = [r['false_completion'] for r in analysis['workflows'] if r['false_completion'] is not None]
     return {'evaluator_version': VERSION, 'provenance': provenance,
             'summary': {**metrics(spans), 'root_sessions': len(sessions),
                         'declared_outcomes': dict(Counter(s['attributes'].get('popot.outcome', 'unknown') for s in agents)),
                         'retained_event_counts': dict(Counter(e['name'] for s in spans
                             if s['span_kind'] == 'AGENT' or s['attributes'].get('popot.harness.events_chunk') is True
                             for e in s.get('events', []))),
-                        'functional_success_rate': None, 'false_completion_rate': None, 'cost': None},
+                        'functional_success_rate': sum(known_quality) / len(known_quality) if known_quality else None,
+                        'false_completion_rate': sum(known_false) / len(known_false) if known_false else None,
+                        'verified_workflows': len(known_quality), 'workflows': len(analysis['workflows']), 'cost': None},
+            'trace_analysis': {k: v for k, v in analysis.items() if k not in {'workflows', 'cohorts', 'comparisons'}},
+            **{k: analysis[k] for k in ('workflows', 'cohorts', 'comparisons')},
             'audit': audit, 'sessions': session_rows,
             'by_kind': grouped(spans, lambda s: s['span_kind']),
             'by_role': grouped(spans, lambda s: s['attributes'].get('popot.role')),
@@ -243,11 +286,29 @@ def build_report(spans, provenance):
             'limitations': LIMITATIONS}
 
 
-def annotate(api, spans):
+def annotate(api, spans, report=None):
     annotations = [{'span_id': s['context']['span_id'], 'name': name, 'annotator_kind': 'CODE',
                     'identifier': VERSION, 'result': {'score': value},
                     'metadata': {'evaluator_version': VERSION, 'scope': 'runtime observation; not task correctness'}}
                    for s in spans for name, value in evaluate_span(s).items()]
+    report = build_report(spans, {}) if report is None else report
+    analysis = report['trace_analysis']
+    for row in report['workflows']:
+        values = {'quality': row['quality'], 'false_completion': row['false_completion'],
+                  'score': row['score'], 'score_lower': row['lower'], 'score_upper': row['upper'],
+                  'telemetry_complete': int(row['telemetry_complete'])}
+        for span_id in row['root_span_ids']:
+            for name, value in values.items():
+                if value is None:
+                    continue
+                annotations.append({'span_id': span_id, 'name': 'workflow.' + name, 'annotator_kind': 'CODE',
+                    'identifier': analysis['version'] + ':' + analysis['policy_sha256'][:12] + ':' +
+                                  (analysis['reference_sha256'] or 'unanchored')[:12],
+                    'result': {'score': float(value), 'explanation': ' '.join(row['explanation'])},
+                    'metadata': {'policy': analysis['policy'], 'policy_sha256': analysis['policy_sha256'],
+                                 'workflow_id': row['id'], 'evidence_span_ids': row['evidence_span_ids'],
+                                 'reference_sha256': analysis['reference_sha256'],
+                                 'scope': 'Recorded evidence; score range is not a statistical confidence interval'}})
     for offset in range(0, len(annotations), 200):
         batch = annotations[offset:offset + 200]
         result = api.call('/v1/span_annotations', params={'sync': 'true'}, payload={'data': batch})
@@ -269,6 +330,15 @@ def render(report):
         latency = row['latency_seconds']
         lines.append(f"| {name} | {row['spans']} | {row['statuses'].get('ERROR', 0)} | "
                      f"{latency['p50']} | {latency['p95']} | {latency['p99']} |")
+    lines += ['', '## Разбор workflow по traces Phoenix', '',
+              'Балл, доказательства и риски разделены. Неизвестные вклады сохраняют диапазон; это не статистический CI.', '',
+              '| Workflow | Модели | Качество | Балл | Вывод | Evidence |',
+              '|---|---|---:|---:|---|---|']
+    for row in report['workflows']:
+        lines.append(f'| `{row["id"]}` | {", ".join(row["models"])} | {row["quality"]} | '
+                     f'{row["lower"]:.2f}–{row["upper"]:.2f} | {row["recommendation"]} | '
+                     f'[Phoenix]({row["phoenix_url"]}) |')
+        lines += ['', *['- ' + item for item in row['explanation']], '']
     lines += ['', '## Полнота данных', '']
     lines += [f'- `{key}`: **{value}**.' for key, value in report['audit'].items()]
     lines += ['', '## Ограничения', '', *['- ' + item for item in report['limitations']], '']
@@ -284,6 +354,8 @@ def main():
     parser.add_argument('--end', help='Timezone-aware ISO timestamp; defaults to now')
     parser.add_argument('--input', type=Path, help='Re-score a saved snapshot without fetching spans')
     parser.add_argument('--annotate', action='store_true', help='Write idempotent CODE scores to Phoenix')
+    parser.add_argument('--baseline', type=Path, help='Saved runtime report.json for matched evidence comparisons')
+    parser.add_argument('--publish-metrics', action='store_true', help='Publish analysis gauges to local Grafana monitoring')
     parser.add_argument('--api-key-env', default='PHOENIX_API_KEY')
     args = parser.parse_args()
     if not math.isfinite(args.hours) or args.hours <= 0:
@@ -301,21 +373,32 @@ def main():
         end = timestamp(args.end) if args.end else datetime.now(timezone.utc)
         start = end - timedelta(hours=args.hours)
         snapshot = {'provenance': {'endpoint': args.endpoint, 'project': args.project,
+                                  'project_id': project_id(api, args.project),
                                   'start_time': start.isoformat(), 'end_time': end.isoformat(),
                                   'captured_at': datetime.now(timezone.utc).isoformat(),
-                                  'evaluator_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()},
-                    'spans': fetch_spans(api, args.project, start.isoformat(), end.isoformat())}
+                                  'evaluator_sha256': evaluator_fingerprint()},
+                    'spans': fetch_spans(api, args.project, start.isoformat(), end.isoformat(), complete=True)}
     args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
     save(args.output / 'snapshot.json', snapshot)
+    (args.output / 'snapshot.json').chmod(0o600)
     provenance = {**snapshot['provenance'],
+                  'analysis_evaluator_sha256': evaluator_fingerprint(),
                   'snapshot_sha256': hashlib.sha256((args.output / 'snapshot.json').read_bytes()).hexdigest()}
-    report = build_report(snapshot['spans'], provenance)
+    baseline = json.loads(args.baseline.read_text()) if args.baseline else None
+    report = build_report(snapshot['spans'], provenance, baseline=baseline)
     save(args.output / 'report.json', report)
     (args.output / 'summary.md').write_text(render(report))
     if args.annotate:
-        count = annotate(api, snapshot['spans'])
+        count = annotate(api, snapshot['spans'], report)
         save(args.output / 'annotations.json', {'evaluator_version': VERSION, 'annotations': count,
                                                'snapshot_sha256': provenance['snapshot_sha256']})
+    if args.publish_metrics:
+        from evals.trace_metrics import publish
+
+        receipt = publish(report)
+        save(args.output / 'monitoring.json', receipt)
+        if not receipt['ok']:
+            raise RuntimeError('Trace metrics publication failed: ' + receipt['error_type'])
     print(json.dumps({'output': str(args.output), 'spans': report['summary']['spans'], 'audit': report['audit']}))
 
 

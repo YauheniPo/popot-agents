@@ -70,6 +70,17 @@ class RunAllEvalTests(unittest.TestCase):
         self.assertIn('phoenix-import', log)
         self.assertIn('/eval-run', log)
 
+    def test_matrix_variant_publishes_imported_trace_analysis_after_phoenix(self):
+        result, log = self.run_launcher(matrix=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        trace = next(line for line in log.splitlines()
+                     if '-m evals.trace_metrics' in line and '/baseline/trace-analysis/report.json' in line)
+        self.assertGreater(log.index(trace), log.index('-m evals.phoenix'))
+        capture = next(line for line in log.splitlines() if '--capture-experiment /eval-run' in line)
+        self.assertIn('phoenix-import', capture)
+        self.assertGreater(log.index(capture), log.index('-m evals.phoenix'))
+        self.assertLess(log.index(capture), log.index(trace))
+
     def test_each_variant_uses_its_own_code_directory_in_api(self):
         result, log = self.run_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)

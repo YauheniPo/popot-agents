@@ -2,6 +2,145 @@ import unittest
 
 
 class EvalDashboardTests(unittest.TestCase):
+    def test_provisioned_configmaps_fit_the_kubernetes_apply_annotation_limit(self):
+        import json
+        from unittest.mock import Mock
+        from ax_local.cluster.resource_monitoring import configure_grafana, ROOT
+        from ax_local.resource_config import load_monitoring
+        cluster = Mock()
+        configure_grafana(cluster, load_monitoring(ROOT))
+        for row in cluster.apply.call_args.args[0]:
+            if row['kind'] == 'ConfigMap':
+                self.assertLess(len(json.dumps(row).encode()), 262144, row['metadata']['name'])
+
+    def test_completed_capture_persists_trial_identity_and_verification_for_any_baseline(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from evals.metrics import publish_report
+        from tests.test_eval_rating import capture
+        saved = capture()
+
+        def identity(data):
+            with patch('evals.metrics.emit', return_value={'ok': True}) as emit:
+                publish_report(data['report'], data['config'])
+            return next(call.args for call in emit.call_args_list if call.kwargs.get('kind') == 'capture')
+
+        labels, values = identity(saved)
+        self.assertEqual(values['verified'], 1)
+        self.assertEqual(labels['memory_mode'], 'disabled')
+        self.assertEqual(labels['suite_sha256'], saved['config']['suite_sha256'])
+        reversed_rows = deepcopy(saved)
+        reversed_rows['report']['results'].reverse()
+        self.assertEqual(identity(reversed_rows)[0]['trial_set'], labels['trial_set'])
+        shorter = capture(repetitions=1)
+        self.assertNotEqual(identity(shorter)[0]['trial_set'], labels['trial_set'])
+        saved['report']['results'][0]['model_pin_verified'] = False
+        self.assertEqual(identity(saved)[1]['verified'], 0)
+
+    def test_eval_publication_is_acknowledged_by_prometheus_before_the_next_scrape(self):
+        from unittest.mock import MagicMock, patch
+        from evals.metrics import _post, payload
+        from ax_local.config import AX_CONFIG
+        child = MagicMock()
+        child.stdout.readline.return_value = 'Starting to serve on 127.0.0.1:12345\n'
+        child.poll.return_value = 0
+        client = MagicMock()
+        client.open.return_value.__enter__.return_value.read.return_value = b'{}'
+        with patch.dict(AX_CONFIG, context='kind-test'), \
+                patch('evals.metrics.subprocess.Popen', return_value=child) as process, \
+                patch('evals.metrics.select.select', return_value=([child.stdout], [], [])), \
+                patch('evals.metrics.request.build_opener', return_value=client):
+            _post(payload({'experiment': 'test'}, {'objective_score': 1}))
+            client.open.return_value.__enter__.return_value.read.return_value = b''
+            _post(payload({'experiment': 'test'}, {'objective_score': 1}))
+            client.open.return_value.__enter__.return_value.read.return_value = b'{"partialSuccess":{"rejectedDataPoints":1}}'
+            with self.assertRaisesRegex(RuntimeError, 'Prometheus rejected'):
+                _post(payload({'experiment': 'test'}, {'objective_score': 1}))
+        url = client.open.call_args.args[0].full_url
+        self.assertIn('/services/http:prometheus:9090/proxy/api/v1/otlp/v1/metrics', url)
+        self.assertNotIn('opentelemetry-collector', url)
+        self.assertIn('--accept-paths=^' + url.removeprefix('http://127.0.0.1:12345') + '$',
+                      process.call_args.args[0])
+
+    def test_incomplete_subjective_scores_show_coverage_and_explain_missing_values(self):
+        from unittest.mock import patch
+        from evals.metrics import publish_report, aggregate
+        from ax_local.cluster.eval_dashboard import dashboard
+        rows = [{'metrics': {'judge_score': 0.8, 'self_score': None}},
+                {'metrics': {'judge_score': None, 'self_score': 1}}]
+        with patch('evals.metrics.emit', return_value={'ok': True}) as emit:
+            publish_report({'finished_at': 'done', 'planned_runs': 2, 'results': rows}, {})
+        progress = emit.call_args_list[0].args[1]
+        self.assertEqual(progress['judge_scored_runs'], 1)
+        self.assertEqual(progress['self_scored_runs'], 1)
+        self.assertIsNone(aggregate(rows)['judge_score'])
+        self.assertIsNone(aggregate(rows)['self_score'])
+        panels = {p['title']: p for p in dashboard()['panels']}
+        judge = panels['Оценка LLM judge (вес 0%): больше — лучше ↑']
+        self.assertEqual(judge['fieldConfig']['defaults']['noValue'], 'Нет полной серии оценок')
+        comparison = panels['Итог сравнения']
+        self.assertEqual(comparison['fieldConfig']['defaults']['noValue'], 'Нет сведений о сопоставимости с baseline')
+        serialized = str(panels)
+        self.assertIn('judge_scored_runs', serialized)
+        self.assertIn('self_scored_runs', serialized)
+
+    def test_methodology_describes_the_supplied_policy_instead_of_fixed_default_weights(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from tests.test_eval_rating import TEST_POLICY
+        from ax_local.cluster.eval_dashboard import dashboard
+        rules = deepcopy(TEST_POLICY)
+        rules['groups'] = {'quality': .5, 'reliability': .4, 'efficiency': .1}
+        rules['minimum_samples'] = 9
+        rules['efficiency'] = {'latency_seconds': .7, 'total_tokens': .3}
+        with patch('evals.rating.policy', return_value=rules):
+            panels = dashboard()['panels']
+        text = next(p for p in panels if p['title'] == 'Формула и границы рейтинга')['options']['content']
+        for value in ('50%', '40%', '10%', '9', '70%', '30%'):
+            self.assertIn(value, text)
+
+    def test_versioned_rating_shows_bounds_contributions_risks_and_autonomy_separately(self):
+        from ax_local.cluster.eval_dashboard import dashboard
+        result = dashboard()
+        titles = [p['title'] for p in result['panels']]
+        self.assertIn('Итоговый рейтинг · 0–100', titles)
+        self.assertIn('Почему такой балл', titles)
+        self.assertIn('Допуск к автономной работе', titles)
+        expressions = ' '.join(t['expr'] for p in result['panels'] for t in p.get('targets', []))
+        for metric in ('lower', 'upper', 'improvement', 'quality_points', 'reliability_points', 'efficiency_points', 'provisional'):
+            self.assertIn('metric="' + metric + '"', expressions)
+        self.assertIn('popot_eval_rating_info', expressions)
+
+    def test_unpublished_experiment_name_is_an_identity_not_the_planned_count(self):
+        from ax_local.cluster.eval_dashboard import dashboard
+        result = dashboard()
+        queries = [v['query'] for v in result['templating']['list'] if v['name'] != 'series']
+        queries += [t['expr'] for p in result['panels'] for t in p.get('targets', [])]
+        for query in queries:
+            if 'label_replace(' in query and 'popot_eval_progress' in query:
+                # group returns 1 even for a zero count: attaching the name
+                # must never multiply progress or other observed values.
+                self.assertIn('label_replace(group by(series,experiment) '
+                              '(last_over_time(popot_eval_progress', query)
+                self.assertNotIn('label_replace(max by(series,experiment)', query)
+
+    def test_model_names_use_prometheus_escaping_and_an_exact_single_baseline(self):
+        from ax_local.cluster.eval_dashboard import dashboard
+        result = dashboard()
+        expressions = [t['expr'] for p in result['panels'] for t in p.get('targets', [])]
+        expressions += [v['query'] for v in result['templating']['list']]
+        # :regex bypasses the datasource's extra escaping for PromQL strings;
+        # a model such as deepseek-v4.1 otherwise produces the invalid escape \.
+        self.assertTrue(any('experiment=~"${experiment}"' in q for q in expressions))
+        self.assertFalse(any('${experiment:regex}' in q for q in expressions))
+        comparisons = [t['expr'] for p in result['panels'] if p['title'].startswith('Δ') or p['title'] == 'Итог сравнения'
+                       for t in p.get('targets', [])]
+        self.assertTrue(comparisons)
+        for query in comparisons:
+            with self.subTest(query=query):
+                self.assertIn('experiment=${baseline:doublequote}', query)
+                self.assertNotIn('baseline=~', query)
+
     def test_renamed_experiments_select_latest_alias_before_joining_panels(self):
         from ax_local.cluster.eval_dashboard import dashboard
         variable = next(v for v in dashboard()['templating']['list'] if v['name'] == 'experiment')
@@ -19,6 +158,7 @@ class EvalDashboardTests(unittest.TestCase):
         from ax_local.cluster.eval_dashboard import dashboard
         from evals.metrics import METRICS
         expected = {
+            'Итоговый рейтинг · 0–100': [],
             'Обзор запуска': [],
             'Качество результата': ['objective_score', 'functional_success', 'false_completion'],
             'Оценки judge и агента': ['judge_score', 'self_score'],
@@ -37,15 +177,15 @@ class EvalDashboardTests(unittest.TestCase):
         for panel in panels:
             if panel['type'] == 'row':
                 category = panel['title']
-            if 'popot_eval_value{' not in str(panel):
+            if not any(panel['title'].startswith(label + ':') or panel['title'] == label + ' (самоотчёт)'
+                       for _, label, _ in METRICS.values()):
                 continue
             name = next(n for n in METRICS if f'metric="{n}"' in str(panel))
             self.assertIn(name, expected[category])
             self.assertNotIn(name, seen)
             seen.add(name)
             if METRICS[name][0] != 'NONE':
-                delta = next(p for p in panels if 'popot_eval_improvement{' in str(p)
-                             and f'metric="{name}"' in str(p))
+                delta = next(p for p in panels if p['title'].startswith('Δ улучшения · ' + METRICS[name][1] + ':'))
                 self.assertEqual(panel['gridPos']['y'], delta['gridPos']['y'])
                 self.assertEqual(panel['gridPos']['x'], 0)
                 self.assertEqual(delta['gridPos']['x'], 12)
@@ -114,14 +254,13 @@ class EvalDashboardTests(unittest.TestCase):
         panels = dashboard()['panels']
         for name, (direction, label, _) in METRICS.items():
             with self.subTest(metric=name):
-                raw = next(p for p in panels if 'popot_eval_value{' in str(p) and
-                           f'metric="{name}"' in str(p))
+                raw = next(p for p in panels if p['title'].startswith(label + ':') or
+                           p['title'] == label + ' (самоотчёт)')
                 if direction == 'NONE':
                     self.assertIn('самоотчёт', raw['title'])
                     continue
                 self.assertIn('меньше — лучше' if direction == 'MINIMIZE' else 'больше — лучше', raw['title'])
-                delta = next(p for p in panels if 'popot_eval_improvement{' in str(p) and
-                             f'metric="{name}"' in str(p))
+                delta = next(p for p in panels if p['title'].startswith('Δ улучшения · ' + label + ':'))
                 self.assertIn('Δ улучшения', delta['title'])
                 self.assertIn('baseline − эксперимент' if direction == 'MINIMIZE' else
                               'эксперимент − baseline', delta['description'])

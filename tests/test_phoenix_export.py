@@ -14,6 +14,20 @@ from evals import phoenix
 
 
 class JudgeTraceTests(unittest.TestCase):
+    def test_trace_carries_stable_task_and_environment_provenance_without_model_locking(self):
+        row = {'case_id': 'repair', 'repetition': 1, 'session_id': 'root',
+               'started_at_ns': 1, 'finished_at_ns': 2, 'passed': True}
+        config = {'suite_sha256': 'suite', 'memory_mode': 'disabled', 'worker_image': 'image',
+                  'source_sha256': {'runtime.py': 'hash'}, 'roles': {'engineer': {'tools': ['bash']}},
+                  'harness': 'test', 'evals': {'workflow': {'budget': 17}, 'parallel_models': 2},
+                  'primary_model': 'provider/one', 'profiles': {'profile': {'model_parameters': {'effort': 'high'}}}}
+        first = phoenix.build_spans(row, [], 'experiment', config=config)[0]['attributes']
+        other = {**config, 'primary_model': 'provider/two', 'profiles': {'profile': {'model_parameters': {'effort': 'low'}}}}
+        second = phoenix.build_spans({**row, 'repetition': 2}, [], 'experiment', config=other)[0]['attributes']
+        self.assertEqual(first['baseline.task_sha256'], second['baseline.task_sha256'])
+        self.assertEqual(first['baseline.environment_sha256'], second['baseline.environment_sha256'])
+        self.assertNotEqual(first['baseline.parameters_sha256'], second['baseline.parameters_sha256'])
+
     def test_conflict_recovery_matches_example_repetition_and_trace_across_pages(self):
         existing = {'id': 'run', 'dataset_example_id': 'example', 'repetition_number': 2,
                     'trace_id': 'trace', 'error': None}
@@ -31,11 +45,14 @@ class JudgeTraceTests(unittest.TestCase):
     def test_empty_events_and_repetitions_have_distinct_judge_traces(self):
         row = {'case_id': 'case', 'repetition': 1, 'session_id': 'root',
                'started_at_ns': 1, 'finished_at_ns': 2, 'passed': True,
-               'judge': {'started_at_ns': 3, 'finished_at_ns': 4, 'requested_model': 'judge'}}
+               'judge': {'started_at_ns': 3, 'finished_at_ns': 4, 'requested_model': 'judge',
+                         'score': 0, 'raw_score': 1, 'constraints': ['false_completion']}}
         first = phoenix.build_spans(row, [], 'experiment')[-1]
         second = phoenix.build_spans({**row, 'repetition': 2}, [], 'experiment')[-1]
         self.assertNotEqual(first['trace'], second['trace'])
         self.assertIsNone(first['parent'])
+        self.assertEqual(first['attributes']['popot.evaluation.raw_score'], 1)
+        self.assertEqual(first['attributes']['popot.evaluation.constraints'], ['false_completion'])
 
 
 @unittest.skipUnless(importlib.util.find_spec('phoenix'), 'requires the pinned Phoenix container SDK')

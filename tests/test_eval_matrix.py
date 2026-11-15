@@ -13,6 +13,21 @@ from tests.test_eval_settings import unified_settings
 
 
 class EvalMatrixTests(unittest.TestCase):
+    def setUp(self):
+        from ax_local.config import AX_CONFIG
+        capacity = patch.dict(AX_CONFIG, {'max_workers': 64, 'warm_workers': 3,
+                                        'delegation': {**AX_CONFIG['delegation'], 'max_depth': 2}})
+        capacity.start()
+        self.addCleanup(capacity.stop)
+
+    def test_cli_accepts_five_repetitions_for_the_rating_threshold(self):
+        from evals import matrix
+        with patch('sys.argv', ['matrix', '--output', '/tmp/unused-eval-output', '--repetitions', '5']), \
+                patch.object(matrix, 'load_config', return_value=unified_settings()), \
+                patch.object(matrix, 'run') as run:
+            matrix.main()
+        self.assertEqual(run.call_args.kwargs['repetitions'], 5)
+
     def test_concurrent_resume_is_rejected_before_launch(self):
         from evals.matrix import run
         config = unified_settings()
@@ -61,7 +76,8 @@ class EvalMatrixTests(unittest.TestCase):
         def fail_publication(command, **kwargs):
             commands.append(command)
             directory = Path(kwargs['env']['POPOT_EVAL_OUTPUT']) / 'baseline'
-            save(directory / 'report.json', {'finished_at': 'now', 'planned_runs': 1, 'results': [{}]})
+            for key, value in experiment().items():
+                save(directory / (key + '.json'), value)
             raise subprocess.CalledProcessError(137, command)
 
         with tempfile.TemporaryDirectory() as tmp:

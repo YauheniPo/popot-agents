@@ -18,14 +18,16 @@ if not __package__:
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
 from evals import save
-from evals.runtime import API, VERSION, annotate, build_report, fetch_spans, render, timestamp
+from evals.runtime import (API, VERSION, annotate, build_report, evaluator_fingerprint,
+                          fetch_spans, project_id, render, timestamp)
 
 
 class BoundedAPI(API):
-    def __init__(self, endpoint, key, *, max_spans=20000):
+    def __init__(self, endpoint, key, *, max_spans=20000, max_bytes=128 * 1024 * 1024):
         super().__init__(endpoint, key)
         self.deadline = time.monotonic() + 90
         self.max_spans, self.seen = max_spans, 0
+        self.max_bytes, self.bytes_seen = max_bytes, 0
 
     def call(self, path, *, params=None, payload=None):
         remaining = self.deadline - time.monotonic()
@@ -34,9 +36,12 @@ class BoundedAPI(API):
         self.timeout_seconds = min(30, remaining)
         page = super().call(path, params=params, payload=payload)
         if payload is None:
-            self.seen += len(page['data'])
+            self.seen += len(page['data']) if isinstance(page['data'], list) else 0
+            self.bytes_seen += len(json.dumps(page).encode())
             if self.seen > self.max_spans:
                 raise ValueError('Runtime eval span limit exceeded; narrow the time window')
+            if self.bytes_seen > self.max_bytes:
+                raise ValueError('Runtime eval payload limit exceeded; narrow the time window')
         return page
 
 
@@ -52,7 +57,7 @@ class RuntimeEvals:
             raise ValueError('Eval directory must be inside the workspace')
         return directory
 
-    def run(self, hours=12, end=None, publish=True):
+    def run(self, hours=12, end=None, publish=True, project=None, baseline_run_id=None):
         if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 168:
             raise ValueError('hours must be between 0 and 168')
         if type(publish) is not bool:
@@ -63,9 +68,18 @@ class RuntimeEvals:
         if not key:
             raise ValueError('PHOENIX_API_KEY is required in the role environment')
         config = json.loads(Path(__file__).with_name('config.json').read_text())['x-tracing']
-        provenance = {'project': config['project'], 'endpoint': config['endpoint'],
+        if project is not None and (not isinstance(project, str) or not project or len(project) > 256):
+            raise ValueError('project must be a Phoenix project name or ID')
+        baseline = None
+        if baseline_run_id:
+            baseline_path = self.directory(baseline_run_id) / 'report.json'
+            if baseline_path.is_symlink():
+                raise ValueError('Baseline report symlinks are not supported')
+            baseline = json.loads(baseline_path.read_text())
+        provenance = {'project': project or config['project'], 'endpoint': config['endpoint'],
                       'start_time': start.isoformat(), 'end_time': stop.isoformat(),
-                      'evaluator_sha256': hashlib.sha256(Path(__file__).with_name('runtime.py').read_bytes()).hexdigest()}
+                      'evaluator_sha256': evaluator_fingerprint(),
+                      'baseline_sha256': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest() if baseline else None}
         run_id = (hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:32]
                   if end else uuid.uuid4().hex)
         directory = self.directory(run_id)
@@ -75,12 +89,14 @@ class RuntimeEvals:
             snapshot = json.loads((directory / 'snapshot.json').read_text())
             provenance, spans = snapshot['provenance'], snapshot['spans']
         else:
-            spans = fetch_spans(api, config['project'], start.isoformat(), stop.isoformat())
+            provenance['project_id'] = project_id(api, provenance['project'])
+            spans = fetch_spans(api, provenance['project'], start.isoformat(), stop.isoformat(), complete=True)
             directory.mkdir(parents=True, mode=0o700)
             provenance['captured_at'] = datetime.now(timezone.utc).isoformat()
             save(directory / 'snapshot.json', {'provenance': provenance, 'spans': spans})
+            (directory / 'snapshot.json').chmod(0o600)
         provenance['snapshot_sha256'] = hashlib.sha256((directory / 'snapshot.json').read_bytes()).hexdigest()
-        report = build_report(spans, provenance)
+        report = build_report(spans, provenance, baseline=baseline)
         save(directory / 'report.json', report)
         summary = render(report)
         (directory / 'summary.md').write_text(summary)
@@ -103,7 +119,7 @@ class RuntimeEvals:
         if publish and not receipt['published']:
             # The role's own MEMBER key writes annotations. No admin fallback.
             try:
-                receipt['annotations'] = annotate(api, spans)
+                receipt['annotations'] = annotate(api, spans, report)
                 receipt['published'] = True
                 receipt.pop('status', None)
                 receipt.pop('error_type', None)
@@ -117,7 +133,8 @@ class RuntimeEvals:
 
     def read(self, run_id, section='summary'):
         allowed = {'summary', 'audit', 'by_kind', 'by_role', 'by_model', 'by_tool',
-                   'sessions', 'limitations', 'provenance', 'publication'}
+                   'sessions', 'limitations', 'provenance', 'publication',
+                   'workflows', 'cohorts', 'comparisons', 'trace_analysis'}
         if section not in allowed:
             raise ValueError('Unknown report section')
         directory = self.directory(run_id)
@@ -135,21 +152,24 @@ def create_server():
     runner = RuntimeEvals()
 
     @server.tool()
-    def run_runtime_evals(hours: float = 12, end: str | None = None, publish: bool = True) -> str:
+    def run_runtime_evals(hours: float = 12, end: str | None = None, publish: bool = True,
+                          project: str | None = None, baseline_run_id: str | None = None) -> str:
         """Run the versioned CODE evaluator on existing Phoenix spans using the role key.
 
         Captures a fixed window up to 7 days, at most 20000 spans, within 90 seconds.
-        Saves a run_id, evidence snapshot and native report artifacts. publish=true
-        upserts harness.* annotations using PHOENIX_API_KEY (MEMBER required).
+        Saves full private evidence and a report with workflows/cohorts/comparisons.
+        project selects a Phoenix project; baseline_run_id compares a saved report.
+        publish=true upserts harness.* and workflow.* annotations with the role key.
         publish=false supports VIEWER analysis. This runs no agents/model judge.
         Reuse the returned run_id with read_eval_report for detailed analysis.
         """
-        return json.dumps(runner.run(hours, end, publish), ensure_ascii=False)
+        return json.dumps(runner.run(hours, end, publish, project, baseline_run_id), ensure_ascii=False)
 
     @server.tool()
     def read_eval_report(run_id: str, section: Literal[
             'summary', 'audit', 'by_kind', 'by_role', 'by_model', 'by_tool',
-            'sessions', 'limitations', 'provenance', 'publication'] = 'summary') -> str:
+            'sessions', 'limitations', 'provenance', 'publication',
+            'workflows', 'cohorts', 'comparisons', 'trace_analysis'] = 'summary') -> str:
         """Read one section of this session's saved eval report without rerunning it.
 
         Start with audit and limitations; use by_role/by_model/by_tool/sessions

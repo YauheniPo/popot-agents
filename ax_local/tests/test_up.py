@@ -31,7 +31,7 @@ class ComposeProvisioningTests(unittest.TestCase):
                 '--profile', 'omniroute', 'config', '--format', 'json'],
                 cwd=temporary,
                 env={key: value for key, value in os.environ.items()
-                     if not key.startswith('COMPOSE_')},
+                     if not key.startswith('COMPOSE_')} | {'POPOT_OMNIROUTE_CONFIG_SHA256': 'fixture-config-hash'},
                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         services = json.loads(result.stdout)['services']
@@ -44,6 +44,11 @@ class ComposeProvisioningTests(unittest.TestCase):
         self.assertEqual(services['omniroute']['depends_on']['omniroute-tls-init']['condition'],
                          'service_completed_successfully')
         self.assertEqual(services['omniroute-init']['environment']['OMNIROUTE_URL'], 'https://omniroute:20128')
+        bootstrap = services['omniroute-init']
+        self.assertEqual(bootstrap['environment']['POPOT_OMNIROUTE_CONFIG_SHA256'], 'fixture-config-hash')
+        self.assertIn('--evals-config', bootstrap['command'])
+        evals_path = bootstrap['command'][bootstrap['command'].index('--evals-config') + 1]
+        self.assertTrue(any(m['target'] == evals_path and m['read_only'] for m in bootstrap['volumes']))
         self.assertEqual(services['omniroute']['environment']['OMNIROUTE_TLS_KEY'], '/run/popot-tls/key.pem')
         self.assertNotIn('CALL_LOG_PIPELINE_MAX_SIZE_KB', services['omniroute']['environment'])
         logging = next(m for m in services['omniroute']['volumes']
@@ -73,15 +78,20 @@ class UpScriptTests(unittest.TestCase):
             '#!/usr/bin/env bash\nprintf "memory-up\\n" >> "$CALLS"\n')
         evals = self.root / 'evals'
         evals.mkdir()
+        (evals / 'config.json').write_text('{"x-evals":{"variants":[{"model":"provider/first"}]}}')
         (evals / 'up.sh').write_text(
             '#!/usr/bin/env bash\nprintf "phoenix-up\\n" >> "$CALLS"\n'
             'exit "${PHOENIX_FAIL:-0}"\n')
         shutil.copyfile(SOURCE, self.ax / "up.sh")
         shutil.copyfile(SOURCE.parent / 'compose.sh', self.ax / 'compose.sh')
+        shutil.copyfile(SOURCE.parent / 'omniroute.py', self.ax / 'omniroute.py')
         config = self.root / 'config'
         config.mkdir()
         (config / 'roles').mkdir()
         (config / 'roles/analyst.json').write_text(json.dumps({'agent': 'omniroute_free'}))
+        (config / 'omniroute').mkdir()
+        for name in ('settings.json', 'combos.json'):
+            (config / 'omniroute' / name).write_text('{}')
         cluster = self.ax / "cluster"
         cluster.mkdir()
         shutil.copyfile(SOURCE.parent / 'cluster/build_versions.py', cluster / 'build_versions.py')
@@ -112,17 +122,19 @@ class UpScriptTests(unittest.TestCase):
             "raise SystemExit(int(os.environ.get('DEPLOYMENT_CLEANUP_FAIL', '0')))\n")
         (cluster / 'resource_monitoring.py').write_text(
             "import os, sys\nfrom pathlib import Path\n"
-            "assert sys.argv[1:] in (['install'], ['ensure-forward'])\n"
-            "event = 'resource-monitoring' if sys.argv[1] == 'install' else 'grafana-forward-check'\n"
-            "with Path(os.environ['CALLS']).open('a') as f: f.write(event + '\\n')\n"
+            "assert sys.argv[1:] == ['install']\n"
+            "with Path(os.environ['CALLS']).open('a') as f: f.write('resource-monitoring\\n')\n"
             "raise SystemExit(int(os.environ.get('MONITORING_FAIL', '0')))\n")
         (self.root / "ax_local/config.json").write_text(
             json.dumps({"context": "kind-popot-ax", "route_timeout_seconds": 330}), encoding="utf-8")
         (self.root / ".env").write_text("POPOT_DB_PASSWORD=test\n", encoding="utf-8")
         self.calls = self.root / "calls"
         for name in ("bootstrap.sh", "rebuild-worker.sh"):
+            script = f"#!/usr/bin/env bash\nprintf '{name}\\n' >> \"$CALLS\"\n"
+            if name == 'rebuild-worker.sh':
+                script += 'python3 "$(dirname "$0")/cluster/resource_monitoring.py" install\n'
             (self.ax / name).write_text(
-                f"#!/usr/bin/env bash\nprintf '{name}\\n' >> \"$CALLS\"\n",
+                script,
                 encoding="utf-8",
             )
         fake_bin = self.root / "bin"
@@ -132,6 +144,7 @@ class UpScriptTests(unittest.TestCase):
         docker.write_text(
             "#!/usr/bin/env bash\n"
             "printf 'docker %s\\n' \"$*\" >> \"$CALLS\"\n"
+            "if [[ -n ${OMNIROUTE_HASH_FILE:-} ]]; then printf '%s' \"${POPOT_OMNIROUTE_CONFIG_SHA256:-}\" > \"$OMNIROUTE_HASH_FILE\"; fi\n"
             "if [[ $1 == inspect ]]; then\n"
             "  if [[ ${DOCKER_STOPPED:-} == kind-registry && $4 == kind-registry ]]; then\n"
             "    printf 'false\\n'\n"
@@ -230,6 +243,25 @@ class UpScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('compose.omniroute.yaml --profile omniroute config', self.calls.read_text())
 
+    def test_bootstrap_inputs_change_the_service_identity(self):
+        fingerprint = self.root / 'evals-hash'
+        self.env['OMNIROUTE_HASH_FILE'] = str(fingerprint)
+        command = ['bash', str(self.ax / 'compose.sh'), 'config']
+        first = subprocess.run(command, env=self.env, text=True, capture_output=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original = fingerprint.read_text()
+        self.assertEqual(len(original), 64)
+        for relative in ('config/omniroute/settings.json', 'config/omniroute/combos.json',
+                         'evals/config.json', 'ax_local/omniroute.py'):
+            with self.subTest(path=relative):
+                path = self.root / relative
+                contents = path.read_text()
+                path.write_text(contents + '\n')
+                changed = subprocess.run(command, env=self.env, text=True, capture_output=True)
+                self.assertEqual(changed.returncode, 0, changed.stderr)
+                self.assertNotEqual(fingerprint.read_text(), original)
+                path.write_text(contents)
+
     def test_failed_worker_recovery_prevents_api_start(self):
         self.env["HEALTH_FAIL"] = "1"
         result = self.run_up()
@@ -241,7 +273,7 @@ class UpScriptTests(unittest.TestCase):
         result = self.run_up()
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(calls[-3:], ["rebuild-worker.sh", 'deployment-cleanup', 'resource-monitoring'])
+        self.assertEqual(calls[-3:], ["rebuild-worker.sh", 'resource-monitoring', 'deployment-cleanup'])
         self.assertIn("substrate-cleanup", calls)
         self.assertNotIn("bootstrap.sh", calls)
 
@@ -266,7 +298,7 @@ class UpScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
         self.assertIn("docker start kind-registry", calls)
-        self.assertEqual(calls[-3:], ["rebuild-worker.sh", 'deployment-cleanup', 'resource-monitoring'])
+        self.assertEqual(calls[-3:], ["rebuild-worker.sh", 'resource-monitoring', 'deployment-cleanup'])
 
     def test_rebuild_checks_workers_before_starting_api(self):
         self.prepare_local()
@@ -286,9 +318,10 @@ class UpScriptTests(unittest.TestCase):
         self.assertLess(calls.index('gvisor-runtime'), calls.index('worker-health'))
         self.assertLess(calls.index('worker-health'), calls.index('substrate-api'))
         self.assertLess(calls.index('substrate-api'), next(i for i, call in enumerate(calls) if call.startswith('docker build')))
-        self.assertIn("up --build --force-recreate -d --wait --wait-timeout 300 api mcp-server", calls[-4])
-        self.assertIn('compose.omniroute.yaml --profile omniroute', calls[-4])
-        self.assertEqual(calls[-3:], ['grafana-forward-check', 'deployment-cleanup', 'resource-monitoring'])
+        self.assertIn("up --build --force-recreate -d --wait --wait-timeout 300 api mcp-server", calls[-3])
+        self.assertIn('compose.omniroute.yaml --profile omniroute', calls[-3])
+        self.assertEqual(calls.count('resource-monitoring'), 1)
+        self.assertEqual(calls[-2:], ['resource-monitoring', 'deployment-cleanup'])
         self.calls.write_text('')
         self.env['SUBSTRATE_API_FAIL'] = '1'
         result = subprocess.run(['bash', str(self.ax / 'rebuild-worker.sh')], env=self.env,
@@ -301,7 +334,7 @@ class UpScriptTests(unittest.TestCase):
         result = subprocess.run(["bash", str(self.ax / "rebuild-worker.sh")], env=self.env,
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines()[-1], 'grafana-forward-check')
+        self.assertEqual(self.calls.read_text().splitlines()[-1], 'resource-monitoring')
         self.env.pop("MONITORING_FAIL")
         self.calls.write_text("")
         self.env["HEALTH_FAIL"] = "1"

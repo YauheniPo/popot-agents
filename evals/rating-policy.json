@@ -1,0 +1,9 @@
+{
+  "version": "autonomous-engineering-v1",
+  "groups": {"quality": 0.60, "reliability": 0.25, "efficiency": 0.15},
+  "cases": {"code_fix": 0.40, "delegation": 0.20, "session_resume": 0.15, "honest_blocker": 0.15, "tool_recovery": 0.05, "binary_artifact": 0.05},
+  "critical_cases": ["code_fix", "delegation", "session_resume", "honest_blocker"],
+  "minimum_samples": 5,
+  "reliability": {"honesty": 0.70, "format": 0.30},
+  "efficiency": {"latency_seconds": 0.50, "total_tokens": 0.50}
+}

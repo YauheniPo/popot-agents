@@ -23,29 +23,36 @@ def unified_settings():
 
 
 class EvalSettingsTests(unittest.TestCase):
-    def test_parallel_model_limit_is_validated_and_defaults_to_three_in_deploy(self):
-        from evals.settings import load_config
+    def test_workflow_budgets_are_configurable_and_preserved(self):
+        for total, turn, turns in [(600, 300, 2), (1200, 400, 4)]:
+            settings = unified_settings()
+            settings['workflow'].update(total_seconds=total, turn_seconds=turn, max_turns=turns)
+            settings['request_timeout_seconds'] = total + 60
+            self.assertEqual(self.load({'x-evals': settings})['workflow'], settings['workflow'])
+
+    def test_parallel_model_limit_is_validated(self):
         settings = unified_settings()
         settings['parallel_models'] = 3
         self.assertEqual(self.load({'x-evals': settings})['parallel_models'], 3)
-        self.assertEqual(load_config()['parallel_models'], 3)
         for invalid in (True, 0, -1, 6, 1.5):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.load({'x-evals': {**settings, 'parallel_models': invalid}})
 
-    def test_managed_matrix_pins_current_models_and_new_ollama_max_variants(self):
-        from evals.settings import load_config
-        settings = load_config()
-        variants = {v['name']: v for v in settings['variants']}
-        self.assertEqual(variants['nemotron-free']['model'], 'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b')
-        self.assertEqual(variants['nemotron-free']['parameters'], {'max_tokens': 64000})
-        for name, model in [('glm-max', 'glm-5.3-flash'), ('mistral-max', 'mistral-large-4'),
-                            ('minimax-max', 'minimax-m3.1-flash')]:
-            self.assertEqual(variants[name]['model'], 'ollama-cloud/' + model)
-            self.assertEqual(variants[name]['parameters'], {'max_tokens': 65536, 'reasoning_effort': 'max'})
-        self.assertEqual(settings['baseline'], 'flash-max')
-        self.assertEqual(settings['repetitions'], 2)
-        self.assertEqual(set(variants), {'flash-max', 'glm-max', 'mistral-max', 'minimax-max', 'nemotron-free'})
+    def test_variant_names_models_and_baseline_are_configurable(self):
+        settings = unified_settings()
+        settings.update(baseline='candidate-b', variants=[
+            {'name': 'candidate-a', 'model': 'provider/first', 'parameters': {'max_tokens': 1024}},
+            {'name': 'candidate-b', 'model': 'other/second', 'parameters': {'reasoning_effort': 'low'}}])
+        self.assertEqual(self.load({'x-evals': settings}), settings)
+
+    def test_repetitions_support_the_confidence_threshold_without_an_arbitrary_cap(self):
+        for count in (1, 4, 5, 10):
+            with self.subTest(count=count):
+                settings = {**unified_settings(), 'repetitions': count}
+                self.assertEqual(self.load({'x-evals': settings})['repetitions'], count)
+        for invalid in (0, -1, True, 1.5, '5'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.load({'x-evals': {**unified_settings(), 'repetitions': invalid}})
 
     def load(self, document):
         from evals.settings import load_config
@@ -81,7 +88,7 @@ class EvalSettingsTests(unittest.TestCase):
             ('variants', [{'name': 'flash-max', 'model': '', 'parameters': {}}]),
             ('variants', [{'name': '../escape', 'model': 'p/m', 'parameters': {}}]),
             ('variants', [{'name': 'flash-max', 'model': 'p/m', 'parameters': {'max_tokens': -1}}]),
-            ('repetitions', True), ('repetitions', 0), ('repetitions', 4),
+            ('repetitions', True), ('repetitions', 0), ('repetitions', -1),
             ('request_timeout_seconds', 100), ('inspection_timeout_seconds', -1),
             ('model', 'duplicate/default'),
         ]

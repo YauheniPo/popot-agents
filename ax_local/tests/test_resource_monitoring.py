@@ -11,19 +11,148 @@ from ax_local.cluster.resource_dashboard import dashboard
 
 
 class ResourceMonitoringTests(unittest.TestCase):
-    def test_prometheus_deploy_has_headroom_above_observed_512_mib_oom(self):
-        from ax_local.resource_config import load_monitoring, memory_mib
-        resources = load_monitoring(monitoring.ROOT)['prometheus']['resources']
-        self.assertGreaterEqual(memory_mib(resources['requests']['memory']), 512)
-        self.assertGreaterEqual(memory_mib(resources['limits']['memory']), 2048)
+    def test_rollout_recovers_history_from_prometheus_without_host_reports(self):
+        from urllib.parse import parse_qs, urlparse
+        sample = {'metric': {'__name__': 'popot_eval_value', 'experiment': 'saved', 'metric': 'objective_score'},
+                  'value': [100, '1']}
+        cluster = MagicMock()
+        cluster.run.return_value = json.dumps({'status': 'success', 'data': {'result': [sample]}})
+        with patch.object(monitoring, 'Cluster', return_value=cluster), \
+                patch('evals.restore_metrics.restore_prometheus', return_value={'series': 1}, create=True) as restore:
+            monitoring.restore_evals()
+        restore.assert_called_once_with([sample])
+        args = cluster.run.call_args.args
+        self.assertEqual(args[:2], ('get', '--raw'))
+        self.assertIn('/namespaces/otel-system/services/prometheus:9090/proxy/', args[-1])
+        query = parse_qs(urlparse(args[-1]).query)['query'][0]
+        self.assertIn('popot_eval_', query)
+        self.assertIn('[150d]', query)
+        cluster.run.return_value = json.dumps({'status': 'error', 'errorType': 'timeout'})
+        with patch.object(monitoring, 'Cluster', return_value=cluster), \
+                self.assertRaisesRegex(RuntimeError, 'Prometheus'):
+            monitoring.restore_evals()
+
+    def test_history_is_not_pruned_after_a_week_or_one_gigabyte(self):
+        from ax_local.resource_config import load_monitoring
+        settings = load_monitoring(monitoring.ROOT)['prometheus']
+        self.assertEqual(settings['retention_time'], '150d')
+        self.assertEqual(settings['retention_size'], '0B')
+
+    def test_eval_retention_is_separate_from_short_lived_process_metrics(self):
+        original = ('receivers:\n  otlp: {}\nprocessors:\n  batch: {}\n'
+                    'exporters:\n  prometheus:\n    endpoint: 0.0.0.0:8889\n'
+                    '  otlp/jaeger: {}\nservice:\n  pipelines:\n'
+                    '    metrics:\n      receivers: [otlp]\n      processors: [batch]\n'
+                    '      exporters: [prometheus]\n    traces:\n      receivers: [otlp]\n'
+                    '      exporters: [otlp/jaeger]\n')
+        updated = monitoring.with_eval_retention(original)
+        self.assertEqual(updated, monitoring.with_eval_retention(updated))
+        self.assertIn('metric_expiration: 168h', updated)
+        self.assertIn('processors: [filter/popot-runtime, batch]', updated)
+        self.assertIn('processors: [filter/popot-evals]', updated)
+        self.assertIn('exporters: [prometheus/evals]', updated)
+        self.assertIn('exporters: [otlp/jaeger]', updated)
+        self.assertIn('prometheus:\n    endpoint: 0.0.0.0:8889\n', updated)
+        self.assertIn('not IsMatch(metric.name, "^popot[.]eval[.]")', updated)
+        self.assertIn('- IsMatch(metric.name, "^popot[.]eval[.]")', updated)
+        config = extend_prometheus_config('scrape_configs:\n', 'node', '127.0.0.1')
+        self.assertIn('opentelemetry-collector.otel-system.svc:8890', config)
+
+    def test_collector_applies_eval_retention_and_exposes_the_scrape_port(self):
+        cluster = MagicMock()
+        cluster.get.side_effect = [
+            {'spec': {'template': {'spec': {'containers': [{'resources': {'limits': {'memory': '512Mi'}}}]}}}},
+            {'data': {'otel-collector-config.yaml': 'upstream'}},
+            {'spec': {'ports': [{'name': 'otlp', 'port': 4317}]}},
+        ]
+        with patch.object(monitoring, 'with_eval_retention', return_value='retained'):
+            monitoring.configure_collector(cluster, None)
+        self.assertEqual(cluster.run.call_args.kwargs['input'], 'retained')
+        patches = {(c.args[0], c.args[1]): c.args[2] for c in cluster.patch.call_args_list}
+        self.assertEqual(patches[('configmap', 'opentelemetry-collector-config')]['data']['otel-collector-config.yaml'], 'retained')
+        ports = patches[('service', 'opentelemetry-collector')]['spec']['ports']
+        self.assertIn({'name': 'otlp', 'port': 4317}, ports)
+        self.assertTrue(any(p['port'] == 8890 for p in ports))
+        self.assertEqual(patches[('deployment', 'opentelemetry-collector')]['spec']['template']['spec']
+                         ['containers'][0]['resources'], {'limits': {'memory': '512Mi'}})
+
+    def test_both_install_paths_restore_evals_after_services_are_ready(self):
+        from ax_local.resource_config import load_monitoring
+        settings = load_monitoring(monitoring.ROOT)
+        for install in (monitoring.install, monitoring.install_evals):
+            with self.subTest(install=install.__name__):
+                cluster = MagicMock(context='kind-test')
+                cluster.get.side_effect = lambda kind, name: (
+                    {'data': {'prometheus.yml': 'scrape_configs:\n'}} if kind == 'configmap' else
+                    {'spec': {'template': {'spec': {
+                        'containers': [{'args': [], 'volumeMounts': [], 'resources': settings['prometheus']['resources']}],
+                        'volumes': []}}}})
+                cluster.run.return_value = json.dumps({'items': [{'metadata': {'name': 'test-control-plane'},
+                    'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]})
+
+                def restore():
+                    ready = [c.args for c in cluster.run.call_args_list if 'rollout' in c.args]
+                    self.assertTrue(any('deployment/grafana' in c for c in ready))
+                    if install is monitoring.install:
+                        self.assertTrue(any('deployment/opentelemetry-collector' in c for c in ready))
+
+                with patch.object(monitoring, 'Cluster', return_value=cluster), \
+                        patch.object(monitoring, 'configure_grafana'), \
+                        patch.object(monitoring, 'configure_collector'), \
+                        patch.object(monitoring, 'migrate_prometheus_storage'), \
+                        patch.object(monitoring, 'ensure_forward'), \
+                        patch.object(monitoring.subprocess, 'run', return_value=MagicMock(stdout='certificate')), \
+                        patch.object(monitoring, 'restore_evals', side_effect=restore, create=True) as replay:
+                    install()
+                replay.assert_called_once_with()
+                spec = cluster.patch.call_args_list[-1].args[2]['spec']['template']['spec']
+                args = spec['containers'][0]['args']
+                self.assertEqual(args.count('--web.enable-otlp-receiver'), 1)
+
+    def test_install_recovers_memory_before_using_promtool_in_a_crashed_container(self):
+        from ax_local.resource_config import load_monitoring
+        settings = load_monitoring(monitoring.ROOT)
+        resources = {'requests': {'cpu': '200m', 'memory': '256Mi'},
+                     'limits': {'cpu': '1', 'memory': '1Gi'}}
+        settings['prometheus']['resources'] = resources
+        cluster = MagicMock(context='kind-test')
+        old_container = {'name': 'prometheus', 'image': 'fixture-prometheus', 'args': ['--web.listen-address=:9090'],
+                         'resources': {'limits': {'memory': '512Mi'}}}
+        deployment = {'spec': {'template': {'spec': {'containers': [old_container]}}}}
+        cluster.get.side_effect = lambda kind, name: ({'data': {'prometheus.yml': 'scrape_configs:\n'}}
+            if kind == 'configmap' else deployment)
+
+        def run(*args, **kwargs):
+            if args[:2] == ('get', 'nodes'):
+                return json.dumps({'items': [{'metadata': {'name': 'test-control-plane'},
+                    'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]})
+            if 'promtool' in args:
+                patches = [c.args[2] for c in cluster.patch.call_args_list if c.args[:2] == ('deployment', 'prometheus')]
+                self.assertTrue(patches, 'OOM resource override must precede exec into Prometheus')
+                containers = patches[0]['spec']['template']['spec']['containers']
+                self.assertEqual(containers[0]['resources'], resources)
+                self.assertEqual(containers[0]['image'], 'fixture-prometheus')
+                self.assertEqual(containers[0]['args'], ['--web.listen-address=:9090'])
+                self.assertTrue(any('rollout' in c.args for c in cluster.run.call_args_list))
+                raise RuntimeError('stop_after_validation')
+            return ''
+
+        cluster.run.side_effect = run
+        with patch.object(monitoring, 'Cluster', return_value=cluster), \
+                patch.object(monitoring, 'load_monitoring', return_value=settings), \
+                patch.object(monitoring.subprocess, 'run', return_value=MagicMock(stdout='fixture-certificate')), \
+                self.assertRaisesRegex(RuntimeError, 'stop_after_validation'):
+            monitoring.install()
 
     def test_grafana_provisions_both_dashboards_without_replacing_storage(self):
         from ax_local.resource_config import load_monitoring
         cluster = MagicMock()
         monitoring.configure_grafana(cluster, load_monitoring(monitoring.ROOT))
         objects = cluster.apply.call_args.args[0]
-        config = next(o for o in objects if o['kind'] == 'ConfigMap')
-        self.assertEqual(json.loads(config['data']['evals.json'])['uid'], 'popot-evals')
+        config = next(o for o in objects if o['kind'] == 'ConfigMap' and 'resources.json' in o['data'])
+        evals = next(o for o in objects if o['kind'] == 'ConfigMap' and 'evals.json' in o['data'])
+        self.assertEqual(json.loads(evals['data']['evals.json'])['uid'], 'popot-evals')
+        self.assertNotIn('resources.json', evals['data'])
         self.assertIn('resources.json', config['data'])
         grafana = next(o for o in objects if o['kind'] == 'Deployment')
         spec = grafana['spec']['template']['spec']
@@ -48,7 +177,9 @@ class ResourceMonitoringTests(unittest.TestCase):
         cluster = MagicMock()
         cluster.get.side_effect = [
             {'spec': {'template': {'spec': {'containers': [{'resources': {}}]}}}},
-            {'data': {'otel-collector-config.yaml': 'exporters:\n  debug:\n    verbosity: detailed\n'}},
+            {'data': {'otel-collector-config.yaml': 'processors:\n  batch: {}\nexporters:\n'
+                      '  prometheus: {}\nservice:\n  pipelines:\n    metrics:\n'
+                      '      receivers: [otlp]\n      processors: [batch]\n      exporters: [prometheus]\n'}},
         ]
         cluster.run.side_effect = subprocess.CalledProcessError(1, 'validate')
         with self.assertRaises(subprocess.CalledProcessError):

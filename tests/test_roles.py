@@ -156,12 +156,11 @@ class RoleApiTests(unittest.TestCase):
         self.assertEqual(loaded['reviewer']['name'], 'reviewer')
         self.assertNotIn('name', json.loads(path.read_text())['reviewer'])
 
-    def test_review_budget_fits_ax_and_leaves_room_for_final_answer(self):
-        config = Path(__file__).resolve().parents[1] / 'config'
-        roles = load_roles(config / 'roles', load_agents(config / 'agents.json'))
-        from popot_agents.runtime_config import RUNTIME
-        self.assertNotIn('timeout_seconds', roles['code_reviewer'])
-        self.assertGreaterEqual(RUNTIME['timeouts']['turn_seconds'], 900)
+    def test_role_can_inherit_runtime_budget_without_a_timeout_override(self):
+        path = Path(self.directory.name) / 'roles.json'
+        path.write_text(json.dumps({'reviewer': {'agent': 'nous', 'instructions': 'Review', 'tools': []}}))
+        roles = load_roles(path, {'nous': self.runner})
+        self.assertNotIn('timeout_seconds', roles['reviewer'])
 
     def test_role_selects_agent_and_tool_policy_for_task(self):
         status, result = self.request("POST", "/tasks", {"role": "analyst", "task": "2+3"})

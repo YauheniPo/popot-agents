@@ -166,7 +166,7 @@ def apply_combos(api, combos, connections, existing_combos):
             api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), combo)
 
 
-def provision(api, config, combos, environ):
+def provision(api, config, combos, environ, *, eval_models=()):
     # Resolve every reference and secret before the first remote mutation.
     config, combos = copy.deepcopy(config), copy.deepcopy(combos)
     providers = config['providers']
@@ -177,12 +177,17 @@ def provision(api, config, combos, environ):
                    for provider, item in providers.items()}
     models = configured_models(providers, combos)
     direct_models = key_config['permissions'].get('allowedModels', [])
-    if not isinstance(direct_models, list) or any(
-            not isinstance(model, str) or '*' in model or any(char.isspace() for char in model)
-            or model.partition('/')[0] not in providers or not model.partition('/')[2]
-            for model in direct_models):
-        raise ProvisionError('Direct allowedModels must reference explicit models of configured providers')
-    models.extend(direct_models)
+    for label, routes in (('Direct allowedModels', direct_models), ('Eval models', eval_models)):
+        error_message = f'{label} must reference explicit models of configured providers'
+        if not isinstance(routes, (list, tuple)):
+            raise ProvisionError(error_message)
+        for model in routes:
+            if not isinstance(model, str) or '*' in model or any(char.isspace() for char in model):
+                raise ProvisionError(error_message)
+            provider, _, model_name = model.partition('/')
+            if provider not in providers or not model_name:
+                raise ProvisionError(error_message)
+        models.extend(routes)
 
     api.request('POST', '/api/auth/login', {'password': password})
     # The native export is kept only in memory. It lets us match an existing
@@ -237,11 +242,16 @@ def main():
     parser.add_argument('--url', default=os.environ.get('OMNIROUTE_URL', 'https://127.0.0.1:20128'))
     parser.add_argument('--config', type=Path, default=ROOT / 'config/omniroute/settings.json')
     parser.add_argument('--combos', type=Path, default=ROOT / 'config/omniroute/combos.json')
+    parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
         config = json.loads(args.config.read_text())
         combos = json.loads(args.combos.read_text())
-        result = provision(Api(args.url), config, combos, os.environ)
+        variants = json.loads(args.evals_config.read_text())['x-evals']['variants']
+        if not isinstance(variants, list) or not variants:
+            raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
+        result = provision(Api(args.url), config, combos, os.environ,
+                           eval_models=[variant['model'] for variant in variants])
     except ProvisionError as exc:
         print(f'OmniRoute provisioning failed: {exc}', file=sys.stderr)
         return 1

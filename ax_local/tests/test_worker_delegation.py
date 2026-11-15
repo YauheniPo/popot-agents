@@ -17,6 +17,36 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class WorkerDelegationTests(unittest.TestCase):
+    def test_repository_handoff_is_native_metadata_and_requires_shell_authority(self):
+        payload = {'revision': 'a' * 40, 'sha256': 'b' * 64, 'content': 'native-bytes'}
+        tools = make_tools({'AX_DELEGATION_URL': 'http://api:8005', 'AX_DELEGATION_TOKEN': 'cap',
+                            'AX_DELEGATION_ROLES': '["qa_engineer"]'})
+        sent = []
+
+        async def accept(request):
+            sent.append(json.loads(request.content)['params']['message'])
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1, 'result': {'task': {
+                'id': 'c' * 16, 'status': {'state': 'TASK_STATE_WORKING'}, 'metadata': {'durable': True}}}})
+
+        with patch.dict(os.environ, {'HARNESS_ROLE_JSON': json.dumps({'tools': ['bash'], 'permissions': {'shell': True}})}), \
+                patch('popot_agents.tools._file_action', return_value=json.dumps(payload)) as capture, \
+                patch('httpx.AsyncHTTPTransport.handle_async_request', side_effect=accept):
+            result = json.loads(tools['delegate_task']['call'](
+                {'role': 'qa_engineer', 'task': 'verify', 'repository_path': '/workspace/repo'},
+                timeout_seconds=5, call_id='native-handoff'))
+        self.assertTrue(result.get('pending'))
+        self.assertEqual(sent[0]['metadata']['repository_bundle'], payload)
+        self.assertEqual(sent[0]['metadata']['revision'], payload['revision'])
+        self.assertNotIn(payload['content'], sent[0]['parts'][0]['text'])
+        capture.assert_called_once()
+        with patch.dict(os.environ, {'HARNESS_ROLE_JSON': json.dumps({'tools': ['read_file']})}), \
+                patch('popot_agents.tools._file_action') as capture:
+            with self.assertRaises(ValueError):
+                tools['delegate_task']['call'](
+                    {'role': 'qa_engineer', 'task': 'verify', 'repository_path': '/workspace/repo'},
+                    timeout_seconds=5, call_id='not-allowed')
+        capture.assert_not_called()
+
     def test_network_recovery_retries_the_same_durable_submission(self):
         tools = make_tools({'AX_DELEGATION_URL': 'http://api:8005',
                             'AX_DELEGATION_TOKEN': 'test-capability',

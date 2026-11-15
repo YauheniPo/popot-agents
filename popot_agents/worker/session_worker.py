@@ -89,6 +89,7 @@ def answer_with_cli(messages: list[dict[str, str]], instructions: str = "", *,
 
 def serve(*, extra_tools: dict | None = None) -> None:
     role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")))
+    base_instructions = role_config.get('instructions', '')
     harness_state = {}
     discovery_cache = DiscoveryCache()
     if os.getenv("HARNESS_SESSION_MODE") == "http":
@@ -129,9 +130,23 @@ def serve(*, extra_tools: dict | None = None) -> None:
                             self.wfile.flush()
                         except OSError:
                             pass  # A disconnected observer must not stop agent work.
+                    bundle = payload.get('repository_bundle')
+                    turn_timeout = payload.get('timeout_seconds')
+                    if bundle is not None:
+                        from popot_agents.tools import _file_action
+                        prepared_at = time.monotonic()
+                        path = json.loads(_file_action('receive_repository', bundle, turn_timeout))
+                        if turn_timeout is not None:
+                            turn_timeout -= time.monotonic() - prepared_at
+                            if turn_timeout <= 0:
+                                raise TimeoutError('Repository preparation exhausted turn deadline before model execution')
+                        role_config['instructions'] = base_instructions + (
+                            f'\nNative repository handoff: clone {path} into your own checkout. '
+                            f'Expected HEAD: {bundle["revision"]}; bundle SHA-256: {bundle["sha256"]}. '
+                            'Read git rev-parse HEAD there and verify the original commit. Keep probes and logs outside the checkout.')
                     with observe_progress(notify if payload.get('progress') is True else None):
                         result = {"answer": conversation.ask(payload.get("message"),
-                                  timeout_seconds=payload.get('timeout_seconds'),
+                                  timeout_seconds=turn_timeout,
                                   run_context=payload.get('run_context') if os.getenv('HARNESS_SESSION_MODE') == 'http' else None)}
                         if payload.get('result_details') is True:
                             result['outcome'] = harness_state.get('outcome', {

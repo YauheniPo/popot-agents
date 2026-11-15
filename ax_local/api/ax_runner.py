@@ -445,7 +445,8 @@ class AxAgentRunner:
         chat = AxChat(self, task_name,
                       (role_config or {}).get("timeout_seconds",
                                               RUNTIME["timeouts"]["turn_seconds"]),
-                      slot_token=lease)
+                      slot_token=lease,
+                      _repository_bundle=(role_config or {}).get('_ax_delegation', {}).get('repository_bundle'))
         try:
             self._run("apply", "-f", "-", input=json.dumps(self.workspace_manifest()),
                       timeout=remaining(AX_CONFIG["cli_timeout_seconds"]))
@@ -629,6 +630,7 @@ class AxChat:
     _snapshot_issue: str | None = field(default=None, repr=False)
     _suspend_pending: bool = field(default=False, repr=False)
     _checkpoint: dict = field(default_factory=dict, repr=False)
+    _repository_bundle: dict | None = field(default=None, repr=False)
 
     @property
     def idle_timeout_seconds(self) -> int:
@@ -866,6 +868,8 @@ class AxChat:
             payload = {"action": "message", "message": message, 'result_details': True,
                        "timeout_seconds": min(timeout, max(RUNTIME['timeouts']['min_turn_seconds'],
                            timeout - RUNTIME['timeouts']['turn_response_margin_seconds']))}
+            if self._repository_bundle is not None:
+                payload['repository_bundle'] = self._repository_bundle
             if service:
                 context = service.turn_context(self.container_name.removeprefix('popot-chat-'))
                 if context:

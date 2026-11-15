@@ -23,6 +23,36 @@ def observation():
 
 
 class OperatorEvalTests(unittest.TestCase):
+    def test_baseline_report_symlink_cannot_escape_the_workspace(self):
+        from evals.operator_tools import RuntimeEvals
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside, \
+                patch.dict('os.environ', {'PHOENIX_API_KEY': 'fixture-key'}), \
+                patch('evals.operator_tools.BoundedAPI') as api:
+            api.return_value.call.return_value = {'data': [], 'next_cursor': None}
+            runner = RuntimeEvals(tmp)
+            directory = runner.directory('a' * 32)
+            directory.mkdir(parents=True)
+            private = Path(outside) / 'private.json'
+            private.write_text('{}')
+            (directory / 'report.json').symlink_to(private)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                runner.run(baseline_run_id='a' * 32, publish=False)
+
+    def test_operator_exposes_workflow_evidence_from_original_payloads(self):
+        from evals.operator_tools import RuntimeEvals
+        from tests.test_trace_analysis import execution
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict('os.environ', {'PHOENIX_API_KEY': 'fixture-key'}), \
+                patch('evals.operator_tools.BoundedAPI') as api:
+            api.return_value.call.return_value = {'data': execution(), 'next_cursor': None}
+            runner = RuntimeEvals(tmp)
+            result = runner.run(end='2026-11-12T11:00:00Z', publish=False)
+            rows = runner.read(result['run_id'], 'workflows')
+            self.assertEqual(rows[0]['quality'], 1)
+            snapshot = runner.directory(result['run_id']) / 'snapshot.json'
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+            self.assertIn('input.value', snapshot.read_text())
+
     def test_runner_reads_phoenix_with_role_key_and_exports_real_report_artifacts(self):
         from evals.operator_tools import RuntimeEvals
         with tempfile.TemporaryDirectory() as tmp, \
@@ -37,8 +67,8 @@ class OperatorEvalTests(unittest.TestCase):
             self.assertFalse(result['published'])
             self.assertEqual(api_type.call_args.args[1], 'viewer-value')
             api = api_type.return_value
-            self.assertEqual(api.call.call_count, 1)
-            self.assertNotIn('payload', api.call.call_args.kwargs)
+            self.assertTrue(api.call.call_args_list)
+            self.assertTrue(all('payload' not in call.kwargs for call in api.call.call_args_list))
             report = runner.read(result['run_id'], 'summary')
             self.assertEqual(report['llm_calls'], 1)
             artifacts = collect_artifacts(tmp)
@@ -96,11 +126,12 @@ class OperatorEvalTests(unittest.TestCase):
             api.return_value.call.return_value = {'data': [observation()], 'next_cursor': None}
             runner = RuntimeEvals(tmp)
             first = runner.run(end='2026-11-12T11:00:00Z')
+            read_count = api.return_value.call.call_count
             second = runner.run(end='2026-11-12T11:00:00Z')
             self.assertEqual(first['run_id'], second['run_id'])
             self.assertTrue(second['reused'])
             self.assertEqual(annotate.call_count, 1)
-            self.assertEqual(api.return_value.call.call_count, 1)
+            self.assertEqual(api.return_value.call.call_count, read_count)
 
     def test_bad_windows_and_report_paths_fail_before_access(self):
         from evals.operator_tools import RuntimeEvals

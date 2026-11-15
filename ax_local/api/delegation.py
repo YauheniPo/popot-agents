@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.artifacts import validate_artifacts
+from popot_agents.repository_handoff import validate_bundle
 from popot_agents.child_results import ChildResults
 from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS
 from ax_local.config import AX_CONFIG
@@ -854,6 +855,18 @@ class DelegationService:
         extra = message.get('metadata', {}) or {}
         assignment = extra.get('scope_assignment', task)
         revision = extra.get('revision')
+        repository_bundle = extra.get('repository_bundle')
+        if repository_bundle is not None:
+            if (role not in {'code_reviewer', 'qa_engineer'} or is_probe
+                    or 'bash' not in grant.config.get('tools', [])
+                    or grant.config.get('permissions', {}).get('shell') is not True):
+                raise A2AError('Repository handoff requires a shell-authorized sender and a reviewer/QA recipient')
+            try:
+                validate_bundle(repository_bundle)
+            except (ValueError, TypeError) as exc:
+                raise A2AError(str(exc)) from None
+            if revision != repository_bundle['revision']:
+                raise A2AError('Repository handoff revision does not match assignment')
         if not isinstance(assignment, str) or len(assignment) > RUNTIME['limits']['message_chars']:
             raise A2AError('invalid delegated assignment')
         if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{40}',revision)):
@@ -866,7 +879,8 @@ class DelegationService:
         if dependencies and (not grant.run.persistent or is_probe):
             raise A2AError('dependencies require a durable workflow')
         fingerprint = hashlib.sha256((role + '\n' + (session_id or '') + '\n' + task +
-            (json.dumps(probe, sort_keys=True) if is_probe else '') + assignment + (revision or '') + json.dumps(sorted(dependencies))).encode()).hexdigest()
+            (json.dumps(probe, sort_keys=True) if is_probe else '') + assignment + (revision or '') +
+            (repository_bundle['sha256'] if repository_bundle else '') + json.dumps(sorted(dependencies))).encode()).hexdigest()
         with self.lock:
             self._authorized(token, role)
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
@@ -945,6 +959,8 @@ class DelegationService:
                 config['_ax_delegation']['pool_reservation'] = grant.run.reservation
             if revision:
                 config['_ax_delegation']['revision'] = revision
+            if repository_bundle is not None:
+                config['_ax_delegation']['repository_bundle'] = repository_bundle
             deadline = grant.deadline
             if durable:
                 parent_job = self.jobs.get(grant.session_id)

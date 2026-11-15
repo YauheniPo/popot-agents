@@ -19,7 +19,7 @@ is reused as well. A publication failure returns the saved run_id with
 status=failed_or_unknown and unknown annotation count for inspection/retry.
 
 Your Phoenix account is MEMBER: it can read traces and write CODE annotations.
-`publish=true` upserts the evaluator's `harness.*` scores at the original spans;
+`publish=true` upserts `harness.*` and `workflow.*` scores at the original spans;
 the stable identifier makes a retry idempotent. `publish=false` only reads
 Phoenix and writes the local report. VIEWER keys support that read-only mode.
 Inspect the `publication` receipt before reporting confirmed publication.
@@ -27,7 +27,11 @@ Treat a failed write as unconfirmed; partial batches may already exist.
 
 Read the returned run with `mcp__evals__read_eval_report(run_id, section)`.
 Begin with `audit` and `limitations`, then use `by_kind`, `by_role`, `by_model`,
-`by_tool` and `sessions` as needed. Reuse that run for the same window instead
+`by_tool` and `sessions` as needed. Read `workflows` for evidence, findings,
+score contributions and risks; `cohorts` for repetitions of the same task and
+configuration; `comparisons` for an explicitly selected baseline_run_id.
+The optional project argument selects a Phoenix project by name or ID.
+Reuse that run for the same window instead
 of repeating collection. Include project, start/end, sample counts, usage
 coverage, evaluator version and the snapshot SHA-256 in the final report.
 The native artifacts are `runtime-evals-summary.md` and the complete compressed
@@ -45,8 +49,11 @@ read's arguments against the returned run_id, rather than creating another run.
 - `runtime_ok` measures the span status; a tool can return a failed command
   inside an OK response. `declared_completed` is the agent's claim. Neither
   proves functional_success, successful tests, or absence of false completion.
-- Report functional_success, false completion and monetary cost as unknown
-  when the evidence needed to measure them is absent. Tokens are not a bill.
+- Report functional_success and false completion from runner-owned checks when
+  present; otherwise keep them unknown. A passed test command alone does not
+  prove the whole task. Monetary cost remains unknown without prices/usage.
+  Tokens are not a bill. Findings include failed command exits even when the
+  enclosing span is OK; expected failures and recovery require task context.
 - Missing usage stays unknown; `tokens_known` is the sum of available totals.
   Compare both total tokens and coverage. Include p50/p95/p99 sample counts.
 - Parent/root absence in a time window may mean it is still running or outside
@@ -54,12 +61,13 @@ read's arguments against the returned run_id, rather than creating another run.
   Root-only UI filters hide child spans. Historical session.id mismatches and
   legacy metadata.session_id are data-quality findings, not inactivity.
 - Check `popot.telemetry.version` and audit content coverage before analysis.
-  V2 stores redacted LLM requests/responses and tool IO in input/output.value;
+  V2 stores original LLM requests/responses and tool IO in input/output.value;
   `popot.input/output.truncated` marks bounded captures. Earlier blocks of 64
   control events are CHAIN spans named Harness events; include them in counts.
   Legacy AGENT spans retain only the last 64 events. A time window or crash can
-  still omit events. Inspect native spans for content; runtime reports keep only
-  metadata and coverage. Missing or truncated data is a measurement limitation.
+  still omit events. The private snapshot retains payloads and structured
+  events; reports contain derived findings and evidence span IDs. Inspect those
+  original Phoenix spans for content. Missing/truncated data stays unknown.
   Full payload capture covers agent requests and executed tools. MCP discovery
   has metadata only; the independent judge has separate scores, explanations,
   usage and a rubric fingerprint, without an AX proxy HTTP payload.
@@ -73,6 +81,18 @@ read's arguments against the returned run_id, rather than creating another run.
 - Check configured versus loaded skills as observations; loading a skill does
   not prove compliance with its instructions. Keep historical traces unless
   the user explicitly requests deletion of an identified set.
+
+`workflow.*` CODE annotations attach the evidence-based analysis to original
+root spans. Read their policy/reference version before comparing scores.
+Score lower/upper bounds represent missing contributions, not a statistical CI.
+Wilson intervals and pass^2 apply to repeated verified tasks, never to span
+counts. A session can contain several workflow runs; the evaluator separates
+known run IDs and retains ambiguous trace attribution as a limitation.
+The separate trace dashboard is `http://127.0.0.1:3002/d/popot-trace-evals`.
+Its `popot_eval_trace_workflow`, `popot_eval_trace_cohort` and
+`popot_eval_trace_info` gauges are published by the host's runtime command with
+--publish-metrics or by run-all.sh; writing Phoenix annotations alone does not
+publish Prometheus gauges. Keep these receipts separate.
 
 ## Quality baselines and other diagnostics
 

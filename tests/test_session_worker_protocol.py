@@ -19,6 +19,53 @@ ROLE = {'agent': 'test', 'instructions': 'hi', 'tools': []}
 
 
 class ResultDetailsProtocolTests(unittest.TestCase):
+    def test_repository_preparation_cannot_extend_the_turn_deadline(self):
+        import time
+        self._serve(mode='http')
+
+        def receive(*args, **kwargs):
+            time.sleep(.03)
+            return json.dumps('/workspace/.handoff/review.bundle')
+
+        with patch('popot_agents.tools._file_action', side_effect=receive), \
+                patch.object(session_worker, 'run_http', return_value='must not run') as model:
+            result = self._request({'action': 'message', 'message': 'verify', 'timeout_seconds': .01,
+                                    'repository_bundle': {'revision': 'a' * 40, 'sha256': 'b' * 64}})
+        model.assert_not_called()
+        self.assertIn('deadline', result.get('error', ''))
+
+    def test_socket_repository_handoff_is_materialized_before_model_execution(self):
+        from pathlib import Path
+        from popot_agents.repository_handoff import export_repository
+        parent, child = Path(self.temporary.name) / 'parent', Path(self.temporary.name) / 'child'
+        parent.mkdir()
+        child.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=parent, check=True)
+        (parent / 'source.txt').write_text('original bytes')
+        subprocess.run(['git', 'add', 'source.txt'], cwd=parent, check=True)
+        subprocess.run(['git', '-c', 'user.name=Eval', '-c', 'user.email=eval@example.test',
+                        'commit', '-qm', 'Fixture'], cwd=parent, check=True)
+        with patch('popot_agents.tools.WORKSPACE_ROOT', parent):
+            payload = export_repository('.')
+        self._serve(mode='http')
+        instructions = []
+
+        def model(_messages, config, **_options):
+            instructions.append(config['instructions'])
+            path = child / '.handoff' / (payload['sha256'] + '.bundle')
+            if not path.is_file():
+                return 'handoff missing'
+            subprocess.run(['git', 'clone', '-q', str(path), str(child / 'review')], check=True)
+            actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=child / 'review', text=True).strip()
+            self.assertEqual(actual, payload['revision'])
+            return 'verified original revision'
+
+        with patch('popot_agents.tools.WORKSPACE_ROOT', child), patch.object(session_worker, 'run_http', side_effect=model):
+            result = self._request({'action': 'message', 'message': 'verify', 'repository_bundle': payload})
+        self.assertEqual(result.get('answer'), 'verified original revision', result)
+        self.assertIn(payload['revision'], instructions[0])
+        self.assertIn('Native repository handoff', instructions[0])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

@@ -22,6 +22,8 @@ if [[ ! -s "$LOCAL/kubeconfig" || ! -s "$LOCAL/kubeconfig-container" || \
   python3 "$ROOT/ax_local/cluster/worker_health.py"
   bash "$ROOT/memory/up.sh"
   bash "$ROOT/ax_local/compose.sh" up --build -d --wait --wait-timeout 300 mcp-server
+  python3 "$ROOT/ax_local/cluster/deployment_cleanup.py"
+  python3 "$ROOT/ax_local/cluster/resource_monitoring.py" install
 else
   CLUSTER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["context"].removeprefix("kind-"))' "$ROOT/ax_local/config.json")"
   for container in kind-registry "${CLUSTER}-control-plane"; do
@@ -37,11 +39,11 @@ else
   python3 "$ROOT/ax_local/cluster/router_timeout.py" \
     "$LOCAL/kubeconfig" "$ROOT/ax_local/config.json"
   bash "$ROOT/memory/up.sh"
+  # Rebuild also reconciles monitoring; do not install it a second time here.
   bash "$ROOT/ax_local/rebuild-worker.sh"
+  python3 "$ROOT/ax_local/cluster/deployment_cleanup.py"
 fi
 
-python3 "$ROOT/ax_local/cluster/deployment_cleanup.py"
-python3 "$ROOT/ax_local/cluster/resource_monitoring.py" install
 if [[ -f "$ROOT/config/roles/project_operator.json" ]]; then
   python3 "$ROOT/ax_local/omniroute_tls.py" export
   PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 "$ROOT/ax_local/cluster/holmes.py" --prepare

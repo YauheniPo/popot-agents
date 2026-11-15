@@ -65,7 +65,7 @@
     "sha256": "1be35145eb04228225e8ad0a7e7c5ba8f206fa920341d80b954d2b8b66e7bb9b"
   },
   "delegation/handoff": {
-    "sha256": "2aa49bfa3f9dafb19b8080bc2e1c087cf34e1e4593441d4d10fe587d82609a52",
+    "sha256": "c481f9f54c7693074dc26b22002be92a3d168f257b372945ed1a724e84e8c675",
     "values": {
       "handoff": "TASK",
       "context": "CONTEXT"
