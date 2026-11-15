@@ -3,7 +3,7 @@
     "sha256": "1906268ff6061d09e1970fd5547154dd479679576fc2e9841576b39d8c88cb3e"
   },
   "reporting/result_contract": {
-    "sha256": "1476d0072afd3d062a8875fee3eb372dea75e40bada7e13db91dfd81dc73e28a",
+    "sha256": "3fda1e55908b54a13b32ee2d0b326da445b3ac220f46c915a1cd88d48175f31b",
     "values": {
       "artifact_count_limit": 16,
       "artifact_byte_limit": 24000,
@@ -29,7 +29,7 @@
     "sha256": "297cace5d397f704c4d268745e4bf349d0146cc624ab9a3e7beb57313ea3c086"
   },
   "delegation/incomplete_result": {
-    "sha256": "8b340d451dc775b13b346947722572450e6ae57dab8bd84388bda3b1239e0dc2"
+    "sha256": "15b2acbc88312b8aeb8abfac04c2f914559b918c161ec004b5278822e68077f8"
   },
   "delegation/previous_attempt": {
     "sha256": "fbf1781dbd31cf3b235ada2c8d53f5d52894796127e2acefeddca3ee8e962498"

@@ -381,8 +381,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     if instructions and not resuming:
         messages.insert(0, {"role": "system", "content": instructions})
     if run_context and run_context.get('budget'):
-        messages.append({'role': 'system', 'content': render_prompt('workflow/budget',
-            budget=json.dumps(run_context['budget'], ensure_ascii=False))})
+        budget_prompt = render_prompt('workflow/budget',
+            budget=json.dumps(run_context['budget'], ensure_ascii=False))
+        budget_header = budget_prompt.split('\n', 1)[0]
+        messages = [item for item in messages if item.get('role') != 'system'
+                    or not item.get('content', '').startswith(budget_header)]
+        messages.append({'role': 'system', 'content': budget_prompt})
     if run_context and 'publication_owner' in run_context:
         owner = run_context['publication_owner']
         messages.append({'role':'system','content':
@@ -748,6 +752,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
              'errors':(report or {}).get('errors',[]),
              'remaining_work':['Await selected child results; independent work is checkpointed']})
 
+    def recoverable_children():
+        return [value for value in failed_delegations.values()
+            if budget_recovery_allowed(value, child_recoveries.get(value.get('session_id'), 0), recovery_limit)]
+
     def partial_answer(answer='', report=None):
         memory.run_complete = False
         if any(v.get('pending') for v in failed_delegations.values()):
@@ -759,8 +767,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             if receipts:
                 answer = (answer.strip() + '\n\n' if answer else '') + ('Retained evidence '
                     '(not a completion claim):\n' + '\n'.join(receipts))
-        recoverable = [value for value in failed_delegations.values()
-            if budget_recovery_allowed(value, child_recoveries.get(value.get('session_id'), 0), recovery_limit)]
+        recoverable = recoverable_children()
         blocked_child = any(value not in recoverable and (value.get('status') == 'blocked' or
                             value.get('status') == 'failed' and not value.get('resumable')
                             ) for value in failed_delegations.values())
@@ -1285,7 +1292,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             return save_result(answer, report['status'], 'agent_reported', report)
         if failed_delegations:
             if report and report['status'] == 'partial':
-                return partial_answer(answer, report)
+                can_resume = (not forced_final and 'delegate_task' in extra_tools
+                    and (run_context or {}).get('can_delegate') is not False
+                    and tool_seconds() > min(30, turn_timeout / 2)
+                    and any(child.get('role') in available_roles(extra_tools)
+                            and (owns_verification or child.get('role') not in {'code_reviewer', 'qa_engineer'})
+                            for child in recoverable_children()))
+                if not can_resume:
+                    return partial_answer(answer, report)
             if forced_final:
                 return partial_answer()
             if not any(value.get('resumable') for value in failed_delegations.values()):
