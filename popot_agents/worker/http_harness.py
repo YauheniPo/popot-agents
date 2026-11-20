@@ -841,6 +841,17 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return [value for value in failed_delegations.values()
             if child_recovery_allowed(value, child_recoveries.get(value.get('session_id'), 0), recovery_limit)]
 
+    def can_delegate_child(child):
+        role = child.get('role')
+        return ('delegate_task' in extra_tools and (run_context or {}).get('can_delegate') is not False
+                and role in available_roles(extra_tools)
+                and (owns_verification or role not in {'code_reviewer', 'qa_engineer'}))
+
+    def request_child_reconciliation():
+        messages.append({'role': 'system', 'content':
+            render_prompt('delegation/incomplete_result') + '\n' +
+            json.dumps(list(failed_delegations.values()), ensure_ascii=False)})
+
     def enforce_child_recovery(child):
         outage = model_outage_recovery(child)
         if not outage and child.get('outcome', {}).get('reason') != 'workflow_turn_limit':
@@ -1101,6 +1112,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return response
 
     max_tool_rounds = role_config.get('max_tool_rounds', RUNTIME['model']['default_max_tool_rounds'])
+    submission_budget = 10 if run_context is not None else 60
     for round_number in range(1, max_tool_rounds + 3):
         # Leave a useful model-call window, including on short resumed turns.
         remaining = remaining_or_none()
@@ -1293,7 +1305,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                      str(running['session_id'])+' instead of submitting it again')
                             # Durable children outlive this activation. Require
                             # enough work budget to submit before waiting on them.
-                            submission_budget = 10 if run_context is not None else 60
                             if not completed_child and tool_seconds() < submission_budget:
                                 if delegation_key in failed_delegations or any(
                                         value.get('session_id') == session_id
@@ -1576,6 +1587,20 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                            ('stop', 'length', 'tool_calls', 'content_filter') else 'unknown')
                 # Preserve even the failed correction in the resumable checkpoint.
                 messages.append({'role': 'assistant', **message})
+                # A malformed working reply is not a finalization boundary.
+                # Give a no-progress child one opportunity for reconciliation
+                # under the same delegation permissions and remaining budget.
+                if (not forced_final and not incomplete_results and round_number < max_tool_rounds
+                        and tool_seconds() >= submission_budget
+                        and any(child.get('resumable') and not child.get('pending')
+                                and child.get('outcome', {}).get('reason') == 'workflow_no_progress'
+                                and not model_outage_recovery(child)
+                                and child.get('session_id') not in child_recovery_errors
+                                and can_delegate_child(child) for child in failed_delegations.values())):
+                    incomplete_results += 1
+                    invalid_results = 0
+                    request_child_reconciliation()
+                    continue
                 final_validation_error = 'model returned an invalid final result: ' + reason
                 if invalid_results >= 2 or deadline - time.monotonic() <= 0:
                     return partial_answer()
@@ -1594,12 +1619,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             return save_result(answer, report['status'], 'agent_reported', report)
         if failed_delegations:
             if report and report['status'] == 'partial':
-                can_resume = (not forced_final and 'delegate_task' in extra_tools
-                    and (run_context or {}).get('can_delegate') is not False
-                    and tool_seconds() > min(30, turn_timeout / 2)
-                    and any(child.get('role') in available_roles(extra_tools)
-                            and (owns_verification or child.get('role') not in {'code_reviewer', 'qa_engineer'})
-                            for child in recoverable_children()))
+                can_resume = (not forced_final and tool_seconds() > min(30, turn_timeout / 2)
+                    and any(can_delegate_child(child) for child in recoverable_children()))
                 if not can_resume:
                     return partial_answer(answer, report)
             if forced_final:
@@ -1609,9 +1630,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             incomplete_results += 1
             if incomplete_results >= 2:
                 return partial_answer(report=report)
-            messages.append({'role': 'system', 'content':
-                (render_prompt('delegation/incomplete_result') + '\n') +
-                json.dumps(list(failed_delegations.values()), ensure_ascii=False)})
+            request_child_reconciliation()
             continue
         _trace("assistant_answer", round=round_number, content=answer.strip())
         if remaining_or_none() is None:

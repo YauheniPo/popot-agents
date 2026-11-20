@@ -50,6 +50,47 @@ class FinalResultTests(unittest.TestCase):
         self.assertNotIn('tools', bodies[1])
         self.assertEqual(state['outcome']['status'], 'completed')
 
+    def test_invalid_working_reply_can_reconcile_a_resumable_child(self):
+        child_id = 'a' * 16
+        blocked = {'sessionId': child_id, 'role': 'qa_engineer', 'resumable': True,
+                   'state': 'TASK_STATE_COMPLETED', 'answer': 'CI results were unavailable', 'outcome': {
+                       'status': 'blocked', 'reason': 'workflow_no_progress',
+                       'remaining_work': ['Verify failed CI checks on the current revision']}}
+        completed = {'sessionId': child_id, 'role': 'qa_engineer',
+                     'state': 'TASK_STATE_COMPLETED', 'answer': 'CI checks verified', 'outcome': {
+                         'status': 'completed', 'evidence': ['Verified checks on the current revision']}}
+        resume = {'tool_calls': [{'id': 'continue-qa', 'function': {'name': 'delegate_task',
+            'arguments': json.dumps({'role': 'qa_engineer', 'session_id': child_id,
+                                     'task': 'Read the previously unavailable CI results'})}}]}
+        delegate = Mock(side_effect=[json.dumps(blocked), json.dumps(completed)])
+        _, state, bodies = self.run_sequence(
+            [self.delegate_call(), {'content': 'not JSON'}, resume, self.result()], delegate=delegate)
+
+        self.assertIn('delegate_task', {item['function']['name'] for item in bodies[2]['tools']})
+        self.assertIn(child_id, bodies[2]['messages'][-1]['content'])
+        self.assertNotIn('response_format', bodies[2])
+        self.assertEqual(delegate.call_count, 2)
+        self.assertEqual(delegate.call_args.args[0]['session_id'], child_id)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_invalid_working_reply_cannot_reopen_tools_after_round_budget(self):
+        child_id = 'a' * 16
+        delegate = Mock(return_value=json.dumps({
+            'sessionId': child_id, 'role': 'qa_engineer', 'resumable': True,
+            'state': 'TASK_STATE_COMPLETED', 'answer': 'CI results were unavailable', 'outcome': {
+                'status': 'blocked', 'reason': 'workflow_no_progress',
+                'remaining_work': ['Verify failed CI checks on the current revision']}}))
+        _, state, bodies = self.run_sequence(
+            [self.delegate_call(), {'content': 'not JSON'},
+             self.result('partial', remaining=['Verify CI'])], delegate=delegate,
+            role={'tools': ['calculate'], 'max_tool_rounds': 2})
+
+        self.assertIn('tools', bodies[1])
+        self.assertNotIn('tools', bodies[2])
+        self.assertEqual(bodies[2]['response_format']['type'], 'json_schema')
+        delegate.assert_called_once()
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+
     def test_final_report_requests_json_before_any_format_error(self):
         call = {'tool_calls': [{'id': 'calculate', 'function': {'name': 'calculate',
                                'arguments': '{"expression":"2+2"}'}}]}
