@@ -14,7 +14,8 @@
     "read_file",
     "write_file",
     "git_clone",
-    "download_file"
+    "download_file",
+    "run_checks"
   ],
   "allowed_roles": [
     "backend_engineer",
@@ -53,7 +54,16 @@
         "get_file_contents",
         "get_commit",
         "search_repositories",
-        "pull_request_read"
+        "pull_request_read",
+        "actions_list",
+        "actions_get",
+        "get_job_logs",
+        "list_code_scanning_alerts",
+        "get_code_scanning_alert",
+        "list_dependabot_alerts",
+        "get_dependabot_alert",
+        "list_secret_scanning_alerts",
+        "get_secret_scanning_alert"
       ]
     },
     "fetch": {
@@ -76,6 +86,21 @@
         "git_status",
         "git_diff_unstaged"
       ]
+    },
+    "sonarqube": {
+      "url": "http://host.docker.internal:8065/mcp",
+      "bearer_token_env": "SONAR_TOKEN",
+      "tools": [
+        "search_sonar_issues_in_projects",
+        "get_project_quality_gate_status",
+        "get_component_measures",
+        "list_pull_requests",
+        "search_security_hotspots",
+        "show_security_hotspot",
+        "search_files_by_coverage",
+        "get_file_coverage_details"
+      ],
+      "optional": true
     }
   },
   "harness2": {

@@ -63,6 +63,53 @@ class FakeRunner:
 
 
 class DelegationTests(unittest.TestCase):
+    def test_coordinator_relays_only_same_run_owner_repository_to_verification(self):
+        import base64
+        import hashlib
+        owner, revision = 'b' * 16, 'a' * 40
+        content = base64.b64encode(b'native bundle').decode()
+        digest = hashlib.sha256(b'native bundle').hexdigest()
+        manifest = json.dumps({'revision': revision, 'sha256': digest})
+        artifacts = [
+            {'name': 'review-repository.bundle', 'encoding': 'base64', 'content': content, 'sha256': digest},
+            {'name': 'review-repository.json', 'content': manifest,
+             'sha256': hashlib.sha256(manifest.encode()).hexdigest()}]
+        self.roles['tech_lead']['allowed_roles'].append('qa_engineer')
+        with self.service.workflow(self.parent, time.monotonic() + 10,
+                                  metadata={'run_id': 'relay', 'publication_owner': owner}, max_turns=4):
+            for changed, expected in [({}, True), ({'run_id': 'old'}, False),
+                                      ({'parent_session_id': 'e' * 16}, False),
+                                      ({'revision': 'f' * 40}, False)]:
+                with self.subTest(changed=changed):
+                    meta = {'run_id': 'relay', 'parent_session_id': self.parent,
+                            'root_session_id': self.parent, 'outcome': {
+                                'status': 'partial', 'revision': changed.get('revision', revision),
+                                'artifacts': artifacts}}
+                    meta.update({k: v for k, v in changed.items() if k != 'revision'})
+                    self.store.save(owner, 'test', [], 'backend_engineer', {
+                        'tools': ['bash'], 'permissions': {'shell': True}, '_ax_delegation': meta})
+                    with self.service.turn(self.parent, 5):
+                        task = self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', {
+                            'message': {'messageId': 'review-' + str(changed), 'role': 'ROLE_USER',
+                                        'parts': [{'text': 'Verify the local fix'}],
+                                        'metadata': {'revision': revision}}})['task']
+                        result = self.wait_task(task['id'], role='qa_engineer')
+                    saved = self.store.get(result['id'])['roleConfig']['_ax_delegation']
+                    self.assertEqual(saved.get('repository_bundle') is not None, expected)
+                    if expected:
+                        self.assertEqual(saved['repository_bundle']['revision'], revision)
+
+    def test_catalog_exposes_configured_capabilities_without_credentials(self):
+        self.roles['backend_engineer'].update(tools=['bash', 'git_clone'],
+            permissions={'shell': True}, env_names=['GITHUB_PERSONAL_ACCESS_TOKEN'],
+            mcpServers={'github': {'url': 'https://example.invalid/mcp',
+                'bearer_token_env': 'GITHUB_PERSONAL_ACCESS_TOKEN', 'tools': ['pull_request_read']}})
+        env = self.service.worker_environment(self.parent, self.roles['tech_lead'])
+        catalog = json.loads(env['AX_DELEGATION_CAPABILITIES'])
+        self.assertEqual(catalog, {'backend_engineer': {'tools': ['bash', 'git_clone'],
+            'shell': True, 'mcp_tools': {'github': ['pull_request_read']}}})
+        self.assertNotIn('GITHUB_PERSONAL_ACCESS_TOKEN', json.dumps(catalog))
+
     def test_repository_bundle_is_validated_pinned_and_stored_only_for_authorized_sender(self):
         import base64
         import hashlib
@@ -1189,6 +1236,19 @@ class DelegationTests(unittest.TestCase):
         self.assertLess(self.service.setup_estimate(role),cold)
         self.assertGreaterEqual(self.service.setup_estimate(role),3)
 
+    def test_durable_admission_excludes_optional_mcp_setup(self):
+        self.roles['backend_engineer']['mcpServers'] = {
+            'github': {}, 'context7': {'optional': True}, 'sonarqube': {'optional': True}}
+        self.service.discovery_samples[('backend_engineer', 'github')] = [2]
+        metadata = {'delegationCalls': 0}
+        with self.service.workflow(self.parent, time.monotonic() + 200, max_turns=1, metadata=metadata):
+            with self.service.turn(self.parent, 1):
+                task = self.send()
+                self.wait_task_internal(task['id'])
+        saved = self.store.get(task['id'])['roleConfig']['_ax_delegation']
+        self.assertEqual(saved['setupEstimateSeconds'], 4)
+        self.assertEqual(metadata['delegationCalls'], 1)
+
     def test_durable_admission_uses_measured_setup_and_preserves_call_budget(self):
         role = self.roles['backend_engineer']
         role['mcpServers'] = {'github': {}, 'fetch': {}}
@@ -1441,6 +1501,45 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(task["metadata"]["failure"], {
             "stage": "worker_startup", "code": "ax_command_timeout", "error_type": "TimeoutExpired"})
         self.assertEqual(self.runner.chats, [])
+
+    def test_catalog_mismatch_is_actionable_and_blocks_an_unchanged_replacement(self):
+        from popot_agents.orchestrator.main import AgentRunError
+        message = ('MCP server github failed during discovery: RuntimeError: '
+                   'MCP server github does not expose: actions_list, get_job_logs')
+        self.runner.callback = lambda *_: (_ for _ in ()).throw(AgentRunError(message))
+        with self.service.workflow(self.parent,time.monotonic()+300,max_turns=4,
+                metadata={'run_id':'catalog-run'}), self.service.turn(self.parent,5):
+            task = self.wait_task(self.send()['id'])
+            self.assertEqual(task['metadata']['failure']['code'],'mcp_catalog_mismatch')
+            self.assertIn('actions_list',task['status']['message']['parts'][0]['text'])
+            with self.assertRaisesRegex(A2AError,'unchanged.*catalog'):
+                self.send(message_id='replacement')
+            self.assertEqual(len(self.runner.chats),1)
+            self.roles['backend_engineer']['mcpServers'] = {'github':{'url':'https://example.com/fixed','tools':['read']}}
+            self.runner.callback = None
+            repaired = self.wait_task(self.send(message_id='fixed')['id'])
+            self.assertEqual(repaired['status']['state'],'TASK_STATE_COMPLETED')
+
+    def test_transient_discovery_failure_can_retry_and_catalog_failure_does_not_cross_runs(self):
+        from popot_agents.orchestrator.main import AgentRunError
+        self.runner.callback = lambda *_: (_ for _ in ()).throw(
+            AgentRunError('MCP server github timed out during discovery'))
+        with self.service.workflow(self.parent,time.monotonic()+5,max_turns=4,
+                metadata={'run_id':'first-run'}),self.service.turn(self.parent,5):
+            self.wait_task(self.send()['id'])
+            self.runner.callback = None
+            retried = self.wait_task(self.send(message_id='retry')['id'])
+            self.assertEqual(retried['status']['state'],'TASK_STATE_COMPLETED')
+            self.runner.callback = lambda *_: (_ for _ in ()).throw(AgentRunError(
+                'MCP server github failed during discovery: RuntimeError: '
+                'MCP server github does not expose: actions_list'))
+            failed = self.wait_task(self.send(message_id='catalog')['id'])
+            self.assertEqual(failed['metadata']['failure']['code'],'mcp_catalog_mismatch')
+        with self.service.workflow(self.parent,time.monotonic()+5,max_turns=4,
+                metadata={'run_id':'new-run'}),self.service.turn(self.parent,5):
+            self.runner.callback = None
+            next_run = self.wait_task(self.send(message_id='next-run')['id'])
+            self.assertEqual(next_run['status']['state'],'TASK_STATE_COMPLETED')
 
     def test_unknown_task_and_other_parent_cannot_read_child(self):
         env = self.service.worker_environment("1111111111111111", self.roles["tech_lead"])

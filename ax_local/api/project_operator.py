@@ -17,7 +17,7 @@ import uuid
 
 from ax_local.config import AX_CONFIG
 from ax_local.cluster.holmes import investigation_job, manifests, scope
-from ax_local.omniroute import Api, NoRedirect, contains
+from ax_local.omniroute import Api, NoRedirect, contains, resolve_combo
 from ax_local.resource_config import SERVICES, load_monitoring, validate_resources
 from popot_agents.progress import redact_text, trace_event
 
@@ -35,11 +35,15 @@ class ProjectOperations:
         self.roles, self.store, self.root = roles, store, Path(root)
         self.plans = {}
         self.lock = threading.RLock()
-        self.catalog = {t['model']: t for c in self._combos().values() for t in c['models']}
+        self.catalog = {t['model']: t for c in self._combos().values() for t in c['models']
+                        if t['kind'] == 'model'}
         self.namespaces = scope(AX_CONFIG)
 
     def _combos(self):
         return json.loads((self.root / 'config/omniroute/combos.json').read_text())
+
+    def _combo_defaults(self):
+        return json.loads((self.root / 'config/omniroute/settings.json').read_text()).get('comboDefaults', {})
 
     def _save(self, name, value):
         # Paths come only from this allow-list; configuration strings remain JSON data.
@@ -331,9 +335,16 @@ class ProjectOperations:
         before = self.read_combo(name)
         after = copy.deepcopy(before)
         after['models'] = [copy.deepcopy(self.catalog[m]) for m in models]
-        after['strategy'] = 'priority'
-        self._connect_models(source, before, after['models'])
-        return name, before, after, source
+        after['models'].extend(copy.deepcopy(t) for t in before['models'] if t['kind'] == 'combo-ref')
+        defaults = self._combo_defaults()
+        effective = resolve_combo(name, {**source[name], 'models': after['models']}, defaults)
+        if 'strategy' in effective:
+            after['strategy'] = effective['strategy']
+        after['config'] = {**after.get('config', {}), **effective['config']}
+        if 'compressionMode' not in effective['config']:
+            after['config'].pop('compressionMode', None)
+        self._connect_models(source, before, [t for t in after['models'] if t['kind'] == 'model'])
+        return name, before, after, {'combos': source, 'defaults': defaults}
 
     def _deployment_change(self, change):
         action = change['action']
@@ -366,7 +377,8 @@ class ProjectOperations:
     def _check_baseline(self, plan):
         name = plan['target']
         if plan['action'] == 'configure_combo':
-            if self.read_combo(name) != plan['before'] or self._combos() != plan['baseline']:
+            if (self.read_combo(name) != plan['before'] or self._combos() != plan['baseline']['combos']
+                    or self._combo_defaults() != plan['baseline']['defaults']):
                 raise ValueError('configuration changed; request a new plan')
             return None
         current = self._deployment(name)
@@ -378,7 +390,7 @@ class ProjectOperations:
     def _apply_combo(self, name, after):
         self.write_combo(name, after)
         config = self._combos()
-        config[name] = copy.deepcopy(after)
+        config[name]['models'] = copy.deepcopy(after['models'])
         for target in config[name]['models']:
             target.pop('connectionId',None)
         self._save('omniroute/combos.json',config)

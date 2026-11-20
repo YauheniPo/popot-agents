@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.artifacts import validate_artifacts
-from popot_agents.repository_handoff import validate_bundle
+from popot_agents.repository_handoff import validate_bundle, bundle_from_artifacts
 from popot_agents.child_results import ChildResults
 from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS
 from ax_local.config import AX_CONFIG
@@ -152,6 +152,12 @@ def _failure_classification(exc):
 
 def _run_error_detail(detail):
     """Known AgentRunError texts as publication-safe codes."""
+    catalog = re.fullmatch(r'MCP server ([A-Za-z0-9_-]{1,64}) failed during discovery: '
+        r'RuntimeError: MCP server \1 does not expose: '
+        r'([A-Za-z_][A-Za-z0-9_-]{0,127}(?:, [A-Za-z_][A-Za-z0-9_-]{0,127}){0,63})', detail)
+    if catalog:
+        return 'mcp_catalog_mismatch', (f'MCP server {catalog[1]} does not expose configured tools: '
+            + catalog[2] + '; fix its endpoint or allowlist before retrying')
     model_http = re.fullmatch(r"model endpoint returned HTTP ([0-9]{3})", detail)
     if model_http:
         return "model_http_error", model_http[0]
@@ -238,6 +244,11 @@ class Job:
 
 
 class DelegationService:
+    @staticmethod
+    def _catalog_key(role, config):
+        policy = {key:config.get(key) for key in ('mcpServers', 'env_names')}
+        return hashlib.sha256((role + json.dumps(policy,sort_keys=True)).encode()).hexdigest()
+
     def __init__(self, roles: dict, policy: dict, runners: dict, store, base_url: str):
         self.roles, self.policy = roles, policy
         self.runners, self.store = runners, store
@@ -294,6 +305,14 @@ class DelegationService:
             meta = job.config['_ax_delegation'] if job else {}
             turns = meta.get('workflow', {}).get('turns', 0) if job else run.metadata.get('turns', 0)
             limit = role_policy(job.config)['max_turns'] if job else run.max_turns
+            verification_started = self.verification_completed(run)
+            cutoff = meta.get('implementationDeadlineAt')
+            if (not job and not verification_started and not grant.config.get('_disable_delegation')
+                    and (grant.role in {'backend_engineer', 'frontend_engineer'}
+                         or set(grant.config.get('allowed_roles', [])) & {'backend_engineer', 'frontend_engineer'})):
+                # The coordinator can keep working, but its implementation
+                # delegations still inherit this cutoff in _submit.
+                cutoff = run.metadata.get('implementationDeadlineAt')
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
                 'session_id':session_id,'role':grant.role,
                 'publication_owner':run.metadata.get('publication_owner'),
@@ -303,11 +322,10 @@ class DelegationService:
                 'target_revision':meta.get('revision'),
                 'can_delegate':not grant.config.get('_disable_delegation') and turns <= limit,
                 'budget':{'workflow_seconds_remaining':max(0, run.deadline-time.monotonic()),
-                    'implementation_seconds_remaining':self._implementation_seconds(
-                        run, run.metadata.get('implementationDeadlineAt')),
+                    'implementation_seconds_remaining':self._implementation_seconds(run, cutoff),
                     'verification_reserve_seconds':run.metadata.get('verificationReserveSeconds', 0),
-                    'implementation_limited':self.implementation_remaining(session_id) is not None,
-                    'verification_started':self.verification_completed(run)},
+                    'implementation_limited':cutoff is not None,
+                    'verification_started':verification_started},
                 'dependency_results':meta.get('dependency_results',[])}
 
     def verification_completed(self, run):
@@ -359,7 +377,8 @@ class DelegationService:
         with self.lock:
             return sum(max(self.discovery_samples.get((role, alias),
                 [RUNTIME['timeouts']['mcp_discovery_seconds']])) * 1.5 + 1
-                for alias in config.get('mcpServers', {}) if alias != 'cognee')
+                for alias, server in config.get('mcpServers', {}).items()
+                if alias != 'cognee' and not server.get('optional', False))
 
     @staticmethod
     def _is_transient_resume_probe(attempt, diagnostic):
@@ -591,6 +610,12 @@ class DelegationService:
                     "AX_DELEGATION_ROLES": json.dumps(allowed),
                     "AX_DELEGATION_DESCRIPTIONS": json.dumps({target:
                         self.roles[target].get("description", self.roles[target]["instructions"][:1000])
+                        for target in allowed}, ensure_ascii=False),
+                    "AX_DELEGATION_CAPABILITIES": json.dumps({target: {
+                        'tools': self.roles[target].get('tools', []),
+                        'shell': self.roles[target].get('permissions', {}).get('shell') is True,
+                        'mcp_tools': {alias: server.get('tools', []) for alias, server in
+                                      self.roles[target].get('mcpServers', {}).items()}}
                         for target in allowed}, ensure_ascii=False)}
 
     def revoke(self, session_id: str) -> None:
@@ -867,6 +892,22 @@ class DelegationService:
                 raise A2AError(str(exc)) from None
             if revision != repository_bundle['revision']:
                 raise A2AError('Repository handoff revision does not match assignment')
+        elif role in {'code_reviewer', 'qa_engineer'} and revision and grant.run.persistent:
+            owner = grant.run.metadata.get('publication_owner')
+            source = self.store.get(owner) if owner else None
+            config = (source or {}).get('roleConfig', {})
+            meta = config.get('_ax_delegation', {})
+            outcome = meta.get('outcome', {})
+            if (source and source.get('role') in {'backend_engineer', 'frontend_engineer'}
+                    and grant.session_id == (grant.run.metadata.get('verification_owner') or grant.run.root_id)
+                    and meta.get('parent_session_id') == grant.session_id
+                    and meta.get('run_id') == grant.run.metadata.get('run_id')
+                    and 'bash' in config.get('tools', []) and config.get('permissions', {}).get('shell') is True
+                    and outcome.get('revision') == revision):
+                try:
+                    repository_bundle = bundle_from_artifacts(outcome.get('artifacts', []), revision)
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise A2AError('Stored repository handoff is invalid: ' + str(exc)) from None
         if not isinstance(assignment, str) or len(assignment) > RUNTIME['limits']['message_chars']:
             raise A2AError('invalid delegated assignment')
         if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{40}',revision)):
@@ -886,6 +927,12 @@ class DelegationService:
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
             if existing is not None:
                 return existing
+            if not is_probe:
+                key = self._catalog_key(role, self.roles[role])
+                previous = grant.run.metadata.get('catalog_failures', {}).get(key)
+                if previous:
+                    raise A2AError(f'unchanged role {role} has a known MCP catalog mismatch '
+                        f'(session {previous}); fix the server endpoint/allowlist before creating another worker')
             self._authorized(token, role)
             verification_owner = (grant.config.get('_ax_delegation') or {}).get('verification_owner') or grant.run.metadata.get('verification_owner')
             if role in {'code_reviewer', 'qa_engineer'} and verification_owner and verification_owner != grant.session_id:
@@ -961,6 +1008,8 @@ class DelegationService:
                 config['_ax_delegation']['revision'] = revision
             if repository_bundle is not None:
                 config['_ax_delegation']['repository_bundle'] = repository_bundle
+            elif revision and config['_ax_delegation'].get('repository_bundle', {}).get('revision') != revision:
+                config['_ax_delegation'].pop('repository_bundle', None)
             deadline = grant.deadline
             if durable:
                 parent_job = self.jobs.get(grant.session_id)
@@ -978,7 +1027,11 @@ class DelegationService:
                 if implementation_remaining is not None:
                     if implementation_remaining <= (RUNTIME['timeouts']['turn_response_margin_seconds']
                                                      + RUNTIME['timeouts']['min_turn_seconds']):
-                        raise A2AError('Initial implementation budget exhausted; start review or QA before corrective work')
+                        raise A2AError('Initial implementation budget exhausted; the verification owner must '
+                            'delegate code_reviewer or qa_engineer to assess the partial checkpoint and observed '
+                            'failures now; do not require green tests or publication. Report unavailable local '
+                            'changes as unverified, report unresolved findings with verification_status=failed, then '
+                            'resume the existing implementation session for corrections within its original deadline.')
                     remaining = min(remaining, implementation_remaining)
                 estimate = self.setup_estimate(config)
                 reserve = min(RUNTIME['model']['final_answer_reserve_seconds'],
@@ -1232,6 +1285,10 @@ class DelegationService:
             state, issue = "TASK_STATE_CANCELED", "delegation canceled or deadline exceeded"
         except Exception as exc:
             issue, failure = _worker_failure(exc, stage)
+            if failure['code'] == 'mcp_catalog_mismatch' and not job.config.get('_ax_harness2_probe'):
+                with self.lock:
+                    key = self._catalog_key(job.config['_ax_role'], job.config)
+                    job.run.metadata.setdefault('catalog_failures', {})[key] = job.session_id
             if not artifacts_saved:
                 state = 'TASK_STATE_COMPLETED'
                 outcome = job.config['_ax_delegation']['outcome']

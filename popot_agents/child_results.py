@@ -3,9 +3,89 @@
 import json
 import re
 from copy import deepcopy
+from itertools import chain
 
+from popot_agents.artifacts import artifact_error_message, validate_artifacts
 from popot_agents.progress import redact_text
 from popot_agents.work_evidence import child_resolution, MAX_RECEIPTS
+
+
+_UPSTREAM_RETRY_ERRORS = frozenset(f'model endpoint returned HTTP {status}' for status in (502, 503, 504))
+_UPSTREAM_OUTAGE_REASONS = {
+    'model_request_failed', 'artifact_export_failed', 'invalid_final_result',
+    'workflow_no_progress', 'workflow_turn_limit',
+}
+_OUTAGE_COMPANION_ERRORS = {
+    'Artifact export failed: ' + artifact_error_message('repository_dirty'),
+    'model returned an invalid final result: invalid_json',
+}
+_TOOL_RECEIPT = re.compile(
+    r'Tool receipt (\w+) \([^)\n]+\); outcome requires interpretation: (.*)'
+    r' \[sha256=([a-f0-9]{64})\](?: Full output: \S+)?')
+
+
+def _outage_receipts(outcome):
+    """Compare tool output independently of invocation IDs and archived filenames."""
+    evidence = outcome.get('evidence')
+    if not isinstance(evidence, list):
+        return set()
+    receipts = set()
+    for item in evidence:
+        match = _TOOL_RECEIPT.fullmatch(item.strip()) if isinstance(item, str) else None
+        if not match:
+            continue
+        tool, preview, digest = match.groups()
+        if tool in {'await_tasks', 'read_tool_output', 'read_child_artifact'}:
+            continue
+        # Compacted output digests can change when the archive path changes.
+        # Count fresh original observations and ignore known failed calls.
+        if 'context_compacted' in preview or '.tool-results/' in preview or re.search(
+                r'^exit_code=(?!0(?:\D|$))|"(?:isError|outcome_unknown|pending)"\s*:\s*true|^\{\s*"error"\s*:',
+                preview):
+            continue
+        receipts.add(f'{tool}:{digest}')
+    return receipts
+
+
+def model_outage_recovery(failure):
+    """Identify a retained child whose provider outage interrupted local work."""
+    if not failure.get('resumable') or failure.get('pending'):
+        return False
+    outcome = failure.get('outcome', {})
+    if outcome.get('reason') not in _UPSTREAM_OUTAGE_REASONS:
+        return False
+    errors = outcome.get('errors')
+    if not isinstance(errors, list) or not all(isinstance(item, str) for item in errors):
+        return False
+    reported = set(errors)
+    return bool(reported & _UPSTREAM_RETRY_ERRORS and reported <= _UPSTREAM_RETRY_ERRORS | _OUTAGE_COMPANION_ERRORS)
+
+
+def child_recovery_allowed(failure, used, limit):
+    if budget_recovery_allowed(failure, used, limit):
+        return True
+    if model_outage_recovery(failure):
+        if used >= limit:
+            return False
+        if not used:
+            return True
+        outcome = failure['outcome']
+        previous = failure.get('previous_failure', {}).get('outcome', {})
+        # If the provider alone stopped both activations, requiring new tool
+        # output would make the remaining attempt unreachable.
+        if (used == 1 and previous.get('reason') in _UPSTREAM_OUTAGE_REASONS
+                and outcome['errors'] == previous.get('errors')
+                and set(outcome['errors']) <= _UPSTREAM_RETRY_ERRORS):
+            return True
+        baseline = failure.get('previous_recovery_receipts')
+        if baseline is None:
+            if not previous:
+                return False
+            baseline = _outage_receipts(previous)
+        elif not isinstance(baseline, list) or not all(isinstance(item, str) for item in baseline):
+            return False
+        return bool(_outage_receipts(outcome).difference(baseline))
+    return False
 
 
 def budget_recovery_allowed(failure, used, limit):
@@ -83,6 +163,47 @@ class ChildResults:
             'resolved_delegations': self.resolved,
         })
 
+    def _reports(self):
+        return chain(self.completed.items(),
+                     ((value.get('session_id'), value) for value in self.failed.values()))
+
+    def observations(self):
+        """Read-backs survive unfinished work without accepting its outcome."""
+        for session_id, child in self._reports():
+            receipts = child.get('observations', [])
+            if session_id and isinstance(receipts, list):
+                yield from (receipt for receipt in receipts if isinstance(receipt, dict)
+                            and receipt.get('sourceSessionId') == session_id)
+
+    def artifact(self, name, *, session_id=None):
+        """Resolve an exported text body, never a path in another sandbox."""
+        matches = [(source, item) for source, item in self._exports()
+                   if item.get('name') == name and (session_id is None or source == session_id)]
+        if not matches:
+            raise ValueError('No matching exported artifact from a known direct child; '
+                             'use the returned artifact name and source session_id.')
+        if len(matches) != 1:
+            raise ValueError('Artifact name is ambiguous; select its source using session_id.')
+        source, artifact = matches[0]
+        validate_artifacts([artifact])
+        if 'encoding' in artifact:
+            raise ValueError('The artifact reader supports exported text artifacts only.')
+        return source, deepcopy(artifact)
+
+    def artifact_catalog(self):
+        """Text manifests available to the model-facing artifact reader."""
+        return [{'session_id': source, 'name': item['name'], 'sha256': item.get('sha256')}
+                for source, item in self._exports()
+                if isinstance(item.get('name'), str) and 'encoding' not in item]
+
+    def _exports(self):
+        for source, child in self._reports():
+            if not source:
+                continue
+            artifacts = (child.get('outcome') or {}).get('artifacts', [])
+            if isinstance(artifacts, list):
+                yield from ((source, item) for item in artifacts if isinstance(item, dict))
+
     def _resolve(self, previous, child, revision, *, require_evidence=True):
         resolution = child_resolution(previous, child, revision, require_evidence=require_evidence)
         self.resolved.append(resolution)
@@ -146,6 +267,8 @@ class ChildResults:
         if old_failure and (not old_failure.get('pending') or old_failure.get('previous_failure')):
             failure['previous_failure'] = old_failure.get('previous_failure') or {
                 name: old_failure.get(name) for name in ('role', 'session_id', 'outcome')}
+            if model_outage_recovery(old_failure):
+                failure['previous_recovery_receipts'] = sorted(_outage_receipts(old_failure['outcome']))
         if revision:
             failure['target_revision'] = revision
         if _own_answer(child, key[0], child_session):
@@ -199,6 +322,7 @@ class ChildResults:
             return {}
         return {key: {**value, 'pending': False, 'answer': receipt['answer'],
             'status': receipt['outcome'].get('status'), 'outcome': receipt['outcome'],
+            'observations': receipt.get('observations', value.get('observations', [])),
             'resumable': receipt.get('resumable', False),
             'error': receipt.get('error', 'Child returned incomplete work')}}
 
@@ -219,7 +343,11 @@ def _child_outcome_status(child):
 def _failure_envelope(role, child, session_id, exc, previous):
     """The stored failure record for one unusable response."""
     known = child if isinstance(child, dict) else {}
-    return {**previous, 'pending': known.get('pending') is True, 'error': str(exc),
+    observations = (known.get('observations') if known.get('role') == role
+                    and known.get('sessionId') == session_id else None)
+    return {**previous,
+            **({'observations': deepcopy(observations)} if isinstance(observations, list) else {}),
+            'pending': known.get('pending') is True, 'error': str(exc),
             'role': role, 'session_id': session_id, 'status': _child_outcome_status(child),
             'resumable': known.get('resumable') is True}
 

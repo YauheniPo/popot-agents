@@ -126,8 +126,16 @@ class OperatorChangeTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / 'config/omniroute').mkdir(parents=True)
         source = Path(__file__).resolve().parents[2] / 'config/omniroute/combos.json'
-        self.combos = json.loads(source.read_text())
-        (self.root / 'config/omniroute/combos.json').write_text(json.dumps(self.combos))
+        canonical = json.loads(source.read_text())
+        settings = json.loads(source.with_name('settings.json').read_text())
+        (self.root / 'config/omniroute/combos.json').write_text(json.dumps(canonical))
+        (self.root / 'config/omniroute/settings.json').write_text(json.dumps(settings))
+        self.combos = copy.deepcopy(canonical)
+        for name, combo in self.combos.items():
+            combo.setdefault('name', name)
+            combo.setdefault('strategy', settings['comboDefaults']['strategy'])
+            combo['config'] = {**settings['comboDefaults']['config'], **combo['config']}
+            combo['config'].setdefault('maxGlobalAttempts', len(combo['models']))
         self.monitoring={'grafana':{'environment':{'GF_USERS_ALLOW_SIGN_UP':'false'}},
                          'prometheus':{'retention_time':'7d'}}
         (self.root / 'config/monitoring.json').write_text(json.dumps(self.monitoring))
@@ -140,6 +148,33 @@ class OperatorChangeTests(unittest.TestCase):
         gateway_patch = patch.object(self.ops,'_gateway',return_value=gateway)
         gateway_patch.start()
         self.addCleanup(gateway_patch.stop)
+
+    def test_model_edit_does_not_persist_inherited_gateway_settings(self):
+        canonical = self.ops._combos()
+        combo = self.combos['ax-free']
+        models = [combo['models'][0]['model']]
+        with patch.object(self.ops, 'read_combo', return_value=combo), patch.object(self.ops, 'write_combo'):
+            plan = self.ops.propose('actor', {'action': 'configure_combo', 'name': 'ax-free', 'models': models})
+            self.ops.apply('actor', plan['plan_id'], approved=plan['plan_id'])
+        canonical['ax-free']['models'] = [combo['models'][0]]
+        self.assertEqual(self.ops._combos(), canonical)
+
+    def test_model_edit_resolves_shared_policy_and_rejects_changed_defaults(self):
+        path = self.root / 'config/omniroute/settings.json'
+        settings = json.loads(path.read_text())
+        settings['comboDefaults']['strategy'] = 'round-robin'
+        path.write_text(json.dumps(settings))
+        combo = self.combos['ax-free']
+        with patch.object(self.ops, 'read_combo', return_value=combo), patch.object(self.ops, 'write_combo') as write:
+            plan = self.ops.propose('actor', {'action': 'configure_combo', 'name': 'ax-free',
+                'models': [combo['models'][0]['model']]})
+            self.assertEqual(plan['after']['strategy'], 'round-robin')
+            self.assertEqual(plan['after']['config']['maxGlobalAttempts'], 1)
+            settings['comboDefaults']['config']['maxRetries'] = 1
+            path.write_text(json.dumps(settings))
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                self.ops.apply('actor', plan['plan_id'], approved=plan['plan_id'])
+            write.assert_not_called()
 
     def test_combo_plan_needs_exact_approval_is_deduplicated_and_persists(self):
         combo = self.combos['ax-free']
@@ -159,6 +194,20 @@ class OperatorChangeTests(unittest.TestCase):
             write.assert_called_once()
         saved = json.loads((self.root / 'config/omniroute/combos.json').read_text())
         self.assertEqual(saved['ax-free']['models'], desired['models'])
+
+    def test_reordering_paid_models_preserves_the_free_combo_fallback(self):
+        combo = self.combos['ax-ollama']
+        models = [target['model'] for target in reversed(combo['models']) if target['kind'] == 'model']
+        with patch.object(self.ops, 'read_combo', return_value=combo), \
+             patch.object(self.ops, 'write_combo') as write:
+            plan = self.ops.propose('actor', {'action': 'configure_combo', 'name': 'ax-ollama',
+                                             'models': models})
+            self.assertEqual(plan['after']['models'][-1], {'kind': 'combo-ref', 'comboName': 'ax-free'})
+            self.assertEqual([target['model'] for target in plan['after']['models'][:-1]], models)
+            self.ops.apply('actor', plan['plan_id'], approved=plan['plan_id'])
+            write.assert_called_once()
+        saved = json.loads((self.root / 'config/omniroute/combos.json').read_text())
+        self.assertEqual(saved['ax-ollama']['models'][-1], {'kind': 'combo-ref', 'comboName': 'ax-free'})
 
     def test_paid_or_unknown_models_and_stale_plans_are_rejected(self):
         combo = self.combos['ax-free']
@@ -591,7 +640,7 @@ class OperatorRoleTests(unittest.TestCase):
         self.assertEqual(agents['omniroute_ops']['model_parameters'],
                          agents['omniroute_cloud']['model_parameters'])
         self.assertEqual(combos['ax-free']['models'][0]['model'],
-                         'openrouter/cohere/north-mini-code:free')
+                         'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b')
         self.assertEqual(roles['chat']['agent'],'omniroute_free')
 
 

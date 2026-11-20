@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import hmac
 import http.cookiejar
@@ -83,6 +84,16 @@ def key_matches(key, value):
                             hashlib.sha256(value.encode()).hexdigest())
 
 
+def resolve_combo(name, combo, defaults):
+    result = copy.deepcopy(combo)
+    result.setdefault('name', name)
+    if 'strategy' in defaults:
+        result.setdefault('strategy', defaults['strategy'])
+    result['config'] = {**defaults.get('config', {}), **result.get('config', {})}
+    result['config'].setdefault('maxGlobalAttempts', len(result.get('models', [])))
+    return result
+
+
 def configured_models(providers, combos):
     if not combos or not providers:
         raise ProvisionError('At least one provider and combo are required')
@@ -93,6 +104,10 @@ def configured_models(providers, combos):
         if combo.get('name') != name or not combo.get('models'):
             raise ProvisionError('Each combo must have its configured name and model targets')
         for target in combo['models']:
+            if target.get('kind') == 'combo-ref':
+                if target.get('comboName') not in combos:
+                    raise ProvisionError('Combo references must name a configured combo')
+                continue
             provider = target.get('providerId')
             if target.get('kind') != 'model' or provider not in providers \
                     or not target.get('model', '').startswith(provider + '/'):
@@ -101,6 +116,17 @@ def configured_models(providers, combos):
             models.append(target['model'])
     if used_providers != set(providers):
         raise ProvisionError('Each configured provider must be used by a combo')
+
+    try:
+        order = tuple(TopologicalSorter({name: [target['comboName'] for target in combo['models']
+                                              if target.get('kind') == 'combo-ref']
+                                        for name, combo in combos.items()}).static_order())
+    except CycleError:
+        raise ProvisionError('Combo references must not contain cycles') from None
+    # Provision referenced combos before their callers, regardless of JSON key order.
+    ordered = {name: combos[name] for name in order}
+    combos.clear()
+    combos.update(ordered)
 
     return models
 
@@ -158,17 +184,27 @@ def apply_connections(api, providers, credentials, existing_providers):
 def apply_combos(api, combos, connections, existing_combos):
     for name, combo in combos.items():
         for target in combo['models']:
-            target['connectionId'] = connections[target['providerId']]
+            if target['kind'] == 'model':
+                target['connectionId'] = connections[target['providerId']]
         existing = existing_combos[name]
+        previous_config = (existing or {}).get('config') or {}
+        inherit_compression = 'compressionMode' not in combo['config']
         if existing is None:
             api.request('POST', '/api/combos', combo)
-        elif not contains(existing, combo):
-            api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), combo)
+        elif not contains(existing, combo) or inherit_compression and 'compressionMode' in previous_config:
+            body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
+            if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
+                body['config'] = {**previous_config, **combo['config']}
+                if inherit_compression:
+                    body['config'].pop('compressionMode', None)
+            api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
 
 
 def provision(api, config, combos, environ, *, eval_models=()):
     # Resolve every reference and secret before the first remote mutation.
-    config, combos = copy.deepcopy(config), copy.deepcopy(combos)
+    config = copy.deepcopy(config)
+    combos = {name: resolve_combo(name, combo, config.get('comboDefaults', {}))
+              for name, combo in combos.items()}
     providers = config['providers']
     key_config = config['apiKey']
     password = secret(environ, 'OMNIROUTE_INITIAL_PASSWORD')
@@ -222,6 +258,10 @@ def provision(api, config, combos, environ, *, eval_models=()):
         api.request('PATCH', '/api/keys/' + quote(key['id'], safe=''), permissions)
 
     after = api.request('GET', '/api/settings/export-json')
+    for name, combo in combos.items():
+        actual = named(after['combos'], name) or {}
+        if 'compressionMode' not in combo['config'] and 'compressionMode' in (actual.get('config') or {}):
+            raise ProvisionError(f'combo {name} did not restore global compression inheritance')
     checks = [('settings', after['settings'], config['settings']),
               ('key permissions', named(after['apiKeys'], key_config['name']), permissions)]
     checks.extend(('combo ' + name, named(after['combos'], name), combo)

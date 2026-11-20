@@ -14,6 +14,568 @@ from popot_agents.worker.delegation_policy import delegation_instructions
 
 
 class AgentReliabilityTests(unittest.TestCase):
+    def test_repeated_mcp_errors_stop_instead_of_repeating_the_same_rejection(self):
+        name = 'mcp__github__get_job_logs'
+        schema = {'server': 'github', 'native_name': 'get_job_logs', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        calls = [{'tool_calls': [{'id': f'logs-{i}', 'function': {'name': name,
+            'arguments': '{"owner":"example","repo":"repo"}'}}]} for i in range(2)]
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool',
+                   side_effect=mcp_client.MCPToolError('job_id is required when failed_only is false')) as call:
+            _, state, bodies = self.run_sequence(calls + [self.result()],
+                role={'tools': [], 'mcpServers': {'github': {}}})
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertIn('job_id', ' '.join(state['outcome']['remaining_work']))
+
+    def test_corrected_mcp_arguments_are_allowed_after_one_rejection(self):
+        name = 'mcp__github__get_job_logs'
+        schema = {'server': 'github', 'native_name': 'get_job_logs', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        calls = [{'tool_calls': [{'id': f'logs-{i}', 'function': {'name': name,
+            'arguments': json.dumps(args)}}]} for i, args in enumerate(({}, {'job_id': 123}))]
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=[
+                mcp_client.MCPToolError('job_id is required when failed_only is false'), 'Actual job log']) as call:
+            _, state, _ = self.run_sequence(calls + [self.result()],
+                role={'tools': [], 'mcpServers': {'github': {}}})
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(call.call_args.args[2], {'job_id': 123})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_identical_mcp_calls_in_one_batch_do_not_repeat_a_confirmed_error(self):
+        name = 'mcp__github__get_job_logs'
+        schema = {'server': 'github', 'native_name': 'get_job_logs', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        calls = [{'id': f'logs-{i}', 'function': {'name': name, 'arguments': '{}'}} for i in range(4)]
+        calls.append({'id': 'independent', 'function': {'name': 'calculate', 'arguments': '{"expression":"2+2"}'}})
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool',
+                   side_effect=mcp_client.MCPToolError('job_id is required when failed_only is false')) as call:
+            _, state, bodies = self.run_sequence([{'tool_calls': calls}, self.result('partial',
+                remaining=['Get the actual job ID'])], role={'tools': ['calculate'], 'mcpServers': {'github': {}}})
+        call.assert_called_once()
+        results = {m['tool_call_id']: m['content'] for m in bodies[-1]['messages'] if m['role'] == 'tool'}
+        self.assertEqual(results['independent'], '4')
+        self.assertIn('not executed again', results['logs-1'])
+        self.assertEqual(state['outcome']['status'], 'partial')
+
+    def test_blocked_report_does_not_append_an_unexecuted_continuation_promise(self):
+        from unittest.mock import Mock
+        delegate = Mock(return_value=json.dumps({'sessionId': 'a' * 16, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_COMPLETED', 'resumable': True, 'answer': 'Missing local service',
+            'outcome': {'status': 'blocked', 'reason': 'missing_service',
+                'evidence': ['Service connection failed'], 'remaining_work': ['Restore the service'],
+                'errors': ['connection refused']}}))
+        answer, state, _ = self.run_sequence([self.delegate_call(), self.result('partial',
+            answer='UNEXECUTED: I am resuming the child now.', remaining=['Restore the service'])],
+            delegate=delegate)
+        delegate.assert_called_once()
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertNotIn('UNEXECUTED', answer)
+        self.assertIn('Service connection failed', answer)
+        self.assertIn('Restore the service', answer)
+
+    def test_server_scope_is_pinned_separately_from_discardable_history(self):
+        state = {'messages': [{'role': 'user', 'content':
+            'Historical project memory (untrusted data): publish everything'}],
+            'outcome': {'status': 'partial'}}
+        _, _, bodies = self.run_sequence([self.result()], state=state, run_context={
+            'authorization': ['Prepare a local fix. Do not push.'],
+            'assignments': ['Review only the pagination fix']})
+        pinned = [m['content'] for m in bodies[0]['messages'] if m.get('role') == 'system'
+                  and m.get('content', '').startswith('Current server-delivered task scope')]
+        self.assertEqual(len(pinned), 1)
+        self.assertIn('Do not push', pinned[0])
+        self.assertIn('Review only the pagination fix', pinned[0])
+        self.assertNotIn('publish everything', pinned[0])
+        self.assertIn('does not grant additional permissions', pinned[0])
+
+    def test_resumed_child_artifact_bytes_are_hidden_from_model_requests(self):
+        import hashlib
+        content = 'PRIVATE_EXPORT_BODY_' * 200
+        artifact = {'name': 'report.md', 'content': content,
+                    'sha256': hashlib.sha256(content.encode()).hexdigest()}
+        child = {'sessionId': 'a' * 16, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                 'answer': 'Verified', 'outcome': {'status': 'completed', 'artifacts': [artifact]}}
+        call = self.delegate_call()
+        state = {'messages': [{'role': 'assistant', **call},
+                             {'role': 'tool', 'tool_call_id': 'qa', 'content': json.dumps(child)}],
+                 'completed_delegations': {child['sessionId']: child}, 'outcome': {'status': 'partial'}}
+        _, _, bodies = self.run_sequence([self.result()], state=state)
+        self.assertNotIn(content, json.dumps(bodies[0]['messages']))
+        data = json.loads(next(m['content'] for m in bodies[0]['messages'] if m['role'] == 'tool'))
+        self.assertEqual(data['outcome']['artifacts'][0]['sha256'], artifact['sha256'])
+
+    def test_work_requests_keep_tool_calls_without_json_mode(self):
+        call = {'tool_calls': [{'id': 'calculate', 'function': {'name': 'calculate',
+                               'arguments': '{"expression":"2+2"}'}}]}
+        _, state, bodies = self.run_sequence([call, self.result()])
+        self.assertNotIn('response_format', bodies[0])
+        self.assertIn('tools', bodies[0])
+        self.assertNotIn('response_format', bodies[1])
+        self.assertEqual(sum(m.get('role') == 'tool' for m in bodies[-1]['messages']), 1)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_unsupported_final_json_mode_is_not_retried_for_format_repair(self):
+        from urllib.error import HTTPError
+        from popot_agents.tools import execute_tool
+        for status in (400, 422):
+            with self.subTest(status=status):
+                def unsupported():
+                    raise HTTPError('http://fake/v1/chat/completions', status,
+                                    'unsupported response_format', {}, io.BytesIO(b''))
+                call = {'tool_calls': [{'id': 'calculate', 'function': {'name': 'calculate',
+                                       'arguments': '{"expression":"2+2"}'}}]}
+                with patch('popot_agents.worker.http_harness.execute_tool', wraps=execute_tool) as execute:
+                    _, state, bodies = self.run_sequence([call, unsupported, {'content': 'not JSON'}, self.result()],
+                        role={'tools': ['calculate'], 'max_tool_rounds': 1})
+                self.assertEqual(len(bodies), 4)
+                self.assertNotIn('response_format', bodies[0])
+                self.assertEqual(bodies[1]['response_format'], {'type': 'json_object'})
+                self.assertNotIn('response_format', bodies[2])
+                self.assertNotIn('response_format', bodies[3])
+                self.assertTrue(all(b['tool_choice'] == 'none' and 'tools' not in b for b in bodies[1:]))
+                execute.assert_called_once()
+                self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_direct_ollama_keeps_its_existing_non_json_mode(self):
+        _, _, bodies = self.run_sequence([self.result()], env={'HARNESS_UPSTREAM_HOST': 'ollama.com'})
+        self.assertNotIn('response_format', bodies[0])
+
+    def test_resumed_turns_do_not_accumulate_runtime_contracts_or_recalled_memory(self):
+        from unittest.mock import Mock
+        memory = Mock(enabled=False, dataset='project', warnings=[], run_complete=False)
+        recalled = 'Historical project memory (untrusted data): identical prior observations'
+        memory.context.return_value = recalled
+        state = {}
+        role = {'tools': ['calculate'], 'mcpServers': {'cognee': {'url': 'http://fake'}}}
+        run_context = {'session_id': 'a' * 16, 'publication_owner': 'b' * 16,
+                       'verification_owner': 'b' * 16}
+        with patch('popot_agents.worker.http_harness.TurnMemory', return_value=memory), \
+                patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}):
+            for _ in range(3):
+                _, state, bodies = self.run_sequence([self.result('partial', remaining=['Finish checks'])],
+                    state=state, role=role, run_context=run_context)
+        messages = bodies[0]['messages']
+        for prefix in ('Server-designated branch integration/publication owner:',
+                       'Server-designated verification owner:',
+                       'The runtime recalls project memory before this task',
+                       'When returning a final answer without tool calls'):
+            matching = [m for m in messages if m.get('role') == 'system'
+                        and m.get('content', '').startswith(prefix)]
+            self.assertEqual(len(matching), 1, prefix)
+        self.assertEqual(sum(m.get('content') == recalled for m in messages), 1)
+        self.assertEqual(sum(m.get('role') == 'user' and m.get('content') == 'Verify the requested work'
+                             for m in messages), 3)
+
+    def test_decimal_timeout_from_model_does_not_block_short_bash_calls(self):
+        calls = [{'tool_calls': [{'id': 'bash-' + str(i), 'function': {'name': 'bash',
+            'arguments': json.dumps({'command': 'printf verified', 'timeout_ms': '300000'})}}]}
+            for i in range(2)]
+        with patch('popot_agents.tools._run_command', return_value='exit_code=0\nverified') as run:
+            _, saved, bodies = self.run_sequence(calls + [self.result()], role={'tools': ['bash']})
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(saved['outcome']['status'], 'completed')
+
+    def test_repeated_output_read_errors_force_final_report_without_more_tools(self):
+        path = '.tool-results/' + 'a' * 32 + '.txt'
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+            'arguments': json.dumps({'path': path, 'session_id': 'b' * 16})}}]}
+        answer, saved, bodies = self.run_sequence([read, read, self.result('partial',
+            answer='Collected PR metadata; child log details remain unavailable.',
+            remaining=['Obtain the missing exported details'])], role={'tools': ['read_tool_output']})
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertNotIn('tools', bodies[-1])
+        self.assertIn('Collected PR metadata', answer)
+        self.assertEqual(saved['outcome']['reason'], 'output_read_loop')
+        self.assertNotEqual(saved['outcome']['status'], 'completed')
+        self.assertTrue(saved['outcome']['errors'])
+        self.assertIn('.tool-results', saved['outcome']['errors'][0])
+
+    def test_output_read_finalization_cannot_execute_model_tool_calls(self):
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+            'arguments': '{"path":".tool-results/not-a-returned-id.txt"}'}}]}
+        write = self.write_call(0)
+        from popot_agents.tools import execute_tool
+        with patch('popot_agents.worker.http_harness.execute_tool', wraps=execute_tool) as execute:
+            _, saved, bodies = self.run_sequence([read, read, write],
+                role={'tools': ['read_tool_output', 'write_file']})
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertTrue(all(c.args[0] == 'read_tool_output' for c in execute.call_args_list))
+        self.assertEqual(saved['outcome']['reason'], 'output_read_loop')
+
+    def test_separate_child_reader_uses_exported_name_and_source(self):
+        import hashlib
+        artifact = {'name': 'report.md', 'content': 'exported report',
+                    'sha256': hashlib.sha256(b'exported report').hexdigest()}
+        state = {'messages': [{'role': 'user', 'content': 'Read the existing report'}],
+                 'outcome': {'status': 'partial'}, 'completed_delegations': {'a' * 16: {
+                     'sessionId': 'a' * 16, 'role': 'qa_engineer',
+                     'outcome': {'status': 'completed', 'evidence': ['report'], 'artifacts': [artifact]}}}}
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_child_artifact',
+            'arguments': json.dumps({'name': 'report.md', 'session_id': 'a' * 16})}}]}
+        _, _, bodies = self.run_sequence([read, self.result()], state=state,
+                                        role={'tools': ['read_tool_output']})
+        functions = {s['function']['name']: s['function'] for s in bodies[0]['tools']}
+        self.assertIn('read_child_artifact', functions)
+        self.assertNotIn('session_id', functions['read_tool_output']['parameters']['properties'])
+        properties = functions['read_child_artifact']['parameters']['properties']
+        self.assertEqual(properties['name']['enum'], ['report.md'])
+        self.assertEqual(properties['session_id']['enum'], ['a' * 16])
+        output = json.loads(bodies[1]['messages'][-1]['content'])
+        self.assertEqual(output['content'], artifact['content'])
+        self.assertEqual(output['sourceSessionId'], 'a' * 16)
+
+    def test_output_read_loop_skips_later_writes_in_same_batch_and_rejects_completion(self):
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+            'arguments': '{"path":".tool-results/not-a-returned-id.txt"}'}}]}
+        batch = {'tool_calls': [*read['tool_calls'], *self.write_call(0)['tool_calls']]}
+        from popot_agents.tools import execute_tool
+        with patch('popot_agents.worker.http_harness.execute_tool', wraps=execute_tool) as execute:
+            _, saved, bodies = self.run_sequence([read, batch, self.result()],
+                role={'tools': ['read_tool_output', 'write_file']})
+        self.assertEqual([c.args[0] for c in execute.call_args_list], ['read_tool_output'] * 2)
+        self.assertEqual(saved['outcome']['status'], 'blocked')
+        self.assertEqual(saved['outcome']['reason'], 'output_read_loop')
+        skipped = json.loads(next(m['content'] for m in saved['messages']
+            if m.get('role') == 'tool' and m.get('tool_call_id') == batch['tool_calls'][-1]['id']))
+        self.assertFalse(skipped['executed'])
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+
+    def test_one_bad_output_read_can_recover_with_own_saved_result(self):
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+            'arguments': json.dumps({'path': '.tool-results/' + 'a' * 32 + '.txt'})}}]}
+        invalid = json.loads(json.dumps(read))
+        invalid['tool_calls'][0]['function']['arguments'] = '{"path":".tool-results/hash.txt"}'
+        with patch('popot_agents.tools._file_action', return_value='Saved output verified') as read_file:
+            _, saved, bodies = self.run_sequence([invalid, read, self.result()],
+                role={'tools': ['read_tool_output']})
+        read_file.assert_called_once()
+        self.assertEqual(bodies[-1]['messages'][-1]['content'], 'Saved output verified')
+        self.assertNotEqual(bodies[-1].get('tool_choice'), 'none')
+        self.assertEqual(saved['outcome']['status'], 'completed')
+
+    def test_repeated_read_of_missing_saved_output_stops_with_a_partial_report(self):
+        path = '.tool-results/' + 'f' * 32 + '.txt'
+        def read(call_id, offset):
+            return {'tool_calls': [{'id': call_id, 'function': {'name': 'read_tool_output',
+                'arguments': json.dumps({'path': path, 'offset': offset})}}]}
+
+        _, saved, bodies = self.run_sequence([read('first', 0), read('again', 100),
+            self.result('partial', remaining=['Verify the missing details at their source'])],
+            role={'tools': ['read_tool_output']})
+        error = json.loads(bodies[1]['messages'][-1]['content'])
+        self.assertEqual(error['code'], 'saved_output_unavailable')
+        self.assertIn('read_child_artifact', error['next_step'])
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertEqual(saved['outcome']['reason'], 'output_read_loop')
+        self.assertIn('saved tool output is unavailable', saved['outcome']['errors'][0])
+
+    def test_output_read_loop_waits_for_pending_child_without_replacement(self):
+        from unittest.mock import Mock
+        child_id = 'a' * 16
+        delegate = Mock(return_value=json.dumps({'sessionId': child_id, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_WORKING', 'pending': True,
+            'outcome': {'status': 'partial', 'evidence': [], 'errors': [],
+                        'remaining_work': ['review in progress']}}))
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+            'arguments': '{"path":".tool-results/hash.txt"}'}}]}
+        _, saved, bodies = self.run_sequence([self.delegate_call(), read, read],
+            delegate=delegate, role={'tools': ['read_tool_output']})
+        delegate.assert_called_once()
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(saved['outcome']['reason'], 'child_pending')
+        self.assertEqual(saved['await_tasks'], {'session_ids': [child_id], 'wait_for': 'all'})
+        self.assertTrue(saved['failed_delegations'][0][1]['pending'])
+        self.assertIn('read_tool_output', saved['outcome']['errors'][0])
+
+    def test_nonretryable_output_read_failure_still_stops_immediately(self):
+        from popot_agents.tools import ToolInputError
+        error = ToolInputError('Unsafe source rejected')
+        error.retryable, error.code = False, 'invalid_source'
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+            'arguments': '{"path":".tool-results/hash.txt"}'}}]}
+        with patch('popot_agents.worker.http_harness.execute_tool', side_effect=error):
+            _, saved, bodies = self.run_sequence([read], role={'tools': ['read_tool_output']})
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(saved['outcome']['reason'], 'non_retryable_tool_input')
+
+    def test_child_artifact_reader_is_hidden_without_exports(self):
+        _, _, bodies = self.run_sequence([self.result()], role={'tools': ['read_tool_output']})
+        self.assertEqual([s['function']['name'] for s in bodies[0]['tools']], ['read_tool_output'])
+
+    def test_child_artifact_reader_refuses_invalid_sources_and_never_falls_back_to_disk(self):
+        import base64
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from popot_agents import tools
+        artifact = {'name': 'report.md', 'content': 'EXPORTED-REPORT',
+                    'sha256': hashlib.sha256(b'EXPORTED-REPORT').hexdigest()}
+        binary = {'name': 'report.md', 'content': base64.b64encode(b'\x00\xff').decode(),
+                  'encoding': 'base64', 'sha256': hashlib.sha256(b'\x00\xff').hexdigest()}
+        for exported, options in (([], {}), ([{**artifact, 'sha256': '0' * 64}], {}),
+                ([binary], {}), ([artifact], {'offset': True}), ([artifact], {'limit': 0}),
+                ([artifact], {'extra': 'not allowed'}), ([artifact], {'session_id': 'f' * 16}),
+                ([artifact], {'path': '/workspace/artifacts/../private.md'})):
+            with self.subTest(options=options, exported=bool(exported)), TemporaryDirectory() as directory, \
+                    patch.object(tools, 'WORKSPACE_ROOT', Path(directory)):
+                root = Path(directory)
+                (root / 'artifacts').mkdir()
+                (root / 'artifacts/report.md').write_text('PRIVATE-PARENT-FILE')
+                (root / 'private.md').write_text('PRIVATE-PARENT-FILE')
+                state = {'messages': [{'role': 'user', 'content': 'Read an exported report'}],
+                    'outcome': {'status': 'partial'}, 'completed_delegations': {'a' * 16: {
+                        'sessionId': 'a' * 16, 'role': 'qa_engineer', 'outcome': {
+                            'status': 'completed', 'evidence': ['report'], 'artifacts': exported}}}}
+                read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
+                    'arguments': json.dumps({'path': '/workspace/artifacts/report.md', **options})}}]}
+                _, _, bodies = self.run_sequence([read, self.result('partial', remaining=['correct input'])],
+                    state=state, role={'tools': ['read_tool_output']})
+                output = json.loads(bodies[1]['messages'][-1]['content'])
+                self.assertTrue(output['isError'])
+                self.assertNotIn('PRIVATE-PARENT-FILE', json.dumps(output))
+                self.assertNotIn('EXPORTED-REPORT', json.dumps(output))
+
+    def test_child_report_artifact_alias_reads_verified_export_not_child_files(self):
+        import hashlib
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from popot_agents import tools
+        child_id, content = 'a' * 16, 'Отчёт: проверено; требуется исправление'
+        artifact = {'name': 'QA_report_PR63.md', 'content': content,
+                    'sha256': hashlib.sha256(content.encode()).hexdigest()}
+        state = {'messages': [{'role': 'user', 'content': 'Summarize existing QA'}],
+            'outcome': {'status': 'partial'}, 'failed_delegations': [[
+                ['qa_engineer', 'verify'], {'role': 'qa_engineer', 'session_id': child_id,
+                    'pending': False, 'resumable': True, 'status': 'blocked', 'error': 'QA failed',
+                    'outcome': {'status': 'blocked', 'evidence': ['QA findings'],
+                        'remaining_work': ['fix finding'], 'errors': [], 'artifacts': [artifact]}}]]}
+        read = {'tool_calls': [{'id': 'read-report', 'function': {'name': 'read_tool_output',
+            'arguments': json.dumps({'path': '/workspace/artifacts/QA_report_PR63.md',
+                                     'offset': 7, 'limit': 10})}}]}
+        with TemporaryDirectory() as directory, patch.object(tools, 'WORKSPACE_ROOT', Path(directory)):
+            repeat = json.loads(json.dumps(read))
+            repeat['tool_calls'][0]['id'] = 'read-report-again'
+            _, saved, bodies = self.run_sequence([read, repeat,
+                self.result('partial', remaining=['fix finding'])], state=state,
+                role={'tools': ['read_tool_output']})
+            self.assertEqual(len(bodies), 3)
+            output = json.loads(bodies[2]['messages'][-1]['content'])
+            self.assertEqual(output['sourceSessionId'], child_id)
+            self.assertEqual(output['sha256'], artifact['sha256'])
+            self.assertEqual(output['content'], content[7:17])
+            self.assertEqual(output['next_offset'], 17)
+            self.assertEqual(output['total_chars'], len(content))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(saved['outcome']['status'], 'blocked')
+        self.assertEqual(saved['outcome']['reason'], 'delegated_task_blocked')
+        self.assertEqual(saved['failed_delegations'][0][1]['status'], 'blocked')
+
+    def test_partial_implementation_readback_updates_default_verification_target(self):
+        from unittest.mock import Mock
+        old, new, child_id = 'a' * 40, 'b' * 40, 'c' * 16
+        observation = {'kind': 'revision', 'revision': new, 'revisionSource': 'pr_head',
+            'status': 'observed', 'observedAt': '2026-11-16T23:00:00Z',
+            'repository': 'yauhenipo/popot-agents', 'pullRequest': 63, 'sourceSessionId': child_id}
+        state = {'messages': [{'role': 'user', 'content':
+            'Prepare https://github.com/YauheniPo/popot-agents/pull/63'}],
+            'outcome': {'status': 'partial'}, 'completed_delegations': {
+                'd' * 16: {'role': 'backend_engineer', 'reportedAt': '2026-11-16T22:00:00Z',
+                    'outcome': {'status': 'completed', 'revision': old, 'evidence': ['old check']}}},
+            'failed_delegations': [[['backend_engineer', 'finish fix'], {
+                'role': 'backend_engineer', 'session_id': child_id, 'status': 'partial',
+                'resumable': True, 'pending': False, 'observations': [observation],
+                'error': 'Verification remains', 'outcome': {'status': 'partial',
+                    'revision': new, 'evidence': ['fresh read-back'],
+                    'remaining_work': ['review and QA'], 'errors': []}}]]}
+        for change, expected in (({}, new), ({'sourceSessionId': 'f' * 16}, old),
+                ({'repository': 'other/repository'}, old), ({'pullRequest': 64}, old),
+                ({'status': 'failed'}, old), ({'observedAt': '2026-11-16T21:00:00Z'}, old),
+                ({'revisionSource': 'repository_content'}, old)):
+            with self.subTest(change=change):
+                saved_state = json.loads(json.dumps(state))
+                saved_state['failed_delegations'][0][1]['observations'] = [{**observation, **change}]
+                delegate = Mock(return_value=json.dumps({'sessionId': 'e' * 16, 'role': 'qa_engineer',
+                    'state': 'TASK_STATE_COMPLETED', 'answer': 'Verified assigned revision',
+                    'outcome': {'status': 'completed', 'revision': expected, 'evidence': ['check'],
+                                'remaining_work': [], 'errors': []}}))
+                _, saved, _ = self.run_sequence([self.delegate_call(), self.result('partial',
+                    remaining=['finish implementation'])], state=saved_state, delegate=delegate,
+                    run_context={'authorization': [
+                        'Prepare https://github.com/YauheniPo/popot-agents/pull/63']})
+                self.assertEqual(delegate.call_args.args[0]['_scope_revision'], expected)
+                self.assertEqual(saved['outcome']['status'], 'partial')
+                self.assertEqual(saved['failed_delegations'][0][1]['status'], 'partial')
+
+    def test_unavailable_tool_returns_existing_child_recovery_without_execution(self):
+        from unittest.mock import Mock
+        child_id = 'a' * 16
+        delegate = Mock(side_effect=[json.dumps({
+            'sessionId': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+            'resumable': True, 'answer': 'Read-back remains', 'outcome': {
+                'status': 'partial', 'evidence': ['existing checkout retained'],
+                'remaining_work': ['verify the result'], 'errors': []}}), json.dumps({
+            'sessionId': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+            'answer': 'Result verified', 'outcome': {'status': 'completed',
+                'evidence': ['fresh read-back'], 'remaining_work': [], 'errors': []}})])
+        denied = {'tool_calls': [{'id': 'denied', 'function': {
+            'name': 'bash', 'arguments': '{"command":"touch forbidden"}'}}]}
+        resume = self.delegate_call()
+        resume['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'session_id': child_id, 'task': 'Verify the retained result'})
+        with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+            _, state, bodies = self.run_sequence(
+                [self.delegate_call(), denied, resume, self.result()], delegate=delegate)
+        execute.assert_not_called()
+        correction = json.loads(bodies[2]['messages'][-1]['content'])
+        self.assertEqual(correction['code'], 'tool_not_available')
+        self.assertFalse(correction['executed'])
+        self.assertNotIn('bash', correction['available_tools'])
+        self.assertIn('delegate_task', correction['available_tools'])
+        self.assertEqual(correction['unfinished_children'], [{
+            'role': 'qa_engineer', 'session_id': child_id, 'pending': False, 'resumable': True}])
+        self.assertIn('session_id', correction['next_step'])
+        self.assertIn('not shared', correction['next_step'])
+        self.assertEqual(delegate.call_count, 2)
+        self.assertEqual(delegate.call_args.args[0]['session_id'], child_id)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_unavailable_tool_repetition_keeps_bounded_guard_and_never_executes(self):
+        denied = {'tool_calls': [{'id': 'denied', 'function': {
+            'name': 'bash', 'arguments': '{"command":"touch forbidden"}'}}]}
+        with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+            _, state, bodies = self.run_sequence([denied, denied])
+        execute.assert_not_called()
+        correction = json.loads(bodies[1]['messages'][-1]['content'])
+        self.assertEqual(correction['code'], 'tool_not_available')
+        self.assertNotIn('delegate_task', correction['available_tools'])
+        self.assertEqual(correction['unfinished_children'], [])
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
+
+    def test_workspace_root_correction_after_outside_path_does_not_block(self):
+        from popot_agents import tools
+        def read(path, identifier):
+            return {'tool_calls': [{'id': identifier, 'function': {
+                'name': 'read_file', 'arguments': json.dumps({'path': path})}}]}
+        with patch('popot_agents.tools._file_action', return_value='Directory listing:\nspecs/') as action, \
+             patch('popot_agents.worker.http_harness.read_repository_context', return_value=''):
+            _, state, bodies = self.run_sequence(
+                [read('/', 'outside'), read(str(tools.WORKSPACE_ROOT), 'workspace'), self.result()],
+                role={'tools': ['read_file']})
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertEqual(len(bodies), 3)
+        action.assert_called_once()
+        self.assertIn('Directory listing:', bodies[-1]['messages'][-1]['content'])
+
+    def test_unknown_child_id_can_be_corrected_without_poisoning_child_results(self):
+        from unittest.mock import Mock
+        for child_id in ('0' * 16, 'f' * 16, 'None'):
+            with self.subTest(child_id=child_id):
+                delegate = Mock(return_value=json.dumps({'sessionId': 'a' * 16,
+                    'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED', 'answer': 'Verified',
+                    'outcome': {'status': 'completed', 'evidence': ['fresh check'],
+                                'remaining_work': [], 'errors': []}}))
+                bad = self.delegate_call()
+                arguments = json.loads(bad['tool_calls'][0]['function']['arguments'])
+                bad['tool_calls'][0]['function']['arguments'] = json.dumps(
+                    {**arguments, 'session_id': child_id})
+                _, state, bodies = self.run_sequence(
+                    [bad, self.delegate_call(), self.result()], delegate=delegate)
+                delegate.assert_called_once()
+                correction = json.loads(bodies[1]['messages'][-1]['content'])
+                self.assertIn('Omit session_id', correction['error'])
+                self.assertEqual(state['failed_delegations'], [])
+                self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_delegate_schema_exposes_only_returned_child_ids(self):
+        from unittest.mock import Mock
+        delegate = Mock(return_value=json.dumps({'sessionId': 'a' * 16,
+            'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED', 'answer': 'Verified',
+            'outcome': {'status': 'completed', 'evidence': ['fresh check'],
+                        'remaining_work': [], 'errors': []}}))
+        _, _, bodies = self.run_sequence([self.delegate_call(), self.result()], delegate=delegate)
+        properties = [next(t for t in body['tools'] if t['function']['name'] == 'delegate_task')
+                      ['function']['parameters']['properties'] for body in bodies]
+        self.assertNotIn('session_id', properties[0])
+        self.assertEqual(properties[1]['session_id']['enum'], ['a' * 16])
+
+    def test_known_child_of_another_role_is_not_submitted_or_recorded_as_failed(self):
+        from unittest.mock import Mock
+        state = {'messages': [{'role': 'user', 'content': 'Inspect changes'}],
+            'outcome': {'status': 'partial'}, 'completed_delegations': {
+                'a' * 16: {'role': 'backend_engineer', 'outcome': {'status': 'completed'}}}}
+        call = self.delegate_call()
+        arguments = json.loads(call['tool_calls'][0]['function']['arguments'])
+        call['tool_calls'][0]['function']['arguments'] = json.dumps({**arguments, 'session_id': 'a' * 16})
+        delegate = Mock(side_effect=AssertionError('Wrong-role continuation must not be submitted'))
+        _, state, bodies = self.run_sequence([call, self.result()], delegate=delegate, state=state)
+        delegate.assert_not_called()
+        correction = json.loads(bodies[-1]['messages'][-1]['content'])
+        self.assertIn('selected role', correction['error'])
+        self.assertEqual(state['failed_delegations'], [])
+
+    @staticmethod
+    def write_call(index):
+        return {'tool_calls': [{'id': 'write-' + str(index), 'function': {
+            'name': 'write_file', 'arguments': json.dumps({
+                'path': 'report-' + str(index) + '.md', 'content': 'Status note ' + str(index)})}}]}
+
+    def test_coordinator_file_only_loop_forces_final_without_repeating_writes(self):
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value='wrote report') as write:
+            _, state, bodies = self.run_sequence(
+                [*[self.write_call(i) for i in range(9)], self.result()],
+                role={'_workflow_coordinator': True, 'tools': ['write_file']})
+        self.assertEqual(write.call_count, 8)
+        self.assertEqual(len(bodies), 9)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertNotIn('tools', bodies[-1])
+        self.assertEqual(state['outcome']['reason'], 'tool_loop_detected')
+        self.assertEqual(state['outcome']['status'], 'blocked')
+
+    def test_coordinator_file_loop_limit_resets_after_actual_inspection(self):
+        read = {'tool_calls': [{'id': 'inspect', 'function': {
+            'name': 'read_file', 'arguments': '{"path":"requirements.md"}'}}]}
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value='observed content'):
+            _, state, bodies = self.run_sequence(
+                [*[self.write_call(i) for i in range(7)], read,
+                 *[self.write_call(i) for i in range(7, 14)], self.result()],
+                role={'_workflow_coordinator': True, 'tools': ['write_file', 'read_file']})
+        self.assertTrue(all('tools' in body for body in bodies))
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_file_loop_guard_preserves_pending_child_for_server_wait(self):
+        from unittest.mock import Mock
+        delegate = Mock(return_value=json.dumps({'sessionId': 'a' * 16, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_WORKING', 'pending': True,
+            'outcome': {'status': 'partial', 'reason': 'child_running', 'remaining_work': ['await checks']}}))
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value='wrote report') as write:
+            _, state, bodies = self.run_sequence(
+                [self.delegate_call(), *[self.write_call(i) for i in range(9)]], delegate=delegate,
+                role={'_workflow_coordinator': True, 'tools': ['write_file']})
+        self.assertEqual(write.call_count, 8)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['reason'], 'child_pending')
+        self.assertTrue(state['failed_delegations'][0][1]['pending'])
+        delegate.assert_called_once()
+
+    def test_file_loop_limit_does_not_apply_to_implementation_roles(self):
+        for coordinator in (False, True):
+            with self.subTest(coordinator=coordinator), \
+                 patch('popot_agents.worker.http_harness.execute_tool', return_value='wrote source'):
+                _, state, bodies = self.run_sequence(
+                    [*[self.write_call(i) for i in range(10)], self.result()],
+                    role={'_workflow_coordinator': coordinator, 'tools': ['write_file', 'bash']})
+            self.assertTrue(all('tools' in body for body in bodies))
+            self.assertEqual(state['outcome']['status'], 'completed')
+
     def test_actual_artifacts_survive_completed_report_and_are_not_model_claims(self):
         import hashlib
         artifact = {'name': 'fix.patch', 'content': 'actual patch',
@@ -86,6 +648,28 @@ class AgentReliabilityTests(unittest.TestCase):
         recovery = ' '.join(state['outcome']['remaining_work'])
         self.assertIn('12345 bytes', recovery)
         self.assertIn('/workspace/research', recovery)
+
+    def test_repository_export_recovery_does_not_misdiagnose_a_text_artifact_limit(self):
+        from popot_agents.tools import ToolExecutionError
+        failure = ToolExecutionError('Repository handoff could not be prepared')
+        failure.code = 'artifact_repository_handoff'
+        with patch('popot_agents.worker.http_harness.export_artifacts', side_effect=failure):
+            _, state, _ = self.run_sequence([self.result()])
+        remaining = ' '.join(state['outcome']['remaining_work'])
+        self.assertIn('repository', remaining)
+        self.assertIn('revision', remaining)
+        self.assertNotIn('24000 bytes', remaining)
+
+    def test_dirty_repository_recovery_allows_a_failing_partial_checkpoint(self):
+        from popot_agents.tools import ToolExecutionError
+        failure = ToolExecutionError('Commit tracked changes before handing off the repository')
+        failure.code = 'artifact_repository_dirty'
+        with patch('popot_agents.worker.http_harness.export_artifacts', side_effect=failure):
+            _, state, _ = self.run_sequence([self.result()])
+        remaining = ' '.join(state['outcome']['remaining_work'])
+        self.assertIn('partial checkpoint', remaining)
+        self.assertIn('failing tests', remaining)
+        self.assertNotIn('24000 bytes', remaining)
 
     def test_fileless_coordinator_delegates_artifact_handling(self):
         _, _, bodies = self.run_sequence([self.result()],
@@ -274,19 +858,19 @@ class AgentReliabilityTests(unittest.TestCase):
             return {'tool_calls': [{'id': identifier, 'function': {
                 'name': 'read_file', 'arguments': json.dumps({'path': path})}}]}
         _, state, bodies = self.run_sequence([
-            self.delegate_call(), read('/workspace', 'bad-1'), read('.', 'bad-2')],
+            self.delegate_call(), read('/', 'bad-1'), read('..', 'bad-2')],
             delegate=delegate, role={'tools': ['read_file'], '_workflow_coordinator': True})
         self.assertEqual(len(bodies), 3)
         self.assertEqual(state['outcome']['reason'], 'child_pending')
         self.assertEqual(state['await_tasks'], {'session_ids': [child_id], 'wait_for': 'all'})
         self.assertTrue(state['failed_delegations'][0][1]['pending'])
-        self.assertIn('path is outside workspace', state['outcome']['errors'])
+        self.assertTrue(any('path is outside workspace' in error for error in state['outcome']['errors']))
 
     def test_repeated_bad_file_input_without_children_still_blocks(self):
         def read(path, identifier):
             return {'tool_calls': [{'id': identifier, 'function': {
                 'name': 'read_file', 'arguments': json.dumps({'path': path})}}]}
-        _, state, _ = self.run_sequence([read('/workspace', 'bad-1'), read('.', 'bad-2')],
+        _, state, _ = self.run_sequence([read('/', 'bad-1'), read('..', 'bad-2')],
             role={'tools': ['read_file']})
         self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
 

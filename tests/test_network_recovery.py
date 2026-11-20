@@ -1,6 +1,7 @@
 import io
 import ssl
 import unittest
+from email.utils import formatdate
 from contextlib import redirect_stderr
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -11,6 +12,52 @@ from popot_agents.worker.http_harness import _model_request
 
 
 class NetworkRecoveryTests(unittest.TestCase):
+    def test_rate_limit_retries_only_model_generation_after_retry_after(self):
+        def response(now, timeout):
+            if now[0] < 12:
+                raise HTTPError('http://model', 429, 'rate limited', {'Retry-After': '12'}, io.BytesIO())
+            return io.BytesIO(b'{"choices": []}')
+        result, elapsed, sleeps, calls = self.request(response)
+        self.assertEqual(result, {'choices': []})
+        self.assertEqual(sleeps, [12])
+        self.assertEqual(len(calls), 2)
+
+    def test_rate_limit_http_date_is_honored_and_invalid_hint_uses_backoff(self):
+        for hint, delay in ((formatdate(1012, usegmt=True), 12), ('invalid', 2), ('NaN', 2)):
+            attempts = []
+            def response(now, timeout):
+                attempts.append(now[0])
+                if len(attempts) == 1:
+                    raise HTTPError('http://model', 429, 'rate limited', {'Retry-After': hint}, io.BytesIO())
+                return io.BytesIO(b'{"choices": []}')
+            with self.subTest(hint=hint), patch('popot_agents.worker.http_harness.time.time', return_value=1000):
+                result, _, sleeps, calls = self.request(response)
+                self.assertEqual(result, {'choices': []})
+                self.assertEqual(sleeps, [delay])
+                self.assertEqual(len(calls), 2)
+
+    def test_rate_limit_never_retries_before_hint_when_budget_is_too_short(self):
+        for budget in (9, 300):
+            def response(now, timeout):
+                raise HTTPError('http://model', 429, 'rate limited', {'Retry-After': '200'}, io.BytesIO())
+            with self.subTest(budget=budget):
+                result, _, sleeps, calls = self.request(response, budget=budget)
+                self.assertIsInstance(result, RuntimeError)
+                self.assertTrue(result.retryable)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(len(calls), 1)
+
+    def test_persistent_rate_limit_is_bounded_for_work_and_final_requests(self):
+        for final in (False, True):
+            def response(now, timeout):
+                raise HTTPError('http://model', 429, 'rate limited', {}, io.BytesIO())
+            with self.subTest(final=final):
+                result, elapsed, sleeps, calls = self.request(response, final=final, retries=2)
+                self.assertIsInstance(result, RuntimeError)
+                self.assertEqual(str(result), 'model endpoint returned HTTP 429')
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(sleeps, [2, 4])
+
     def request(self, response, budget=300, final=False, retries=20):
         now, sleeps, calls = [0.0], [], []
         def sleep(seconds):

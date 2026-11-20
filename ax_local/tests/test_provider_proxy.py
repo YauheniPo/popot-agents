@@ -11,6 +11,35 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ProviderProxyTests(unittest.TestCase):
+    def test_rate_limit_hint_reaches_worker_without_other_upstream_headers_or_body(self):
+        from urllib import request
+        from urllib.error import HTTPError
+        from ax_local.api.provider_proxy import Provider
+
+        proxy = start_proxy({'capability': Provider('cloud', 'model', 'https://cloud.test/v1', 'secret')},
+                            host='127.0.0.1', port=0)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        endpoint = f'http://127.0.0.1:{proxy.server_port}/v1/chat/completions'
+        original = request.urlopen
+        for hint, expected in [('12', '12'), ('Wed, 18 Nov 2026 12:00:00 GMT', 'Wed, 18 Nov 2026 12:00:00 GMT'),
+                               ('secret\r\nSet-Cookie: secret', None), ('secret', None)]:
+            def opened(call, **kwargs):
+                if call.full_url == endpoint:
+                    return original(call, **kwargs)
+                raise HTTPError(call.full_url, 429, 'limited',
+                    {'Retry-After': hint, 'Set-Cookie': 'secret'}, io.BytesIO(b'{"apiKey":"secret"}'))
+            with self.subTest(hint=hint), patch('ax_local.api.provider_proxy.request.urlopen', side_effect=opened):
+                call = request.Request(endpoint, data=b'{"model":"model"}',
+                                       headers={'Authorization': 'Bearer capability'})
+                with self.assertRaises(HTTPError) as failure:
+                    request.urlopen(call, timeout=2)
+                self.assertEqual(failure.exception.code, 429)
+                self.assertEqual(failure.exception.headers.get('Retry-After'), expected)
+                self.assertIsNone(failure.exception.headers.get('Set-Cookie'))
+                self.assertEqual(failure.exception.read(), b'{}')
+                failure.exception.close()
+
     def test_real_proxy_binds_upstream_to_profile_token_even_with_identical_models(self):
         from urllib import request
         from urllib.error import HTTPError

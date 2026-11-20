@@ -14,6 +14,45 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ModelTimeoutTests(unittest.TestCase):
+    def test_mcp_discovery_leaves_the_final_answer_reserve(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        clock = [0.0]
+
+        def discover(servers, *, timeout_seconds, cache):
+            clock[0] += timeout_seconds
+            return {}
+
+        harness = AgentReliabilityTests()
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', side_effect=discover):
+            _, state, bodies = harness.run_sequence([
+                harness.result('partial', remaining=['Check the unavailable service'])],
+                clock=clock, timeout=60, role={'tools': ['calculate'],
+                                              'mcpServers': {'slow': {'optional': True}}})
+        self.assertEqual(clock[0], 40)
+        self.assertEqual(bodies[0]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['remaining_work'], ['Check the unavailable service'])
+
+    def test_exhausted_rate_limit_saves_checkpoint_without_an_immediate_final_model_request(self):
+        state = {}
+        first = {'choices': [{'message': {'tool_calls': [
+            {'id': 'write-proof', 'function': {'name': 'write_file',
+             'arguments': '{"path":"proof.txt","content":"saved"}'}}]}}]}
+        with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example'}, clear=True), \
+             patch.dict(RUNTIME['model'], {'request_retries': 0}), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=[
+                 io.BytesIO(json.dumps(first).encode()),
+                 HTTPError('http://model', 429, 'limited', {'Retry-After': '3600'}, io.BytesIO())]) as model, \
+             patch('popot_agents.worker.http_harness.execute_tool', return_value='saved') as tool, \
+             redirect_stderr(io.StringIO()):
+            answer = run_http('Write then verify', {'tools': ['write_file']}, state=state)
+        self.assertIn('429', answer)
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertEqual(state['outcome']['reason'], 'model_rate_limited')
+        self.assertTrue(state['outcome']['remaining_work'])
+        self.assertTrue(any(item.get('tool_call_id') == 'write-proof' for item in state['messages']))
+        self.assertEqual(model.call_count, 2)
+        tool.assert_called_once()
+
     def test_transient_work_and_final_failures_keep_tool_results_and_checkpoint(self):
         for failure in (TimeoutError(), HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())):
             with self.subTest(failure=type(failure).__name__):

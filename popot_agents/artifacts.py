@@ -20,6 +20,10 @@ _ERRORS = {
     'directory': 'Artifact directory must be a readable directory without symlinks.',
     'name': 'Artifact names must be plain non-hidden filenames.',
     'regular_file': 'Artifacts must be regular files.',
+    'repository_handoff': 'Repository handoff could not be prepared. Verify the committed local revision, '
+                          'clean tracked files and bundle size, or use an accessible repository/ref.',
+    'repository_dirty': 'Commit tracked changes before handing off the repository. A partial checkpoint '
+                        'may contain failing tests; preserve their results and do not claim final acceptance.',
     # Accept diagnostics from older workers during a rolling rebuild.
     'readable_utf8': 'Artifacts must be readable UTF-8 files without symlinks.',
     'readable_file': 'Artifacts must be readable files without symlinks.',

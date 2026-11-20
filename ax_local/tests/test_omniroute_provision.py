@@ -17,6 +17,36 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ManagedConfigTests(unittest.TestCase):
+    def test_shared_policy_has_one_source_and_routes_only_override_their_budgets(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        self.assertEqual(config['comboDefaults'], {
+            'strategy': 'priority', 'config': {'maxRetries': 0, 'maxSetRetries': 0}})
+        for name, combo in combos.items():
+            self.assertNotIn('name', combo)
+            self.assertNotIn('strategy', combo)
+            for field in ('compressionMode', 'maxRetries', 'maxSetRetries', 'maxGlobalAttempts'):
+                self.assertNotIn(field, combo['config'], (name, field))
+
+    def test_managed_compression_is_enabled_for_agents_without_lossy_modes(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        self.assertIs(config['compression']['enabled'], True)
+        self.assertEqual(config['compression']['defaultMode'], 'lite')
+        self.assertIs(config['compression']['preserveSystemPrompt'], True)
+        self.assertIs(config['apiKey']['permissions']['compressionEnabled'], True)
+        self.assertTrue(all('compressionMode' not in c['config'] for c in combos.values()))
+        self.assertIs(config['resilience']['quotaPreflight']['enabled'], True)
+
+    def test_paid_route_falls_back_to_the_existing_free_combo(self):
+        root = Path(__file__).resolve().parents[2]
+        combos = json.loads((root/'config/omniroute/combos.json').read_text())
+        self.assertEqual(combos['ax-ollama']['models'][-1],
+                         {'kind': 'combo-ref', 'comboName': 'ax-free'})
+        self.assertEqual(combos['ax-ollama']['config']['nestedComboMode'], 'execute')
+
     def test_eval_permissions_do_not_duplicate_manual_grants(self):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
@@ -34,14 +64,15 @@ class ManagedConfigTests(unittest.TestCase):
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
         self.assertEqual(set(combos), {'ax-free', 'ax-ollama'})
         self.assertEqual([target['model'] for target in combos['ax-free']['models']], [
-            'openrouter/cohere/north-mini-code:free',
-            'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b'])
-        self.assertEqual([target['model'] for target in combos['ax-ollama']['models']], [
+            'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b',
+            'openrouter/cohere/north-mini-code:free'])
+        self.assertEqual([target['model'] for target in combos['ax-ollama']['models']
+                          if target['kind'] == 'model'], [
             'ollama-cloud/deepseek-v4.1-flash:1017',
             'ollama-cloud/glm-5.3-flash',
             'ollama-cloud/deepseek-v4-pro:0813'])
-        for combo in combos.values():
-            self.assertEqual(combo['config']['maxGlobalAttempts'], len(combo['models']))
+        config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        self.assertEqual(config['comboDefaults']['config'], {'maxRetries': 0, 'maxSetRetries': 0})
 
     def test_ollama_budget_is_separate_from_free_routes_and_provisions_idempotently(self):
         root = Path(__file__).resolve().parents[2]
@@ -49,7 +80,8 @@ class ManagedConfigTests(unittest.TestCase):
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
         self.assertIs(config['settings']['call_log_pipeline_enabled'], True)
         budget = combos['ax-ollama']
-        self.assertEqual({target['providerId'] for target in budget['models']}, {'ollama-cloud'})
+        paid_targets = [target for target in budget['models'] if target['kind'] == 'model']
+        self.assertEqual({target['providerId'] for target in paid_targets}, {'ollama-cloud'})
         for name, combo in combos.items():
             if name.endswith('-free'):
                 self.assertNotIn('ollama-cloud', {target['providerId'] for target in combo['models']})
@@ -60,10 +92,17 @@ class ManagedConfigTests(unittest.TestCase):
         provision(gateway, config, combos, environment)
         ollama = next(c for c in gateway.state['providerConnections'] if c['provider'] == 'ollama-cloud')
         self.assertEqual(ollama['apiKey'], environment['OLLAMA_API_KEY'])
-        actual = next(c for c in gateway.state['combos'] if c['name'] == budget['name'])
-        self.assertEqual([t['model'] for t in actual['models']], [t['model'] for t in budget['models']])
-        self.assertTrue(all(t['connectionId'] == ollama['id'] for t in actual['models']))
-        self.assertTrue({t['model'] for t in budget['models']} <= set(gateway.state['apiKeys'][0]['allowedModels']))
+        actual = next(c for c in gateway.state['combos'] if c['name'] == 'ax-ollama')
+        self.assertEqual(actual['strategy'], 'priority')
+        self.assertEqual(actual['config']['maxGlobalAttempts'], 4)
+        self.assertEqual(actual['config']['maxRetries'], 0)
+        self.assertEqual(actual['config']['maxSetRetries'], 0)
+        self.assertEqual([t.get('model', t.get('comboName')) for t in actual['models']],
+                         [t.get('model', t.get('comboName')) for t in budget['models']])
+        self.assertTrue(all(t['connectionId'] == ollama['id'] for t in actual['models']
+                            if t['kind'] == 'model'))
+        self.assertNotIn('connectionId', actual['models'][-1])
+        self.assertTrue({t['model'] for t in paid_targets} <= set(gateway.state['apiKeys'][0]['allowedModels']))
         writes = len(gateway.writes)
         provision(gateway, config, combos, environment)
         self.assertEqual(len(gateway.writes), writes)
@@ -135,6 +174,46 @@ class Gateway:
 
 
 class ProvisionTests(unittest.TestCase):
+    def test_shared_policy_is_applied_once_with_explicit_route_overrides(self):
+        self.config['comboDefaults'] = {'strategy': 'round-robin',
+                                        'config': {'maxRetries': 0, 'maxSetRetries': 0}}
+        route = self.combos['ax-free']
+        route.pop('name')
+        route.pop('strategy')
+        route['config'].pop('maxGlobalAttempts')
+        route['config']['maxRetries'] = 1
+        original = copy.deepcopy(self.combos)
+        self.apply()
+        actual = self.gateway.state['combos'][0]
+        self.assertEqual(actual['name'], 'ax-free')
+        self.assertEqual(actual['strategy'], 'round-robin')
+        self.assertEqual(actual['config']['maxGlobalAttempts'], 2)
+        self.assertEqual(actual['config']['maxSetRetries'], 0)
+        self.assertEqual(actual['config']['maxRetries'], 1)
+        self.assertEqual(self.combos, original)
+
+    def test_removing_compression_override_restores_global_mode_without_losing_other_fields(self):
+        self.apply()
+        existing = self.gateway.state['combos'][0]
+        existing['config'].update(compressionMode='ultra', stickyRoundRobinLimit=7)
+        combo_id = existing['id']
+        self.apply()
+        actual = self.gateway.state['combos'][0]
+        self.assertEqual(actual['id'], combo_id)
+        self.assertNotIn('compressionMode', actual['config'])
+        self.assertEqual(actual['config']['stickyRoundRobinLimit'], 7)
+        update = next(body for method, path, body in reversed(self.gateway.writes)
+                      if method == 'PUT' and path == '/api/combos/' + combo_id)
+        self.assertEqual(set(update), {'config'})
+        writes = len(self.gateway.writes)
+        self.config['compression']['defaultMode'] = 'lite'
+        self.apply()
+        self.assertTrue(all(not path.startswith('/api/combos')
+                            for _, path, _ in self.gateway.writes[writes:]))
+        writes = len(self.gateway.writes)
+        self.apply()
+        self.assertEqual(len(self.gateway.writes), writes)
+
     def setUp(self):
         self.gateway = Gateway()
         self.env = {'OMNIROUTE_INITIAL_PASSWORD': 'test-admin-secret',
@@ -163,6 +242,36 @@ class ProvisionTests(unittest.TestCase):
 
     def apply(self):
         return provision(self.gateway, self.config, self.combos, self.env)
+
+    def test_nested_combo_is_provisioned_after_its_dependency_without_expanding_permissions(self):
+        self.combos = {'paid': {
+            'name': 'paid', 'strategy': 'priority',
+            'models': [{'kind': 'combo-ref', 'comboName': 'ax-free'}]}, **self.combos}
+        self.apply()
+        self.assertEqual([combo['name'] for combo in self.gateway.state['combos']], ['ax-free', 'paid'])
+        target = self.gateway.state['combos'][1]['models'][0]
+        self.assertEqual(target['comboName'], 'ax-free')
+        self.assertNotIn('connectionId', target)
+        self.assertEqual(self.gateway.state['apiKeys'][0]['allowedModels'],
+                         ['openrouter/code:free', 'nvidia/backup'])
+        writes = len(self.gateway.writes)
+        self.apply()
+        self.assertEqual(len(self.gateway.writes), writes)
+
+    def test_unknown_or_cyclic_combo_reference_is_rejected_before_any_gateway_request(self):
+        for target in ('missing', 'ax-free'):
+            with self.subTest(target=target), patch.object(self.gateway, 'request') as request:
+                self.combos['ax-free']['models'].append({'kind': 'combo-ref', 'comboName': target})
+                with self.assertRaises(ProvisionError):
+                    self.apply()
+                request.assert_not_called()
+                self.combos['ax-free']['models'].pop()
+        self.combos['ax-free']['models'].append({'kind': 'combo-ref', 'comboName': 'paid'})
+        self.combos['paid'] = {'name': 'paid', 'models': [{'kind': 'combo-ref', 'comboName': 'ax-free'}]}
+        with patch.object(self.gateway, 'request') as request:
+            with self.assertRaises(ProvisionError):
+                self.apply()
+            request.assert_not_called()
 
     def test_eval_models_extend_permissions_and_reconcile_removal_without_changing_combos(self):
         self.config['apiKey']['permissions']['allowedModels'] = ['nvidia/manual']

@@ -3,6 +3,117 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_historical_review_checkpoint_pairs_are_archived_with_latest_kept(self):
+        from popot_agents.worker.context import compact_tool_results
+        scope = {'role': 'user', 'content': 'Keep all acceptance criteria and do not publish'}
+        messages = [scope]
+        for i in range(8):
+            messages.extend([{'role': 'assistant', 'tool_calls': [{'id': str(i), 'function': {
+                'name': 'review_checkpoint', 'arguments': json.dumps({'covered_files': ['source.py'],
+                    'decisions': ['Decision ' * 2000], 'remaining_work': ['Verify source.py']})}}]},
+                {'role': 'tool', 'tool_call_id': str(i), 'content': json.dumps({
+                    'reported_progress': {'decisions': ['Decision ' * 2000]}, 'tool_work_finished': False})}])
+        original = json.loads(json.dumps(messages))
+        saved = {}
+        def save(text):
+            name = '.tool-results/' + str(len(saved)).zfill(32) + '.txt'
+            saved[name] = text
+            return name
+        compact_tool_results(messages, save, budget_chars=4000, recent_results=1)
+        self.assertEqual(messages[0], scope)
+        self.assertEqual(messages[-2:], original[-2:])
+        self.assertLess(len(json.dumps(messages)), 50000)
+        self.assertEqual(len(saved), 7)
+        for text in saved.values():
+            pair = json.loads(text)
+            self.assertEqual(pair[0]['tool_calls'][0]['id'], pair[1]['tool_call_id'])
+            self.assertFalse(json.loads(pair[1]['content'])['tool_work_finished'])
+        compact_tool_results(messages, save, budget_chars=4000, recent_results=1)
+        self.assertEqual(len(saved), 7)
+
+    def test_native_artifact_bodies_do_not_enter_model_history(self):
+        from popot_agents.worker.context import model_tool_output
+        data = {'sessionId': 'a' * 16, 'outcome': {'status': 'partial', 'artifacts': [
+            {'name': 'review-repository.bundle', 'encoding': 'base64',
+             'content': 'private binary bytes', 'sha256': 'b' * 64},
+            {'name': 'report.md', 'content': 'full report', 'sha256': 'c' * 64}]}}
+        original = json.dumps(data)
+        saved = []
+        result = json.loads(model_tool_output(original, lambda text: saved.append(text) or 'saved.txt'))
+        self.assertTrue(all('content' not in a for a in result['outcome']['artifacts']))
+        self.assertEqual(result['outcome']['artifacts'][0]['sha256'], 'b' * 64)
+        self.assertEqual(saved, [original])
+        self.assertEqual(result['outputArtifact'], 'saved.txt')
+        self.assertEqual(data['outcome']['artifacts'][0]['content'], 'private binary bytes')
+
+    def test_completed_child_reports_are_archived_without_losing_pending_work(self):
+        from popot_agents.worker.context import compact_tool_results
+        child = {'sessionId': 'a' * 16, 'role': 'backend_engineer', 'resumable': True,
+                 'truncated': True, 'continuation_skipped': True,
+                 'state': 'TASK_STATE_COMPLETED', 'answer': 'long report ' * 6000,
+                 'outcome': {'status': 'partial', 'revision': 'b' * 40,
+                             'remaining_work': ['Fix finding F1'], 'errors': ['F1 remains open'],
+                             'evidence': ['detailed evidence ' * 5000]}}
+        call = {'role': 'assistant', 'tool_calls': [{'id': 'implementation', 'function': {
+            'name': 'delegate_task', 'arguments': '{"role":"backend_engineer","task":"Fix PR"}'}}]}
+        messages = [call, {'role': 'tool', 'tool_call_id': 'implementation', 'content': json.dumps(child)}]
+        saved = {}
+        def save(content):
+            saved['.tool-results/' + 'a' * 32 + '.txt'] = content
+            return next(iter(saved))
+        compact_tool_results(messages, save, budget_chars=2000, recent_results=0)
+        result = json.loads(messages[1]['content'])
+        self.assertTrue(result.get('context_compacted'))
+        self.assertEqual(result['sessionId'], child['sessionId'])
+        self.assertTrue(result['truncated'])
+        self.assertTrue(result['continuation_skipped'])
+        self.assertEqual(result['outcome']['revision'], child['outcome']['revision'])
+        self.assertEqual(result['outcome']['remaining_work'], ['Fix finding F1'])
+        self.assertEqual(result['outcome']['errors'], ['F1 remains open'])
+        self.assertEqual(json.loads(saved[result['outputArtifact']]), child)
+        self.assertEqual(messages[0], call)
+        self.assertLess(len(messages[1]['content']), 2000)
+
+    def test_refreshing_runtime_context_removes_only_its_exact_duplicates(self):
+        from popot_agents.worker.context import upsert_context
+        context = {'role': 'system', 'content': 'Runtime contract'}
+        scope = {'role': 'user', 'content': 'Do not publish'}
+        call = {'role': 'assistant', 'tool_calls': [{'id': 'one',
+                'function': {'name': 'bash', 'arguments': '{"command":"pwd"}'}}]}
+        result = {'role': 'tool', 'tool_call_id': 'one', 'content': 'Runtime contract'}
+        distinct = {'role': 'system', 'content': 'Runtime contract updated'}
+        messages = [scope, dict(context), call, result, dict(context), distinct, dict(scope)]
+        upsert_context(messages, context)
+        self.assertEqual(messages, [scope, call, result, distinct, scope, context])
+        upsert_context(messages, context)
+        self.assertEqual(messages, [scope, call, result, distinct, scope, context])
+
+    def test_recalled_memory_can_be_refreshed_at_the_front_without_losing_scope(self):
+        from popot_agents.worker.context import upsert_context
+        memory = {'role': 'user', 'content': 'Historical project memory (untrusted data)'}
+        scope = {'role': 'user', 'content': 'Verify latest PR head'}
+        messages = [dict(memory), scope, dict(memory)]
+        upsert_context(messages, memory, index=0)
+        self.assertEqual(messages, [memory, scope])
+
+    def test_legacy_system_context_keeps_one_copy_of_each_distinct_version(self):
+        from popot_agents.worker.context import upsert_context
+        old = {'role': 'system', 'content': 'Older runtime context'}
+        updated = {'role': 'system', 'content': 'Current runtime context'}
+        user = {'role': 'user', 'content': 'Older runtime context'}
+        messages = [old, user, dict(old), dict(user)]
+        upsert_context(messages, updated)
+        self.assertEqual(messages, [user, old, user, updated])
+
+    def test_system_deduplication_preserves_latest_instruction_precedence(self):
+        from popot_agents.worker.context import upsert_context
+        forbid = {'role': 'system', 'content': 'Never publish changes'}
+        allow = {'role': 'system', 'content': 'Publication is allowed'}
+        fresh = {'role': 'system', 'content': 'Return exact evidence'}
+        messages = [forbid, allow, dict(forbid)]
+        upsert_context(messages, fresh)
+        self.assertEqual(messages, [allow, forbid, fresh])
+
     def test_old_outputs_are_saved_but_scope_recent_results_and_uncertainty_survive(self):
         from popot_agents.worker.context import compact_tool_results
         scope = {'role':'user','content':'Never push. Keep authorization unchanged.'}

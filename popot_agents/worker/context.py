@@ -1,7 +1,54 @@
-"""Compact old tool payloads only after preserving their exact contents."""
+"""Refresh runtime context and preserve exact tool payloads before compaction."""
 import json
 import re
 import hashlib
+
+
+def upsert_context(messages, message, *, index=None):
+    """Refresh context; retain the latest copy of each identical system message."""
+    retained, seen_system = [], set()
+    for saved in reversed(messages):
+        role, content = saved.get('role'), saved.get('content')
+        if role == message['role'] and content == message['content']:
+            continue
+        if role == 'system' and isinstance(content, str):
+            if content in seen_system:
+                continue
+            seen_system.add(content)
+        retained.append(saved)
+    messages[:] = reversed(retained)
+    messages.insert(len(messages) if index is None else index, message)
+
+
+def model_tool_output(output, save_output):
+    """Keep native artifact bytes in durable storage rather than the model prompt."""
+    try:
+        data = json.loads(output)
+    except (ValueError, TypeError):
+        return output
+    if not isinstance(data, dict):
+        return output
+    changed = False
+    def strip(value):
+        nonlocal changed
+        if isinstance(value, list):
+            for item in value:
+                strip(item)
+        elif isinstance(value, dict):
+            artifacts = value.get('artifacts')
+            if isinstance(artifacts, list):
+                for artifact in artifacts:
+                    if isinstance(artifact, dict) and 'name' in artifact and 'sha256' in artifact and 'content' in artifact:
+                        artifact.pop('content')
+                        changed = True
+            for item in value.values():
+                strip(item)
+    strip(data)
+    if not changed:
+        return output
+    if isinstance(data, dict):
+        data['outputArtifact'] = save_output(output)
+    return json.dumps(data, ensure_ascii=False)
 
 
 def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=()):
@@ -9,15 +56,26 @@ def compact_tool_results(messages, save_output, *, budget_chars, recent_results,
     total = sum(len(m.get('content', '')) for m in tools)
     if total <= budget_chars:
         return 0
-    names = {c.get('id'): c.get('function', {}).get('name')
-             for m in messages for c in m.get('tool_calls', [])}
+    calls = {c.get('id'): (m, c) for m in messages for c in m.get('tool_calls', [])}
+    removed = set()
     observations = {r['callId']:r for r in receipts}
     changed = 0
     for message in tools[:max(0, len(tools)-recent_results)] if recent_results else tools:
         original = message.get('content', '')
         if total <= budget_chars:
             break
-        if len(original) <= 2000 or names.get(message.get('tool_call_id')) in {'delegate_task', 'review_checkpoint'}:
+        if len(original) <= 2000:
+            continue
+        assistant, call = calls.get(message.get('tool_call_id'), ({}, {}))
+        if call.get('function', {}).get('name') == 'review_checkpoint' and len(assistant.get('tool_calls', [])) == 1:
+            path = save_output(json.dumps([assistant, message], ensure_ascii=False))
+            assistant.clear()
+            assistant.update(role='assistant', content=(
+                'Historical review checkpoint archived in ' + path +
+                '; model-reported progress, not completion evidence. Use the latest review progress.'))
+            removed.add(id(message))
+            total -= len(original)
+            changed += 1
             continue
         try:
             data = json.loads(original)
@@ -27,11 +85,16 @@ def compact_tool_results(messages, save_output, *, budget_chars, recent_results,
             data = {}
         if data.get('context_compacted') is True:
             continue
-        if data.get('sessionId') or data.get('pending'):
-            continue
         # Keep machine-readable failure/uncertainty flags, never turn an
         # interrupted write or pending delegation into a successful receipt.
-        result = {k: data[k] for k in ('isError', 'outcome_unknown', 'pending', 'resumable', 'exit_code') if k in data}
+        result = {k: data[k] for k in ('isError', 'outcome_unknown', 'pending', 'resumable', 'exit_code',
+                                      'truncated', 'continuation_skipped') if k in data}
+        if data.get('sessionId'):
+            result.update({k: data[k] for k in ('sessionId', 'role', 'state') if k in data})
+            outcome = data.get('outcome')
+            if isinstance(outcome, dict):
+                result['outcome'] = {k: v for k, v in outcome.items()
+                                     if k not in {'evidence', 'checks', 'artifacts', 'observations'}}
         if isinstance(data.get('error'), str):
             result['error'] = data['error'][:500]
             if data['error'].startswith('command timed out'):
@@ -51,4 +114,6 @@ def compact_tool_results(messages, save_output, *, budget_chars, recent_results,
         message['content'] = replacement
         total -= len(original)-len(replacement)
         changed += 1
+    if removed:
+        messages[:] = [m for m in messages if id(m) not in removed]
     return changed

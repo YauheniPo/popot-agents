@@ -15,6 +15,7 @@ from ax_local.config import AX_CONFIG
 from popot_agents.orchestrator.main import AgentRunError, ChatServer, create_server
 from popot_agents.orchestrator import main as orchestrator
 from popot_agents.orchestrator.session_store import SessionStore
+from popot_agents.runtime_config import RUNTIME
 from tests.test_chat import FakeChat
 from tests import test_chat as chat_tests
 
@@ -247,6 +248,15 @@ class AxLifecycleTests(unittest.TestCase):
         )
         self.chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 12)
         self.runner.snapshot_mode = 'full'
+
+    def test_only_confirmed_suspension_uses_long_snapshot_retention(self):
+        self.assertEqual(self.chat.idle_timeout_seconds, RUNTIME['sessions']['default_idle_seconds'])
+        self.chat.suspended = True
+        self.assertEqual(self.chat.idle_timeout_seconds, AX_CONFIG['suspend_retention_seconds'])
+        for issue in ('snapshot_unconfirmed', 'resume_failed'):
+            with self.subTest(issue=issue):
+                self.chat._snapshot_issue = issue
+                self.assertEqual(self.chat.idle_timeout_seconds, RUNTIME['sessions']['default_idle_seconds'])
 
     def test_pool_failure_while_acquiring_releases_the_queue_reservation(self):
         self.runner.worker_pool = RecordingWorkerPool(error=RuntimeError('pool down'))

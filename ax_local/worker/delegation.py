@@ -25,6 +25,12 @@ from popot_agents.tools import ToolInputError
 from popot_agents import tools as native_tools
 
 
+def _can_handoff_repository(config, recipients, probe):
+    return (probe is None and 'bash' in config.get('tools', [])
+            and config.get('permissions', {}).get('shell') is True
+            and any(role in {'code_reviewer', 'qa_engineer'} for role in recipients))
+
+
 def make_tools(environ: dict | None = None, *, probe: dict | None = None) -> dict:
     environ = os.environ if environ is None else environ
     url, token = environ.get("AX_DELEGATION_URL"), environ.get("AX_DELEGATION_TOKEN")
@@ -32,7 +38,11 @@ def make_tools(environ: dict | None = None, *, probe: dict | None = None) -> dic
     if not url or not token or not allowed:
         return {}
     descriptions = json.loads(environ.get("AX_DELEGATION_DESCRIPTIONS", "{}"))
-    catalog = "\n".join(f"- {role}: {descriptions.get(role, 'Specialist role: ' + role)}"
+    capabilities = json.loads(environ.get('AX_DELEGATION_CAPABILITIES', '{}'))
+    catalog = "\n".join(f"- {role}: {descriptions.get(role, 'Specialist role: ' + role)}" +
+                        ('\n  Configured capabilities belong to the selected child role; '
+                         'they do not grant you these tools (not a verified access check): ' +
+                         json.dumps(capabilities[role], ensure_ascii=False) if role in capabilities else '')
                         for role in allowed)
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname \
@@ -47,24 +57,34 @@ def make_tools(environ: dict | None = None, *, probe: dict | None = None) -> dic
             "repository_path": {"type": "string", "description":
                 "Local committed repository to transfer natively to code_reviewer or qa_engineer. "
                 "Runtime transfers verified bundle bytes and pins HEAD; no base64 in task text. Requires bash/shell permission."},
-            "session_id": {"type": "string", "pattern": "^[0-9a-f]{16}$",
-                           "description": "Existing unfinished child sessionId, or retained completed child result to reuse; omit for a new task"},
+            "session_id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "minLength": 16, "maxLength": 16,
+                           "description": "Continue unfinished work using that child's exact returned sessionId. "
+                                          "await_tasks and depends_on do not resume it. "
+                                          "Omit this property entirely for a new task; never use None, null or an empty string."},
             "depends_on": {"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{16}$"},
                 "uniqueItems":True,"maxItems":16,
-                "description":"Direct child sessionIds that must complete successfully before this task starts. Omit for independent work."},
+                "description":"Successful direct child sessionIds required before a new task starts. "
+                              "This does not resume a child; use session_id to continue unfinished work. Omit for independent work."},
             "replaces_session_id": {"type": "string", "pattern": "^[0-9a-f]{16}$",
                 "description": "Failed non-resumable child being replaced for the same subtask. "
                                "Runtime carries its prior result and resolves that failure on success. "
                                "Combine with session_id only to reuse a retained completed replacement. "
                                "Resumable children must be continued."}},
             "required": ["role", "task"], "additionalProperties": False}}}
+    config = json.loads(environ.get('HARNESS_ROLE_JSON', '{}'))
+    if not _can_handoff_repository(config, allowed, probe):
+        schema['function']['parameters']['properties'].pop('repository_path')
+        schema['function']['description'] += (
+            '\nRepository transfer is unavailable to this caller. Delegate using role and task; '
+            'include the repository URL/ref in task. The child has its own workspace; '
+            'do not pass the parent workspace path.')
     poll_interval = float(environ.get("AX_DELEGATION_POLL_SECONDS", "0.5"))
 
     tools = {"delegate_task": {"schema": schema, "call": partial(
         delegate, url=url, token=token, allowed=allowed, poll_interval=poll_interval, probe=probe)}}
     if probe is None:
         tools['await_tasks'] = {'schema':{'type':'function','function':{
-            'name':'await_tasks','description':'Yield only when child results are needed. The server waits outside the model turn, then resumes with results. Continue independent work before calling this.',
+            'name':'await_tasks','description':'Yield only when child results are needed. The server waits outside the model turn, then resumes with results. Continue independent work before calling this. This does not resume a completed or blocked child; use delegate_task with its session_id and corrective task.',
             'parameters':{'type':'object','properties':{
                 'session_ids':{'type':'array','minItems':1,'maxItems':16,'uniqueItems':True,
                     'items':{'type':'string','pattern':'^[0-9a-f]{16}$'}},
@@ -91,19 +111,22 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
     revision = arguments.pop('_scope_revision', None) if isinstance(arguments, dict) else None
     if not isinstance(arguments, dict) or not {'role', 'task'} <= set(arguments) \
             or set(arguments) - {'role', 'task', 'session_id', 'depends_on', 'repository_path'} \
-            or ('session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
-                or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id']))) \
             or arguments["role"] not in allowed or not isinstance(arguments["task"], str) \
             or not arguments["task"].strip() \
             or len(arguments["task"]) > RUNTIME["limits"]["message_chars"]:
         return json.dumps({"isError": True,
                            "error": "delegate_task requires an allowed role and a nonempty task"})
+    if 'session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
+            or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id'])):
+        raise ToolInputError('session_id must be a returned child sessionId (16 lowercase hexadecimal characters). '
+                             'Omit session_id entirely for a new task; never use placeholders.')
     bundle = None
     if 'repository_path' in arguments:
         config = json.loads(os.getenv('HARNESS_ROLE_JSON', '{}'))
-        if (arguments['role'] not in {'code_reviewer', 'qa_engineer'} or probe is not None
-                or 'bash' not in config.get('tools', []) or config.get('permissions', {}).get('shell') is not True):
-            raise ToolInputError('Repository handoff requires a shell-authorized sender and a reviewer/QA recipient')
+        if not _can_handoff_repository(config, [arguments['role']], probe):
+            raise ToolInputError('Repository handoff requires a shell-authorized sender and a reviewer/QA recipient. '
+                                 'Omit repository_path and include the repository URL/ref in task; '
+                                 'the child works in its own workspace.')
         bundle = json.loads(native_tools._file_action('export_repository',
             {'path': arguments.pop('repository_path'), 'revision': revision}, timeout_seconds))
         revision = bundle['revision']

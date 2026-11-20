@@ -929,7 +929,7 @@ def _pull_reference(data, arguments):
 
 
 def observe_tool_result(name, arguments, output, call_id):
-    if name in {'delegate_task', 'review_checkpoint', 'read_tool_output'}:
+    if name in {'delegate_task', 'review_checkpoint', 'read_tool_output', 'read_child_artifact'}:
         return None
     text = redact_text(output)
     exit_match = re.match(r'exit_code=(-?\d+)\n', text)
@@ -946,6 +946,24 @@ def observe_tool_result(name, arguments, output, call_id):
     status, kind, summary = 'observed', None, ''
     revision = None
     content_reference = None
+    if name == 'run_checks':
+        kind = 'checks'
+        exit_code = data.get('exit_code')
+        summary = str(data.get('summary') or data.get('error') or 'Check command finished; inspect saved output.')
+        if data.get('timed_out'):
+            status = 'unknown'
+        elif data.get('error') or exit_code not in (None, 0):
+            status = 'failed'
+        sha = data.get('revision')
+        unchanged = (isinstance(sha, str) and re.fullmatch(_SHA, sha)
+                     and sha == data.get('revision_after') and data.get('dirty') == data.get('dirty_after') == 0)
+        if unchanged:
+            revision = sha
+        argv = arguments.get('command')
+        if exit_code == 0 and unchanged and isinstance(argv, list) \
+                and all(isinstance(item,str) for item in argv) \
+                and _runs_checks(shlex.join(argv)) and _pass_summary(summary):
+            status = 'passed'
     if name == 'mcp__github__get_file_contents' and not error:
         # MCP renders a loaded resource as a success header, its URI, then the
         # file text. Match only that envelope, never a URI inside file content.
@@ -1038,6 +1056,14 @@ def observe_tool_result(name, arguments, output, call_id):
     dirty = re.findall(r'(?m)^DIRTY=(\d+)\s*$', text)
     if dirty:
         receipt['workingTreeClean'] = all(int(value) == 0 for value in dirty)
+    if name == 'run_checks':
+        receipt['workingTreeClean'] = data.get('dirty') == 0 and data.get('dirty_after') == 0
+        path = data.get('output_path')
+        if isinstance(path, str) and re.fullmatch(r'\.tool-results/[a-f0-9]{32}\.txt', path):
+            receipt['outputArtifact'] = path
+        argv = arguments.get('command')
+        if isinstance(argv, list) and all(isinstance(item,str) for item in argv):
+            command = shlex.join(argv)
     if command:
         receipt['command'] = redact_text(command)[:512]
         receipt['commandTruncated'] = len(command) > 512

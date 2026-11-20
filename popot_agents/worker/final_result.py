@@ -9,6 +9,28 @@ from .turn_memory import scrub
 from .verification import validate_findings
 
 
+# Constrain generation of the core report; parse_result still validates the
+# response, including optional revision, findings and verification metadata.
+RESULT_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'status': {'type': 'string', 'enum': ['completed', 'partial', 'blocked', 'failed']},
+        'answer': {'type': 'string'},
+        **{key: {'type': 'array', 'items': {'type': 'string'}}
+           for key in ('evidence', 'remaining_work', 'errors')},
+    },
+    'required': ['status', 'answer', 'evidence', 'remaining_work', 'errors'],
+    'additionalProperties': True,
+}
+
+
+class ReportListValidationError(ValueError):
+    def __init__(self, key, detail):
+        self.code = 'invalid_' + key
+        self.detail = detail
+        super().__init__(f'{self.code}: {detail}')
+
+
 def without_format_repairs(messages):
     """Retire request-only system instructions saved by older workers."""
     marker = 'FORMAT_ERROR_REASON'
@@ -104,10 +126,17 @@ def parse_result(content, finish_reason=None):
         raise ValueError('invalid_status')
     if not isinstance(report.get('answer'), str) or not report['answer'].strip():
         raise ValueError('missing_answer')
+    evidence = report.get('evidence')
+    if isinstance(evidence, str) and evidence.strip():
+        report['evidence'] = [evidence]
     for key in ('evidence', 'remaining_work', 'errors'):
-        if not isinstance(report.get(key), list) or any(not isinstance(i, str) for i in report[key]):
-            raise ValueError('invalid_' + key)
-        report[key] = [i.strip() for i in report[key] if i.strip()]
+        items = report.get(key)
+        if not isinstance(items, list):
+            raise ReportListValidationError(key, f'{key} must be an array of strings')
+        for index, item in enumerate(items):
+            if not isinstance(item, str):
+                raise ReportListValidationError(key, f'{key}[{index}] must be a string')
+        report[key] = [item.strip() for item in items if item.strip()]
     if report['status'] == 'completed' and (report['remaining_work'] or report['errors']):
         report['status'] = 'partial'
     if 'revision' in report and (not isinstance(report['revision'], str) or not re.fullmatch(r'[a-f0-9]{40}', report['revision'])):
@@ -131,20 +160,23 @@ def _tool_receipt(message, name, chars):
             + (f' Full output: {artifact[1]}' if artifact else ''))
 
 
-def retained_receipts(messages, completed_children, observations=()):
+def retained_receipts(messages, completed_children, observations=(), *, target_revision=None):
     """Receipts are attributed observations, never proof of whole-task completion."""
     limit = RUNTIME['limits']['tool_evidence_count']
     chars = RUNTIME['limits']['tool_evidence_chars']
     # Check outcomes survive transcript compaction and later file reads. An
     # unbound check remains useful evidence, but cannot verify a specific SHA.
-    receipts = [_observation_receipt(item, chars) for item in reversed(observations)
+    receipts = [(item.get('revision'), _observation_receipt(item, chars)) for item in reversed(observations)
                 if item.get('source') == 'tool_result' and item.get('kind') in {'checks', 'ci'}]
     for child in completed_children.values():
         label = f"Child {child['role']} (sessionId={child['sessionId']}) reported: "
-        receipts.append(label + scrub(child['answer'])[:chars])
+        revision = child.get('outcome', {}).get('revision')
+        if isinstance(revision, str) and re.fullmatch(r'[a-fA-F0-9]{40}', revision):
+            label += f'[revision={revision}] '
+        receipts.append((revision, label + scrub(child['answer'])[:chars]))
         for item in child.get('outcome', {}).get('evidence', []):
             if isinstance(item, str) and item.strip():
-                receipts.append(label + scrub(item)[:chars])
+                receipts.append((revision, label + scrub(item)[:chars]))
     names = {call.get('id'): call.get('function', {}).get('name', 'tool')
              for m in messages for call in m.get('tool_calls', [])}
     for m in [m for m in messages if m.get('role') == 'tool'][-limit:]:
@@ -154,8 +186,10 @@ def retained_receipts(messages, completed_children, observations=()):
             continue
         receipt = _tool_receipt(m, name, chars)
         if receipt:
-            receipts.append(receipt)
-    return list(dict.fromkeys(receipts))[:limit]
+            receipts.append((None, receipt))
+    if target_revision:
+        receipts.sort(key=lambda item: item[0] != target_revision)
+    return list(dict.fromkeys(receipt for _, receipt in receipts))[:limit]
 
 
 def _observation_receipt(item, chars):

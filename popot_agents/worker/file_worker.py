@@ -2,9 +2,11 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import uuid
+from itertools import chain
 from pathlib import Path
 from urllib import request
 
@@ -33,6 +35,27 @@ def _atomic_write(path, chunks) -> None:
 GUIDANCE_DOCUMENTS = ('AGENTS.md', 'CLAUDE.md', 'GLOSSARY.md', 'GLOSSARY-MAP.md', 'docs/agents/domain.md')
 MAX_REPOSITORIES = 32
 MAX_DISCOVERY_ERRORS = 32
+
+
+def _directory_page(path: Path, offset: int, limit: int) -> str:
+    """List names without following symlinks or retaining an unbounded directory."""
+    content = ''
+    with os.scandir(path) as entries:
+        first = next(entries, None)
+        lines = ('(empty directory)\n',)
+        if first is not None:
+            lines = (entry.name + ('@' if entry.is_symlink() else
+                     '/' if entry.is_dir(follow_symlinks=False) else '') + '\n'
+                     for entry in chain((first,), entries))
+        for line in chain(('Directory listing:\n',), lines):
+            if offset >= len(line):
+                offset -= len(line)
+                continue
+            content += line[offset:]
+            offset = 0
+            if len(content) > limit:
+                break
+    return content
 
 
 def _discover_repositories(root: Path) -> tuple[list[Path], dict, bool]:
@@ -144,26 +167,37 @@ def main() -> None:
     if action == 'export_artifacts':
         from popot_agents.artifacts import ArtifactError, collect_artifacts
         try:
+            if arguments.get('repository_revision') is not None:
+                from popot_agents.repository_handoff import capture_repository_artifacts
+                try:
+                    capture_repository_artifacts(arguments['repository_revision'])
+                except ArtifactError:
+                    raise
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    raise ArtifactError('repository_handoff') from None
             artifacts = collect_artifacts(WORKSPACE_ROOT)
         except ArtifactError as exc:
             sys.stdout.write(json.dumps({'artifact_error': exc.code, 'minimum': exc.minimum}))
             raise SystemExit(2) from None
         sys.stdout.write(json.dumps(artifacts, ensure_ascii=False))
         return
-    path = workspace_path(arguments["path"])
+    path = workspace_path(arguments["path"], allow_root=action == 'read')
     if action == 'read_tool_output' and ((WORKSPACE_ROOT / '.tool-results').is_symlink()
             or (WORKSPACE_ROOT / arguments['path']).is_symlink()):
         raise ValueError('saved tool output must not be a symlink')
     if action in {"read", "read_tool_output"}:
         offset, limit = arguments.get('offset', 0), arguments.get('limit', MAX_TOOL_OUTPUT)
-        with path.open(encoding="utf-8", newline="") as file:
-            remaining = offset
-            while remaining:
-                skipped = file.read(min(remaining, 65536))
-                if not skipped:
-                    break
-                remaining -= len(skipped)
-            content = file.read(limit + 1)
+        if action == 'read' and path.is_dir():
+            content = _directory_page(path, offset, limit)
+        else:
+            with path.open(encoding="utf-8", newline="") as file:
+                remaining = offset
+                while remaining:
+                    skipped = file.read(min(remaining, 65536))
+                    if not skipped:
+                        break
+                    remaining -= len(skipped)
+                content = file.read(limit + 1)
         sys.stdout.write(content[:limit])
         if len(content) > limit:
             reader = 'read_tool_output' if action == 'read_tool_output' else 'read_file'

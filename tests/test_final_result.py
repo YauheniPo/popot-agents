@@ -11,6 +11,221 @@ class FinalResultTests(unittest.TestCase):
     result = staticmethod(helpers.AgentReliabilityTests.result)
     delegate_call = staticmethod(helpers.AgentReliabilityTests.delegate_call)
 
+    def test_single_text_evidence_keeps_partial_report_without_another_request(self):
+        message = self.result('partial', answer='Review finished. CI remains unverified.',
+                              remaining=['Check CI'])
+        report = json.loads(message['content'])
+        report.update(evidence=' Read the PR metadata. ', revision='a' * 40,
+                      verification_status='failed', findings=[{
+                          'description': 'CI remains unverified', 'scope': 'in_scope', 'status': 'open'}])
+        _, state, bodies = self.run_sequence([{'content': json.dumps(report)}, self.result()])
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertEqual(state['outcome']['evidence'], ['Read the PR metadata.'])
+        self.assertEqual(state['outcome']['remaining_work'], report['remaining_work'])
+        self.assertEqual(state['outcome']['verification_status'], 'failed')
+        self.assertEqual(state['outcome']['findings'], report['findings'])
+
+    def test_malformed_evidence_reports_the_item_without_echoing_its_contents(self):
+        from popot_agents.worker.final_result import parse_result
+        report = json.loads(self.result()['content'])
+        report['evidence'] = ['check output', {'message': 'untrusted model data'}]
+        with self.assertRaisesRegex(ValueError, r'invalid_evidence.*evidence\[1\]') as exc:
+            parse_result(json.dumps(report))
+        self.assertNotIn('untrusted model data', str(exc.exception))
+
+    def test_format_repair_constrains_required_fields_without_changing_work_requests(self):
+        _, state, bodies = self.run_sequence([{'content': 'not JSON'}, self.result()])
+        self.assertNotIn('response_format', bodies[0])
+        response_format = bodies[1]['response_format']
+        self.assertEqual(response_format['type'], 'json_schema')
+        self.assertTrue(response_format['json_schema']['strict'])
+        schema = response_format['json_schema']['schema']
+        self.assertEqual(set(schema['required']), {'status', 'answer', 'evidence', 'remaining_work', 'errors'})
+        self.assertEqual(set(schema['properties']['status']['enum']), {'completed', 'partial', 'blocked', 'failed'})
+        self.assertEqual(schema['properties']['answer'], {'type': 'string'})
+        for key in ('evidence', 'remaining_work', 'errors'):
+            self.assertEqual(schema['properties'][key], {'type': 'array', 'items': {'type': 'string'}})
+        self.assertTrue(schema['additionalProperties'])  # Preserve revision and review/QA metadata.
+        self.assertNotIn('tools', bodies[1])
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_final_report_requests_json_before_any_format_error(self):
+        call = {'tool_calls': [{'id': 'calculate', 'function': {'name': 'calculate',
+                               'arguments': '{"expression":"2+2"}'}}]}
+        _, state, bodies = self.run_sequence([call, self.result()],
+            role={'tools': ['calculate'], 'max_tool_rounds': 1})
+        self.assertNotIn('response_format', bodies[0])
+        self.assertEqual(bodies[1]['response_format'], {'type': 'json_object'})
+        self.assertEqual(bodies[1]['tool_choice'], 'none')
+        self.assertNotIn('tools', bodies[1])
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_unsupported_schema_downgrades_only_final_generation(self):
+        from urllib.error import HTTPError
+        import io
+        for status in (400, 422):
+            with self.subTest(status=status):
+                def unsupported():
+                    raise HTTPError('http://fake/v1/chat/completions', status,
+                                    'unsupported response_format', {}, io.BytesIO(b''))
+                with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+                    _, state, bodies = self.run_sequence([{'content': 'not JSON'}, unsupported, self.result()])
+                self.assertEqual(len(bodies), 3)
+                self.assertEqual(bodies[1]['response_format']['type'], 'json_schema')
+                self.assertEqual(bodies[2]['response_format'], {'type': 'json_object'})
+                self.assertTrue(all(b['tool_choice'] == 'none' and 'tools' not in b for b in bodies[1:]))
+                self.assertEqual(state['outcome']['status'], 'completed')
+                execute.assert_not_called()
+
+    def test_both_unsupported_formats_have_one_bounded_final_only_fallback(self):
+        from urllib.error import HTTPError
+        import io
+        def unsupported():
+            raise HTTPError('http://fake/v1/chat/completions', 400,
+                            'unsupported response_format', {}, io.BytesIO(b''))
+        with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+            _, state, bodies = self.run_sequence([{'content': 'not JSON'}, unsupported, unsupported, self.result()])
+        self.assertEqual(len(bodies), 4)
+        self.assertNotIn('response_format', bodies[-1])
+        self.assertTrue(all(b['tool_choice'] == 'none' and 'tools' not in b for b in bodies[1:]))
+        self.assertEqual(state['outcome']['status'], 'completed')
+        execute.assert_not_called()
+
+    def test_schema_does_not_accept_a_tool_shaped_report_or_repeat_tools(self):
+        with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+            _, state, bodies = self.run_sequence([{'content': 'not JSON'},
+                {'content': '{"command":"git status"}'}])
+        self.assertEqual(bodies[-1]['response_format']['type'], 'json_schema')
+        self.assertEqual(state['outcome']['reason'], 'invalid_final_result')
+        self.assertIn('invalid_status', str(state['outcome']['errors']))
+        execute.assert_not_called()
+
+    def test_format_compatibility_does_not_retry_authentication_errors(self):
+        from urllib.error import HTTPError
+        import io
+        for status in (401, 403):
+            with self.subTest(status=status):
+                def denied():
+                    raise HTTPError('http://fake/v1/chat/completions', status,
+                                    'denied', {}, io.BytesIO(b''))
+                with self.assertRaisesRegex(RuntimeError, f'HTTP {status}'):
+                    self.run_sequence([{'content': 'not JSON'}, denied])
+
+    def test_format_compatibility_cannot_extend_the_turn_deadline(self):
+        from urllib.error import HTTPError
+        import io
+        clock = [0]
+        def unsupported_at_deadline():
+            clock[0] = 900
+            raise HTTPError('http://fake/v1/chat/completions', 422,
+                            'unsupported', {}, io.BytesIO(b''))
+        _, state, bodies = self.run_sequence([{'content': 'not JSON'}, unsupported_at_deadline], clock=clock)
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(state['outcome']['status'], 'partial')
+
+    def test_invalid_final_checkpoint_repairs_format_without_repeating_work(self):
+        _, state, _ = self.run_sequence([{'content': 'not JSON'}, {'content': 'still not JSON'}])
+        self.assertEqual(state['outcome']['reason'], 'invalid_final_result')
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value='4') as execute:
+            _, resumed, bodies = self.run_sequence([
+                {'tool_calls': [{'id': 'repeat-tests', 'function': {
+                    'name': 'calculate', 'arguments': '{"expression":"2+2"}'}}]}, self.result()], state=state)
+        execute.assert_not_called()
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(bodies[0]['tool_choice'], 'none')
+        self.assertNotIn('tools', bodies[0])
+        self.assertEqual(resumed['outcome']['reason'], 'invalid_final_result')
+
+    def test_format_only_resume_does_not_depend_on_mcp_discovery(self):
+        _, state, _ = self.run_sequence([{'content': 'not JSON'}, {'content': 'still not JSON'}])
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+                   side_effect=RuntimeError('MCP is temporarily unavailable')) as discover:
+            _, state, bodies = self.run_sequence([self.result('partial', remaining=['Verify CI'])],
+                state=state, role={'tools': ['calculate'], 'mcpServers': {'github': {}}})
+        discover.assert_not_called()
+        self.assertEqual(bodies[0]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['reason'], 'agent_reported')
+
+    def test_valid_partial_format_repair_releases_the_next_turn_for_missing_work(self):
+        _, state, _ = self.run_sequence([{'content': 'not JSON'}, {'content': 'still not JSON'}])
+        _, state, bodies = self.run_sequence([self.result('partial', remaining=['Read the quality gate'])], state=state)
+        self.assertEqual(bodies[0]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['reason'], 'agent_reported')
+        self.assertEqual(state['outcome']['remaining_work'], ['Read the quality gate'])
+        _, _, bodies = self.run_sequence([self.result()], state=state)
+        self.assertIn('tools', bodies[0])
+
+    def test_blocked_child_preserves_repaired_report_without_accepting_completion(self):
+        revision = 'd' * 40
+        finding = {'description': 'Current regression test added', 'scope': 'in_scope', 'status': 'resolved'}
+        report = {**json.loads(self.result()['content']), 'answer': 'UNACCEPTED MERGE-READY CLAIM',
+                  'revision': revision, 'evidence': ['Current head checks: ' + revision],
+                  'findings': [finding]}
+        state = {'messages': [{'role': 'user', 'content': 'Verify code scanning'}],
+                 'outcome': {'status': 'partial'}, 'failed_delegations': [[
+                     ['security_engineer', 'Inspect alerts'], {'role': 'security_engineer',
+                     'session_id': 'a' * 16, 'status': 'blocked', 'resumable': True,
+                     'pending': False, 'error': 'HTTP 403: security_events:read required',
+                     'outcome': {'status': 'blocked', 'evidence': [], 'errors': [],
+                                 'remaining_work': ['Obtain security_events:read']}}]]}
+        answer, state, bodies = self.run_sequence([
+            {'content': 'bad JSON'}, {'content': json.dumps(report)}], state=state)
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertIn(report['evidence'][0], state['outcome']['evidence'])
+        self.assertEqual(state['outcome']['findings'], [finding])
+        self.assertIn(revision, answer)
+        self.assertIn('security_events:read', answer)
+        self.assertLess(answer.index('security_events:read'), answer.index(revision))
+        self.assertNotIn('UNACCEPTED MERGE-READY CLAIM', answer)
+        self.assertNotIn('tools', bodies[-1])
+
+    def test_fallback_receipts_prefer_target_revision_despite_checkpoint_key_order(self):
+        from popot_agents.worker.final_result import retained_receipts
+        from popot_agents.runtime_config import RUNTIME
+        revision = 'd' * 40
+        children = {'current': {'sessionId': 'a' * 16, 'role': 'backend_engineer',
+                    'answer': 'Current revision report', 'outcome': {
+                        'revision': revision, 'evidence': ['Current checks']}},
+                    'old': {'sessionId': 'b' * 16, 'role': 'qa_engineer',
+                    'answer': 'Historical revision report', 'outcome': {
+                        'revision': 'c' * 40, 'evidence': ['Old checks']}}}
+        for items in (children, dict(reversed(list(children.items())))):
+            with self.subTest(order=list(items)), patch.dict(RUNTIME['limits'], tool_evidence_count=2):
+                receipts = retained_receipts([], items, target_revision=revision)
+                self.assertTrue(all(revision in item for item in receipts))
+                self.assertFalse(any('Historical revision' in item for item in receipts))
+
+    def test_blocked_fallback_keeps_full_receipts_out_of_the_user_summary(self):
+        child = {'sessionId': 'b' * 16, 'role': 'qa_engineer',
+                 'answer': 'Historical report ' + 'x' * 3500 + ' END_OF_DURABLE_REPORT',
+                 'outcome': {'status': 'completed', 'evidence': ['Historical checks']}}
+        state = {'messages': [{'role': 'user', 'content': 'Inspect alerts'}],
+                 'outcome': {'status': 'partial'}, 'completed_delegations': {'b' * 16: child},
+                 'failed_delegations': [[['security_engineer', 'Inspect alerts'], {
+                     'role': 'security_engineer', 'session_id': 'a' * 16, 'status': 'blocked',
+                     'resumable': False, 'pending': False, 'error': 'HTTP 403',
+                     'outcome': {'remaining_work': ['Obtain security_events:read']}}]]}
+        answer, state, _ = self.run_sequence([
+            {'content': 'bad JSON'}, {'content': 'invalid again'}], state=state)
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertLess(len(answer), 3000)
+        self.assertNotIn('END_OF_DURABLE_REPORT', answer)
+        self.assertIn('END_OF_DURABLE_REPORT', '\n'.join(state['outcome']['evidence']))
+
+    def test_target_child_is_not_displaced_by_historical_check_observations(self):
+        from popot_agents.runtime_config import RUNTIME
+        from popot_agents.worker.final_result import retained_receipts
+        revision = 'd' * 40
+        children = {'current': {'sessionId': 'a' * 16, 'role': 'qa_engineer',
+                    'answer': 'Current revision report', 'outcome': {'revision': revision}}}
+        old = {'source': 'tool_result', 'kind': 'checks', 'tool': 'bash',
+               'summary': 'Historical tests', 'status': 'passed', 'revision': 'c' * 40}
+        with patch.dict(RUNTIME['limits'], tool_evidence_count=1):
+            receipts = retained_receipts([], children, [old], target_revision=revision)
+        self.assertIn(revision, receipts[0])
+
     def test_findings_error_identifies_the_invalid_field_without_echoing_its_value(self):
         from popot_agents.worker.final_result import parse_result
         valid = {'description': 'Observed limitation', 'scope': 'out_of_scope',

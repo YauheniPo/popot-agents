@@ -761,6 +761,33 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertNotIn('mcp__cognee__remember', json.dumps(calls[0]['tools']))
         self.assertIn('isError', calls[1]['messages'][-1]['content'])
 
+    def test_memory_tool_schema_pins_the_runtime_project(self):
+        client = Mock()
+        client.recall.return_value = []
+        calls = []
+        replies = [
+            {'choices': [{'message': {'content': 'done'}}]},
+            {'choices': [{'message': {'content': '{"memories":[]}'}}]},
+        ]
+        def respond(call, **kwargs):
+            calls.append(json.loads(call.data))
+            return io.BytesIO(json.dumps(replies.pop(0)).encode())
+        tools = {'mcp__cognee__recall': {'server': 'cognee', 'native_name': 'recall',
+            'schema': {'type': 'function', 'function': {'name': 'mcp__cognee__recall',
+                'parameters': {'type': 'object', 'properties': {
+                    'query': {'type': 'string'}, 'dataset_name': {'type': 'string'}},
+                    'required': ['query', 'dataset_name']}}}}}
+        with patch.dict(os.environ, ENV, clear=True), \
+             patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value=tools), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
+            self.assertEqual(run_http(TASK, ROLE), 'done')
+        schema = next(t for t in calls[0]['tools'] if t['function']['name'] == 'mcp__cognee__recall')
+        self.assertEqual(schema['function']['parameters']['properties']['dataset_name']['enum'],
+                         [project_dataset([{'role': 'user', 'content': TASK}])])
+        self.assertNotIn('enum', tools['mcp__cognee__recall']['schema']['function']['parameters']
+                         ['properties']['dataset_name'], 'Shared discovery cache must not retain another project')
+
     def test_failed_task_never_captures_memory(self):
         client = Mock()
         client.recall.return_value = []

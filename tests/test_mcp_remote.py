@@ -20,6 +20,25 @@ REMOTE = {"url": "https://api.githubcopilot.com/mcp/",
 
 
 class RemoteMCPTests(unittest.TestCase):
+    def test_local_sonar_requires_engineering_role_endpoint_and_selected_token(self):
+        agents = load_agents(ROOT / 'config/agents.json')
+        role = load_roles(ROOT / 'config/roles', agents)['backend_engineer']
+        sonar = {'url': 'http://host.docker.internal:8065/mcp',
+                 'bearer_token_env': 'SONAR_TOKEN', 'tools':['get_project_quality_gate_status']}
+        role['allowed_roles'] = []
+        role['mcpServers'] = {'sonarqube':sonar}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'roles.json'
+            path.write_text(json.dumps({'backend_engineer':role}))
+            load_roles(path, agents)
+            for changes in ({'url':'http://example.com:8065/mcp'},
+                            {'url':'http://host.docker.internal:8066/mcp'},
+                            {'bearer_token_env':'GITHUB_PERSONAL_ACCESS_TOKEN'}):
+                role['mcpServers']['sonarqube'] = dict(sonar, **changes)
+                path.write_text(json.dumps({'backend_engineer':role}))
+                with self.assertRaises(ValueError):
+                    load_roles(path, agents)
+
     def test_local_phoenix_requires_its_operator_role_and_selected_key(self):
         agents = load_agents(ROOT / 'config/agents.json')
         roles = load_roles(ROOT / 'config/roles', agents)

@@ -344,7 +344,7 @@ def configure_grafana(cluster, settings):
     providers = settings['grafana']['dashboard_providers']
     data = {'datasources.yaml': json.dumps(provision), 'dashboards.yaml': json.dumps(providers),
             'resources.json': json.dumps(dashboard())}
-    eval_data = {'evals.json': json.dumps(eval_dashboard(), separators=(',', ':'))}
+    eval_data = {'evals.json': json.dumps(eval_dashboard(), ensure_ascii=False, separators=(',', ':'))}
     trace_data = {'trace-evals.json': json.dumps(trace_dashboard())}
     grafana = deployment('grafana', 'grafana/grafana:' + BUILD_VERSIONS['GRAFANA_VERSION'], uid=472,
         resources=settings['grafana']['resources'],

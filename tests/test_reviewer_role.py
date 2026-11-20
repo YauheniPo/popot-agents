@@ -28,7 +28,11 @@ class ReviewerRoleTests(unittest.TestCase):
                          ['backend_engineer', 'qa_engineer', 'analyst', 'security_engineer'])
         self.assertEqual(set(reviewer['mcpServers']['github']['tools']),
                          {'get_file_contents', 'get_commit', 'pull_request_read', 'search_repositories',
-                          'pull_request_review_write', 'add_comment_to_pending_review'})
+                          'pull_request_review_write', 'add_comment_to_pending_review',
+                          'actions_list', 'actions_get', 'get_job_logs',
+                          'list_code_scanning_alerts', 'get_code_scanning_alert',
+                          'list_dependabot_alerts', 'get_dependabot_alert',
+                          'list_secret_scanning_alerts', 'get_secret_scanning_alert'})
         for name in ('tech_lead', 'backend_engineer', 'frontend_engineer'):
             self.assertIn('code_reviewer', roles[name]['allowed_roles'])
         for name in ('backend_engineer', 'frontend_engineer'):

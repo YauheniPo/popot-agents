@@ -1,5 +1,6 @@
 """Child reports reconcile one assignment without erasing unrelated work."""
 import json
+import hashlib
 from copy import deepcopy
 
 import pytest
@@ -37,6 +38,81 @@ def report(session=SESSION, *, role=ROLE):
 def checkpoint(value=None):
     return {'failed_delegations': [[list(KEY), value if value is not None else failure()]],
             'completed_delegations': {}, 'resolved_delegations': []}
+
+
+@pytest.mark.parametrize('status', ['completed', 'partial', 'blocked'])
+def test_exported_text_artifact_is_read_from_its_own_child_report(status):
+    artifact = {'name': 'QA_report.md', 'content': 'Проверено на текущем SHA',
+                'sha256': hashlib.sha256('Проверено на текущем SHA'.encode()).hexdigest()}
+    child = report()
+    child['outcome'].update(status=status, artifacts=[artifact])
+    child['resumable'] = status != 'completed'
+    if status != 'completed':
+        child['outcome']['remaining_work'] = ['finish verification']
+    children = ChildResults()
+    children.record_response(KEY, json.dumps(child))
+    restored = ChildResults(json.loads(json.dumps(children.snapshot())))
+    source, exported = restored.artifact('QA_report.md')
+    assert source == SESSION
+    assert exported == artifact
+    assert (SESSION in restored.completed) == (status == 'completed')
+
+
+def test_exported_artifact_name_collision_requires_source_session():
+    content = 'review'
+    artifact = {'name': 'report.md', 'content': content,
+                'sha256': hashlib.sha256(content.encode()).hexdigest()}
+    children = ChildResults({'completed_delegations': {
+        sid: {**report(sid), 'outcome': {**report(sid)['outcome'], 'artifacts': [artifact]}}
+        for sid in (SESSION, OTHER_SESSION)}})
+    with pytest.raises(ValueError, match='session_id'):
+        children.artifact('report.md')
+    assert children.artifact('report.md', session_id=OTHER_SESSION)[0] == OTHER_SESSION
+    with pytest.raises(ValueError):
+        children.artifact('report.md', session_id='f' * 16)
+
+
+@pytest.mark.parametrize('change', [{'sha256': '0' * 64}, {'content': 'tampered'},
+                                  {'name': '../report.md'}])
+def test_invalid_exported_artifact_is_rejected(change):
+    artifact = {'name': 'report.md', 'content': 'review',
+                'sha256': hashlib.sha256(b'review').hexdigest(), **change}
+    children = ChildResults({'completed_delegations': {
+        SESSION: {**report(), 'outcome': {**report()['outcome'], 'artifacts': [artifact]}}}})
+    with pytest.raises(ValueError):
+        children.artifact(artifact['name'])
+
+
+@pytest.mark.parametrize('durable', [False, True])
+@pytest.mark.parametrize('status', ['partial', 'blocked'])
+def test_unfinished_child_keeps_attributed_observations_across_checkpoint(durable, status):
+    child = report()
+    child['resumable'] = True
+    child['outcome'].update(status=status, remaining_work=['finish review'])
+    observation = {'revision': REVISION, 'revisionSource': 'pr_head',
+                   'sourceSessionId': SESSION, 'status': 'observed'}
+    child['observations'] = [observation, {**observation, 'sourceSessionId': OTHER_SESSION}]
+    children = ChildResults(checkpoint({'role': ROLE, 'session_id': SESSION, 'pending': True})
+                            if durable else None)
+    if durable:
+        children.deliver_reports({SESSION: child})
+    else:
+        children.record_response(KEY, json.dumps(child))
+    restored = ChildResults(json.loads(json.dumps(children.snapshot())))
+    assert list(restored.observations()) == [observation]
+    assert restored.failed[KEY]['status'] == status
+    assert SESSION not in restored.completed
+
+
+@pytest.mark.parametrize('change', [{'role': 'backend_engineer'}, {'sessionId': OTHER_SESSION}])
+def test_rejected_child_identity_cannot_supply_observations(change):
+    child = report()
+    child.update(change)
+    child['observations'] = [{'revision': REVISION, 'revisionSource': 'pr_head',
+                              'sourceSessionId': SESSION, 'status': 'observed'}]
+    children = ChildResults()
+    children.record_response(KEY, json.dumps(child), session_id=SESSION)
+    assert list(children.observations()) == []
 
 
 def test_response_recovery_resolves_its_session_when_assignment_text_changes():

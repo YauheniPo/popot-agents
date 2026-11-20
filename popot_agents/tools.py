@@ -31,6 +31,12 @@ class ToolExecutionError(RuntimeError):
     """A completed tool reported failure; inspect effects before choosing another step."""
 
 
+class SavedToolOutputUnavailable(ToolExecutionError):
+    """The current workspace has no file for the requested output path."""
+
+    code = 'saved_output_unavailable'
+
+
 TOOL_SCHEMAS = {
     "calculate": {
         "type": "function",
@@ -63,10 +69,21 @@ def _tool(name, description, properties, required):
 
 
 TOOL_SCHEMAS.update({
+    "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
+        "Returns revision, dirty state, exit code, timeout, summary and saved log. "
+        "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
+        "Provider/GitHub/Sonar credentials are excluded from the check environment.",
+        {"directory":{"type":"string"}, "command":{"type":"array","minItems":1,
+         "items":{"type":"string"}}, "postgres":{"type":"boolean"}}, ['directory','command']),
     "bash": _tool("bash", "Run a bash command (at most 4000 characters) in the writable workspace. "
                   "For larger scripts use write_file, then invoke the saved script with a short command.",
-                  {"command": {"type": "string", "maxLength": 4000}}, ["command"]),
-    "read_file": _tool("read_file", "Read a UTF-8 file in pages; offset counts characters from zero.",
+                  {"command": {"type": "string", "maxLength": 4000},
+                   "timeout_ms": {"type": "integer", "minimum": 1,
+                       "description": "Optional timeout in milliseconds; capped by the runtime command limit "
+                                      "and remaining turn deadline."}}, ["command"]),
+    "read_file": _tool("read_file", "Read a UTF-8 file or list a directory's immediate entries. "
+                       "Use path='.' to inspect this worker's workspace; it is separate from other workers. "
+                       "Paths must stay inside the workspace. Offset and limit count characters from zero.",
                        {"path": {"type": "string"},
                         "offset": {"type": "integer", "minimum": 0},
                         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TOOL_OUTPUT}}, ["path"]),
@@ -93,8 +110,20 @@ TOOL_SCHEMAS.update({
 })
 
 TOOL_SCHEMAS['read_tool_output'] = _tool(
-    'read_tool_output', 'Read a saved .tool-results output in pages; offset counts characters from zero.',
-    TOOL_SCHEMAS['read_file']['function']['parameters']['properties'], ['path'])
+    'read_tool_output', 'Read this worker\'s saved .tool-results output in pages. Copy the returned path exactly. '
+    'Child .tool-results paths are private to that child; session_id cannot make them readable here. '
+    'Use read_child_artifact for a text artifact already exported by a child; '
+    'if that tool is absent, use the received child report or request an explicit export.',
+    {**TOOL_SCHEMAS['read_file']['function']['parameters']['properties'],
+     'path': {'type': 'string', 'pattern': r'^\.tool-results/[a-f0-9]{32}\.txt$'}}, ['path'])
+
+READ_CHILD_ARTIFACT_SCHEMA = _tool(
+    'read_child_artifact', 'Read an exported text artifact already received from a direct child. '
+    'Use its returned name and optional source session_id; this does not read child files or internal logs.',
+    {'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+     'session_id': {'type': 'string', 'pattern': '^[a-f0-9]{16}$'},
+     'offset': {'type': 'integer', 'minimum': 0},
+     'limit': {'type': 'integer', 'minimum': 1, 'maximum': MAX_TOOL_OUTPUT}}, ['name'])
 
 
 _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub,
@@ -119,13 +148,17 @@ def safe_tool_env() -> dict[str, str]:
                    str(WORKSPACE_ROOT / '.local' / 'bin')]))})
 
 
-def workspace_path(path: str) -> Path:
+def workspace_path(path: str, *, allow_root: bool = False) -> Path:
     if not isinstance(path, str) or not path or len(path) > 300:
         raise ToolInputError("path is required")
     root = WORKSPACE_ROOT.resolve()
     candidate = (root / path).resolve()
-    if not candidate.is_relative_to(root) or candidate == root:
-        raise ToolInputError("path is outside workspace")
+    if not candidate.is_relative_to(root):
+        raise ToolInputError("path is outside workspace; use a workspace-relative path. "
+                             "Use read_file path='.' to list this worker's files; "
+                             "delegate repository access when the checkout is in another worker.")
+    if candidate == root and not allow_root:
+        raise ToolInputError("path must name a file inside workspace, not the workspace root")
     return candidate
 
 
@@ -210,11 +243,12 @@ def read_repository_context(timeout_seconds=None):
         return ''
 
 
-def export_artifacts(timeout_seconds=None):
-    if not os.path.lexists(WORKSPACE_ROOT / 'artifacts'):
+def export_artifacts(timeout_seconds=None, *, repository_revision=None):
+    if repository_revision is None and not os.path.lexists(WORKSPACE_ROOT / 'artifacts'):
         return []
     try:
-        return json.loads(_file_action('export_artifacts', {}, timeout_seconds))
+        arguments = {'repository_revision': repository_revision} if repository_revision is not None else {}
+        return json.loads(_file_action('export_artifacts', arguments, timeout_seconds))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise ToolExecutionError('Artifact export did not complete; keep the sandbox for retry') from None
 
@@ -254,28 +288,81 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         raise ValueError(f"tool is not allowed: {name}")
     if not isinstance(arguments, dict):
         raise ToolInputError("tool arguments must be an object")
+    if name == 'run_checks':
+        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres'} \
+                or not isinstance(arguments['command'], list) or not arguments['command'] \
+                or not all(isinstance(item, str) and item and '\0' not in item for item in arguments['command']) \
+                or type(arguments.get('postgres', False)) is not bool:
+            raise ToolInputError('run_checks requires directory, command argv array and optional postgres boolean')
+        if not workspace_path(arguments['directory']).is_dir():
+            raise ToolInputError('run_checks directory must exist inside workspace')
+        timeout = min(RUNTIME['timeouts']['tool_command_seconds'], timeout_seconds) \
+            if timeout_seconds is not None else RUNTIME['timeouts']['tool_command_seconds']
+        env = {key:value for key,value in safe_tool_env().items() if key in {
+            'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
+        options = {'env':env, 'stdin':subprocess.PIPE, 'stdout':subprocess.PIPE,
+                   'stderr':subprocess.PIPE, 'text':True, 'start_new_session':True}
+        if os.geteuid() == 0:
+            options.update(user=10001, group=10001)
+        with subprocess.Popen([sys.executable, '-I', str(Path(__file__).parent / 'worker/checks.py')],
+                              **options) as process:
+            try:
+                stdout, stderr = process.communicate(
+                    json.dumps({'root':str(WORKSPACE_ROOT), 'arguments':arguments, 'timeout':timeout}),
+                    timeout=timeout + 15)
+            except BaseException:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                raise
+        if process.returncode:
+            raise ToolExecutionError('Check runner failed: ' + stderr[-2000:])
+        return stdout
     if name == "bash":
-        if set(arguments) != {"command"} or not isinstance(arguments["command"], str) \
-                or len(arguments["command"]) > 4000:
-            raise ToolInputError("bash requires a command up to 4000 characters")
+        unexpected = set(arguments) - {'command', 'timeout_ms'}
+        if unexpected:
+            raise ToolInputError('bash received unexpected arguments: ' + ', '.join(sorted(unexpected))
+                                 + '. Use command and optional timeout_ms.')
+        if not isinstance(arguments.get('command'), str):
+            raise ToolInputError('bash command must be a string.')
+        if len(arguments['command']) > 4000:
+            raise ToolInputError(f"bash command has {len(arguments['command'])} characters; the limit is 4000. "
+                                 'Use write_file for a larger script, then run it with a short command.')
         timeout = RUNTIME["timeouts"]["tool_command_seconds"]
+        if 'timeout_ms' in arguments:
+            requested_timeout = arguments['timeout_ms']
+            # Saved calls from some models encode this numeric argument as text.
+            if isinstance(requested_timeout, str) and re.fullmatch(r'[0-9]{1,12}', requested_timeout):
+                requested_timeout = int(requested_timeout)
+            if type(requested_timeout) is not int or requested_timeout <= 0:
+                raise ToolInputError('bash timeout_ms must be a positive integer in milliseconds; '
+                                     'legacy decimal strings of up to 12 digits are accepted.')
+            timeout = min(requested_timeout, timeout * 1000) / 1000
         return _run_command(["bash", "--noprofile", "--norc", "-c", arguments["command"]],
                             timeout=min(timeout, timeout_seconds) if timeout_seconds is not None else timeout,
                             save_output=True)
     if name in {"read_file", "read_tool_output"}:
+        if name == 'read_tool_output' and 'session_id' in arguments:
+            raise ToolInputError('.tool-results paths belong to the current worker only. '
+                                 'A child session_id does not grant access to its logs. '
+                                 'Use read_child_artifact for an already exported artifact, '
+                                 'or the child report received through delegate_task/await_tasks.')
         if name == 'read_tool_output' and (not isinstance(arguments.get('path'), str)
                 or not re.fullmatch(r'\.tool-results/[a-f0-9]{32}\.txt', arguments['path'])):
-            raise ToolInputError('read_tool_output requires a saved .tool-results output path')
+            raise ToolInputError('read_tool_output requires the returned .tool-results/<32 hexadecimal characters>.txt '
+                                 'path from this worker; an output SHA-256 is not a filename.')
         if 'path' not in arguments or set(arguments) - {'path', 'offset', 'limit'}:
-            raise ToolInputError("read_file requires path and optional offset/limit")
+            raise ToolInputError(f"{name} requires path and optional offset/limit")
         if type(arguments.get('offset', 0)) is not int or arguments.get('offset', 0) < 0:
-            raise ToolInputError("read_file offset must be a non-negative integer")
+            raise ToolInputError(f"{name} offset must be a non-negative integer")
         limit = arguments.get('limit', MAX_TOOL_OUTPUT)
         if type(limit) is not int or not 1 <= limit <= MAX_TOOL_OUTPUT:
-            raise ToolInputError(f"read_file limit must be between 1 and {MAX_TOOL_OUTPUT}")
+            raise ToolInputError(f"{name} limit must be between 1 and {MAX_TOOL_OUTPUT}")
         # Private artifacts belong to UID 10001; inspect them in the file worker.
         if name == 'read_file':
-            workspace_path(arguments["path"])
+            workspace_path(arguments["path"], allow_root=True)
         return _file_action('read_tool_output' if name == 'read_tool_output' else 'read',
                             arguments, timeout_seconds)
     if name == "write_file":
@@ -352,18 +439,18 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
 def _action_failure(action, completed):
     """The error for a failed file-worker action, carrying its diagnostics."""
     if action == 'export_artifacts' and completed.returncode == 2:
-        message = _artifact_failure(completed.stdout)
-        if message:
-            return ToolExecutionError('Artifact export failed: ' + message)
+        failure = _artifact_failure(completed.stdout)
+        if failure:
+            return failure
     if action == 'read_tool_output' and b'No such file or directory' in completed.stderr:
-        return ToolExecutionError('saved tool output is unavailable in this workspace; '
-                                  'verify the source again without repeating writes')
+        return SavedToolOutputUnavailable('saved tool output is unavailable in this workspace; '
+                                          'verify the source again without repeating writes')
     return ToolExecutionError(f"{action} failed with exit code {completed.returncode}; "
                               "check the path, file permissions and workspace state before retrying")
 
 
 def _artifact_failure(stdout):
-    """The artifact diagnostic message from an export failure, if any."""
+    """A safe artifact export error carrying its diagnostic code, if any."""
     from popot_agents.artifacts import artifact_error_message
     try:
         diagnostic = json.loads(stdout)
@@ -371,4 +458,9 @@ def _artifact_failure(stdout):
         return None
     if not isinstance(diagnostic, dict):
         return None
-    return artifact_error_message(diagnostic.get('artifact_error'), diagnostic.get('minimum'))
+    message = artifact_error_message(diagnostic.get('artifact_error'), diagnostic.get('minimum'))
+    if message:
+        failure = ToolExecutionError('Artifact export failed: ' + message)
+        failure.code = 'artifact_' + diagnostic['artifact_error']
+        return failure
+    return None

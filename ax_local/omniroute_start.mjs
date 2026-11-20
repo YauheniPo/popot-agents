@@ -14,4 +14,6 @@ process.env.POPOT_OMNIROUTE_CONVERSATION_FALLBACK = '1';
 process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS,
   '--import=/app/popot-conversation-fallback.mjs'].filter(Boolean).join(' ');
 process.env.NODE_OPTIONS += ' --import=/app/popot-continuation-status.mjs';
+process.env.POPOT_OMNIROUTE_RUN_COOLDOWN = '1';
+process.env.NODE_OPTIONS += ' --import=/app/popot-run-cooldown.mjs';
 await import('./dev/run-standalone.mjs');

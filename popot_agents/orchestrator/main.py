@@ -186,13 +186,13 @@ def load_roles(path: str | Path, agents: Mapping[str, AgentProfile]) -> dict[str
                 or not all(isinstance(permissions.get(key, False), bool)
                            for key in ("shell", "internet")):
             raise ValueError(f"role {name} has invalid permissions")
-        if "bash" in tools and not permissions.get("shell"):
-            raise ValueError(f"role {name} must grant shell permission for bash")
+        if {"bash", "run_checks"} & set(tools) and not permissions.get("shell"):
+            raise ValueError(f"role {name} must grant shell permission for bash or run_checks")
         if {"git_clone", "download_file"} & set(tools) and not permissions.get("internet"):
             raise ValueError(f"role {name} must grant internet permission")
         if permissions.get("shell") and not permissions.get("internet"):
             raise ValueError(f"role {name} must grant internet permission for shell")
-        if {"bash", "read_file", "write_file", "git_clone", "download_file"} & set(tools) \
+        if {"bash", "run_checks", "read_file", "write_file", "git_clone", "download_file"} & set(tools) \
                 and permissions.get("workspace") != "persistent":
             raise ValueError(f"role {name} needs a persistent workspace")
         timeout = config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"])
@@ -226,10 +226,14 @@ def load_roles(path: str | Path, agents: Mapping[str, AgentProfile]) -> dict[str
                     and parsed.scheme == 'http' and parsed.netloc == 'host.docker.internal:6006'
                     and parsed.path == '/mcp'
                     and server.get('bearer_token_env') == 'PHOENIX_API_KEY')
-                if ((parsed.scheme != "https" and not local_phoenix) or not parsed.hostname or parsed.username is not None
+                local_sonar = (name in {'backend_engineer', 'frontend_engineer', 'qa_engineer',
+                                       'code_reviewer', 'security_engineer'} and alias == 'sonarqube'
+                    and (parsed.scheme, parsed.netloc, parsed.path) == ('http', 'host.docker.internal:8065', '/mcp')
+                    and server.get('bearer_token_env') == 'SONAR_TOKEN')
+                if ((parsed.scheme != "https" and not local_phoenix and not local_sonar) or not parsed.hostname or parsed.username is not None
                         or parsed.password is not None or parsed.query or parsed.fragment
                         or any(char.isspace() for char in url)):
-                    raise ValueError(f"role {name} needs a credential-free HTTPS MCP URL or the local Phoenix endpoint")
+                    raise ValueError(f"role {name} needs a credential-free HTTPS MCP URL or an approved local MCP endpoint")
                 if 'bearer_token_env' in server:
                     token_name = server["bearer_token_env"]
                     if not isinstance(token_name, str) or token_name not in config.get("env_names", []):

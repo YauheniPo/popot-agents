@@ -35,7 +35,7 @@
     "sha256": "fbf1781dbd31cf3b235ada2c8d53f5d52894796127e2acefeddca3ee8e962498"
   },
   "reporting/final": {
-    "sha256": "a28fab5395706fb202e5db123428a5413334f5f5889abc355226a52e74d3d286",
+    "sha256": "33af662f7fdbd75be5280633646881403c0cde17f01bd9e6367d62ead4dfcd11",
     "values": {
       "result_contract": "CONTRACT"
     }
@@ -148,5 +148,8 @@
   },
   "holmes/final_report": {
     "sha256": "f0c58a99bdfcba37bad8fa03769f66ccebca22cc90ff7dd3120f91d41d9be4f5"
+  },
+  "workflow/coordinator": {
+    "sha256": "a22b9ad0509688d348adce40b3560583fabcac28bcd50d011612de843aacacfe"
   }
 }

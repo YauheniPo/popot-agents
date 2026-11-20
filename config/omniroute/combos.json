@@ -1,32 +1,25 @@
 {
   "ax-free": {
-    "name": "ax-free",
-    "description": "Shared free route for general roles, operations, Holmes and Harness2: North Mini Code first, NVIDIA Lightning fallback.",
-    "strategy": "priority",
+    "description": "Shared free route for general roles, operations, Holmes and Harness2: NVIDIA Nemotron 3.5 Super VL first, North Mini Code fallback.",
     "models": [
+      {
+        "kind": "model",
+        "providerId": "nvidia",
+        "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+      },
       {
         "kind": "model",
         "providerId": "openrouter",
         "model": "openrouter/cohere/north-mini-code:free"
-      },
-      {
-        "kind": "model",
-        "providerId": "nvidia",
-        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
       }
     ],
     "config": {
-      "targetTimeoutMs": 45000,
-      "comboTimeoutMs": 105000,
-      "maxGlobalAttempts": 2,
-      "maxSetRetries": 0,
-      "compressionMode": "off"
+      "targetTimeoutMs": 120000,
+      "comboTimeoutMs": 270000
     }
   },
   "ax-ollama": {
-    "name": "ax-ollama",
-    "description": "Ollama Cloud: pinned DeepSeek V4.1 Flash 1017 first, then GLM 5.3 Flash, with pinned DeepSeek V4 Pro 0813 as the final fallback.",
-    "strategy": "priority",
+    "description": "Ollama Cloud: pinned DeepSeek V4.1 Flash 1017, GLM 5.3 Flash and pinned DeepSeek V4 Pro 0813, then the ax-free combo when paid targets fail.",
     "models": [
       {
         "kind": "model",
@@ -42,14 +35,16 @@
         "kind": "model",
         "providerId": "ollama-cloud",
         "model": "ollama-cloud/deepseek-v4-pro:0813"
+      },
+      {
+        "kind": "combo-ref",
+        "comboName": "ax-free"
       }
     ],
     "config": {
       "targetTimeoutMs": 600000,
       "comboTimeoutMs": 870000,
-      "maxGlobalAttempts": 3,
-      "maxSetRetries": 0,
-      "compressionMode": "off"
+      "nestedComboMode": "execute"
     }
   }
 }

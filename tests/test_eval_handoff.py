@@ -11,6 +11,109 @@ from popot_agents.worker.verification import observed_revision
 
 @unittest.skipUnless(shutil.which('git'), 'requires local git for the fixture handoff')
 class EvalHandoffTests(unittest.TestCase):
+    def test_published_clone_is_not_auto_exported_as_a_large_local_implementation(self):
+        import random
+        from unittest.mock import patch
+        from popot_agents.repository_handoff import capture_repository_artifacts
+        def git(directory, *args):
+            return subprocess.check_output(['git', *args], cwd=directory, text=True,
+                                           stderr=subprocess.DEVNULL).strip()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            origin, workspace = root / 'origin', root / 'workspace'
+            origin.mkdir(); workspace.mkdir()
+            git(origin, 'init', '-q')
+            (origin / 'history.bin').write_bytes(random.Random(3).randbytes(8192))
+            git(origin, 'add', '.')
+            git(origin, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                'commit', '-qm', 'Published base\n\nAssisted-by: Codex <noreply@openai.com>')
+            git(workspace, 'clone', '-q', str(origin), 'repo')
+            revision = git(workspace / 'repo', 'rev-parse', 'HEAD')
+            with patch('popot_agents.tools.WORKSPACE_ROOT', workspace), \
+                 patch('popot_agents.repository_handoff._bundle_limit', return_value=64):
+                self.assertFalse(capture_repository_artifacts(revision))
+                (workspace / 'repo' / 'history.bin').write_bytes(b'uncommitted work')
+                with self.assertRaisesRegex(ValueError, 'Commit tracked changes') as caught:
+                    capture_repository_artifacts(revision)
+                self.assertEqual(getattr(caught.exception, 'code', None), 'repository_dirty')
+            self.assertFalse((workspace / 'artifacts').exists())
+
+    def test_implementation_checkpoint_exports_repository_without_model_transcription(self):
+        import json
+        from unittest.mock import patch
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from popot_agents.repository_handoff import bundle_from_artifacts
+        def git(directory, *args):
+            return subprocess.check_output(['git', *args], cwd=directory, text=True, stderr=subprocess.DEVNULL).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / 'repo'
+            repo.mkdir()
+            git(repo, 'init', '-q')
+            (repo / 'source.py').write_text('value = 42\n')
+            git(repo, 'add', '.')
+            git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm',
+                'Local fix\n\nAssisted-by: Codex <noreply@openai.com>')
+            revision = git(repo, 'rev-parse', 'HEAD')
+            helper = AgentReliabilityTests()
+            report = helper.result('partial', remaining=['Independent verification'])
+            report['content'] = json.dumps({**json.loads(report['content']), 'revision': revision})
+            read = {'tool_calls': [{'id': 'head', 'function': {'name': 'bash',
+                    'arguments': '{"command":"cd repo && git rev-parse HEAD"}'}}]}
+            with patch('popot_agents.tools.WORKSPACE_ROOT', root):
+                _, state, _ = helper.run_sequence([read, report], role={
+                    '_ax_role': 'backend_engineer', 'tools': ['bash'], 'permissions': {'shell': True}})
+            bundle = bundle_from_artifacts(state['outcome'].get('artifacts', []), revision)
+            self.assertIsNotNone(bundle)
+            self.assertEqual(bundle['revision'], revision)
+
+    def test_large_repository_exports_only_local_delta_as_verifiable_artifacts(self):
+        import json
+        import random
+        from unittest.mock import patch
+        from popot_agents.artifacts import collect_artifacts
+        from popot_agents.repository_handoff import capture_repository_artifacts, bundle_from_artifacts, receive_repository
+
+        def git(directory, *args):
+            return subprocess.check_output(['git', *args], cwd=directory, text=True, stderr=subprocess.DEVNULL).strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, sender, receiver = root / 'origin', root / 'sender', root / 'receiver'
+            origin.mkdir(); sender.mkdir(); receiver.mkdir()
+            git(origin, 'init', '-q')
+            (origin / 'large.bin').write_bytes(random.Random(4).randbytes(250000))
+            git(origin, 'add', '.')
+            git(origin, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm',
+                'Base\n\nAssisted-by: Codex <noreply@openai.com>')
+            base = git(origin, 'rev-parse', 'HEAD')
+            git(sender, 'clone', '-q', str(origin), 'repo')
+            repo = sender / 'repo'
+            (repo / 'fix.py').write_text('value = 42\n')
+            git(repo, 'add', '.')
+            git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm',
+                'Fix\n\nAssisted-by: Codex <noreply@openai.com>')
+            revision = git(repo, 'rev-parse', 'HEAD')
+            with patch('popot_agents.tools.WORKSPACE_ROOT', sender):
+                self.assertTrue(capture_repository_artifacts(revision))
+                artifacts = collect_artifacts(sender)
+                bundle = bundle_from_artifacts(artifacts, revision)
+                self.assertEqual(bundle['base_revision'], base)
+                self.assertIsNone(bundle_from_artifacts(artifacts, 'f' * 40))
+                (repo / 'fix.py').write_text('uncommitted = True\n')
+                with self.assertRaisesRegex(ValueError, 'Commit tracked changes') as caught:
+                    capture_repository_artifacts(revision)
+                self.assertEqual(getattr(caught.exception, 'code', None), 'repository_dirty')
+            with patch('popot_agents.tools.WORKSPACE_ROOT', receiver):
+                path = receive_repository(bundle)
+            git(receiver, 'clone', '-q', str(origin), 'review')
+            git(receiver / 'review', 'fetch', '-q', path, 'HEAD')
+            git(receiver / 'review', 'checkout', '-q', revision)
+            self.assertEqual(git(receiver / 'review', 'rev-parse', 'HEAD'), revision)
+            self.assertEqual((receiver / 'review' / 'fix.py').read_text(), 'value = 42\n')
+            meta = next(a for a in artifacts if a['name'] == 'review-repository.json')
+            self.assertNotIn('content', json.loads(meta['content']))
+
     def test_runtime_images_include_the_native_handoff_module(self):
         root = Path(__file__).resolve().parents[1]
         for image in ('api', 'worker'):
