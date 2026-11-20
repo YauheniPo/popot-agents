@@ -154,6 +154,9 @@ def delegated_result(task, role, probe):
     result['outcome'] = outcome if isinstance(outcome, dict) else {
         'status': 'failed', 'reason': 'missing_or_invalid_outcome'}
     result['resumable'] = metadata.get('resumable') is True
+    if metadata.get('continuation_skipped') is True:
+        result.update(continuation_skipped=True, notice='This session already completed. '
+                      'This is its saved result; no new work was executed.')
     if probe is not None:
         result['activity'] = MessageToDict(task).get('metadata', {}).get('activity', [])
     if task.status.state == types.TASK_STATE_COMPLETED:

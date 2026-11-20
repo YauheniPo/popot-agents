@@ -959,9 +959,17 @@ class DelegationService:
                 if not saved or saved['role'] != role or meta.get('parent_session_id') != grant.session_id \
                         or meta.get('root_session_id') != grant.root_id:
                     raise A2AError('continuation task not found', -32001)
+                outcome = meta.get('outcome', {})
+                if meta.get('state') == 'TASK_STATE_COMPLETED' and outcome.get('status') == 'completed':
+                    if revision and outcome.get('revision') != revision:
+                        raise A2AError('Completed child verified a different revision; use its saved report '
+                                       'and verify the requested revision separately')
+                    task = self._task(saved)
+                    task['metadata']['continuation_skipped'] = True
+                    return task
                 if session_id in self.jobs:
                     raise A2AError('continuation task is already active')
-                if meta.get('outcome', {}).get('status') not in {'partial', 'blocked', 'failed'}:
+                if outcome.get('status') not in {'partial', 'blocked', 'failed'}:
                     raise A2AError('only unfinished checkpointed tasks can continue')
                 retained = self.retained.get(session_id)
                 if not retained or retained[0].closed:

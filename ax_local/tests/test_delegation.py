@@ -714,6 +714,33 @@ class DelegationTests(unittest.TestCase):
                 self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', params)
         self.assertEqual(len(self.runner.chats), 1)
 
+    def test_native_sdk_reads_result_when_child_completed_before_continuation(self):
+        from ax_local.worker.delegation import make_tools
+        revision = 'a' * 40
+        self.runner.callback = lambda *_: {'answer': 'Branch verified', 'outcome': {
+            'status': 'completed', 'revision': revision, 'evidence': ['Verified published revision']}}
+        server = start_a2a_server(self.service, '127.0.0.1', 0)
+        self.addCleanup(server.server_close)
+        env = self.service.worker_environment(self.parent, self.roles['tech_lead'])
+        tool = make_tools(env)['delegate_task']['call']
+        with self.service.turn(self.parent, 5):
+            first = self.wait_task(self.send()['id'])
+            result = json.loads(tool({
+                'role': 'backend_engineer', 'session_id': first['id'], 'task': 'Finish work',
+                '_scope_revision': revision}, timeout_seconds=3, call_id='late-continue'))
+            self.assertNotIn('isError', result)
+            self.assertEqual(result['sessionId'], first['id'])
+            self.assertTrue(result['continuation_skipped'])
+            self.assertEqual(result['outcome']['revision'], revision)
+            self.assertEqual(result['answer'], 'Branch verified')
+            mismatched = json.loads(tool({
+                'role': 'backend_engineer', 'session_id': first['id'], 'task': 'Finish work',
+                '_scope_revision': 'b' * 40}, timeout_seconds=3, call_id='different-revision'))
+            self.assertTrue(mismatched['isError'])
+            self.assertIn('different revision', mismatched['error'])
+            self.assertEqual(self.service.grants[self.parent].run.calls, 1)
+        self.assertEqual(len(self.runner.chats), 1)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
