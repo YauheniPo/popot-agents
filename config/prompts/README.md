@@ -70,8 +70,8 @@ Available delegation capability:
 `.tool-results` других работников не разделяются между sandbox.
 
 ```bash
-python3 -m pytest -q tests/test_prompts.py
-bash ax_local/rebuild-worker.sh
+cd "$(git rev-parse --show-toplevel)" && python3 -m pytest -q tests/test_prompts.py
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 Шаблоны включены в образы worker и API. После редактирования пересоберите локальный

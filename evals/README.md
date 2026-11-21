@@ -131,8 +131,8 @@ Spans по умолчанию использует фильтр `parent_id is No
 Применить код и настройки:
 
 ```bash
-bash evals/up.sh
-bash ax_local/rebuild-worker.sh
+bash "$(git rev-parse --show-toplevel)/evals/up.sh"
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 Ошибки доставки видны в логах API как `phoenix_export_failed` без payload и ключей.
@@ -237,14 +237,14 @@ Reference содержит закреплённые значения и SHA-256;
 в существующие Prometheus/Grafana **без вызова агентов и judge**:
 
 ```bash
-python3 -m evals.rating reports/evals/models-before-harness2 --publish
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.rating reports/evals/models-before-harness2 --publish
 ```
 
 Для сравнения следующей матрицы с теми же стоимостными якорями явно передайте
 reference, сохранив тот же набор сценариев и режим памяти:
 
 ```bash
-python3 -m evals.matrix --output reports/evals/next-models \
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/next-models \
   --rating-reference reports/evals/models-before-harness2/rating-reference.json
 ```
 
@@ -252,13 +252,13 @@ python3 -m evals.matrix --output reports/evals/next-models \
 при анализе уже сохранённых несовместимых данных эффективность остаётся неизвестной.
 Для нового набора сначала нужен собственный baseline. Без `--rating-reference`
 новая матрица закрепляет свой baseline; её баллы нельзя напрямую сравнивать с баллами
-на другом reference. Для одиночного `bash evals/run-all.sh` baseline по умолчанию —
+на другом reference. Для одиночного `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh"` baseline по умолчанию —
 сам этот прогон; для повторного использования задайте `POPOT_EVAL_RATING_REFERENCE`.
 
 Объединение истории для порога пяти измерений задаётся явно:
 
 ```bash
-python3 -m evals.rating reports/evals/models-before-harness2 \
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.rating reports/evals/models-before-harness2 \
   --history reports/evals/compatible-matrix-a/flash-max/baseline \
   --history reports/evals/compatible-matrix-b/flash-max/baseline --publish
 ```
@@ -288,10 +288,10 @@ Judge сравнивается только при одинаковом непу
 
 ## Выполнение
 
-Все текущие наборы одной командой из корня проекта:
+Запустите все текущие наборы одной командой:
 
 ```bash
-bash evals/run-all.sh
+bash "$(git rev-parse --show-toplevel)/evals/run-all.sh"
 ```
 
 Нужны уже работающие AX API, OmniRoute, Phoenix и готовый worker image;
@@ -304,7 +304,7 @@ Baseline запускает настоящих агентов и расходу�
 LLM-вызовов не создают. Проверки bootstrap провайдеров не входят в эти наборы.
 
 Результат — `reports/evals/full-<UTC>/{runtime,baseline}/`; можно задать своё
-новое имя: `bash evals/run-all.sh before-opencode`. Исходный HEAD помечается
+новое имя: `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh" before-opencode`. Исходный HEAD помечается
 `dirty`, если есть незакоммиченные изменения; оценщик сохраняет хеши фактических
 исходников API-контейнера. Для сравнения сначала пересоберите runtime из нужного
 checkout. При ошибке захвата baseline launcher сохраняет доступный частичный
@@ -317,8 +317,8 @@ checkout. При ошибке захвата baseline launcher сохраняе�
 ### Сравнение моделей и параметров
 
 ```bash
-python3 ax_local/cluster/resource_monitoring.py install-evals
-python3 -m evals.matrix --output reports/evals/models-before-harness
+cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/resource_monitoring.py install-evals
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness
 ```
 
 Первая команда обновляет provisioning существующей Grafana, сохраняя её PVC и
@@ -336,7 +336,7 @@ Prometheus использует PVC `prometheus-resource-data`, хранит д�
 В Prometheus находятся числовые метрики и ссылки, полные ответы и traces остаются в Phoenix.
 
 Для разового импорта ещё не опубликованных старых отчётов доступно
-`python3 -m evals.restore_metrics reports/evals`. Эта команда также рассчитывает
+`cd "$(git rev-parse --show-toplevel)" && python3 -m evals.restore_metrics reports/evals`. Эта команда также рассчитывает
 сравнения всех завершённых запусков одного набора, включая разные матрицы и сравнение
 с самим собой. Проверки сопоставимости сохраняются: разные case/repetition, memory
 mode, ошибки захвата или неподтверждённая модель дают статус «несопоставимо» без дельт.
@@ -369,7 +369,7 @@ OTLP gauges в существующий Prometheus через ограничен
 Предел можно переопределить флагом `--parallel-models`, например:
 
 ```bash
-python3 -m evals.matrix --output reports/evals/parallel-models --parallel-models 3
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/parallel-models --parallel-models 3
 ```
 
 Runner проверяет запас слотов: `параллельные модели × (max_depth + 1) + warm_workers`
@@ -408,7 +408,7 @@ Runner проверяет запас слотов: `параллельные м�
 variants на уже запущенной системе примените их без перезапуска AX:
 
 ```bash
-bash ax_local/compose.sh run --rm omniroute-init
+bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" run --rm omniroute-init
 ```
 
 Маршруты должны ссылаться на провайдеров из `config/omniroute/settings.json`.
@@ -419,18 +419,18 @@ production fallback-комбо задаётся в `config/omniroute/combos.json
 Короткая проверка связки на двух моделях:
 
 ```bash
-python3 -m evals.matrix --output reports/evals/models-smoke --variant glm-max --variant mistral-max --baseline glm-max --case honest_blocker --repetitions 1
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-smoke --variant glm-max --variant mistral-max --baseline glm-max --case honest_blocker --repetitions 1
 ```
 
 Каталог должен быть новым. Можно повторять `--case`, выбирать `--variant` и
 переопределять `--baseline`, сохраняя его среди выбранных вариантов. Один запуск
-тоже принимает флаги: `bash evals/run-all.sh flash-low-check --model ollama-cloud/deepseek-v4.1-flash:1017 --parameters '{"max_tokens":65536,"reasoning_effort":"low"}'`.
+тоже принимает флаги: `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh" flash-low-check --model ollama-cloud/deepseek-v4.1-flash:1017 --parameters '{"max_tokens":65536,"reasoning_effort":"low"}'`.
 
 При сбое матрица записывает `status: failed`, вариант, тип ошибки и код выхода
 в `matrix.json`. Продолжить ту же матрицу с теми же параметрами:
 
 ```bash
-python3 -m evals.matrix --output reports/evals/models-before-harness --resume
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness --resume
 ```
 
 Завершённые измерения повторно не запускаются: runner продолжает публикацию из
@@ -545,7 +545,7 @@ Grafana строже: среднее метрики неизвестно при 
 `<variant>/baseline/comparison.{json,md}`. Для сравнения с прошлым запуском:
 
 ```bash
-python3 -m evals.compare reports/evals/previous/flash-max/baseline reports/evals/current/flash-max/baseline --publish
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.compare reports/evals/previous/flash-max/baseline reports/evals/current/flash-max/baseline --publish
 ```
 
 Сравнение требует одинаковых хешей задач, memory mode и пар case/repetition,
@@ -573,7 +573,7 @@ python3 -m evals.compare reports/evals/previous/flash-max/baseline reports/evals
 При смене Collector или scrape job копии одного результата объединяются до
 соединения рейтинга с объяснением; метки сбора не создают дополнительный эксперимент.
 Регрессия проверяется реальным PromQL-движком без вызовов моделей:
-`AX_TEST_LIVE=1 python3 -m unittest ax_local.tests.test_eval_dashboard_promql_live`.
+`cd "$(git rev-parse --show-toplevel)" && AX_TEST_LIVE=1 python3 -m unittest ax_local.tests.test_eval_dashboard_promql_live`.
 «Набор задач» показывает имя dataset Phoenix и дату его создания в UTC:
 `popot-harness-local-782a0561684e · 2026-11-12 23:39:00 UTC`.
 Один dataset объединяет несколько моделей и запусков, поэтому дата относится
@@ -582,14 +582,13 @@ python3 -m evals.compare reports/evals/previous/flash-max/baseline reports/evals
 До импорта или при отсутствии метаданных dataset в Phoenix доступно имя без даты.
 
 Нужен уже работающий локальный AX и доступ к указанной модели через OmniRoute.
-Команды выполняются из корня проекта. Идентификатор каталога должен быть новым.
+Идентификатор каталога должен быть новым.
 
 ```bash
 docker exec popot-ax-local-api-1 python -c "from pathlib import Path; Path('/app/evals').mkdir(exist_ok=True)"
-docker cp evals/. popot-ax-local-api-1:/app/evals/
-git rev-parse HEAD
-docker exec -i popot-ax-local-api-1 python -u -m evals.baseline --output /tmp/baseline-unique-id --repetitions 2 --source-revision <HEAD_FROM_PREVIOUS_COMMAND>
-docker cp popot-ax-local-api-1:/tmp/baseline-unique-id reports/evals/
+cd "$(git rev-parse --show-toplevel)" && docker cp evals/. popot-ax-local-api-1:/app/evals/
+docker exec -i popot-ax-local-api-1 python -u -m evals.baseline --output /tmp/baseline-unique-id --repetitions 2 --source-revision "$(git rev-parse HEAD)"
+cd "$(git rev-parse --show-toplevel)" && mkdir -p reports/evals && docker cp popot-ax-local-api-1:/tmp/baseline-unique-id reports/evals/
 ```
 
 Прогоны создают собственный API/proxy/A2A процесс с отдельным файловым session
@@ -605,10 +604,10 @@ JSONL для анализа исключает reasoning и сохраняет �
 ### Метрики шлюза
 
 ```bash
-docker cp evals/gateway.mjs popot-ax-local-omniroute-1:/tmp/baseline-gateway.mjs
-docker cp reports/evals/baseline-unique-id/report.json popot-ax-local-omniroute-1:/tmp/baseline-report.json
-docker exec popot-ax-local-omniroute-1 node /tmp/baseline-gateway.mjs /tmp/baseline-report.json > reports/evals/baseline-unique-id/gateway.json
-python3 -m evals.report reports/evals/baseline-unique-id reports/evals/baseline-unique-id/gateway.json
+cd "$(git rev-parse --show-toplevel)" && docker cp evals/gateway.mjs popot-ax-local-omniroute-1:/tmp/baseline-gateway.mjs
+cd "$(git rev-parse --show-toplevel)" && docker cp reports/evals/baseline-unique-id/report.json popot-ax-local-omniroute-1:/tmp/baseline-report.json
+cd "$(git rev-parse --show-toplevel)" && docker exec popot-ax-local-omniroute-1 node /tmp/baseline-gateway.mjs /tmp/baseline-report.json > reports/evals/baseline-unique-id/gateway.json
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.report reports/evals/baseline-unique-id reports/evals/baseline-unique-id/gateway.json
 ```
 
 Экспортируются только вызовы с root session ID данного baseline. Коллектор не
@@ -676,7 +675,7 @@ readonly bind каталога `evals` и уже настроенный адми
 
 ```bash
 docker exec -w /opt/popot popot-evals-phoenix-1 python -m evals.runtime --output /tmp/runtime-before-harness-unique --hours 12 --annotate --api-key-env PHOENIX_ADMIN_SECRET
-docker cp popot-evals-phoenix-1:/tmp/runtime-before-harness-unique reports/evals/
+cd "$(git rev-parse --show-toplevel)" && mkdir -p reports/evals && docker cp popot-evals-phoenix-1:/tmp/runtime-before-harness-unique reports/evals/
 ```
 
 Без `--annotate` обращения к Phoenix только читают данные; достаточно
@@ -717,7 +716,7 @@ credentials из оригинальных payload, как сами traces. Со�
 
 ```bash
 # PHOENIX_API_KEY — в окружении; MEMBER нужен для --annotate.
-python3 -m evals.runtime --project popot-runtime --hours 12 \
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.runtime --project popot-runtime --hours 12 \
   --output reports/evals/runtime-analysis-new --annotate --publish-metrics
 ```
 
@@ -725,7 +724,7 @@ python3 -m evals.runtime --project popot-runtime --hours 12 \
 Пересчитать сохранённый снимок и сравнить с предыдущим отчётом без replay:
 
 ```bash
-python3 -m evals.runtime --input reports/evals/new/snapshot.json \
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.runtime --input reports/evals/new/snapshot.json \
   --baseline reports/evals/previous/report.json \
   --output reports/evals/trace-comparison --publish-metrics
 ```
@@ -751,7 +750,7 @@ python3 -m evals.runtime --input reports/evals/new/snapshot.json \
 Итоговый рейтинг моделей доступен по ссылке вверху дашборда. Это сохранённый
 снимок анализа, поэтому новые traces появятся после следующей публикации.
 
-Дашборд развёртывается обычным `install-evals`. `bash evals/run-all.sh` публикует
+Дашборд развёртывается обычным `install-evals`. `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh"` публикует
 runtime-анализ после захвата. После импорта каждого завершённого варианта
 `publish.sh` также читает его проект Phoenix, проверяет наличие всех импортированных
 spans и публикует снимок в Trace Evals. Это работает и для `evals.matrix`, которая
@@ -764,15 +763,16 @@ spans и публикует снимок в Trace Evals. Это работает
 завершённый trace-анализ публикуются после окончания варианта. Dataset остаётся
 прежним, пока набор сценариев не изменился.
 Уже идущая матрица использует замороженные скрипты. Чтобы добавить Trace Evals
-старому завершённому прогону, повторите `bash evals/publish.sh <baseline-directory>`
-из текущего checkout; измерения и вызовы моделей при этом не повторяются.
+старому завершённому прогону, укажите каталог его baseline, например
+`cd "$(git rev-parse --show-toplevel)" && bash evals/publish.sh reports/evals/models-before-harness/flash-max/baseline`.
+Измерения и вызовы моделей при этом не повторяются.
 
 Оператор пишет `harness.*` и `workflow.*`
 annotations в Phoenix напрямую; Prometheus публикуется на хосте с отдельной
 квитанцией `monitoring.json`. Сохранённый отчёт можно опубликовать отдельно:
 
 ```bash
-python3 -m evals.trace_metrics reports/evals/runtime-analysis-new/report.json
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.trace_metrics reports/evals/runtime-analysis-new/report.json
 ```
 
 CODE-оценки видны непосредственно у spans исходного проекта:
@@ -804,7 +804,7 @@ Legacy exporter хранил только последние 64 события �
 spans не меняются. Незавершённая запись может быть повторена по снимку:
 
 ```bash
-python3 -m evals.runtime --input reports/evals/runtime-before-harness-unique/snapshot.json --output reports/evals/runtime-recomputed-unique
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.runtime --input reports/evals/runtime-before-harness-unique/snapshot.json --output reports/evals/runtime-recomputed-unique
 ```
 
 Пересчёт без `--annotate` работает офлайн и не требует ключей. Снимки и отчёты
@@ -839,8 +839,8 @@ Email для входа — `admin@localhost`, пароль — значение
 initial password в `.env` не сбрасывает пароль пользователя.
 
 ```bash
-bash evals/up.sh
-bash evals/publish.sh reports/evals/models-before-harness/flash-max/baseline --baseline
+bash "$(git rev-parse --show-toplevel)/evals/up.sh"
+cd "$(git rev-parse --show-toplevel)" && bash evals/publish.sh reports/evals/models-before-harness/flash-max/baseline --baseline
 ```
 
 `run-all.sh` автоматически вызывает `publish.sh`. Он использует отдельный
@@ -872,8 +872,8 @@ ID сохраняются при повторной раскатке, ключи
 корневого `.env`; пользовательские подключения с другими именами не меняются.
 Без ключа соответствующий провайдер пропускается с явным статусом. Это не
 удаляет старое подключение. Ошибка bootstrap завершает запуск с ненулевым кодом.
-Непосредственный `docker compose up` запускает сервер без регистрации подключений;
-для полной раскатки используйте `bash evals/up.sh`.
+При запуске только сервиса Phoenix через Compose подключения не регистрируются.
+Для полной раскатки используйте `bash "$(git rev-parse --show-toplevel)/evals/up.sh"`.
 Сервер пересоздаётся при запуске, чтобы загрузить свежий JSON. Данные в named
 volume сохраняются; существующий AX exporter повторяет доставку из outbox.
 
@@ -890,7 +890,7 @@ volume сохраняются; существующий AX exporter повтор
 и короткой генерацией у всех четырёх провайдеров:
 
 ```bash
-PHOENIX_TEST_PROVIDERS_LIVE=1 python3 -m pytest -q -s tests/test_phoenix_providers_live.py
+cd "$(git rev-parse --show-toplevel)" && PHOENIX_TEST_PROVIDERS_LIVE=1 python3 -m pytest -q -s tests/test_phoenix_providers_live.py
 ```
 
 Это opt-in проверка с реальными ключами из `.env`; вызовы учитываются в квотах
@@ -923,15 +923,15 @@ usage и модель из OmniRoute; инструменты и сессии —
 ## Проверки оценщика
 
 ```bash
-python3 -m pytest -q tests/test_baseline.py
-node --test tests/baseline-gateway.mjs
+cd "$(git rev-parse --show-toplevel)" && python3 -m pytest -q tests/test_baseline.py
+cd "$(git rev-parse --show-toplevel)" && node --test tests/baseline-gateway.mjs
 ```
 
 Контракт экспорта проверяется с SDK из закреплённого Phoenix image, без
 обращений к модели, в отдельном контейнере:
 
 ```bash
-bash compose.sh --env-file .env -f evals/compose.yaml run --rm --no-deps -T --volume "$PWD/tests:/tests:ro" phoenix-import -m unittest discover -s /tests -p test_phoenix_export.py -v
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f evals/compose.yaml run --rm --no-deps -T --volume "$PWD/tests:/tests:ro" phoenix-import -m unittest discover -s /tests -p test_phoenix_export.py -v
 ```
 
 Небольшое число повторов даёт начальную точку сравнения, но не доказывает статистическое

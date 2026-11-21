@@ -76,7 +76,7 @@ GitHub, Sonar, provider и runtime credentials не передаются. Зав
 наличие выбранных переменных по именам, без значений. Отсутствие `gh` или
 `GH_TOKEN` не означает отсутствия `GITHUB_PERSONAL_ACCESS_TOKEN`.
 
-Применение: `bash ax_local/rebuild-worker.sh`, затем новая сессия агента.
+Применение: `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`, затем новая сессия агента.
 Существующие сессии могут сохранять прежние инструменты и настройки роли.
 
 ## Документация Context7
@@ -106,7 +106,7 @@ GitHub, Sonar, provider и runtime credentials не передаются. Зав
 
 ## Применение изменений
 
-Все команды выполняются из корня репозитория; для AX нужен Python 3.11+.
+Команды можно запускать из любого каталога этого репозитория. Для AX нужен Python 3.11+.
 
 **Phoenix** — секреты `PHOENIX_SECRET`, `PHOENIX_ADMIN_SECRET` и
 `PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD` задаются в корневом `.env`.
@@ -114,7 +114,7 @@ GitHub, Sonar, provider и runtime credentials не передаются. Зав
 в `pyproject.toml → tool.popot.build.PHOENIX_IMAGE`.
 `x-tracing` в том же JSON управляет постоянным экспортом всех рабочих ролей
 в отдельный проект. После его изменения пересоберите API/worker через
-`bash ax_local/rebuild-worker.sh`; подробности — в [гайде](../evals/README.md#постоянные-трейсы-ax).
+`bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`; подробности — в [гайде](../evals/README.md#постоянные-трейсы-ax).
 Код v2 включает исходные LLM/tool payload и управляющие события harness без
 маскирования значений, включая credentials. Логи HTTP/MCP также сохраняют исходные
 поля; `credentialRedactionEnabled=false` закреплён в deploy-конфиге OmniRoute.
@@ -132,7 +132,7 @@ Phoenix MCP предоставляет запросы чтения. `evals/confi
 Встроенный MCP и его инструменты описаны в [AX operations](../ax_local/README.md#project-operator-единая-роль-для-анализа-проекта).
 
 ```bash
-bash evals/up.sh
+bash "$(git rev-parse --show-toplevel)/evals/up.sh"
 ```
 
 `ax_local/up.sh` вызывает этот запуск автоматически. После готовности Phoenix
@@ -148,13 +148,13 @@ API Phoenix в зашифрованном виде. Пустой ключ про
 **Cognee** — после правок `memory/config.json → services`:
 
 ```bash
-bash memory/up.sh
+bash "$(git rev-parse --show-toplevel)/memory/up.sh"
 ```
 
 Оба Compose-файла подключают соседний `config.json` штатным `extends`.
 Пароли остаются в корневом `.env`. Параметры интеграции агентов с Cognee,
 включая таймауты `memory_*`, находятся в `memory/config.json → x-agent`.
-После их изменения пересоберите worker/API/MCP через `bash ax_local/rebuild-worker.sh`
+После их изменения пересоберите worker/API/MCP через `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`
 и начните новую сессию. Для прямых Python-запусков другой файл выбирается
 через `POPOT_MEMORY_CONFIG` до старта процесса.
 Общие `tool_evidence_chars` и `tool_evidence_count` остаются в `runtime.json → limits`:
@@ -163,7 +163,7 @@ bash memory/up.sh
 **Мониторинг** — после правок `monitoring.json`:
 
 ```bash
-python3 -m ax_local.cluster.resource_monitoring install
+cd "$(git rev-parse --show-toplevel)" && python3 -m ax_local.cluster.resource_monitoring install
 ```
 
 Установщик сначала применяет изменённые ресурсы Prometheus и ждёт его готовности,
@@ -189,7 +189,7 @@ Prometheus имеет лимит памяти 2Gi и requests 100m/512Mi: лим
 лучше завершить до обновления общих ConfigMap. Подготовить окружение без LLM:
 
 ```bash
-python3 -m ax_local.cluster.holmes --prepare
+cd "$(git rev-parse --show-toplevel)" && python3 -m ax_local.cluster.holmes --prepare
 ```
 
 `max_steps` ограничивает цикл инструментов; `max_output_tokens` передаётся
@@ -200,7 +200,7 @@ python3 -m ax_local.cluster.holmes --prepare
 или моделей в `../evals/config.json → x-evals.variants`:
 
 ```bash
-bash ax_local/compose.sh run --rm omniroute-init
+bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" run --rm omniroute-init
 ```
 
 Bootstrap использует секреты из `.env` и сверяет результат с JSON. Повторный
@@ -226,7 +226,7 @@ bootstrap удаляет прежние переопределения из со
 Штатные ограничения квоты и cooldown шлюза продолжают действовать и могут
 удерживать модель дольше. Состояние run хранится в процессе OmniRoute и
 сбрасывается при его перезапуске. Для применения этой настройки перезапустите
-шлюз: `bash ax_local/compose.sh up -d --no-deps --force-recreate omniroute`.
+шлюз: `bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" up -d --no-deps --force-recreate omniroute`.
 Исходные пользовательские требования runtime отдельно передаёт в системном
 блоке текущей задачи, чтобы они сохранялись при сокращении истории шлюзом.
 `quotaPreflight.enabled=true` позволяет пропускать известную исчерпанную квоту;
@@ -241,13 +241,13 @@ bootstrap удаляет прежние переопределения из со
 **Роли, профили, runtime, `.env`** — перезапустите API/MCP со свежим worker:
 
 ```bash
-bash ax_local/rebuild-worker.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 **Версии сервисов или полное окружение**:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 Топология Docker и хранилища остаются в `ax_local/compose.yaml`,

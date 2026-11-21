@@ -101,7 +101,7 @@ Phoenix; чувствительные данные нельзя раскрыва
 различие runtime-оценок и controlled baseline. Итоговые отчёты передаются
 артефактами; полный JSON сжат в `.json.gz`, чтобы соблюдать лимит текста.
 Права MEMBER задаются в `evals/config.json → x-operator` и проверяются
-bootstrap при `bash evals/up.sh`; исходный пользовательский ключ сохраняется.
+bootstrap при `bash "$(git rev-parse --show-toplevel)/evals/up.sh"`; исходный пользовательский ключ сохраняется.
 Пример запроса роли: «Запусти runtime-evals за 12 часов, опубликуй оценки,
 разбери полноту данных, latency и расход по ролям; приложи отчёты».
 
@@ -151,7 +151,7 @@ shell или ключей провайдеров. Пароль Cognee перед
 
 `up.sh` заранее кеширует закреплённый образ Holmes и подготавливает инструменты
 без запроса к модели. При обновлении только образа worker и уже существующем
-кеше достаточно `bash ax_local/rebuild-worker.sh`.
+кеше достаточно `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`.
 
 ## Harness2 для ролей AX
 
@@ -283,7 +283,7 @@ setup проекта; runtime не придумывает её по одному
 После изменения кода, образа или ролей:
 
 ```bash
-bash ax_local/rebuild-worker.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 Новые настройки применяются после перезапуска API и создания новой сессии;
@@ -292,8 +292,8 @@ bash ax_local/rebuild-worker.sh
 Проверка ядра и ограничений доступа:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_harness2
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_harness2_execution
+cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_harness2
+cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_harness2_execution
 ```
 
 Для сквозных проверок нужны Python 3.12, группы `harness2`/`mcp` и зависимости
@@ -374,7 +374,7 @@ cron сохраняют свой прежний порядок завершен�
 Проверка на локальном AX/Substrate без вызовов модели:
 
 ```bash
-AX_TEST_LIVE=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_session_lifecycle_live
+cd "$(git rev-parse --show-toplevel)" && AX_TEST_LIVE=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_session_lifecycle_live
 ```
 
 Тест требует три настоящих цикла suspend/resume одного Task с сохранением
@@ -403,12 +403,12 @@ FIFO до **3600 секунд (1 часа)**. Слот резервируетс�
 Checkpoint/suspend такую отметку не создают, поэтому обычное возобновление
 сохранённой сессии сохраняется. Новый Actor получает другой UID.
 
-Проверка `AX_TEST_STOP_LIVE=1 python3 -m unittest ax_local.tests.test_worker_stop_live`
+Проверка `cd "$(git rev-parse --show-toplevel)" && AX_TEST_STOP_LIVE=1 python3 -m unittest ax_local.tests.test_worker_stop_live`
 требует локального Docker/AX и установленной lifecycle-защиты. Она отменяет
 собственные тестовые задачи, проверяет исчезновение реальных gVisor-процессов
 и отсутствие свежих метрик через 25 секунд. Одного исчезновения Task для этой
 проверки недостаточно. Node-исправление можно установить через
-`python3 ax_local/cluster/substrate_cleanup.py --apply --atelet-only`,
+`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/substrate_cleanup.py --apply --atelet-only`,
 не перезапуская gVisor worker pods с чужими активными задачами.
 
 Параметры `max_workers`, `warm_workers`, `worker_pool_idle_seconds` и
@@ -480,7 +480,7 @@ registry, общие зависимости и build cache не очищаютс
 ненулевой код `up.sh`; повторить её отдельно можно командой:
 
 ```bash
-python3 ax_local/cluster/deployment_cleanup.py
+cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/deployment_cleanup.py
 ```
 
 HTTP, cron и A2A используют общий лимит runner. Для A2A действует также
@@ -505,7 +505,7 @@ HTTP/MCP-клиент должен также допускать такое дл
 
 Версии MCP-пакетов для gateway и AX worker: они закреплены в корневом
 `pyproject.toml`, в группах `mcp` и `worker`. Сервер, клиент worker, адаптер
-Cognee и совместимые Fetch/Git используют SDK 2.x. После изменения версий `bash ax_local/up.sh`
+Cognee и совместимые Fetch/Git используют SDK 2.x. После изменения версий `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`
 пересобирает образы. Сервер поддерживает протокол `2026-07-28` и совместимые
 запросы `2025-11-25` из примеров ниже; клиент worker согласует версию автоматически.
 
@@ -527,7 +527,7 @@ reasoning без видимого ответа, наблюдавшийся в э
 цепочек из-за некорректных аргументов инструментов.
 Дочерняя задача выбирает профиль своей роли. При необходимости reasoning можно
 включить отдельно, проверив поддержку и бюджет именно выбранной модели.
-После изменения профилей выполните `bash ax_local/up.sh` и начните новую сессию.
+После изменения профилей выполните `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` и начните новую сессию.
 У локального `qwen2.5-coder:14b` thinking-режим не заявлен; профили Ollama
 сейчас не назначены ролям.
 Это настройка профиля; в аргументы MCP `run_task` её добавлять не нужно.
@@ -596,7 +596,7 @@ A2A-ответа прогресс дополнительно сокращает�
 без вызова модели:
 
 ```bash
-AX_TEST_LIVE_QUEUE=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_worker_queue_live
+cd "$(git rev-parse --show-toplevel)" && AX_TEST_LIVE_QUEUE=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_worker_queue_live
 ```
 
 ## Где что находится
@@ -610,8 +610,8 @@ after indexing. Details: [memory/README.md](../memory/README.md).
 `["engineering/codebase-design", "engineering/tdd"]`. API проверяет пути,
 а AX worker загружает выбранные Markdown-файлы в инструкции harness до
 начала обслуживания сессии. Подробности и каталог: [skills/README.md](../skills/README.md).
-После изменения навыков выполните `bash ax_local/rebuild-worker.sh` из корня
-репозитория и начните новую сессию. В логах воркера появится `skills_loaded`.
+После изменения навыков выполните `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`
+и начните новую сессию. В логах воркера появится `skills_loaded`.
 
 | Путь | Назначение |
 | --- | --- |
@@ -642,10 +642,10 @@ after indexing. Details: [memory/README.md](../memory/README.md).
 Исправные pod не перезапускаются. Такая же проверка есть в `rebuild-worker.sh`.
 CLI проверки собирается один раз из закреплённой версии Substrate в `.local`.
 
-После перезапуска Docker/kind выполняйте из корня репозитория:
+После перезапуска Docker/kind выполните:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 Ожидание ограничено `ax.startup_timeout_seconds` (по умолчанию 300 секунд).
@@ -693,7 +693,7 @@ Shell и MCP выбранной роли получают
 `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`;
 они имеют приоритет над `user.name` и `user.email` в Git-конфигурации репозитория.
 Агенты сохраняют эту идентичность, а своё участие указывают в `Assisted-by`.
-Для применения изменений пересоберите worker через `bash ax_local/rebuild-worker.sh`
+Для применения изменений пересоберите worker через `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`
 и начните новую сессию: существующие sandbox/snapshot сохраняют старый runtime.
 Опубликованная история автоматически не переписывается.
 AX v0.3.1 сохраняет переданные значения как литералы в спецификации Task;
@@ -735,12 +735,12 @@ bundle через ConfigMap; проверки TLS у Python, Node и Holmes ос
 Неполный, просроченный или не соответствующий ключу комплект останавливает запуск.
 Сертификат сервера действует год, CA — десять лет; обновление сертификатов выполняется вручную.
 
-`bash ax_local/up.sh` экспортирует публичный CA для Holmes в
+`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` экспортирует публичный CA для Holmes в
 `ax_local/.local/omniroute-ca.pem`. Для отдельного экспорта после запуска профиля:
-`python3 ax_local/omniroute_tls.py export`. Импортируйте этот CA в доверенные
+`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/omniroute_tls.py export`. Импортируйте этот CA в доверенные
 сертификаты браузера, чтобы открыть локальную панель без предупреждения.
 При запуске provisioning непосредственно на хосте задайте доверие для команды:
-`SSL_CERT_FILE=ax_local/.local/omniroute-ca.pem python3 ax_local/omniroute.py`.
+`cd "$(git rev-parse --show-toplevel)" && SSL_CERT_FILE=ax_local/.local/omniroute-ca.pem python3 ax_local/omniroute.py`.
 Приватные ключи из volume экспортировать или добавлять в репозиторий не нужно.
 
 Маршруты обновлены после реальных проверок 2026-11-16. NVIDIA Nemotron 3.5
@@ -907,7 +907,7 @@ Bootstrap требует существующий `OLLAMA_API_KEY`, переда
    останавливает настройку до изменений. Пароль первого входа не заменяет пароль
    уже настроенной панели.
 
-2. Выполните `bash ax_local/up.sh`. Если хотя бы одна роль использует
+2. Выполните `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`. Если хотя бы одна роль использует
    `omniroute_free`/`omniroute_cloud`, launcher автоматически выбирает профиль шлюза
    и обязательную зависимость `gateway healthy → omniroute-init completed → AX API`.
    При ошибке настройки запуск API/MCP завершается ошибкой.
@@ -925,7 +925,7 @@ Bootstrap требует существующий `OLLAMA_API_KEY`, переда
    Чтобы применить конфиг отдельно от AX:
 
    ```bash
-   bash ax_local/compose.sh run --rm omniroute-init
+   bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" run --rm omniroute-init
    ```
 
    Ключ получает модели из targets, `evals/config.json → x-evals.variants` и ручных
@@ -946,7 +946,7 @@ Bootstrap требует существующий `OLLAMA_API_KEY`, переда
 3. В `config/roles/` общие роли выбирают `"agent": "omniroute_free"`,
    `backend_engineer`, `frontend_engineer`, `code_reviewer` и `qa_engineer` —
    `"agent": "omniroute_cloud"` с `OMNIROUTE_CLOUD_MODEL=ax-ollama` из `.env`. Примените конфигурацию
-   через `bash ax_local/up.sh` и начните новую сессию. Проверочный MCP-вызов:
+   через `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` и начните новую сессию. Проверочный MCP-вызов:
 
    ```json
    {"name":"run_task","arguments":{"role":"analyst","task":"Используй calculate для 17 * 19 и сообщи результат."}}
@@ -977,10 +977,10 @@ OmniRoute могут содержать секреты и не должны по
 Офлайн-проверка профиля, tool loop и изоляции ключа:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_omniroute
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_omniroute_provision ax_local.tests.test_up
+cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_omniroute
+cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_omniroute_provision ax_local.tests.test_up
 # Отдельный экземпляр без внешней сети и реальных ключей; нужен Docker и Python-образ из pyproject.toml.
-AX_TEST_OMNIROUTE_LIVE=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_omniroute_provision_live
+cd "$(git rev-parse --show-toplevel)" && AX_TEST_OMNIROUTE_LIVE=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_omniroute_provision_live
 ```
 
 ## Автономное выполнение
@@ -1508,7 +1508,7 @@ Reviewer может запускать shell-проверки, читать фа
 
 GitHub MCP авторизуется автоматически через `GITHUB_PERSONAL_ACCESS_TOKEN` из `.env`.
 Для чтения репозиториев нужны права чтения, для изменений через `backend_engineer` —
-права записи в целевой репозиторий. После обновления выполните `bash ax_local/up.sh`
+права записи в целевой репозиторий. После обновления выполните `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`
 и создайте новую сессию с `sessionId: ""`.
 
 Роль без `allowed_roles` или с пустым списком не получает инструмент делегирования.
@@ -1547,10 +1547,10 @@ HTTP, A2A и cron используют общие `max_workers` и
 При нехватке времени этот запрос выполняется раньше. Достигнутый лимит раундов
 не приводит к потере результата через HTTP 502 и не разрешает повторять записи.
 
-После изменения настроек или кода выполните из корня репозитория:
+После изменения настроек или кода выполните:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 ## Задачи по расписанию
@@ -1608,8 +1608,8 @@ POSIX-семафоры multiprocessing/Ansible доступны всем инс�
 находится вне пользовательского workspace: `/run/popot/chat.sock`, в каталоге
 root с правами `0700`. Инструменты не могут подменить его. Права записи в `/`
 сохраняются; это позволяет инструментам запускать Python и читать его библиотеки.
-После обновления нужны новая адаптация контроллера (`bash ax_local/cluster/controller_tools.sh`)
-и пересборка API/worker (`bash ax_local/up.sh`); существующие Tasks используют старый шаблон.
+После обновления нужны новая адаптация контроллера (`bash "$(git rev-parse --show-toplevel)/ax_local/cluster/controller_tools.sh"`)
+и пересборка API/worker (`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`); существующие Tasks используют старый шаблон.
 
 Для проверки через подключённый к Codex/Claude `popot-ax` MCP попросите:
 
@@ -1640,7 +1640,7 @@ API. Например, `mcp_discovery_failed` означает сбой подк
 дочерней роли до вызова модели. Полный текст исключения в A2A-ответ не попадает.
 
 ```bash
-bash compose.sh --env-file .env -f ax_local/compose.yaml logs --tail=500 api | grep '"event": "ax_delegation"'
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml logs --tail=500 api | grep '"event": "ax_delegation"'
 ```
 
 Новая задача создаёт отдельную сессию. Ответ содержит `outcome.status`:
@@ -1781,7 +1781,7 @@ AX API сохраняет запуск от root для чтения локал�
 для этого API принято как Accepted; права kubeconfig не ослабляются.
 
 Docker-образы устанавливают SDK автоматически. Для локальных Python-проверок
-установите `python3 -m pip install --group ax` из корня репозитория
+установите `cd "$(git rev-parse --show-toplevel)" && python3 -m pip install --group ax`
 (нужен pip 25.1 или новее). Версии Python-зависимостей всех образов и CI
 задаются только в `pyproject.toml`.
 Проверка реальных sandbox без вызова модели: скопируйте
@@ -1795,7 +1795,7 @@ nginx и базовых образов Python/Go/Node задаются в одн
 `pyproject.toml`, в секции `[tool.popot.build]`. Её читает
 `ax_local/cluster/build_versions.py`; bootstrap и оба AX Dockerfile получают
 от него проверенные shell-переменные, а проверки локальных патчей и Holmes — словарь.
-Для Compose используйте `bash compose.sh --env-file .env -f ax_local/compose.yaml ...`:
+Для Compose используйте [обёртку проекта](../compose.sh):
 обёртка загружает версии и передаёт образы в Dockerfile через именованные build contexts.
 `up.sh`, bootstrap и `rebuild-worker.sh` делают это автоматически. Для ручного
 `docker build` передайте `--build-context python-base=docker-image://<PYTHON_IMAGE>`
@@ -1835,7 +1835,7 @@ Substrate следующий bootstrap/rebuild восстанавливает в
 Запуск отдельно на подготовленном кластере:
 
 ```bash
-python3 ax_local/cluster/gvisor_runtime.py
+cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/gvisor_runtime.py
 ```
 
 Существующие snapshots сохраняют runtime, которым были созданы; новый pin
@@ -1855,10 +1855,10 @@ AX-скрипты используют встроенный `tomllib`. `up.sh` �
 в `ax_local/.local/bin`; `kind` ставит скрипт Agent Substrate.
 Первый запуск скачивает исходники и контейнерные образы и может занять время.
 
-Из корня репозитория:
+Запустите AX из любого каталога этого репозитория:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 При первом запуске команда подготавливает локальный кластер, собирает worker и
@@ -1877,14 +1877,14 @@ bash ax_local/up.sh
 а `nvidia_nim` — `NVIDIA_MODEL` и `NVIDIA_API_KEY`. Затем примените настройки:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 Python-пакет на хосте устанавливать не нужно. Команда запуска сама готовит
 kubeconfig для API-контейнера при первом
 старте.
 
-Ранее запущенный на хосте `python3 -m ax_local.server` можно остановить через
+Ранее запущенный на хосте модуль `ax_local.server` можно остановить через
 `Ctrl+C`: Compose запускает собственный API контейнер.
 
 Bootstrap фиксирует AX на `v0.3.1`, Substrate — на commit из его `go.mod`,
@@ -1904,7 +1904,7 @@ Bootstrap фиксирует AX на `v0.3.1`, Substrate — на commit из е
 Проверьте контейнеры и вызов существующего MCP инструмента:
 
 ```bash
-bash compose.sh --env-file .env -f ax_local/compose.yaml ps db api mcp-server
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml ps db api mcp-server
 curl --fail-with-body -sS http://127.0.0.1:8003/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
@@ -1915,7 +1915,7 @@ curl --fail-with-body -sS http://127.0.0.1:8003/mcp \
 Логи API и MCP при проверке:
 
 ```bash
-bash compose.sh --env-file .env -f ax_local/compose.yaml logs -f api mcp-server
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml logs -f api mcp-server
 ```
 
 Таймаут одного запроса к модели задаётся в
@@ -1938,16 +1938,16 @@ AX-прокси вычитает `proxy.response_margin_seconds` из `ax_local/
 Таймаут локальной команды по-прежнему завершает ход.
 В логах видны `attempt` и `model_retry`. Повтор генерации может дополнительно
 тарифицироваться провайдером. HTTP 401/403 повторно не запрашиваются.
-После изменения конфигурации/кода примените `bash ax_local/up.sh`.
+После изменения конфигурации/кода примените `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`.
 
 Первый `run_task` ждёт готовности AX Task до `ax.startup_timeout_seconds` из
 `config/runtime.json`; `curl` до ответа ничего не выводит. Если ожидание
 затянулось, проверяйте фазу Task в другом терминале, пока запрос выполняется:
 
 ```bash
-bash compose.sh --env-file .env -f ax_local/compose.yaml exec -T api \
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml exec -T api \
   ax --context=kind-popot-ax --atespace=ate-demo-counter get tasks
-bash compose.sh --env-file .env -f ax_local/compose.yaml logs --since=10m api \
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml logs --since=10m api \
   | rg 'AX task|POST /tasks'
 ```
 
@@ -1972,7 +1972,7 @@ MCP инструменты: `run_task`, `send_message`, `list_chats` и `get_cha
 
 ## Восстановление сессии после ошибки очистки workspace
 
-Обычная пересборка `bash ax_local/rebuild-worker.sh` и первоначальный
+Обычная пересборка `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"` и первоначальный
 `bootstrap.sh` также собирают Substrate API с очисткой golden-копий
 шаблонов. Удаление `ActorTemplate` берёт тот же lease, что и фоновый reconciler,
 завершает его actor в `ate-golden` и держит lease до удаления шаблона.
@@ -1993,7 +1993,7 @@ exit status 128`, примените локальное исправление �
 Substrate:
 
 ```bash
-python3 ax_local/cluster/substrate_cleanup.py --apply
+cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/substrate_cleanup.py --apply
 ```
 
 Без `--apply` команда только выводит описание изменений. При применении она
@@ -2098,11 +2098,11 @@ undo already published GitHub reviews/comments; inspect them before retrying.
 
 ### HolmesGPT: диагностика AX в kind
 
-Запуск по запросу из корня репозитория, после `bash ax_local/up.sh` и запуска
+Запуск по запросу, после `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` и запуска
 OmniRoute:
 
 ```bash
-python3 -m ax_local.cluster.holmes "Почему перезапускаются AX workers? Проверь состояние, события и логи."
+cd "$(git rev-parse --show-toplevel)" && python3 -m ax_local.cluster.holmes "Почему перезапускаются AX workers? Проверь состояние, события и логи."
 ```
 
 Команда запускает Kubernetes Job в `ax-diagnostics`, используя официальный образ
@@ -2171,9 +2171,9 @@ env, команды и сообщения termination в результат не
 Проверка ограничений:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_holmes
-kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can-i list pods -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
-kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can-i get secrets -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
+cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_holmes
+cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can-i list pods -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
+cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can-i get secrets -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
 ```
 
 Ожидается `yes` для pod и `no` для secrets. Изменение модели применяется к
@@ -2181,7 +2181,7 @@ kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can
 
 ### Мониторинг ресурсов локального кластера
 
-`bash ax_local/up.sh` настраивает существующий Prometheus и запускает Grafana:
+`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` настраивает существующий Prometheus и запускает Grafana:
 <http://127.0.0.1:3002/d/popot-resources>. Панель доступна локально без входа,
 с правами просмотра. Можно выбирать namespace, pod, role, task и имя процесса.
 Подробный `debug`-экспорт traces/metrics Collector отключён; реальные экспорты
@@ -2231,7 +2231,7 @@ and role` и список `Agents involved in selected period` показыва�
   копируется на PVC с краткой остановкой записи только в Prometheus.
 
 Отдельно установить/обновить мониторинг:
-`python3 ax_local/cluster/resource_monitoring.py install`.
+`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/resource_monitoring.py install`.
 При запуске `up.sh` и `rebuild-worker.sh` мониторинг устанавливается/обновляется:
 применяются настройки сервисов, PVC и оба дашборда evals, затем проверяется
 HTTP-доступность Grafana. После готовности сервисов восстанавливаются метрики
@@ -2247,15 +2247,15 @@ HTTP-доступность Grafana. После готовности серви�
 Рабочее соединение сохраняется; зависший туннель этого проекта перезапускается.
 Скрипт ждёт восстановления до 30 секунд, затем сообщает об ошибке и путь к логу.
 Для отдельной проверки и восстановления используйте
-`python3 ax_local/cluster/resource_monitoring.py ensure-forward`.
+`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/resource_monitoring.py ensure-forward`.
 Команда `forward` запускает supervisor в текущем терминале.
 Его лог: `ax_local/.local/resource-monitoring-forward.log`. Соединение слушает
 только `127.0.0.1` и автоматически восстанавливается после замены pod Grafana.
 Установщик проверяет локальный kind context; production-кластеры не поддерживает.
 
 Изменения сборщика процессов попадают в новые Task после
-`bash ax_local/rebuild-worker.sh`. Проверка без обращений к модели:
-`AX_TEST_LIVE=1 python3 -m unittest ax_local.tests.test_resource_monitoring_live`.
+`bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`. Проверка без обращений к модели:
+`cd "$(git rev-parse --show-toplevel)" && AX_TEST_LIVE=1 python3 -m unittest ax_local.tests.test_resource_monitoring_live`.
 
 ### Инструменты и файловые гарантии worker
 

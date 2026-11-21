@@ -15,12 +15,18 @@ that deployment is not migrated or deleted automatically.
 
 Requirements and bootstrap details: [AX setup](ax_local/README.md#подготовка).
 Use Python 3.11+ for the AX scripts, a running Docker daemon, Git, Go and kubectl.
+You can run the shell examples from any directory in this Git checkout.
 
 ```bash
-cp .env.example .env
-# Set POPOT_DB_PASSWORD and the credentials/models for the roles you use.
-# OmniRoute roles also need its dashboard password, gateway key and upstream keys.
-bash ax_local/up.sh
+cd "$(git rev-parse --show-toplevel)" && (test -f .env || cp .env.example .env)
+```
+
+Set `POPOT_DB_PASSWORD` and the credentials and models for your roles in the root
+`.env`. OmniRoute roles also need its dashboard password, gateway key and upstream
+keys. Then start AX:
+
+```bash
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 The launcher starts AX, memory, resource monitoring and Phoenix, including its
@@ -55,8 +61,8 @@ tests/            API, harness, MCP, roles, sessions and configuration tests
 `popot_agents` remains the Python package used by AX. It no longer launches
 worker containers through Docker or provides a separate API entrypoint.
 
-Run local tests with `python -m pytest`.
-Install test and runtime dependencies with `python -m pip install --group ci`
+Run local tests with `cd "$(git rev-parse --show-toplevel)" && python -m pytest`.
+Install test and runtime dependencies with `cd "$(git rev-parse --show-toplevel)" && python -m pip install --group ci`
 (requires pip 25.1 or newer).
 Pytest prints skip reasons by default. The shared root `conftest.py` gives both
 Python suites a separate tool workspace for each test.
@@ -66,7 +72,7 @@ Python suites a separate tool workspace for each test.
 Ручной запуск всех текущих evals на работающем локальном AX/Phoenix:
 
 ```bash
-bash evals/run-all.sh
+bash "$(git rev-parse --show-toplevel)/evals/run-all.sh"
 ```
 
 Команда собирает runtime-оценки накопленных трейсов, выполняет все шесть
@@ -79,7 +85,7 @@ runtime-evals описаны в [руководстве evals](evals/README.md).
 Сравнение моделей и параметров на одинаковых сценариях:
 
 ```bash
-python3 -m evals.matrix --output reports/evals/models-before-harness4
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness4
 ```
 
 После сбоя: та же команда с `--resume` продолжает публикацию сохранённых
@@ -93,7 +99,7 @@ python3 -m evals.matrix --output reports/evals/models-before-harness4
 зелёное Δ означает улучшение с учётом направления метрики, красное — ухудшение.
 Проверенный успех, фиксированный judge и самооценка агента показаны отдельно.
 Дашборд устанавливается при развёртывании мониторинга; для существующей установки:
-`python3 ax_local/cluster/resource_monitoring.py install-evals`.
+`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/resource_monitoring.py install-evals`.
 
 
 [GitHub Actions CI](.github/workflows/ci.yml) runs on branch pushes, pull requests,
@@ -162,7 +168,7 @@ this versioned workflow. SonarCloud continues to report its own Quality Gate.
 
 ## Project memory and graph UI
 
-`bash ax_local/up.sh` also starts Cognee. Open **http://localhost:3001** and sign
+`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` also starts Cognee. Open **http://localhost:3001** and sign
 in as `default_user@example.com` using `COGNEE_PASSWORD` from `.env` (generated
 privately by the launcher). Select a project dataset under **Brains** to inspect
 its indexed graph. Memory persists independently of AX Tasks. See
@@ -189,7 +195,7 @@ Workers and MCP read the shared runtime and memory files; only the AX deployment
 `POPOT_MEMORY_CONFIG` and `POPOT_AX_CONFIG` select alternate files before startup. Cluster scripts read the
 repository's `ax_local/config.json`. Missing or unknown settings fail validation.
 
-After changing deployment settings, roles or profiles, run `bash ax_local/up.sh`.
+After changing deployment settings, roles or profiles, run `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`.
 Start a new session for changed role instructions or a new worker image. Existing
 sessions keep their saved role configuration and checkpoint.
 
@@ -254,7 +260,7 @@ AX uses the role's profile from `config/agents.json`: its
 `model_env` names the model variable in `.env`, and `model_parameters` reaches
 the worker via `HARNESS_MODEL_PARAMETERS_JSON`. Delegated and scheduled tasks
 use their own role's profile. These are deployment settings, not additional
-`run_task` arguments. Rebuild after editing the profile (`bash ax_local/up.sh`
+`run_task` arguments. Rebuild after editing the profile (`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`
 for AX); new workers receive the settings.
 
 Provider credentials and deployment
@@ -338,15 +344,15 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/63 порешай проблемы и подготовь к merge и sonarqube все порешай и подтяни main и порезолвь конфликты и https://github.com/YauheniPo/popot-agents/security/code-scanning
+https://github.com/YauheniPo/popot-agents/pull/63 порешай проблемы и подготовь к merge и sonarqube все порешай и подтяни main, порезолвь конфликты и https://github.com/YauheniPo/popot-agents/security/code-scanning
 TASK_TEXT
-)" ROLE='' SESSION_ID='' bash ax_local/run-mcp-task.sh
+)" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 ```bash
 TASK="$(cat <<'TASK_TEXT'
 https://github.com/YauheniPo/popot-agents/security/code-scanning
 TASK_TEXT
-)" ROLE='' SESSION_ID='' bash ax_local/run-mcp-task.sh
+)" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 The closing `TASK_TEXT` marker must stand alone, without indentation, and must not
 occur as a separate line inside the request. Command substitution (`$(...)`)
@@ -357,14 +363,14 @@ request, then press **Ctrl+D on an empty line** to send it. Here `TASK` stays em
 and the script reads stdin, preserving trailing newlines too:
 
 ```bash
-TASK='' ROLE='' SESSION_ID='' bash ax_local/run-mcp-task.sh
+TASK='' ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
 An empty or unset `TASK` reads the request from stdin. A nonempty `TASK` takes
 precedence, so existing one-line commands also work:
 
 ```bash
-TASK='проверь систему и найди что можно улучшить и исправить' ROLE='project_operator' SESSION_ID='' bash ax_local/run-mcp-task.sh
+TASK='проверь систему и найди что можно улучшить и исправить' ROLE='project_operator' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
 `TASK` is always one plain-text user message: JSON, XML, Markdown, code, quotes,
@@ -388,7 +394,7 @@ tools. This is fixed for the session; omit it when continuing that session.
 For example:
 
 ```bash
-TASK='Проверь PR #92 самостоятельно' ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true bash ax_local/run-mcp-task.sh
+TASK='Проверь PR #92 самостоятельно' ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
 The script generates `CALL_ID` and `PROGRESS_TOKEN` for each new request. After
@@ -401,7 +407,7 @@ To add a comment while an agent is working, use its `sessionId` (use the child
 agent's ID to address that executor directly):
 
 ```bash
-TASK='Учти новый API contract перед правками' ROLE='' SESSION_ID='<active sessionId>' bash ax_local/run-mcp-task.sh
+TASK='Учти новый API contract перед правками' ROLE='' SESSION_ID='<active sessionId>' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
 The call returns `202 queued` with an `interventionId` without waiting for the
@@ -589,10 +595,10 @@ fail validation. The total skill prompt budget is
 The selected files are baked into the images. After changing skills, rebuild:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
-For a worker-only rebuild use `bash ax_local/rebuild-worker.sh`. Running chat workers keep
+For a worker-only rebuild use `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`. Running chat workers keep
 their startup snapshot. A resumed session keeps its saved skill selection and,
 if its worker has stopped, loads those skills from the new worker image. Start a
 new session to use a changed role selection. The imported upstream version and
@@ -753,7 +759,7 @@ Remote MCP connection settings live in `config/runtime.json`:
 | `mcp.discovery_backoff_seconds` | 1 | Base delay multiplied by the failed attempt number (1s, then 2s by default) |
 
 Durations must be positive finite numbers; attempts must be a positive integer.
-Rebuild with `bash ax_local/rebuild-worker.sh` to apply changes to new AX workers.
+Rebuild with `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"` to apply changes to new AX workers.
 Discovery is also bounded by the remaining turn budget. Progress includes
 `mcp_discovery_started`, `mcp_discovery_retry`,
 `mcp_discovery_completed`, and `mcp_discovery_failed`, identifying the server.
@@ -772,20 +778,20 @@ The same file's `[tool.popot.build]` section pins AX, Substrate, ko, kubectl,
 OmniRoute, Holmes, Cognee, Phoenix, PostgreSQL, nginx and the Python/Go/Node base images.
 Cognee also pins the UI source commit and archive SHA256; update its version,
 commit and checksum together. Launchers load these values automatically.
-For Compose commands, use `bash compose.sh --env-file .env -f <compose-file> ...`.
+For example, list AX containers with `cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml ps`.
 The wrapper requires Python 3.11+ and passes the pins to Docker Compose, which
 supplies Dockerfile build contexts and arguments. Versions in `pyproject.toml` take precedence
 over the shell and `.env`.
 
 The `worker` dependency group includes the SDK and compatible Fetch/Git servers.
 After changing versions, rebuild the worker and MCP images
-(`bash ax_local/up.sh` for AX).
+(`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` for AX).
 
-For local SDK development, run from the repository root with Python 3.10+:
+For local SDK development, use Python 3.10+:
 
 ```bash
 python -m pip install --upgrade 'pip==26.3'
-python -m pip install --group mcp
+cd "$(git rev-parse --show-toplevel)" && python -m pip install --group mcp
 ```
 
 `backend_engineer` also connects to the [official remote GitHub MCP server](https://github.com/github/github-mcp-server#remote-github-mcp-server)
@@ -842,7 +848,7 @@ responses, and fail on DNS or socket connection attempts. No GitHub secret or
 repository write permission is needed in CI.
 
 ```bash
-python -m unittest discover -s tests -p 'test_mcp_remote.py'
+cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s tests -p 'test_mcp_remote.py'
 ```
 
 These checks validate client behavior, not a real token's validity or permissions.
@@ -1011,7 +1017,7 @@ routing before the model request. Explicit no-delegation and analysis-only
 requests are part of its instructions and the original context passed to children;
 role allowlists and child-result validation remain enforced by the runtime.
 
-After these changes run `bash ax_local/up.sh` and start a new session
+After these changes run `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` and start a new session
 (`"sessionId": ""`) to load the new tools and instructions.
 
 ## Chats and worker lifecycle
@@ -1073,9 +1079,9 @@ virtual environment as described above.
 
 ```bash
 python -m pip install --upgrade 'pip==26.3'
-python -m pip install --group ci
-python -m unittest discover -s tests -p 'test_*.py'
-python -m unittest discover -s ax_local/tests -p 'test_*.py'
+cd "$(git rev-parse --show-toplevel)" && python -m pip install --group ci
+cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s tests -p 'test_*.py'
+cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s ax_local/tests -p 'test_*.py'
 ```
 
 Live cluster, provider and database checks require their documented opt-in
