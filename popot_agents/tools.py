@@ -253,7 +253,9 @@ def export_artifacts(timeout_seconds=None, *, repository_revision=None, reposito
         if repository_published:
             arguments['repository_published'] = True
         return json.loads(_file_action('export_artifacts', arguments, timeout_seconds))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        raise ToolExecutionError('Artifact export timed out; keep the sandbox for retry') from None
+    except (OSError, ValueError):
         raise ToolExecutionError('Artifact export did not complete; keep the sandbox for retry') from None
 
 

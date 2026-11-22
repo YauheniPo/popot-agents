@@ -308,6 +308,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         raise ValueError("HARNESS_TURN_TIMEOUT_SECONDS must be positive")
     if deadline is None:
         deadline = time.monotonic() + turn_timeout
+    allowed = role_config.get("tools", [])
+    export_deadline = deadline
+    repository_handoff = (role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
+                          and 'bash' in allowed
+                          and role_config.get('permissions', {}).get('shell') is True)
+    if repository_handoff:
+        # Leave part of the remaining turn for the file worker even if the final model request times out.
+        deadline -= min(RUNTIME['timeouts']['file_action_seconds'], max(0, deadline - time.monotonic()) / 10)
     _trace('harness_started', telemetry_version=VERSION,
            harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            input_sha256=payload_attributes('input', task)['popot.input.sha256'],
@@ -371,7 +379,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                          'with your available tools and skills. Continue unfinished work across turns; '
                          'return verified results or a genuine blocker.' if role_config.get('_disable_delegation')
                          else '\n\n' + render_prompt('workflow/coordinator'))
-    allowed = role_config.get("tools", [])
     if 'bash' in allowed:
         instructions += '\n\n' + render_prompt('tools/inspection')
         tool_env = safe_tool_env()
@@ -763,9 +770,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             outcome['resolved_delegations'] = resolved_delegations
         try:
             checkout = export_revision = None
-            if (role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
-                    and 'bash' in allowed and role_config.get('permissions', {}).get('shell') is True
-                    and reason != 'child_pending'):
+            if repository_handoff and reason != 'child_pending':
                 if status != 'completed':
                     # An unfinished implementation can be ahead of the published PR.
                     checkout = latest_checkout_head(tool_evidence)
@@ -776,7 +781,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 pr_reads = [r for r in tool_evidence if r.get('tool') == 'mcp__github__pull_request_read']
                 if acceptance_revision([], pr_reads, pull_request) == export_revision:
                     repository_export['repository_published'] = True
-            exported = export_artifacts(timeout_seconds=max(.1, deadline - time.monotonic()), **repository_export)
+            exported = export_artifacts(timeout_seconds=max(0, export_deadline - time.monotonic()), **repository_export)
             if checkout and checkout != outcome.get('revision'):
                 try:
                     if bundle_from_artifacts(exported, checkout):
@@ -790,21 +795,24 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         except (ArtifactError, ToolExecutionError) as exc:
             outcome.update(status='partial', reason='artifact_export_failed')
             outcome['errors'].append(str(exc))
-            code = getattr(exc, 'code', None)
-            if code in {'repository_dirty', 'artifact_repository_dirty'}:
+            code = (getattr(exc, 'code', '') or '').removeprefix('artifact_')
+            if code == 'repository_dirty':
                 recovery = ('Preserve a local commit of the partial checkpoint and its failing tests before '
                     'repository handoff; final acceptance is not required. If the implementation window has '
                     'ended, the verification owner must first assess the available checkpoint and failures, '
                     'mark unavailable changes unverified, then resume this implementation session for corrections.')
-            elif code in {'repository_handoff', 'artifact_repository_handoff'}:
+            elif code == 'repository_handoff':
                 recovery = ('Verify the committed local repository, assigned revision, clean tracked files and bundle size. '
                     'Use an accessible repository/ref if no unpublished local revision needs transfer.')
-            else:
+            elif code in {'count_limit', 'byte_limit', 'total_byte_limit'}:
                 recovery = (f'Fix the artifact export error before completing: keep at most {MAX_ARTIFACTS} regular '
                     f'files, {RUNTIME["limits"]["tool_output_chars"]} bytes of UTF-8 text and '
                     f'{RUNTIME["limits"]["artifact_bytes"]} bytes in total before encoding in /workspace/artifacts. '
                     'Move research inputs, raw logs and duplicate outputs to /workspace/research; '
                     'preserve the complete final deliverables.')
+            else:
+                recovery = ('Use the reported export error to inspect the saved workspace. '
+                            'Preserve the deliverables and retry the handoff in the same session.')
             outcome['remaining_work'].append(recovery)
             status = 'partial'
         if saved_artifacts:
@@ -1463,6 +1471,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                           'name': exported[1]})
                         else:
                             output = execute_tool(name, arguments, allowed, timeout_seconds=tool_seconds())
+                            if name == 'read_tool_output':
+                                # The worker recovered from the earlier invalid read arguments.
+                                for key in list(input_errors):
+                                    if key[:2] == (name, 'ToolInputError'):
+                                        del input_errors[key]
+                                        round_input_errors.discard(key)
                 except (ToolInputError, ToolExecutionError, mcp_client.MCPToolError) as exc:
                     missing_output = isinstance(exc, SavedToolOutputUnavailable)
                     recovery_denied = isinstance(exc, _ChildRecoveryDenied)
