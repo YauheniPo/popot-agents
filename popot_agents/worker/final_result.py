@@ -9,6 +9,7 @@ from .turn_memory import scrub
 from .verification import validate_findings
 
 
+REPORT_LIST_FIELDS = ('evidence', 'remaining_work', 'errors')
 # Constrain generation of the core report; parse_result still validates the
 # response, including optional revision, findings and verification metadata.
 RESULT_SCHEMA = {
@@ -17,9 +18,9 @@ RESULT_SCHEMA = {
         'status': {'type': 'string', 'enum': ['completed', 'partial', 'blocked', 'failed']},
         'answer': {'type': 'string'},
         **{key: {'type': 'array', 'items': {'type': 'string'}}
-           for key in ('evidence', 'remaining_work', 'errors')},
+           for key in REPORT_LIST_FIELDS},
     },
-    'required': ['status', 'answer', 'evidence', 'remaining_work', 'errors'],
+    'required': ['status', 'answer', *REPORT_LIST_FIELDS],
     'additionalProperties': True,
 }
 
@@ -126,10 +127,14 @@ def parse_result(content, finish_reason=None):
         raise ValueError('invalid_status')
     if not isinstance(report.get('answer'), str) or not report['answer'].strip():
         raise ValueError('missing_answer')
+    missing = [key for key in REPORT_LIST_FIELDS if key not in report]
+    if missing:
+        raise ReportListValidationError(missing[0], 'missing required fields: ' + ', '.join(missing)
+                                        + '. Supply each as an array of strings.')
     evidence = report.get('evidence')
     if isinstance(evidence, str) and evidence.strip():
         report['evidence'] = [evidence]
-    for key in ('evidence', 'remaining_work', 'errors'):
+    for key in REPORT_LIST_FIELDS:
         items = report.get(key)
         if not isinstance(items, list):
             raise ReportListValidationError(key, f'{key} must be an array of strings')

@@ -92,6 +92,26 @@ def test_correction_resumes_same_sandbox_without_extending_hard_deadline(helper)
             assert original_chat.files['patch'] == 'preserved'
 
 
+def test_expired_child_deadline_is_reported_while_parent_still_has_time(helper):
+    helper.runner.callback = lambda *_: {'answer': 'checkpoint', 'outcome': {'status': 'partial'}}
+    with workflow(helper) as run:
+        child_id = helper.wait_task(helper.send()['id'])['id']
+        save_verification(helper, run)
+        saved = helper.store.get(child_id)
+        meta = saved['roleConfig']['_ax_delegation']
+        with patch('time.time', return_value=meta['deadlineAt'] - 30):
+            assert helper.service.turn_context(helper.parent)['budget']['publication_owner_seconds_remaining'] == 30
+        with patch('time.time', return_value=meta['deadlineAt'] + 1):
+            assert helper.service.turn_context(helper.parent)['budget']['publication_owner_seconds_remaining'] == 0
+            with pytest.raises(A2AError, match='child hard deadline'):
+                helper.service.dispatch(helper.token, 'backend_engineer', 'SendMessage', {'message': {
+                    'messageId': 'late', 'taskId': child_id, 'role': 'ROLE_USER',
+                    'parts': [{'text': 'Resume the checkpoint'}]}})
+        assert run.calls == 1
+        assert helper.store.get(child_id)['roleConfig']['_ax_delegation']['outcome'] == meta['outcome']
+        assert len(helper.runner.chats) == 1
+
+
 def test_nested_work_inherits_implementation_cutoff_even_after_a_review(helper):
     observed = []
     def callback(chat, _task):

@@ -303,6 +303,9 @@ class DelegationService:
             run = grant.run
             job = self.jobs.get(session_id)
             meta = job.config['_ax_delegation'] if job else {}
+            owner_id = run.metadata.get('publication_owner')
+            owner = self.jobs.get(owner_id) or self.grants.get(owner_id)
+            owner_deadline = owner.config.get('_ax_delegation', {}).get('deadlineAt') if owner else None
             turns = meta.get('workflow', {}).get('turns', 0) if job else run.metadata.get('turns', 0)
             limit = role_policy(job.config)['max_turns'] if job else run.max_turns
             verification_started = self.verification_completed(run)
@@ -315,13 +318,15 @@ class DelegationService:
                 cutoff = run.metadata.get('implementationDeadlineAt')
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
                 'session_id':session_id,'role':grant.role,
-                'publication_owner':run.metadata.get('publication_owner'),
+                'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),
                 'assignments':meta.get('scope_assignments', []),
                 'target_revision':meta.get('revision'),
                 'can_delegate':not grant.config.get('_disable_delegation') and turns <= limit,
                 'budget':{'workflow_seconds_remaining':max(0, run.deadline-time.monotonic()),
+                    'publication_owner_seconds_remaining':(
+                        max(0, owner_deadline - time.time()) if owner_deadline is not None else None),
                     'implementation_seconds_remaining':self._implementation_seconds(run, cutoff),
                     'verification_reserve_seconds':run.metadata.get('verificationReserveSeconds', 0),
                     'implementation_limited':cutoff is not None,
@@ -1028,7 +1033,11 @@ class DelegationService:
                                 parent_remaining / RUNTIME['model']['final_answer_reserve_divisor'])
                 prior_deadline = config['_ax_delegation'].get('deadlineAt')
                 if prior_deadline is not None:
-                    deadline = min(deadline, time.monotonic() + max(0, prior_deadline - time.time()))
+                    child_remaining = prior_deadline - time.time()
+                    if child_remaining <= 0:
+                        raise A2AError('The saved child hard deadline has expired. Use its checkpoint and '
+                                       'reported evidence to assess unfinished work; this continuation did not run.')
+                    deadline = min(deadline, time.monotonic() + child_remaining)
                 deadline = min(deadline, time.monotonic() + role_policy(config)['total_seconds'])
                 remaining = max(0, deadline-time.monotonic())
                 implementation_remaining = self._implementation_seconds(

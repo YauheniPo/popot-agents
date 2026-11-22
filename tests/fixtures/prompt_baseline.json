@@ -17,7 +17,7 @@
     "sha256": "9f104e149e0319d3338bb8cb8cef6b28bcbb62d293460d564f0e415ad2c39bd1"
   },
   "review/source_and_publication": {
-    "sha256": "98871d9a46e73fab117ea6d400d5b7bcf3f1d47561ad4b68fd25ac65003dfd2d"
+    "sha256": "4bb10b13d0164d8f2f600c77041235cfb59a863e1349d2cf2e5596ca81a570a8"
   },
   "review/checkpoint_instructions": {
     "sha256": "045bf6f5cb1b7f10f2e504cec9713a88aed0adf16be2764ef2cbd76ab3c226db"
@@ -156,7 +156,7 @@
     "sha256": "22aab6e3bc86e621838bacd94d52515fb6e0d07564cbbde64677a635dfef73ed"
   },
   "workflow/budget": {
-    "sha256": "e3e44f7fa8ec96d888754e5301be3255efcd80abbd51f55d2aa2ee8efef37868",
+    "sha256": "979d2dc3b824f8545d1666b125dd329e65c98f763516a3ce1bf43398d0ca2bbc",
     "values": {
       "budget": "{}"
     }

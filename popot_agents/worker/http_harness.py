@@ -537,7 +537,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     coordinator_write_rounds = 0
     tool_loop_detected = False
     output_read_loop = None
-    json_format_disabled = False
+    rejected_final_formats = set()
 
     def child_sessions():
         return {**{sid: child.get('role') for sid, child in completed_delegations.items()},
@@ -1009,7 +1009,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                            'blocked' if blocked_child or rate_limited or tool_loop_detected or output_read_loop else 'partial', reason, report)
 
     def completion(round_number, final):
-        nonlocal json_format_disabled
         for item in _pending_interventions():
             if item['id'] not in included_intervention_ids:
                 messages.append({'role': 'user', 'content': item['message']})
@@ -1106,8 +1105,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 body.pop('reasoning', None)
                 body.pop('response_format', None)
                 body.update(reasoning_effort='none', temperature=0)
-        if final and state is not None and not direct_ollama and not json_format_disabled:
-            if invalid_results or repairing_checkpoint:
+        if final and state is not None and not direct_ollama and 'json_object' not in rejected_final_formats:
+            if (failed_delegations or invalid_results or repairing_checkpoint) and 'json_schema' not in rejected_final_formats:
                 body['response_format'] = {'type': 'json_schema', 'json_schema': {
                     'name': 'agent_result', 'strict': True, 'schema': RESULT_SCHEMA}}
                 fallback_formats = [{'type': 'json_object'}, None]
@@ -1129,11 +1128,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 fallback = fallback_formats[attempt]
                 _trace('model_json_mode_fallback', reason=str(exc),
                        response_format=fallback['type'] if fallback else None)
-                body.pop('response_format')
+                rejected_final_formats.add(body.pop('response_format')['type'])
                 if fallback:
                     body['response_format'] = fallback
-                else:
-                    json_format_disabled = True
         delivered_intervention_ids.update(included_intervention_ids)
         return response
 
@@ -1634,7 +1631,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     request_child_reconciliation()
                     continue
                 final_validation_error = 'model returned an invalid final result: ' + reason
-                if invalid_results >= 2 or deadline - time.monotonic() <= 0:
+                time_left = deadline - time.monotonic()
+                round_duration = remaining - time_left
+                # A child already supplies the incomplete outcome and its receipts.
+                # Keep them when a format retry has less time than the reply it must repair.
+                if (invalid_results >= 2 or time_left <= 0
+                        or (forced_final and failed_delegations and time_left < round_duration)):
                     return partial_answer()
                 continue
             if invalid_results or repairing_checkpoint:

@@ -75,6 +75,12 @@ class PromptConfigTests(unittest.TestCase):
         self.assertIn('This turn has ended', prompt)
         self.assertIn('Do not announce that you are resuming', prompt)
 
+    def test_review_checks_the_draft_revision_and_published_body(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('review/source_and_publication')
+        for detail in ('get_reviews', 'commit_id', 'review ID', 'published body', 'CodeQL'):
+            self.assertIn(detail, prompt)
+
     def test_coordinator_routes_repository_execution_to_capable_specialists(self):
         from popot_agents.prompts import render_prompt
         prompt = render_prompt('workflow/coordinator')
