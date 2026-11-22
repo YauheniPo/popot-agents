@@ -684,11 +684,12 @@ class DelegationService:
                 job.chat.close()
 
     def _cancel_run(self, run: Run) -> None:
-        run.canceled.set()
         with self.lock:
             jobs = [job for job in self.jobs.values() if job.run is run]
+            run.canceled.set()
+            for job in jobs:
+                job.canceled.set()
         for job in jobs:
-            job.canceled.set()
             if job.chat:
                 job.chat.close()
 
@@ -1070,6 +1071,8 @@ class DelegationService:
                     self.retained.pop(session_id)
                     self.grants[session_id].run = grant.run
                     self.grants[session_id].config = json.loads(json.dumps(config))
+                    if hasattr(chat, 'repository_bundle'):
+                        chat.repository_bundle = config['_ax_delegation'].get('repository_bundle')
                 if is_probe:
                     grant.probes += 1
                 else:

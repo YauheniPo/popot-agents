@@ -826,6 +826,23 @@ class AgentReliabilityTests(unittest.TestCase):
         return {'tool_calls': [{'id': 'qa', 'function': {'name': 'delegate_task',
             'arguments': json.dumps({'role': 'qa_engineer', 'task': 'Run the required tests'})}}]}
 
+    def test_resuming_refreshes_repository_handoff_in_model_messages(self):
+        prefix = 'Native repository handoff: '
+        state = {'messages': [{'role': 'system', 'content': 'QA instructions\n' + prefix + 'old SHA\nUse git'},
+                              {'role': 'user', 'content': 'Verify the original assignment'}],
+                 'outcome': {'status': 'partial'}}
+        for revision in ('new SHA', None):
+            role = {'instructions': 'QA instructions' + ('\n' + prefix + revision if revision else '')}
+            _, state, bodies = self.run_sequence([self.result('partial', remaining=['inspect source'])],
+                                                  role=role, state=state)
+            messages = bodies[0]['messages']
+            system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+            self.assertIn('QA instructions', system)
+            self.assertIn('Use git', system)
+            self.assertNotIn('old SHA', system)
+            self.assertEqual([s for s in system.splitlines() if s.startswith(prefix)],
+                             [prefix + revision] if revision else [])
+
     def test_explicit_child_wait_yields_without_polling_the_model(self):
         from unittest.mock import Mock
         delegate=Mock(return_value=json.dumps({'sessionId':'a'*16,'role':'qa_engineer',

@@ -64,6 +64,39 @@ def receiver():
 
 
 class PhoenixRuntimeTests(unittest.TestCase):
+    def test_skill_reference_reads_follow_the_documented_shell_command(self):
+        from ax_local.api.phoenix import AgentSpan
+
+        skill = 'engineering/code-simplifier'
+        path = '/app/skills/' + skill + '/references/flow-early-return.md'
+        tracer = Mock()
+        root = AgentSpan(tracer, 'a' * 16, 'qa_engineer', {'skills': [skill]}, None)
+        for command, output, requested, read in (
+                (f'cat -- "{path}"', 'exit_code=0\nContents', True, True),
+                (f'cat {path}', 'exit_code=1\nPermission denied', True, False),
+                (f'cat {path}', None, True, False),
+                (f'echo {path}', 'exit_code=0\n' + path, False, False),
+                (f'cat {path} || true', 'exit_code=0\n', False, False),
+                (f'cat {path}/../../other/reference.md', 'exit_code=0\nContents', False, False),
+                ('cat /app/skills/other/reference.md', 'exit_code=0\nContents', False, False)):
+            with self.subTest(command=command, output=output):
+                root.event(json.dumps({'event': 'tool_call', 'name': 'bash', 'call_id': 'read',
+                                       'input': {'command': command}}))
+                root.event(json.dumps({'event': 'tool_result', 'name': 'bash', 'call_id': 'read', 'output': output}))
+                attrs = tracer.submit.call_args.args[0]['attributes']
+                self.assertEqual(attrs.get('popot.skill.reference_requested'), skill if requested else None)
+                self.assertEqual(attrs.get('popot.skill.reference_read'), skill if read else None)
+
+        request = {'event': 'tool_call', 'name': 'read_file', 'call_id': 'repo',
+                   'input': {'path': 'checkout/skills/' + skill + '/rule.md'}}
+        root.event(json.dumps(request))
+        root.event(json.dumps({'event': 'tool_result', 'name': 'read_file', 'call_id': 'repo', 'output': 'Rule'}))
+        self.assertEqual(tracer.submit.call_args.args[0]['attributes']['popot.skill.reference_read'], skill)
+        root.event(json.dumps(request))
+        root.event(json.dumps({'event': 'tool_error', 'name': 'read_file', 'call_id': 'repo'}))
+        root.event(json.dumps({'event': 'tool_result', 'name': 'read_file', 'call_id': 'repo', 'output': 'error'}))
+        self.assertNotIn('popot.skill.reference_read', tracer.submit.call_args.args[0]['attributes'])
+
     def settings(self, directory, endpoint):
         return {'enabled': True, 'project': 'popot-runtime', 'endpoint': endpoint,
                 'outbox_directory': str(directory), 'request_timeout_seconds': 1,

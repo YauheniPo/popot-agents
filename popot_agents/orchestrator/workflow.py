@@ -129,9 +129,10 @@ class WorkflowRun:
             outcome[key] = [item for item in items if isinstance(item, str) and item.strip()] if isinstance(items, list) else []
         outcome['remaining_work'] = outcome['remaining_work'] or ['Workflow needs reconciliation before continuing']
         if reason == 'workflow_no_progress':
-            outcome['remaining_work'].append(
-                'Reconcile external effects and local work in the same session; give a concrete new instruction '
-                'for the remaining work or report the blocker without repeating the unchanged task')
+            recovery = ('Reconcile external effects and local work in the same session; give a concrete new '
+                        'instruction for the remaining work or report the blocker without repeating the unchanged task')
+            if recovery not in outcome['remaining_work']:
+                outcome['remaining_work'].append(recovery)
         self.meta.update(state='blocked', phase='finished', outcome=outcome,
                          finished_at=datetime.now(timezone.utc).isoformat(),
                          outcomeRecordedAt=datetime.now(timezone.utc).isoformat())
@@ -154,7 +155,15 @@ class WorkflowRun:
         space = RUNTIME['limits']['message_chars'] - len(prefix)
         if space < 200:
             raise ValueError('workflow continuation context exceeds the message limit')
-        return prefix + json.dumps(self.meta['outcome'], ensure_ascii=False)[:space]
+        outcome = self.meta['outcome']
+        report = json.dumps(outcome, ensure_ascii=False)
+        if len(report) > space:
+            # A tool log or encoded artifact must not displace the next assigned action.
+            fields = ('status', 'reason', 'revision', 'remaining_work', 'errors',
+                      'verification_status', 'findings', 'evidence')
+            report = 'Checkpoint excerpt (full report retained):\n' + '\n'.join(
+                f'{key}: {json.dumps(outcome[key], ensure_ascii=False)}' for key in fields if key in outcome)
+        return prefix + report[:space]
 
 
 def run_history(saved, current):

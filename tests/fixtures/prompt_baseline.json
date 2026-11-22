@@ -17,7 +17,7 @@
     "sha256": "9f104e149e0319d3338bb8cb8cef6b28bcbb62d293460d564f0e415ad2c39bd1"
   },
   "review/source_and_publication": {
-    "sha256": "a04a73f226d6ffdbea8385b51c11b6cbc49676de6e6cd43eefba7f90aa53f7fe"
+    "sha256": "98871d9a46e73fab117ea6d400d5b7bcf3f1d47561ad4b68fd25ac65003dfd2d"
   },
   "review/checkpoint_instructions": {
     "sha256": "045bf6f5cb1b7f10f2e504cec9713a88aed0adf16be2764ef2cbd76ab3c226db"
@@ -65,7 +65,7 @@
     "sha256": "1be35145eb04228225e8ad0a7e7c5ba8f206fa920341d80b954d2b8b66e7bb9b"
   },
   "delegation/handoff": {
-    "sha256": "c481f9f54c7693074dc26b22002be92a3d168f257b372945ed1a724e84e8c675",
+    "sha256": "d721b10dfac87f919c26e1141f41226e398bf0ef04b0ab169d158368b7a58489",
     "values": {
       "handoff": "TASK",
       "context": "CONTEXT"
@@ -87,7 +87,7 @@
     }
   },
   "skills/references": {
-    "sha256": "29d5e883638177c635a8cf7431cfcda6a438d9ecef5615dac94e7af861d64970"
+    "sha256": "adb0486f368f71a35eaca7597110593bfd9f1ee08245ac9890c9be75e89fa4d6"
   },
   "delegation/tool": {
     "sha256": "eca5b24eb07e8dae5da233e6e5a14cd8a2b84e33264fb5fac0791dcf57b78816"
@@ -150,6 +150,15 @@
     "sha256": "f0c58a99bdfcba37bad8fa03769f66ccebca22cc90ff7dd3120f91d41d9be4f5"
   },
   "workflow/coordinator": {
-    "sha256": "a22b9ad0509688d348adce40b3560583fabcac28bcd50d011612de843aacacfe"
+    "sha256": "9850c1c42ffdbf9a68a02009b2bd33e464858504aa76f3b849ec6fbc31e51383"
+  },
+  "tools/inspection": {
+    "sha256": "22aab6e3bc86e621838bacd94d52515fb6e0d07564cbbde64677a635dfef73ed"
+  },
+  "workflow/budget": {
+    "sha256": "e3e44f7fa8ec96d888754e5301be3255efcd80abbd51f55d2aa2ee8efef37868",
+    "values": {
+      "budget": "{}"
+    }
   }
 }

@@ -26,10 +26,11 @@ from popot_agents.tools import (
     ToolInputError, execute_tool, save_tool_output, safe_tool_env, export_artifacts, read_repository_context,
 )
 from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, validate_artifacts
-from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks
+from popot_agents.repository_handoff import bundle_from_artifacts
+from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
 from popot_agents.workflow_config import role_policy
-from .context import compact_tool_results, upsert_context, model_tool_output
+from .context import compact_tool_results, upsert_context, model_tool_output, refresh_repository_handoff
 from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
@@ -52,7 +53,7 @@ _MAX_COORDINATOR_WRITE_ROUNDS = 8
 def _mentions_github_url(messages) -> bool:
     """Report whether a user message links a URL served by github.com itself."""
     for message in messages or ():
-        if not isinstance(message, dict) or message.get('role') != 'user':
+        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
             continue
         for token in str(message.get('content') or '').split():
             start = min((token.find(scheme) for scheme in _URL_SCHEMES if scheme in token), default=-1)
@@ -268,7 +269,8 @@ def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     deadline = None
     if timeout_seconds is not None or role_config.get('harness2', {}).get('enabled'):
         deadline = time.monotonic() + turn_timeout
-    memory = TurnMemory(role_config, memory_context)
+    # Login and session creation can each consume one request before the model runs.
+    memory = TurnMemory(role_config, memory_context, session_request_limit=turn_timeout / 4)
     memory.start_session()
     success = False
     try:
@@ -332,8 +334,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     messages = [{"role": "user", "content": task}] if isinstance(task, str) else list(task)
     user_context = list(messages)
     if run_context is not None:
-        user_context = [{'role':'user','content':text} for text in
-            run_context.get('authorization',[]) + run_context.get('assignments',[])]
+        user_context = [{'role': 'user', 'content': text} for text in run_context.get('authorization', [])]
+        user_context.extend({'role': 'assigning_agent', 'content': text} for text in run_context.get('assignments', []))
         previous_answer = next((m for m in reversed(messages) if m.get('role')=='assistant'),None)
         if previous_answer:
             user_context.append(previous_answer)
@@ -350,6 +352,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             user_context.append({'role': 'user', 'content': text})
     if resuming:
         messages = [*without_format_repairs(state['messages']), messages[-1]]
+        refresh_repository_handoff(messages, role_config.get('instructions', ''))
     extra_tools = dict(extra_tools or {})
     if 'delegate_task' in extra_tools:
         # This scope controls the HTTP parent's lifecycle, not the child's task API.
@@ -759,13 +762,28 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if resolved_delegations:
             outcome['resolved_delegations'] = resolved_delegations
         try:
-            repository_export = {}
+            checkout = export_revision = None
             if (role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
                     and 'bash' in allowed and role_config.get('permissions', {}).get('shell') is True
-                    and reason != 'child_pending' and outcome.get('revision')):
-                repository_export['repository_revision'] = outcome['revision']
-            artifacts = {a['name']: a for a in export_artifacts(
-                timeout_seconds=max(.1, deadline - time.monotonic()), **repository_export)} or dict(saved_artifacts)
+                    and reason != 'child_pending'):
+                if status != 'completed':
+                    # An unfinished implementation can be ahead of the published PR.
+                    checkout = latest_checkout_head(tool_evidence)
+                export_revision = checkout or outcome.get('revision')
+            repository_export = {'repository_revision': export_revision} if export_revision else {}
+            if export_revision and isinstance(pull_request, dict):
+                # A push from a shallow clone may leave no remote-tracking branch for the PR.
+                pr_reads = [r for r in tool_evidence if r.get('tool') == 'mcp__github__pull_request_read']
+                if acceptance_revision([], pr_reads, pull_request) == export_revision:
+                    repository_export['repository_published'] = True
+            exported = export_artifacts(timeout_seconds=max(.1, deadline - time.monotonic()), **repository_export)
+            if checkout and checkout != outcome.get('revision'):
+                try:
+                    if bundle_from_artifacts(exported, checkout):
+                        outcome['revision'] = checkout
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ArtifactError('repository_handoff') from exc
+            artifacts = {a['name']: a for a in exported} or dict(saved_artifacts)
             validate_artifacts(list(artifacts.values()))
             saved_artifacts.clear()
             saved_artifacts.update(artifacts)

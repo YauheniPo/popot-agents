@@ -33,7 +33,7 @@ if not session_id and role:
 if disable_delegation:
     if disable_delegation not in {'true', 'false'}:
         sys.exit('DISABLE_DELEGATION must be true or false')
-    arguments['disableDelegation'] = disable_delegation == 'true'
+    arguments['disable_delegation'] = disable_delegation == 'true'
 print(json.dumps({
     'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
     'params': {

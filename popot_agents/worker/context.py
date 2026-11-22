@@ -4,6 +4,25 @@ import re
 import hashlib
 
 
+REPOSITORY_HANDOFF_PREFIX = 'Native repository handoff: '
+_HANDOFF_LINE = re.compile(r'^' + re.escape(REPOSITORY_HANDOFF_PREFIX) + r'[^\n]*(?:\n|$)', re.MULTILINE)
+
+
+def refresh_repository_handoff(messages, instructions):
+    """Replace this assignment's handoff while preserving saved role and tool history."""
+    for index in reversed(range(len(messages))):
+        saved = messages[index]
+        if saved.get('role') == 'system' and REPOSITORY_HANDOFF_PREFIX in saved['content']:
+            content = _HANDOFF_LINE.sub('', saved['content'])
+            if content.strip():
+                messages[index] = {**saved, 'content': content}
+            else:
+                del messages[index]
+    current = _HANDOFF_LINE.search(instructions)
+    if current:
+        messages.append({'role': 'system', 'content': current[0].rstrip('\n')})
+
+
 def upsert_context(messages, message, *, index=None):
     """Refresh context; retain the latest copy of each identical system message."""
     retained, seen_system = [], set()

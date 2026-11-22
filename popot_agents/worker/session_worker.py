@@ -11,6 +11,7 @@ import sys
 import time
 
 from .agent_worker import run_harness
+from .context import REPOSITORY_HANDOFF_PREFIX
 from .http_harness import run_http
 from .mcp_client import DiscoveryCache
 from popot_agents.runtime_config import RUNTIME
@@ -132,6 +133,7 @@ def serve(*, extra_tools: dict | None = None) -> None:
                             pass  # A disconnected observer must not stop agent work.
                     bundle = payload.get('repository_bundle')
                     turn_timeout = payload.get('timeout_seconds')
+                    role_config['instructions'] = base_instructions
                     if bundle is not None:
                         from popot_agents.tools import _file_action
                         prepared_at = time.monotonic()
@@ -145,7 +147,7 @@ def serve(*, extra_tools: dict | None = None) -> None:
                             f'git checkout {bundle["revision"]}. This is an incremental bundle; do not clone it alone.'
                             if bundle.get('base_revision') else f'Clone {path} into your own checkout.')
                         role_config['instructions'] = base_instructions + (
-                            f'\nNative repository handoff: {preparation} '
+                            f'\n{REPOSITORY_HANDOFF_PREFIX}{preparation} '
                             f'Expected HEAD: {bundle["revision"]}; bundle SHA-256: {bundle["sha256"]}. '
                             'Read git rev-parse HEAD there and verify the original commit. Keep probes and logs outside the checkout.')
                     with observe_progress(notify if payload.get('progress') is True else None):

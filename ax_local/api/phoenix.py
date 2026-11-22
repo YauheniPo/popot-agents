@@ -49,6 +49,27 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _skill_reference(tool, arguments, configured):
+    if not isinstance(arguments, dict):
+        return None
+    if tool == 'read_file':
+        path = arguments.get('path')
+        if isinstance(path, str) and '..' not in path.split('/') and path.lower().endswith('.md'):
+            return next((skill for skill in configured if '/skills/' + skill + '/' in '/' + path), None)
+    if tool == 'bash':
+        command = arguments.get('command')
+        if not isinstance(command, str):
+            return None
+        # Only attribute a single literal cat, so an echo, pipeline or masked exit cannot count.
+        literal = re.fullmatch(r"""cat[ \t]+(?:--[ \t]+)?(?:"([^"$`\\\n]+)"|'([^'\n]+)'|([\w./-]+))""",
+                               command.strip())
+        if literal:
+            path = next(group for group in literal.groups() if group is not None)
+            if '..' not in path.split('/') and path.lower().endswith('.md'):
+                return next((skill for skill in configured if path.startswith('/app/skills/' + skill + '/')), None)
+    return None
+
+
 def _warning(exc):
     print(json.dumps({'event': 'phoenix_export_failed', 'error_type': type(exc).__name__,
                       **({'http_status': exc.code} if isinstance(exc, error.HTTPError) else {})}),
@@ -214,11 +235,9 @@ class AgentSpan(Span):
                 for suffix in ('truncated', 'bytes', 'sha256'):
                     if 'input_' + suffix in event:
                         span.data['attributes']['popot.input.' + suffix] = event['input_' + suffix]
-            path = arguments.get('path', '') if isinstance(arguments, dict) else ''
-            if event.get('name') == 'read_file' and isinstance(path, str):
-                for skill in self.data['attributes']['popot.skills.configured']:
-                    if '/skills/' + skill + '/' in '/' + path:
-                        span.data['attributes']['popot.skill.reference_requested'] = skill
+            skill = _skill_reference(name, arguments, self.data['attributes']['popot.skills.configured'])
+            if skill:
+                span.data['attributes']['popot.skill.reference_requested'] = skill
             self.pending[key] = span
         elif kind in {'tool_result', 'tool_error'}:
             key = event.get('call_id')
@@ -243,7 +262,10 @@ class AgentSpan(Span):
                     if isinstance(event.get('error_type'), str):
                         span.data['attributes']['popot.error_type'] = redact_text(event['error_type'])[:160]
                 elif span.data['status_code'] != 'ERROR' and 'popot.skill.reference_requested' in span.data['attributes']:
-                    span.data['attributes']['popot.skill.reference_read'] = span.data['attributes']['popot.skill.reference_requested']
+                    output = event.get('output')
+                    if (span.data['name'] == 'read_file' and output is not None
+                            or isinstance(output, str) and output.startswith('exit_code=0\n')):
+                        span.data['attributes']['popot.skill.reference_read'] = span.data['attributes']['popot.skill.reference_requested']
                 if kind == 'tool_result':
                     self.pending.pop(key)
                     span.finish()

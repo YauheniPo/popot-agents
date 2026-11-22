@@ -135,6 +135,35 @@ class DelegationTests(unittest.TestCase):
             with self.assertRaises(A2AError):
                 self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', params)
 
+    def test_resumed_verifier_receives_current_bundle_and_drops_it_when_repinned(self):
+        import base64
+        import hashlib
+        bundle = {'revision': 'a' * 40, 'content': base64.b64encode(b'source').decode(),
+                  'sha256': hashlib.sha256(b'source').hexdigest()}
+        self.service.grants[self.parent].config.update(
+            tools=['bash'], permissions={'shell': True}, allowed_roles=['qa_engineer'])
+        self.roles['tech_lead']['allowed_roles'] = ['qa_engineer']
+        received = []
+
+        def verify(chat, task):
+            if task == 'start':
+                chat.repository_bundle = None
+            received.append(chat.repository_bundle)
+            return {'answer': task, 'outcome': {'status': 'completed' if task == 'repin' else 'partial'}}
+
+        self.runner.callback = verify
+        with self.service.turn(self.parent, 5):
+            task_id = self.send(role='qa_engineer', task='start')['id']
+            self.wait_task(task_id, role='qa_engineer')
+            for action, meta in [('attach', {'revision': bundle['revision'], 'repository_bundle': bundle}),
+                                 ('repin', {'revision': 'b' * 40})]:
+                self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', {'message': {
+                    'taskId': task_id, 'messageId': action, 'role': 'ROLE_USER',
+                    'parts': [{'text': action}], 'metadata': meta}})
+                self.wait_task(task_id, role='qa_engineer')
+        self.assertEqual(received, [None, bundle, None])
+        self.assertEqual(len(self.runner.chats), 1)
+
     def test_retained_verifiers_leave_capacity_for_fixes_and_can_resume(self):
         from ax_local.api.worker_queue import WorkerQueue
         self.runner.worker_queue = pool = WorkerQueue(7, 1)

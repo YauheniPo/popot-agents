@@ -61,7 +61,7 @@ def export_repository(path, revision=None):
         bundle = Path(tmp) / 'review.bundle'
         limit = _bundle_limit()
         bases = []
-        for ref in git('for-each-ref', '--format=%(refname)', 'refs/remotes').splitlines()[:16]:
+        for ref in git('for-each-ref', '--format=%(refname)', 'refs/remotes', tools.CLONE_BASE_REF).splitlines()[:16]:
             try:
                 candidate = git('merge-base', 'HEAD', ref)
                 if candidate != actual:
@@ -80,7 +80,7 @@ def export_repository(path, revision=None):
     return payload
 
 
-def capture_repository_artifacts(revision):
+def capture_repository_artifacts(revision, *, published=False):
     """Export a local implementation for sibling verification without publishing it."""
     if not isinstance(revision, str) or not re.fullmatch('[a-f0-9]{40}', revision):
         return False
@@ -103,8 +103,8 @@ def capture_repository_artifacts(revision):
             continue
         if actual != revision:
             continue
-        if subprocess.check_output(['git', 'for-each-ref', '--format=%(refname)',
-                '--contains=' + actual, 'refs/remotes'], cwd=directory, timeout=5,
+        if published or subprocess.check_output(['git', 'for-each-ref', '--format=%(refname)',
+                '--contains=' + actual, 'refs/remotes', tools.CLONE_BASE_REF], cwd=directory, timeout=5,
                 stderr=subprocess.DEVNULL, env=tools.safe_tool_env()).strip():
             if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
                     cwd=directory, timeout=5, stderr=subprocess.DEVNULL,

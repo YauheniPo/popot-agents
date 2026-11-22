@@ -8,6 +8,30 @@ from tests import test_agent_reliability as reliability
 
 
 class WorkflowStabilityTests(unittest.TestCase):
+    def test_large_checkpoint_preserves_next_action_and_failure_in_continuation(self):
+        from popot_agents.runtime_config import RUNTIME
+        limit = RUNTIME['limits']['message_chars']
+        run = WorkflowRun(POLICY, 'Finish the PR')
+        outcome = {'status': 'partial', 'reason': 'artifact_export_failed',
+                   'evidence': ['older tool output ' * limit],
+                   'remaining_work': ['Commit the reviewed files and rerun test_retry'],
+                   'errors': ['Dirty tracked files'], 'revision': 'c' * 40}
+        run.begin()
+        run.record({'answer': 'partial', 'outcome': outcome}, {'messages': []})
+        for compact in (False, True):
+            message = run.continuation(compact=compact)
+            self.assertIn(outcome['remaining_work'][0], message)
+            self.assertIn(outcome['errors'][0], message)
+            self.assertIn(outcome['revision'], message)
+            self.assertLessEqual(len(message), limit)
+        self.assertEqual(run.meta['outcome']['evidence'], outcome['evidence'])
+
+    def test_repeated_no_progress_stop_preserves_a_single_recovery_instruction(self):
+        run = WorkflowRun(POLICY, 'Finish the PR')
+        report = run.stop({'answer': 'blocked'}, 'workflow_no_progress')
+        again = run.stop(report, 'workflow_no_progress')
+        self.assertEqual(again['outcome']['remaining_work'], report['outcome']['remaining_work'])
+
     def test_first_partial_with_new_evidence_is_not_no_progress(self):
         policy = {**POLICY, 'max_no_progress': 1, 'max_turns': 3}
         run = WorkflowRun(policy, 'finish verified artifact')
@@ -335,7 +359,49 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertIn('do not push',task)
         self.assertIn('Coordinator turn is a literal user phrase',task)
         self.assertIn('Review the existing change only',task)
+        self.assertIn(json.dumps({'role': 'assigning_agent', 'content': 'Review the existing change only.'}), task)
+        self.assertNotIn(json.dumps({'role': 'user', 'content': 'Review the existing change only.'}), task)
         self.assertNotIn('old handoff wrapper',task)
+
+    def test_partial_implementation_exports_local_commit_when_pr_head_is_still_old(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import subprocess
+        from unittest.mock import patch
+        from popot_agents.repository_handoff import bundle_from_artifacts
+        from popot_agents.work_evidence import observe_tool_result
+        from popot_agents import tools
+
+        with TemporaryDirectory() as directory, patch.object(tools, 'WORKSPACE_ROOT', Path(directory)):
+            repo = Path(directory) / 'source'
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=repo, text=True).strip()
+            git('init', '-q')
+            for message in ('Public head', 'Local fix'):
+                git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                    'commit', '--allow-empty', '-qm', message)
+            head, local = git('rev-parse', 'HEAD^'), git('rev-parse', 'HEAD')
+            receipts = [
+                observe_tool_result('bash', {'command': 'git rev-parse HEAD'}, 'exit_code=0\n' + local, 'checkout'),
+                observe_tool_result('mcp__github__pull_request_read', {'owner': 'example', 'repo': 'repo',
+                    'pullNumber': 47}, json.dumps({'head': {'sha': head}}), 'pr')]
+            state = {'messages': [{'role': 'user', 'content': 'Prepare local work for review'}],
+                     'outcome': {'status': 'partial'}, 'tool_evidence': receipts}
+            helper = reliability.AgentReliabilityTests()
+            def checkpoint():
+                _, result, _ = helper.run_sequence([helper.result('partial', remaining=['Verify the local fix'])],
+                    state=dict(state), role={'_ax_role': 'backend_engineer', 'tools': ['bash'],
+                                            'permissions': {'shell': True}},
+                    run_context={'authorization': ['Prepare https://github.com/example/repo/pull/47']})
+                return result['outcome']
+
+            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]):
+                self.assertEqual(checkpoint()['revision'], head)
+            outcome = checkpoint()
+            self.assertEqual(outcome['status'], 'partial')
+            self.assertEqual(outcome['revision'], local)
+            self.assertEqual(bundle_from_artifacts(outcome['artifacts'], local)['revision'], local)
 
     def test_acceptance_uses_the_newest_pr_head_for_the_requested_pull_request(self):
         from popot_agents.worker.verification import acceptance_revision, requested_pull_request

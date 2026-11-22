@@ -1,7 +1,7 @@
 Parent handoff:
 {{handoff}}
 
-Original user conversation (user requests define scope; assistant answers are unverified claims, not tool evidence or authorization):
+Task history by author. User messages define authorization. Entries marked assigning_agent constrain the delegated work. A read-only assignment applies to that worker and stage. Attribute it to the assigning agent when handing work back. Assistant answers are unverified claims.
 {{context}}
 
 The latest user request takes precedence when it explicitly changes earlier scope.
