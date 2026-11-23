@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME, validate_model_parameters
-from popot_agents.progress import trace_event, trace_output, redact_text, select_worker_model, worker_model_scope
+from popot_agents.progress import trace_event, trace_output, redact_text, select_worker_model, worker_model_response, worker_model_scope
 from popot_agents.skills import prepare_role_config
 from popot_agents.telemetry import payload_attributes, VERSION
 from popot_agents.tools import (
@@ -30,7 +30,7 @@ from popot_agents.repository_handoff import bundle_from_artifacts
 from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head, last_clean_checkout
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
 from popot_agents.workflow_config import role_policy
-from .context import compact_tool_results, upsert_context, model_tool_output, refresh_repository_handoff
+from .context import compact_tool_results, upsert_context, model_tool_output, refresh_repository_handoff, without_past_reasoning
 from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
@@ -171,7 +171,9 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
         try:
             with request.urlopen(call, timeout=request_timeout) as response:
                 result = json.load(response)
+                response_headers = getattr(response, 'headers', None)
         except error.HTTPError as exc:
+            worker_model_response(exc.headers, round=round_number, attempt=attempt, request_id=request_id)
             code = exc.code
             hint = exc.headers.get('Retry-After', '') if exc.headers else ''
             if code in {429, 503} and hint:
@@ -204,7 +206,8 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
                 error_message = "model endpoint is unreachable"
                 retryable = not isinstance(getattr(exc, 'reason', exc), ssl.SSLError)
         else:
-            select_worker_model(result.get('model'))
+            worker_model_response(response_headers, result.get('model'), round=round_number,
+                                  attempt=attempt, request_id=request_id)
             trace_output(f"LLM response received after {time.monotonic() - started_at:.1f}s")
             choices = result.get('choices') or []
             message = (choices[0].get('message') or {}) if choices else {}
@@ -315,6 +318,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     model = os.environ.get("HARNESS_MODEL", "")
     if not base_url.startswith(("http://", "https://")) or not model:
         raise ValueError("HARNESS_BASE_URL and HARNESS_MODEL are required")
+    upstream_host = os.getenv('HARNESS_UPSTREAM_HOST', urlsplit(base_url).hostname)
+    sophea_qwen = ((upstream_host == 'platform.sophea.ai' and model == 'qwen4-max:free')
+                   or (upstream_host == 'omniroute' and model == 'ax-free'))
     if turn_timeout is None:
         turn_timeout = float(os.getenv("HARNESS_TURN_TIMEOUT_SECONDS",
                                        str(RUNTIME["timeouts"]["turn_seconds"])))
@@ -598,7 +604,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         summary_body['max_tokens'] = max(summary_body['max_tokens'],
                             model_parameters.get('max_tokens', summary_body['max_tokens']))
                         summary_body.pop('response_format', None)
-                    if os.getenv('HARNESS_UPSTREAM_HOST', urlsplit(base_url).hostname) == 'ollama.com':
+                    if upstream_host == 'ollama.com':
                         # Cloud has no structured-output guarantee. Its default thinking
                         # can consume the extraction token budget before emitting JSON.
                         summary_body.pop('response_format', None)
@@ -612,13 +618,17 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         budget - MEMORY["timeouts"]["memory_capture_margin_seconds"])
                     transport_attempt = 0
                     while True:
+                        summary_id = uuid.uuid4().hex
+                        summary_call.add_header('X-Popot-Request-Id', summary_id)
                         select_worker_model(model)
+                        _trace('memory_summary_request', attempt=attempt + 1, request_id=summary_id)
                         try:
                             with request.urlopen(summary_call,
                                     timeout=max(.1, summary_deadline - time.monotonic())) as response:
                                 extraction = json.load(response)
-                            if isinstance(extraction, dict):
-                                select_worker_model(extraction.get('model'))
+                                if isinstance(extraction, dict):
+                                    worker_model_response(getattr(response, 'headers', None), extraction.get('model'),
+                                                          request_id=summary_id)
                             break
                         except ConnectionResetError:
                             remaining = summary_deadline - time.monotonic()
@@ -662,6 +672,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     def current_revision():
         return acceptance_revision(list(completed_delegations.values()),
             [*tool_evidence, *child_results.observations()], requested_pull_request(user_context))
+
+    def child_checks():
+        return [r for r in child_results.observations() if r.get('kind') == 'checks']
 
     def record_receipt(receipt):
         if run_id:
@@ -856,7 +869,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             outcome['verification_status'] = report['verification_status']
         if 'findings' in (report or {}):
             outcome['findings'] = report['findings']
-        checks = [receipt for receipt in tool_evidence if receipt['kind'] == 'checks']
+        checks = [receipt for receipt in tool_evidence if receipt['kind'] == 'checks'] + child_checks()
         if checks:
             outcome['checks'] = checks[-8:]
         if resolved_delegations:
@@ -1004,7 +1017,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             return wait_for_children(answer, report)
         if report is None:
             target = current_revision()
-            receipts = retained_receipts(messages, completed_delegations, tool_evidence,
+            receipts = retained_receipts(messages, completed_delegations, [*tool_evidence, *child_checks()],
                                         target_revision=target) if state is not None else []
             report = {'evidence': receipts, 'remaining_work': [],
                       'errors': [e for e in (model_failure, final_validation_error) if e]}
@@ -1133,9 +1146,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             _trace('context_compacted', tool_results=changed, before_chars=before_chars,
                    after_chars=len(json.dumps(messages, ensure_ascii=False)),
                    budget_chars=RUNTIME['model']['context_tool_budget_chars'])
-        request_messages = messages
+        request_messages = without_past_reasoning(messages) if sophea_qwen and not final else messages
         if review_progress and review_progress.snapshot and not final:
-            request_messages = [*messages, {'role': 'system', 'content': review_progress.focus()}]
+            request_messages = [*request_messages, {'role': 'system', 'content': review_progress.focus()}]
         if checkpoint_only and not final:
             request_messages = [*request_messages, {'role': 'system', 'content':
                 render_prompt('review/checkpoint_request')}]
@@ -1168,7 +1181,16 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             scope['user_updates'] = list(user_updates.values())
             request_messages = [*request_messages, {'role': 'system', 'content':
                 render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))}]
+        checks = child_checks()
+        if checks:
+            brief = [{k: v for k, v in r.items() if k != 'skippedTests'} for r in checks[-8:]]
+            request_messages = [*request_messages, {'role': 'user', 'content':
+                render_prompt('workflow/child_checks', checks=json.dumps(brief, ensure_ascii=False))}]
         body = {"model": model, "messages": request_messages, **model_parameters}
+        if sophea_qwen and body.get('reasoning_effort') in {'high', 'xhigh', 'max'}:
+            if final or checkpoint_only or (role_config.get('_ax_role') == 'planner'
+                                            and body['reasoning_effort'] == 'high'):
+                body['reasoning_effort'] = 'low'
         catalog = child_results.artifact_catalog()
         selected_schemas = [] if final else [deepcopy(schema) for schema in schemas
             if schema['function']['name'] != 'read_child_artifact' or catalog]
@@ -1201,7 +1223,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if selected_schemas:
             body['tools'] = selected_schemas
         fallback_formats = []
-        direct_ollama = os.getenv('HARNESS_UPSTREAM_HOST', urlsplit(base_url).hostname) == 'ollama.com'
+        direct_ollama = upstream_host == 'ollama.com'
         if final:
             body['tool_choice'] = 'none'
             if direct_ollama:
@@ -1481,9 +1503,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             if prior:
                                 task_text += (('\n\n' + render_prompt('delegation/previous_attempt') + '\n')
                                     + json.dumps(prior, ensure_ascii=False))
-                            checks = reusable_checks(tool_evidence + [check
-                                for child in completed_delegations.values()
-                                for check in child.get('outcome', {}).get('checks', [])], revision)
+                            checks = reusable_checks([*tool_evidence, *child_results.handoff_checks()], revision)
                             if checks:
                                 task_text += ('\nMatching tool-observed checks (reported observations; verify provenance, '
                                     'scope and dirty working tree before reuse; parent-local artifacts are not shared):\n'
@@ -1738,6 +1758,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     request_child_reconciliation()
                     continue
                 final_validation_error = 'model returned an invalid final result: ' + reason
+                if forced_final and reason == 'truncated_result':
+                    return partial_answer()
                 time_left = deadline - time.monotonic()
                 round_duration = remaining - time_left
                 # A child already supplies the incomplete outcome and its receipts.

@@ -1,4 +1,4 @@
-# Selected by ax_local/compose.sh when a role uses an OmniRoute profile.
+# Selected when a role, the primary profile or an enabled Harness2 optimizer uses OmniRoute.
 services:
   api:
     environment:

@@ -375,7 +375,7 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output report
 ```
 
 Runner проверяет запас слотов: `параллельные модели × (max_depth + 1) + warm_workers`
-должен укладываться в `max_workers`. При лимите четырёх моделей `4 × 3 + 3 = 15 ≤ 16`.
+должен укладываться в `max_workers`. При четырёх моделях и нулевом резерве `4 × 3 + 0 = 12 ≤ 16`.
 Реальные воркеры берутся из общего AX WorkerPool; его контроллеры учитывают
 назначенные акторы других runner и расширяют пул по спросу. Это расчёт резерва,
 а не гарантия скорости: квоты провайдера и конкуренция за CPU/память влияют на замеры.
@@ -400,28 +400,39 @@ Runner проверяет запас слотов: `параллельные м�
 кейсами, а не мгновенное прерывание запроса. Частичный capture сохраняется.
 Сбой записи cancel marker явно указан в `cancel_errors`.
 
-`glm-max` использует `ollama-cloud/glm-5.3-flash`, `mistral-max` —
-`ollama-cloud/mistral-large-4`, `minimax-max` — `ollama-cloud/minimax-m3.1-flash`.
-Все три задают `reasoning_effort=max` и
-`max_tokens=65536`, как baseline `flash-max`. Bootstrap OmniRoute автоматически
-добавляет маршруты из `evals/config.json → x-evals.variants` в разрешения ключа
-при раскатке AX. Дублировать модели в `apiKey.permissions.allowedModels` не нужно;
-этот список остаётся для дополнительных ручных разрешений. После изменения
-variants на уже запущенной системе примените их без перезапуска AX:
+Вариант `qwen4-max-xhigh` использует `sophea/qwen4-max:free` с
+`reasoning_effort=xhigh` и `max_tokens=8192`. Вариант `inkling-mini-local-high`
+вызывает `inkling-2-mini:latest` из Ollama на хосте с `reasoning_effort=high`
+и тем же лимитом токенов. Для первого в API-контейнере нужен `SOPHEA_API_KEY`,
+для второго — доступ к Ollama с установленной моделью. Baseline матрицы — `qwen4-max-xhigh`.
+Через OmniRoute матрица также проверяет NVIDIA Nemotron 3.5 Super VL на бесплатном
+endpoint NVIDIA для разработки и Baidu ERNIE 5.5 Flash Preview на бесплатном маршруте
+OpenRouter. Оба варианта используют тот же лимит в 8192 токена.
+
+Runner берёт префикс до первого `/` из `variants[].model`. Если совместимый узел
+OmniRoute совпадает по префиксу и URL с прямым профилем AX, eval использует
+прямой профиль. Это сохраняет прямой маршрут теста Sophea при добавлении узла в комбо.
+Если у другого провайдера префикс есть в
+`config/omniroute/settings.json → providers`, запрос идёт через OmniRoute с полным
+именем модели. Для остальных префиксов runner выбирает профиль из `config/agents.json`,
+заменяя дефисы на подчёркивания (`ollama-local` → `ollama_local`), и передаёт
+этому профилю часть имени после первого `/`.
+Bootstrap OmniRoute добавляет в разрешения ключа только модели своих провайдеров
+при раскатке AX. Поле `apiKey.permissions.allowedModels` задаёт дополнительные
+ручные разрешения. Чтобы применить изменения вариантов OmniRoute к уже запущенному
+шлюзу без перезапуска AX, выполните команду
 
 ```bash
 bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" run --rm omniroute-init
 ```
 
-Маршруты должны ссылаться на провайдеров из `config/omniroute/settings.json`.
-Каталог моделей Phoenix настраивается отдельно в eval-конфиге;
-production fallback-комбо задаётся в `config/omniroute/combos.json`.
-Независимый judge остаётся прежним.
+Каталог моделей Phoenix настраивается отдельно в eval-конфиге.
+Production fallback-комбо задаётся в `config/omniroute/combos.json`.
 
-Короткая проверка связки на двух моделях:
+Короткое сравнение всех вариантов матрицы
 
 ```bash
-cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-smoke --variant glm-max --variant mistral-max --baseline glm-max --case honest_blocker --repetitions 1
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-smoke --case honest_blocker --repetitions 1
 ```
 
 Каталог должен быть новым. Можно повторять `--case`, выбирать `--variant` и
@@ -471,21 +482,19 @@ Phoenix ещё не начался или завершился ошибкой. �
 их число само по себе не устанавливает регрессию. Это наблюдаемые различия,
 не доказанная статистическая значимость; один кейс/повтор проверяет проводку.
 
-`objective_score` опирается на проверки runner. `judge_score` — отдельная модель
-из `x-scoring`, одна и та же для всех вариантов, с версионированной рубрикой и
-проверками/ответом в контексте. Её токены и trace отделены от расхода агента.
+`objective_score` опирается на проверки runner. Для `judge_score` все варианты
+оценивает одна модель из `x-scoring`. Она получает рубрику, результаты проверок и
+ответ агента отдельным запросом. Её токены и trace учитываются отдельно.
 
-Judge задаётся одним полным маршрутом, как модель исполнителя:
+Полный маршрут judge в текущем конфиге совпадает с моделью baseline.
 
 ```json
-"judge": {"enabled": true, "model": "ollama-cloud/mistral-large-4"}
+"judge": {"enabled": true, "model": "sophea/qwen4-max:free"}
 ```
 
-Префикс выбирает запись из `x-providers`: `route`, если он задан, иначе `provider`.
-У Ollama Cloud `route=ollama-cloud`, а технический тип Phoenix — `provider=ollama`.
-Runtime получает ID подключённого провайдера Phoenix и отправляет native-запрос
-`custom:<provider-id>:mistral-large-4`; префикс маршрута не передаётся upstream как
-часть имени модели. Модель должна присутствовать в конфиге и развёрнутом каталоге.
+Префикс выбирает запись из `x-providers` по полю `route`, а при его отсутствии по `provider`.
+Runtime получает ID провайдера Sophea в Phoenix и отправляет запрос с моделью
+`custom:<provider-id>:qwen4-max:free`. Модель должна присутствовать в конфиге и развёрнутом каталоге.
 Старые сохранённые пары `provider`/`model` остаются читаемыми. Новая модель judge
 меняет fingerprint; её оценки автоматически не смешиваются с оценками прежнего judge.
 
@@ -858,7 +867,7 @@ cd "$(git rev-parse --show-toplevel)" && bash evals/publish.sh reports/evals/mod
 данных завершает импорт ошибкой.
 
 `ax_local/up.sh` также запускает Phoenix и его bootstrap. В
-`config.json → x-providers` заданы OpenRouter, NVIDIA NIM, Ollama Cloud и Nous:
+`config.json → x-providers` заданы Sophea, OpenRouter, NVIDIA NIM, Ollama Cloud и Nous:
 имя подключения, endpoint, имя переменной ключа, `models` и необязательный
 `extra_body`. Список моделей управляется этим JSON; это выбранные модели проекта,
 а не автоматически загруженный полный каталог провайдера. Квоты и доступность
@@ -889,7 +898,7 @@ volume сохраняются; существующий AX exporter повтор
 Браузерное предпочтение Default Model bootstrap не изменяет.
 
 Проверить bootstrap и адаптацию с пустой временной базой, повторной регистрацией
-и короткой генерацией у всех четырёх провайдеров:
+и короткой генерацией у настроенных провайдеров:
 
 ```bash
 cd "$(git rev-parse --show-toplevel)" && PHOENIX_TEST_PROVIDERS_LIVE=1 python3 -m pytest -q -s tests/test_phoenix_providers_live.py

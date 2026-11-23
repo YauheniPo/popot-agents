@@ -16,7 +16,7 @@ from evals.phoenix_providers import API, load_settings, provision, read_provider
 @unittest.skipUnless(os.environ.get('PHOENIX_TEST_PROVIDERS_LIVE'),
                      'requires Docker and provider keys; makes small real model requests')
 class PhoenixProviderDeploymentTests(unittest.TestCase):
-    def test_fresh_deploy_redeploy_and_all_four_providers(self):
+    def test_fresh_deploy_redeploy_and_all_configured_providers(self):
         from popot_agents.orchestrator.main import load_dotenv
         root = Path(__file__).resolve().parents[1]
         load_dotenv(root / '.env')
@@ -54,7 +54,7 @@ class PhoenixProviderDeploymentTests(unittest.TestCase):
         api = API(base, environment['PHOENIX_ADMIN_SECRET'])
         provision(settings, os.environ, api)
         original_ids = {name: item['id'] for name, item in read_providers(api).items()}
-        self.assertEqual(len(original_ids), 4)
+        self.assertEqual(set(original_ids), {item['name'] for item in settings})
         provision(settings, os.environ, api)
         self.assertEqual(original_ids, {name: item['id'] for name, item in read_providers(api).items()})
         print('Fresh deployment and redeployment catalogs/IDs: passed', flush=True)

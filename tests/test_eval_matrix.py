@@ -113,6 +113,30 @@ class EvalMatrixTests(unittest.TestCase):
                     run(output, {**config, 'repetitions': 3}, resume=True)
                 launch.assert_not_called()
 
+    def test_resume_legacy_profile_mapping_only_when_variant_routes_match(self):
+        from evals.matrix import run
+        config = {**unified_settings(), 'baseline': 'local', 'variants': [
+            {'name': 'local', 'model': 'ollama-local/test', 'parameters': {}},
+            {'name': 'cloud', 'model': 'ollama-cloud/vendor/test', 'parameters': {}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            for variant in config['variants']:
+                for key, value in experiment().items():
+                    save(output / variant['name'] / 'baseline' / (key + '.json'), value)
+            manifest = {'configuration': dict(config), 'cases': [], 'run_id': 'saved',
+                        'runs': {'local': 'local/baseline', 'cloud': 'cloud/baseline'},
+                        'comparisons': {'cloud': {}}}
+            with patch('evals.matrix._launch') as launch:
+                for legacy in ({}, {'ollama-local': 'ollama_local', 'ollama-cloud': 'ollama_cloud'}):
+                    manifest['configuration']['direct_profiles'] = legacy
+                    save(output / 'matrix.json', manifest)
+                    with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, 'configuration'):
+                        run(output, config, resume=True)
+                manifest['configuration']['direct_profiles'] = {'ollama-local': 'ollama_local', 'unused': 'other'}
+                save(output / 'matrix.json', manifest)
+                self.assertEqual(run(output, config, resume=True)['run_id'], 'saved')
+                launch.assert_not_called()
+
     def test_dataset_label_uses_native_creation_datetime_in_utc(self):
         from evals.names import dataset_label
         api = Mock()

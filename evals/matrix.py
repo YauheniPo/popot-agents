@@ -11,7 +11,7 @@ import shutil
 
 from evals import exclusive, save
 from evals.compare import compare, load, render
-from evals.settings import load_config, validate_config, positive_count
+from evals.settings import direct_profile, gateway_providers, load_config, validate_config, positive_count
 from evals.names import experiment_name
 
 
@@ -74,6 +74,12 @@ def _run(output, config, *, cases, resume, rating_reference=None):
         manifest = json.loads((output / 'matrix.json').read_text())
         previous = {**manifest['configuration'], 'parallel_models': manifest['configuration'].get('parallel_models', 1)}
         requested = {**config, 'parallel_models': config.get('parallel_models', 1)}
+        legacy = previous.get('direct_profiles')
+        if isinstance(legacy, dict):
+            providers = gateway_providers(ROOT)
+            if all(legacy.get(v['model'].partition('/')[0]) == direct_profile(v['model'], providers)
+                   for v in previous['variants']):
+                del previous['direct_profiles']
         if previous != requested or manifest.get('cases', []) != list(cases):
             raise ValueError('Resume configuration must match the saved matrix')
         run_id = manifest['run_id']

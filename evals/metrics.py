@@ -39,19 +39,41 @@ def numeric(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def model_attempts(events, calls):
+    seen = set()
+    steps = retries = 0
+    for event in events:
+        if event.get('event') != 'model_request':
+            continue
+        key = event.get('agent_session_id'), event.get('request_id')
+        if all(key):
+            if key in seen:
+                continue
+            seen.add(key)
+        if event.get('attempt', 1) == 1:
+            steps += 1
+        else:
+            retries += 1
+    receipts = [(c['session_id'], c['request_id']) for c in calls if c.get('session_id') and c.get('request_id')]
+    # Keep multiple gateway attempts for a worker request. Unidentified legacy
+    # observations can overlap either source, so they only establish a lower bound.
+    count = max(steps + retries, len(calls), len(receipts) + len(seen.difference(receipts)))
+    return count, steps, retries
+
+
 def measure(row, events):
     counts = Counter(e.get('event') for e in events)
-    requests = [e for e in events if e.get('event') == 'model_request']
     tools = {(e.get('agent_session_id'), e.get('call_id')) for e in events if e.get('event') == 'tool_call'}
     calls = row.get('gateway_calls')
+    requests, steps, retries = model_attempts(events, calls or [])
     result = {'objective_score': float(row['passed']),
               'functional_success': float(row.get('functional_passed', False)),
               'false_completion': float(row.get('false_completion', False)),
               'latency_seconds': row['elapsed_seconds'],
               'total_tokens': row.get('tokens'),
-              'llm_requests': len(calls) if calls is not None else len(requests),
-              'steps': sum(e.get('attempt', 1) == 1 for e in requests),
-              'model_retries': sum(e.get('attempt', 1) > 1 for e in requests),
+              'llm_requests': requests,
+              'steps': steps,
+              'model_retries': retries,
               'request_errors': sum(counts[k] for k in ('model_timeout', 'model_http_error', 'model_transport_error')),
               'tool_calls': len(tools), 'tool_errors': counts['tool_error'],
               'format_errors': counts['final_result_invalid'],

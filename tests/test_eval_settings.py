@@ -83,9 +83,12 @@ class EvalSettingsTests(unittest.TestCase):
     def test_invalid_baseline_variants_parameters_and_budgets_are_rejected(self):
         changes = [
             ('baseline', 'missing'), ('baseline', None), ('variants', []), ('variants', {}),
+            ('direct_profiles', {'ollama-local': 'ollama_local'}),
             ('variants', [None]),
             ('variants', unified_settings()['variants'] * 2),
             ('variants', [{'name': 'flash-max', 'model': '', 'parameters': {}}]),
+            ('variants', [{'name': 'flash-max', 'model': 'sophea/', 'parameters': {}}]),
+            ('variants', [{'name': 'flash-max', 'model': '/no-provider', 'parameters': {}}]),
             ('variants', [{'name': '../escape', 'model': 'p/m', 'parameters': {}}]),
             ('variants', [{'name': 'flash-max', 'model': 'p/m', 'parameters': {'max_tokens': -1}}]),
             ('repetitions', True), ('repetitions', 0), ('repetitions', -1),

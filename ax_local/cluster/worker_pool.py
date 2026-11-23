@@ -68,9 +68,12 @@ def ensure_named_pool(kubeconfig: Path, cli: Path, context: str, namespace: str,
         workers = json.loads(execute([str(cli), *flags, 'get', 'workers', '-n', namespace,
                                      '-o', 'json']).stdout).get('workers', [])
         desired = new['spec']['replicas']
-        if type(desired) is not int or desired <= 0:
-            raise ValueError('Worker pool migration requires positive replicas')
+        if type(desired) is not int or desired < 0:
+            raise ValueError('Worker pool migration requires nonnegative replicas')
         ready = len(pods) == desired
+        if desired == 0:
+            ready = ready and not any(w.get('workerPool') == pool_name
+                                      and w.get('workerNamespace') == namespace for w in workers)
         for pod in pods:
             meta, status = pod['metadata'], pod.get('status', {})
             matches = [w for w in workers if w.get('workerPool') == pool_name

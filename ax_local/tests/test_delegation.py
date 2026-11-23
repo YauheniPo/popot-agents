@@ -410,12 +410,15 @@ class DelegationTests(unittest.TestCase):
             push.update(kind='publication', tool='bash', exitCode=0, callId='push', observedAt='2026-11-05T22:20:00Z')
             checks = {**receipt, 'kind': 'ci', 'revisionSource': 'pr_checks', 'status': 'failed',
                       'summary': 'CI failures: suite', 'callId': 'checks', 'observedAt': '2026-11-05T22:21:00Z'}
+            suite = {k: v for k, v in receipt.items() if k not in {'revisionSource', 'repository', 'pullRequest'}}
+            suite.update(kind='checks', status='passed', tool='run_checks', exitCode=0,
+                         summary='1641 passed, 32 skipped', skipCount=32, workingTreeClean=True)
             saved['roleConfig']['_work_evidence'] = [{**receipt, 'command': 'private command', 'raw_output': 'private'},
-                {**push, 'command': 'private command'}, {**push, 'exitCode': 1}, checks,
+                {**push, 'command': 'private command'}, {**push, 'exitCode': 1}, checks, suite,
                 {**receipt, 'runId': 'old-run'}, {**receipt, 'revisionSource': 'git_head'},
                 {**receipt, 'status': 'failed'}, {**receipt, 'revision': 'not-a-sha'}]
             self.store.save(task['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
-            expected = [{**r, 'sourceSessionId': task['id']} for r in (receipt, push, checks)]
+            expected = [{**r, 'sourceSessionId': task['id']} for r in (receipt, push, checks, suite)]
             self.assertEqual(self.service._task(self.store.get(task['id']))['metadata'].get('observations'), expected)
             class Parent:
                 def get_checkpoint(inner):

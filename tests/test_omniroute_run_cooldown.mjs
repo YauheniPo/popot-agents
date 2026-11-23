@@ -127,6 +127,19 @@ test('pinned bundle patch wraps the real combo entry exactly once and rejects dr
   const source = 'async function _(a){let b=a.combo?.traceInvocationId,c=a.invocationId;d.headers.set("X-OmniRoute-Combo-Trace",c)}';
   const patched = patchComboRunCooldown(source);
   assert.match(patched, /a=globalThis\.__popotRunCooldown\(a\)/);
+  assert.match(patched, /a\.finishRoute\?\.\(d\)/);
   assert.equal(patchComboRunCooldown(patched), patched);
+  assert.throws(() => patchComboRunCooldown(source.replace('d.headers.set', 'q.headers.set')), /Unsupported OmniRoute/);
   assert.throws(() => patchComboRunCooldown('async function changed(){}'), /Unsupported OmniRoute/);
+});
+
+test('fallback preserves the previous HTTP failure through the response headers', async () => {
+  const {traceTargets} = await import('../ax_local/omniroute_run_cooldown.mjs');
+  const traced = traceTargets({requestHeaders: {'x-popot-session-id': 'a'.repeat(16)},
+    handleSingleModel: async (_, model) => new Response('{}', {status: model === 'one/model' ? 404 : 200})});
+  await traced.handleSingleModel({}, 'one/model');
+  const winner = await traced.handleSingleModel({}, 'two/model');
+  traced.finishRoute(winner);
+  assert.equal(winner.headers.get('X-Popot-Route-Reasons'), 'initial,http_404');
+  assert.equal(winner.headers.get('X-Popot-Model'), 'two/model');
 });

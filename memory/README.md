@@ -16,7 +16,8 @@ Opening the UI through `http://127.0.0.1:3001` redirects to `localhost` so
 the browser's login session and UI API calls use the same origin.
 
 The UI, `/api/v1/` gateway and agent tools use the same Cognee instance and
-user. Open **Brains**, select a project dataset and use its graph visualization.
+user. The dashboard checks the backend through the same origin at
+`http://localhost:3001/health`. Open **Brains**, select a project dataset and use its graph visualization.
 The graph is initially empty; it appears after the first memory has finished
 indexing. Dataset processing status distinguishes queued work from a finished
 graph.

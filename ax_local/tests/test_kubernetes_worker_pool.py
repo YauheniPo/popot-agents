@@ -2,10 +2,14 @@
 
 import json
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
+from threading import Event, Thread
+from time import monotonic
 
-from ax_local.api.worker_pool import KubernetesWorkerPool
+from ax_local.api.worker_pool import KubernetesWorkerPool, WorkerPoolController
+from ax_local.tests.test_worker_queue import wait_for
 
 
 NAMESPACE = 'ate-demo-counter'
@@ -16,6 +20,39 @@ def completed(command, payload):
 
 
 class KubernetesWorkerPoolTests(unittest.TestCase):
+    def test_other_controller_cannot_shrink_while_first_worker_is_starting(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict('os.environ', {'AX_WORKER_LEASE_DIR': root}):
+            client, _ = self.backend()
+            peer, _ = self.backend()
+            snapshot = {'ready': 0, 'desired': 1, 'busy': set(), 'resource_version': '10'}
+            client.inspect = lambda: snapshot.copy()
+            pool = WorkerPoolController(client, warm_workers=0, max_workers=16, idle_seconds=60, poll_seconds=.01)
+            pool.start()
+            try:
+                done = Event()
+                thread = Thread(target=lambda: (pool.acquire('cold', deadline=monotonic() + 5), done.set()))
+                thread.start()
+                wait_for(lambda: pool.status()['pending'] == 1)
+                with mock.patch('subprocess.run') as run:
+                    peer.scale(0, snapshot, idle_seconds=60)
+                    run.assert_not_called()
+                    snapshot['ready'] = 1
+                    self.assertTrue(done.wait(2))
+                    peer.scale(0, snapshot, idle_seconds=60)
+                    run.assert_not_called()
+                    pool.release('cold')
+                    peer.scale(0, snapshot, idle_seconds=60)
+                    run.assert_not_called()
+                    peer.scale(0, snapshot, idle_seconds=0)
+                    run.assert_called_once()
+                    pool.acquire('last', deadline=monotonic() + 2)
+                    pool.close()
+                    peer.scale(0, snapshot, idle_seconds=0)
+                    self.assertEqual(run.call_count, 2)
+                thread.join(2)
+            finally:
+                pool.close()
+
     def backend(self, *, pod_ready=True, worker_ip='10.0.0.1',
                 actor_pool='counter', actor_namespace=NAMESPACE):
         self.calls = []

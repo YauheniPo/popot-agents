@@ -131,21 +131,48 @@ def configured_models(providers, combos):
     return models
 
 
-def existing_connections(before, providers, credentials):
+def resolve_provider_ids(api, before, providers):
+    """Combo model names use public prefixes; connections use installation-specific node IDs."""
+    ids = {}
+    for prefix, item in providers.items():
+        if 'node' not in item:
+            ids[prefix] = prefix
+            continue
+        desired = {**item['node'], 'prefix': prefix}
+        matches = [n for n in before.get('providerNodes', []) if n.get('prefix') == prefix]
+        if not matches:
+            node = api.request('POST', '/api/provider-nodes', desired)['node']
+        elif len(matches) == 1:
+            node = matches[0]
+        else:
+            raise ProvisionError(f'Duplicate compatible provider prefix: {prefix}')
+        if (not contains(node, {k: v for k, v in desired.items() if k != 'name'})
+                or node.get('chatPath') or node.get('modelsPath') or node.get('customHeaders')):
+            raise ProvisionError(f'Compatible provider {prefix} has unexpected endpoint settings')
+        ids[prefix] = node['id']
+    return ids
+
+
+def existing_connections(before, providers, credentials, ids):
     existing_providers = {}
     for provider, item in providers.items():
         existing = named(before['providerConnections'], item['name'])
-        if existing and existing['provider'] != provider:
+        if existing and existing['provider'] != ids[provider]:
             raise ProvisionError('Managed connection name belongs to another provider')
         if existing is None:
             matches = [conn for conn in before['providerConnections']
-                       if conn.get('provider') == provider and hmac.compare_digest(
+                       if conn.get('provider') == ids[provider] and hmac.compare_digest(
                            str(conn.get('apiKey', '')).encode(), credentials[provider].encode())]
             if len(matches) > 1:
                 raise ProvisionError('Several connections match a provider secret; select a unique name')
             if matches:
                 existing = matches[0]
                 item['name'] = existing['name']
+        if existing and 'node' in item:
+            data = existing.get('providerSpecificData') or {}
+            if (data.get('baseUrl') != item['node']['baseUrl']
+                    or data.get('chatPath') or data.get('modelsPath') or data.get('customHeaders')):
+                raise ProvisionError(f'Compatible connection {provider} has unexpected endpoint settings')
         existing_providers[provider] = existing
     return existing_providers
 
@@ -166,26 +193,31 @@ def apply_settings(api, before, config):
             raise ProvisionError(f'{section} verification failed')
 
 
-def apply_connections(api, providers, credentials, existing_providers):
+def apply_connections(api, providers, credentials, existing_providers, ids):
     connections = {}
     for provider, item in providers.items():
-        desired = {'provider': provider, 'name': item['name'], 'apiKey': credentials[provider]}
+        desired = {'provider': ids[provider], 'name': item['name'], 'apiKey': credentials[provider]}
         existing = existing_providers[provider]
+        changed = not contains(existing, desired)
         if existing is None:
             existing = api.request('POST', '/api/providers', desired)['connection']
-        elif not contains(existing, desired):
+        elif changed:
             api.request('PUT', '/api/providers/' + quote(existing['id'], safe=''),
                         {'name': item['name'], 'apiKey': credentials[provider]})
+        if 'node' in item and (changed or existing.get('testStatus') == 'unknown'):
+            # Retry a new connection's credential check if bootstrap was interrupted after creation.
+            api.request('POST', '/api/providers/' + quote(existing['id'], safe='') + '/test', {})
         connections[provider] = existing['id']
 
     return connections
 
 
-def apply_combos(api, combos, connections, existing_combos):
+def apply_combos(api, combos, connections, existing_combos, ids):
     for name, combo in combos.items():
         for target in combo['models']:
             if target['kind'] == 'model':
                 target['connectionId'] = connections[target['providerId']]
+                target['providerId'] = ids[target['providerId']]
         existing = existing_combos[name]
         previous_config = (existing or {}).get('config') or {}
         inherit_compression = 'compressionMode' not in combo['config']
@@ -209,7 +241,8 @@ def provision(api, config, combos, environ, *, eval_models=()):
     key_config = config['apiKey']
     password = secret(environ, 'OMNIROUTE_INITIAL_PASSWORD')
     gateway_key = secret(environ, key_config['keyEnv'])
-    credentials = {provider: secret(environ, item['apiKeyEnv'])
+    # Local Ollama ignores the bearer token required by the compatible-provider API.
+    credentials = {provider: 'ollama' if provider == 'ollama-local' else secret(environ, item['apiKeyEnv'])
                    for provider, item in providers.items()}
     models = configured_models(providers, combos)
     direct_models = key_config['permissions'].get('allowedModels', [])
@@ -236,12 +269,13 @@ def provision(api, config, combos, environ, *, eval_models=()):
         raise ProvisionError('Managed gateway key is inactive, revoked or banned')
     if key is None and any(key_matches(item, gateway_key) for item in before['apiKeys']):
         raise ProvisionError('Gateway secret already belongs to another named API key')
-    existing_providers = existing_connections(before, providers, credentials)
+    ids = resolve_provider_ids(api, before, providers)
+    existing_providers = existing_connections(before, providers, credentials, ids)
     existing_combos = {name: named(before['combos'], name) for name in combos}
 
     apply_settings(api, before, config)
-    connections = apply_connections(api, providers, credentials, existing_providers)
-    apply_combos(api, combos, connections, existing_combos)
+    connections = apply_connections(api, providers, credentials, existing_providers, ids)
+    apply_combos(api, combos, connections, existing_combos, ids)
 
     if key is None:
         # Native key creation generates its own secret. Import only the supplied
@@ -268,13 +302,41 @@ def provision(api, config, combos, environ, *, eval_models=()):
                   for name, combo in combos.items())
     by_id = {item['id']: item for item in after['providerConnections']}
     checks.extend(('provider ' + provider, by_id.get(connections[provider]), {
-        'id': connections[provider], 'provider': provider, 'apiKey': credentials[provider]})
+        'id': connections[provider], 'provider': ids[provider], 'apiKey': credentials[provider]})
         for provider in providers)
     for label, actual, expected in checks:
         for field, value in expected.items():
             if not contains(actual, {field: value}):
                 raise ProvisionError(f'{label} verification failed for field {field}')
     return {'providers': len(connections), 'combos': len(combos), 'apiKeys': 1}
+
+
+def gateway_eval_providers(providers, profiles):
+    # A custom node mirroring an AX profile must preserve its pinned direct evals.
+    return {route for route, item in providers.items() if 'node' not in item or
+            item['node']['baseUrl'] != profiles.get(route.replace('-', '_'), {}).get(
+                'environment', {}).get('HARNESS_BASE_URL')}
+
+
+def gateway_eval_models(document, providers):
+    variants = document['x-evals']['variants']
+    if not isinstance(variants, list) or not variants:
+        raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
+    profiles = json.loads((ROOT / 'config/agents.json').read_text())
+    gateway_routes = gateway_eval_providers(providers, profiles)
+    gateway_models = []
+    for variant in variants:
+        model = variant['model']
+        if not isinstance(model, str):
+            raise ProvisionError('Eval models must be strings')
+        route, _, upstream = model.partition('/')
+        if not route or not upstream or '*' in model or any(c.isspace() for c in model):
+            raise ProvisionError('Eval models must name an explicit provider/model')
+        if route in gateway_routes:
+            gateway_models.append(model)
+        elif route.replace('-', '_') not in profiles:
+            raise ProvisionError(f'Unknown eval provider: {route}')
+    return gateway_models
 
 
 def main():
@@ -287,11 +349,8 @@ def main():
     try:
         config = json.loads(args.config.read_text())
         combos = json.loads(args.combos.read_text())
-        variants = json.loads(args.evals_config.read_text())['x-evals']['variants']
-        if not isinstance(variants, list) or not variants:
-            raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
         result = provision(Api(args.url), config, combos, os.environ,
-                           eval_models=[variant['model'] for variant in variants])
+                           eval_models=gateway_eval_models(json.loads(args.evals_config.read_text()), config['providers']))
     except ProvisionError as exc:
         print(f'OmniRoute provisioning failed: {exc}', file=sys.stderr)
         return 1

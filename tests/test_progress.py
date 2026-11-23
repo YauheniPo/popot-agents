@@ -54,6 +54,33 @@ class ProgressTests(unittest.TestCase):
                          {key: event[key] for key in
                           ('root_session_id', 'agent_session_id', 'parent_session_id')})
 
+    def test_combo_progress_names_the_confirmed_target_and_clears_it_for_a_new_request(self):
+        from urllib.request import Request
+        from popot_agents.worker.http_harness import _model_request
+        from popot_agents.progress import ProgressModel, scoped_progress, worker_model_scope
+        events = []
+        combo = 'ax-free'
+        model = ProgressModel(combo, provider='omniroute_free')
+        def collect(message):
+            events.append(json.loads(scoped_progress('planner', message, session_id='a' * 16, model=model)))
+        targets = ['sophea/qwen4-max:free', 'nvidia/nvidia/nemotron']
+        replies = []
+        for target in targets:
+            response = io.BytesIO(b'{"model":"ax-free","choices":[]}')
+            response.headers = {'X-Popot-Model': target}
+            replies.append(response)
+        with patch.dict(os.environ, {'HARNESS_MODEL': combo, 'HARNESS_MODEL_PROVIDER': 'omniroute_free'}), \
+                worker_model_scope(), observe_progress(collect), \
+                patch('urllib.request.urlopen', side_effect=replies), redirect_stderr(io.StringIO()):
+            for _ in targets:
+                _model_request(Request('http://worker.test'), round_number=1, messages=[], schemas=[],
+                               remaining_seconds=lambda: 60, model=combo)
+                emit_progress('tool_call')
+        self.assertEqual([e['model'] for e in events if e['event'] == 'model_request'], [None, None])
+        for kind in ('model_response', 'tool_call'):
+            self.assertEqual([e['model'] for e in events if e['event'] == kind], [targets[0], 'nvidia/nemotron'])
+        self.assertTrue(all(e['requested_model'] == combo for e in events))
+
     def test_provider_reasoning_is_reported_before_tools_and_preserved_for_model(self):
         from popot_agents.worker.http_harness import run_http
         first = {
@@ -544,3 +571,24 @@ class StreamingProgressTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_fallback_progress_preserves_provider_model_id_and_reason_through_nested_forwarding():
+    from popot_agents.progress import ProgressModel, scoped_progress, worker_model_response, worker_model_scope
+    events = []
+    state = ProgressModel('ax-free', provider='omniroute_free')
+    def collect(message):
+        event = scoped_progress('backend', message, model=state, session_id='child')
+        events.append(json.loads(scoped_progress('planner', event, session_id='parent')))
+    with patch.dict(os.environ, {'HARNESS_MODEL': 'ax-free', 'HARNESS_MODEL_PROVIDER': 'omniroute_free'}), worker_model_scope(), observe_progress(collect):
+        emit_progress('model_request', request_id='a')
+        worker_model_response({'X-Popot-Route': 'sophea/qwen,nvidia/nvidia/nemotron',
+                               'X-Popot-Route-Reasons': 'initial,http_404',
+                               'X-Popot-Model': 'nvidia/nvidia/nemotron'}, request_id='a')
+        emit_progress('model_response', request_id='a')
+    assert events[0]['route_state'] == 'pending'
+    assert events[2]['fallback_reason'] == 'http_404'
+    assert events[-1]['route_state'] == 'responded'
+    assert events[-1]['model'] == 'nvidia/nemotron'
+    assert events[-1]['model_id'] == 'nvidia/nemotron'
+    assert events[-1]['provider'] == 'nvidia'

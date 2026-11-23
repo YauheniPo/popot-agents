@@ -11,6 +11,60 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ProviderProxyTests(unittest.TestCase):
+    def test_shorter_or_missing_retry_hint_does_not_shorten_active_cooldown(self):
+        from ax_local.api.provider_proxy import Provider, ProviderCooldown
+        provider = Provider('sophea', 'qwen4-max:free', 'https://cloud.test/v1', 'key')
+        cooldown = ProviderCooldown()
+        with patch('ax_local.api.provider_proxy.time.monotonic', return_value=10) as clock:
+            with patch('ax_local.api.provider_proxy.time.time', return_value=0):
+                cooldown.record(provider, 'Thu, 01 Jan 1970 00:00:09 GMT')
+            clock.return_value = 13.2
+            cooldown.record(provider, None)
+            self.assertEqual(cooldown.remaining(provider), 6)
+            clock.return_value = 19
+            self.assertEqual(cooldown.remaining(provider), 0)
+            cooldown.record(provider, None)
+            self.assertEqual(cooldown.remaining(provider), 2)
+
+    def test_sophea_rate_limit_is_shared_by_workers_using_the_same_key(self):
+        from urllib import request
+        from urllib.error import HTTPError
+        from ax_local.api.provider_proxy import Provider
+
+        routes = {token: Provider('sophea', 'qwen4-max:free', 'https://cloud.test/v1', key)
+                  for token, key in [('worker1', 'shared'), ('worker2', 'shared'), ('worker3', 'other')]}
+        proxy = start_proxy(routes, host='127.0.0.1', port=0)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        endpoint = f'http://127.0.0.1:{proxy.server_port}/v1/chat/completions'
+        original = request.urlopen
+        upstream = []
+
+        def opened(call, **kwargs):
+            if call.full_url == endpoint:
+                return original(call, **kwargs)
+            upstream.append(call.get_header('Authorization'))
+            if len(upstream) == 1:
+                raise HTTPError(call.full_url, 429, 'limited', {'Retry-After': '45'}, io.BytesIO())
+            response = io.BytesIO(b'{}')
+            response.status = 200
+            return response
+
+        with patch('ax_local.api.provider_proxy.request.urlopen', side_effect=opened):
+            for token in routes:
+                req = request.Request(endpoint, data=b'{"model":"qwen4-max:free"}',
+                                      headers={'Authorization': 'Bearer ' + token})
+                if token == 'worker3':
+                    with request.urlopen(req, timeout=2) as result:
+                        self.assertEqual(result.status, 200)
+                else:
+                    with self.assertRaises(HTTPError) as failure:
+                        request.urlopen(req, timeout=2)
+                    with failure.exception as result:
+                        self.assertEqual(result.code, 429)
+                        self.assertTrue(0 < int(result.headers['Retry-After']) <= 45)
+        self.assertEqual(upstream, ['Bearer shared', 'Bearer other'])
+
     def test_rate_limit_hint_reaches_worker_without_other_upstream_headers_or_body(self):
         from urllib import request
         from urllib.error import HTTPError
@@ -200,12 +254,29 @@ class ProviderProxyTests(unittest.TestCase):
 
     def test_sophea_forwards_tools_without_unsupported_response_format(self):
         from ax_local.api.provider_proxy import Provider
-        selected = Provider('sophea', 'qwen4-max:free', 'https://platform.sophea.ai/api/v1', 'test-key')
-        body = {'model': selected.model, 'tools': [{'type': 'function'}],
-                'messages': [{'role': 'user', 'content': 'Return JSON'}]}
-        payload = dict(body, response_format={'type': 'json_object'})
-        call = make_upstream_request(selected, json.dumps(payload).encode())
-        self.assertEqual(json.loads(call.data), body)
+        for name, model, url in [('sophea', 'qwen4-max:free', 'https://platform.sophea.ai/api/v1'),
+                                 ('omniroute_free', 'ax-free', 'https://omniroute:20128/v1')]:
+            with self.subTest(model=model):
+                selected = Provider(name, model, url, 'test-key')
+                body = {'model': model, 'tools': [{'type': 'function'}],
+                        'messages': [{'role': 'user', 'content': 'Return JSON'}]}
+                payload = dict(body, response_format={'type': 'json_object'}, reasoning_effort='max')
+                call = make_upstream_request(selected, json.dumps(payload).encode())
+                self.assertEqual(json.loads(call.data), dict(body, reasoning_effort='xhigh'))
+
+    def test_sophea_qwen_uses_accepted_effort_for_new_and_saved_chats(self):
+        from pathlib import Path
+
+        profiles = json.loads((Path(__file__).resolve().parents[2] / 'config/agents.json').read_text())
+        model = 'qwen4-max:free'
+        selected = resolve_provider('sophea', model, profiles, {'SOPHEA_API_KEY': 'test-key'})
+        with self.subTest(source='new profile'):
+            self.assertEqual(profiles['sophea']['model_parameters']['reasoning_effort'], 'high')
+        for effort in ('max', 'none', 'low', 'high', 'xhigh'):
+            with self.subTest(saved_effort=effort):
+                payload = {'model': model, 'messages': [], 'reasoning_effort': effort}
+                call = make_upstream_request(selected, json.dumps(payload).encode())
+                self.assertEqual(json.loads(call.data), {**payload, 'reasoning_effort': 'xhigh' if effort == 'max' else effort})
 
     def test_other_http_providers_use_their_own_endpoints_and_keys(self):
         for name, key_name, endpoint in (
@@ -262,3 +333,126 @@ class ProviderProxyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_live_routes_report_fallback_before_response_and_survive_transport_reset():
+    from ax_local.api.model_routes import LiveModelRoutes
+    routes = LiveModelRoutes()
+    sid, request_id = 'a' * 16, 'b' * 32
+    seen = []
+    with routes.listen(sid, lambda raw: seen.append(json.loads(raw))) as stream:
+        with routes.request(sid, request_id) as ticket:
+            assert not routes.notify('wrong-ticket', '1', 'sophea/first')
+            assert routes.notify(ticket, '1', 'sophea/first')
+            stream.flush()  # The CLI has not delivered the worker request yet.
+            assert not seen
+            stream(json.dumps({'event': 'model_request', 'request_id': request_id,
+                                      'round': 2, 'attempt': 1, 'model': None, 'requested_model': 'ax-free'}))
+            assert routes.notify(ticket, '2', 'nvidia/second', 'http_404')
+            stream.flush()
+            assert seen[-1]['fallback_reason'] == 'http_404'
+            assert [e['model'] for e in seen] == [None, 'sophea/first', 'nvidia/second']
+            assert not routes.notify(ticket, '1', 'sophea/first')
+        assert not routes.notify(ticket, '3', 'late/target')
+        stream(json.dumps({'event': 'model_transport_error', 'request_id': request_id,
+                                  'model': None, 'requested_model': 'ax-free'}))
+        assert seen[-1]['model'] == 'nvidia/second'
+        stream(json.dumps({'event': 'model_retry', 'model': None, 'requested_model': 'ax-free'}))
+        assert seen[-1]['model'] == 'nvidia/second'
+        stream(json.dumps({'event': 'model_response', 'request_id': request_id,
+                           'model': None, 'requested_model': 'ax-free'}))
+        assert seen[-1]['model'] is None
+        stream(json.dumps({'event': 'turn_completed', 'model': None, 'requested_model': 'ax-free'}))
+        assert seen[-1]['model'] is None
+        stream(json.dumps({'event': 'model_request', 'request_id': 'd' * 32,
+                                  'model': None, 'requested_model': 'ax-free'}))
+        assert seen[-1]['model'] is None
+
+
+def test_proxy_delivers_gateway_callback_while_the_completion_is_pending(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from urllib import request
+    from ax_local.api.model_routes import LiveModelRoutes
+    from ax_local.api.provider_proxy import Provider
+    from popot_agents.orchestrator.main import create_server
+
+    routes = LiveModelRoutes()
+    api = create_server({}, port=0, session_dir=tmp_path)
+    api.model_routes = routes
+    thread = threading.Thread(target=api.serve_forever, daemon=True)
+    thread.start()
+    provider = Provider('omniroute_free', 'ax-free', 'http://gateway.test/v1', 'fixture')
+    proxy = start_proxy({'worker': provider}, host='127.0.0.1', port=0, model_routes=routes)
+    endpoint = f'http://127.0.0.1:{proxy.server_port}/v1/chat/completions'
+    callback = f'http://127.0.0.1:{api.server_port}/internal/model-route'
+    original = request.urlopen
+    dispatched, release = threading.Event(), threading.Event()
+    target, sid, rid = 'sophea/qwen4-max:free', 'a' * 16, 'c' * 32
+
+    def upstream(call, **kwargs):
+        if call.full_url != provider.base_url + '/chat/completions':
+            return original(call, **kwargs)
+        ticket = call.get_header('X-popot-route-ticket')
+        assert ticket and ticket != 'untrusted'
+        with original(request.Request(callback, data=b'', headers={
+                'X-Popot-Route-Ticket': ticket, 'X-Popot-Route-Index': '1', 'X-Popot-Model': 'other/first'}),
+                timeout=2) as ack:
+            assert ack.status == 204
+        with original(request.Request(callback, data=b'', headers={
+                'X-Popot-Route-Ticket': ticket, 'X-Popot-Route-Index': '2', 'X-Popot-Model': target,
+                'X-Popot-Route-Reason': 'http_404'}),
+                timeout=2) as ack:
+            assert ack.status == 204
+        dispatched.set()
+        assert release.wait(4)
+        response = io.BytesIO(b'{}')
+        response.status = 200
+        response.headers = {'X-Popot-Model': target, 'X-Popot-Route': 'other/first,' + target,
+                            'X-Popot-Route-Reasons': 'initial,http_404'}
+        return response
+
+    events = []
+    try:
+        with routes.listen(sid, lambda message: events.append(json.loads(message))) as stream, \
+                patch('urllib.request.urlopen', side_effect=upstream), ThreadPoolExecutor(1) as pool:
+            stream(json.dumps({'event': 'model_request', 'model': None,
+                'request_id': rid, 'requested_model': 'ax-free'}))
+            call = request.Request(endpoint, data=b'{"model":"ax-free"}', headers={
+                'Authorization': 'Bearer worker', 'X-Popot-Session-Id': sid,
+                'X-Popot-Request-Id': rid, 'X-Popot-Route-Ticket': 'untrusted'})
+            future = pool.submit(original, call, timeout=8)
+            try:
+                assert dispatched.wait(3)
+                stream.flush()
+                assert not future.done()
+                assert [(e['event'], e['model']) for e in events] == [
+                    ('model_request', None), ('model_route', 'other/first'), ('model_route', target)]
+                assert events[-1]['fallback_reason'] == 'http_404'
+            finally:
+                release.set()
+            with future.result() as response:
+                assert response.getheader('X-Popot-Model') == target
+                assert response.getheader('X-Popot-Route-Reasons') == 'initial,http_404'
+                assert response.getheader('X-Popot-Route-Ticket') is None
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        api.shutdown()
+        api.server_close()
+        thread.join()
+
+
+def test_optimizer_routes_are_matched_by_cycle_and_reset_for_each_model_call():
+    from ax_local.api.model_routes import LiveModelRoutes
+    routes = LiveModelRoutes()
+    events = []
+    sid, cycle = 'a' * 16, 'b' * 32
+    with routes.listen(sid, lambda raw: events.append(json.loads(raw))) as stream:
+        stream(json.dumps({'event': 'harness2_started', 'request_id': cycle, 'model': None}))
+        for char, group in [('c', cycle), ('d', 'e' * 32), ('f', cycle)]:
+            with routes.request(sid, char * 32, cycle=group, requested='ax-free') as ticket:
+                assert routes.notify(ticket, '1', f'provider/{char}')
+                stream.flush()
+        assert [(event['model'], event['request_id']) for event in events[1:]] == [
+            ('provider/c', 'c' * 32), ('provider/f', 'f' * 32)]

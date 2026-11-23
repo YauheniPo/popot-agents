@@ -25,6 +25,7 @@ from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
 from popot_agents.progress import is_progress_message, emit_progress, progress_observer, format_progress
 from ..worker.remote_client import RESPONSE_PREFIX, PROGRESS_PREFIX
+from .model_routes import RouteStream
 from .worker_queue import WorkerQueue
 
 
@@ -50,7 +51,7 @@ class AxAgentRunner:
                  context: str = AX_CONFIG["context"],
                  proxy_token: str | None = None, model_parameters: dict | None = None,
                  worker_queue: WorkerQueue | None = None,
-                 upstream_host: str | None = None) -> None:
+                 upstream_host: str | None = None, model_provider: str | None = None) -> None:
         if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", image):
             raise ValueError("AX worker image must be pinned by sha256 digest")
         if not context.startswith("kind-") or not re.fullmatch(r"[a-z0-9-]+", context):
@@ -60,6 +61,8 @@ class AxAgentRunner:
         self.image = image
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.model_routes = None
+        self.model_provider = model_provider
         self.upstream_host = upstream_host
         self.context = context
         self.snapshot_mode = AX_CONFIG['snapshot_mode']
@@ -72,7 +75,13 @@ class AxAgentRunner:
         self.worker_queue = worker_queue if worker_queue is not None else WorkerQueue(
             AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
         self._cleanup_pending = {}
+        self._pending_suspensions = {}
+        self._next_suspend_check = 0.0
         self._cleanup_lock = threading.RLock()
+
+    @property
+    def ownership(self):
+        return getattr(self.worker_pool, 'ownership', None)
 
     def _command_error(self, command, result):
         return AxCommandError(command, result)
@@ -139,6 +148,8 @@ class AxAgentRunner:
             "HARNESS_TURN_TIMEOUT_SECONDS": str(_harness_timeout(
                 role_config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"]))),
         }
+        if self.model_provider:
+            env['HARNESS_MODEL_PROVIDER'] = self.model_provider
         if self.upstream_host:
             env['HARNESS_UPSTREAM_HOST'] = self.upstream_host
         if self.model_parameters:
@@ -204,6 +215,13 @@ class AxAgentRunner:
     def remote(self, task_name: str, payload: dict, timeout: int = 60, *, on_progress=None) -> dict:
         if payload.get('action') != 'message':
             return self._remote_payload(task_name, payload, timeout, on_progress=on_progress)
+        routes = (self.model_routes.listen(task_name.removeprefix('popot-chat-'), on_progress)
+                  if self.model_routes and on_progress else nullcontext())
+        # A transport reconnect can still be observing the same in-flight model request.
+        with routes as stream:
+            return self._remote_message(task_name, payload, timeout, stream or on_progress)
+
+    def _remote_message(self, task_name, payload, timeout, on_progress):
         request_id = uuid.uuid4().hex
         payload = {**copy.deepcopy(payload), 'request_id': request_id}
         deadline = time.monotonic() + timeout
@@ -287,6 +305,8 @@ class AxAgentRunner:
                 selector.register(process.stdout, selectors.EVENT_READ, 'out')
                 selector.register(process.stderr, selectors.EVENT_READ, 'err')
                 while selector.get_map():
+                    if isinstance(on_progress, RouteStream):
+                        on_progress.flush()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(['ax', 'ssh'], timeout)
@@ -379,6 +399,8 @@ class AxAgentRunner:
             pending = task_name in self._cleanup_pending
         if pending:
             return
+        if self.ownership is not None:
+            self.ownership.release(task_name, confirmed=False)
         self.worker_queue.release(task_name, lease)
         if self.worker_pool is not None:
             self.worker_pool.release(task_name)
@@ -402,6 +424,8 @@ class AxAgentRunner:
             self.worker_queue.release(task_name, lease)
             raise
         try:
+            if self.ownership is not None:
+                self.ownership.claim(task_name)
             emit_progress('preparing_workspace')
             return self._start_reserved_chat(chat_id, role_config, lease,
                                              deadline=deadline, cancel_event=cancel_event)
@@ -558,6 +582,8 @@ class AxAgentRunner:
         with self._cleanup_lock:
             if lease is None or self._cleanup_pending.get(task_name) is lease:
                 self._cleanup_pending.pop(task_name, None)
+        if self.ownership is not None:
+            self.ownership.release(task_name)
         self.worker_queue.release(task_name, lease)
         if self.worker_pool is not None:
             self.worker_pool.release(task_name)
@@ -566,6 +592,8 @@ class AxAgentRunner:
         # Serialize retries with explicit close operations. A copied cleanup
         # entry must never issue a late delete against a replacement worker.
         with self._cleanup_lock:
+            if self.ownership is not None:
+                self.ownership.claim(task_name)
             try:
                 deadline = time.monotonic() + AX_CONFIG['delete_timeout_seconds']
                 result = self._run('delete', 'task', task_name,
@@ -592,7 +620,35 @@ class AxAgentRunner:
                 self._release_worker(task_name, lease)
             return result
 
+    def _retry_pending_suspensions(self):
+        with self._cleanup_lock:
+            if not self._pending_suspensions or time.monotonic() < self._next_suspend_check:
+                return
+            self._next_suspend_check = time.monotonic() + AX_CONFIG['probe_timeout_seconds']
+            chats = tuple(self._pending_suspensions.values())
+        for chat in chats:
+            if not chat._close_lock.acquire(blocking=False):
+                continue
+            try:
+                if chat._suspend_pending and not chat.closed:
+                    limit = AX_CONFIG['delete_timeout_seconds']
+                    phase, reason = self.task_status(chat.container_name, timeout=limit)
+                    if phase == 'Suspended':
+                        chat._mark_suspended()
+                    elif chat._can_retry_suspend(phase, reason):
+                        self._run('suspend', 'task', chat.container_name, timeout=limit)
+                    if chat._suspend_pending:
+                        continue
+                with self._cleanup_lock:
+                    if self._pending_suspensions.get(chat.container_name) is chat:
+                        del self._pending_suspensions[chat.container_name]
+            except (AgentRunError, OSError, subprocess.TimeoutExpired):
+                continue  # Keep the lease and check the phase again on the next pass.
+            finally:
+                chat._close_lock.release()
+
     def maintenance(self) -> None:
+        self._retry_pending_suspensions()
         if self.delegation:
             self.delegation.maintenance()
         with self._cleanup_lock:
@@ -609,14 +665,6 @@ class AxAgentRunner:
     def shutdown_worker_queue(self) -> None:
         self.worker_queue.close()
 
-    def recover_workers(self) -> None:
-        """Remove previous-process Tasks before accepting requests with a new proxy token."""
-        result = self._run('get', 'tasks')
-        names = [line.split()[0] for line in result.stdout.splitlines()
-                 if line.split() and re.fullmatch(r'popot-chat-[0-9a-f]{16}', line.split()[0])]
-        for name in names:
-            # Failure blocks startup, so an orphan cannot bypass the new limit.
-            self._run('delete', 'task', name)
 
 
 @dataclass
@@ -667,11 +715,7 @@ class AxChat:
                         self.container_name,
                         timeout=min(remaining, AX_CONFIG["probe_timeout_seconds"]))
                     if phase == "Suspended":
-                        self.suspended = True
-                        self._suspend_pending = False
-                        if self.runner.worker_pool is not None:
-                            self.runner.worker_pool.release(self.container_name)
-                        self._snapshot_issue = None
+                        self._mark_suspended()
                         elapsed = round(time.monotonic() - started, 3)
                         emit_progress('snapshot_saved', mode=self.runner.snapshot_mode,
                                       elapsed_seconds=elapsed)
@@ -684,15 +728,28 @@ class AxChat:
                     time.sleep(min(AX_CONFIG["startup_probe_interval_seconds"],
                                    max(0, deadline - time.monotonic())))
             except (AgentRunError, AgentConfigurationError, subprocess.TimeoutExpired, OSError, TimeoutError) as exc:
-                # A timeout leaves the phase uncertain. Require an explicit
-                # resume/check before the next turn, retaining files and lease.
+                # Keep the lease until maintenance or a resume confirms the snapshot.
                 self.suspended = True
                 self._suspend_pending = True
                 self._snapshot_issue = 'snapshot_unconfirmed'
+                with self.runner._cleanup_lock:
+                    self.runner._pending_suspensions[self.container_name] = self
                 emit_progress('snapshot_unconfirmed', mode=self.runner.snapshot_mode)
                 print(f"AX suspension not confirmed: task={self.container_name} "
                       f"reason={type(exc).__name__}; task retained for retry",
                       file=sys.stderr, flush=True)
+
+    def _mark_suspended(self):
+        self.suspended = True
+        self._suspend_pending = False
+        self._snapshot_issue = None
+        if self.runner.worker_pool is not None:
+            self.runner.worker_pool.release(self.container_name)
+
+    @staticmethod
+    def _can_retry_suspend(phase, reason):
+        return phase == 'Running' or (phase == 'Failed' and reason in {
+            'ActorSuspendFailed', 'AtespaceCreationFailed'})
 
     def _confirm_suspended(self, remaining) -> None:
         """Finish an uncertain suspend before changing AX's desired state."""
@@ -713,8 +770,7 @@ class AxChat:
             if phase == 'Suspended':
                 self._suspend_pending = False
                 return
-            if phase == 'Running' or (phase == 'Failed' and reason in {
-                    'ActorSuspendFailed', 'AtespaceCreationFailed'}):
+            if self._can_retry_suspend(phase, reason):
                 if time.monotonic() >= retry_at:
                     retry_at, retry_delay = self._retry_suspend(budget, diagnostic, retry_delay)
             elif phase in {'Failed', 'Completed', 'Terminating'}:

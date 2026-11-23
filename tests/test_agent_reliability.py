@@ -823,7 +823,10 @@ class AgentReliabilityTests(unittest.TestCase):
             message = replies.pop(0)
             if callable(message):
                 message = message()
-            return io.BytesIO(json.dumps({'choices': [{'message': message}]}).encode())
+            choice = {'message': message}
+            if isinstance(message, tuple):
+                choice['message'], choice['finish_reason'] = message
+            return io.BytesIO(json.dumps({'choices': [choice]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake',
                                     'HARNESS_TURN_TIMEOUT_SECONDS': str(timeout), **(env or {})}, clear=True), \
              patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: clock[0] if clock else 0), \

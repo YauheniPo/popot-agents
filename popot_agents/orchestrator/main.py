@@ -420,7 +420,7 @@ def create_server(
             meta = (role_config or {}).get('_ax_delegation', {})
             runner = agents.get(agent) if isinstance(agent, str) else None
             self._progress_scope = {'role': role, 'session_id': session_id,
-                'model': ProgressModel(getattr(runner, 'model', None)),
+                'model': ProgressModel(getattr(runner, 'model', None), provider=getattr(runner, 'model_provider', None)),
                 'root_session_id': meta.get('root_session_id') or session_id,
                 'parent_session_id': meta.get('parent_session_id')}
             emit_progress('accepted')
@@ -933,6 +933,13 @@ def create_server(
             })
 
         def do_POST(self) -> None:
+            if self.path == '/internal/model-route' and (routes := getattr(self.server, 'model_routes', None)):
+                accepted = routes.notify(self.headers.get('X-Popot-Route-Ticket'), self.headers.get('X-Popot-Route-Index'),
+                                         self.headers.get('X-Popot-Model'), self.headers.get('X-Popot-Route-Reason'))
+                self.send_response(204 if accepted else 404)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             self._progress_scope = None
             self._turn_progress = None
             self._work_session_id = None

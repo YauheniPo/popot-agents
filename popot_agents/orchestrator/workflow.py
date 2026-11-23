@@ -156,6 +156,10 @@ class WorkflowRun:
         if space < 200:
             raise ValueError('workflow continuation context exceeds the message limit')
         outcome = self.meta['outcome']
+        if compact:
+            # The worker has the full checkpoint and tool history on resume.
+            outcome = {key: outcome[key] for key in ('status', 'reason', 'revision', 'remaining_work',
+                       'errors', 'verification_status', 'findings') if key in outcome}
         report = json.dumps(outcome, ensure_ascii=False)
         if len(report) > space:
             # A tool log or encoded artifact must not displace the next assigned action.

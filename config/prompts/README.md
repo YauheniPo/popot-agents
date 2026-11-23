@@ -48,6 +48,7 @@ Available delegation capability:
 | `delegation/instructions` | `role`, `review_routing`, `description` |
 | `delegation/handoff` | `handoff`, `context` |
 | `workflow/budget` | `budget` — JSON серверного остатка времени и состояния проверки |
+| `workflow/child_checks` | `checks` — результаты команд в дочерних сессиях с SHA и сводкой тестов |
 | `workflow/published_pr` | `observation` — HEAD и результат чтения проверок PR после push |
 | `workflow/scope` | `scope` — JSON исходных пользовательских требований, назначения роли и новых сообщений пользователя |
 | `reporting/result_contract` | `artifact_count_limit`, `artifact_byte_limit` (UTF-8-текст), `artifact_total_byte_limit` (все исходные байты) |

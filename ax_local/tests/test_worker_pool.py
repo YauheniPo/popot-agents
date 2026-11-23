@@ -23,10 +23,11 @@ def pool(name='counter'):
 
 class WorkerPoolTests(unittest.TestCase):
     def migrate(self, *, ready=True, active=False, present=False, conflict=False,
-                context='kind-popot-ax', fail_read_once=False):
+                context='kind-popot-ax', fail_read_once=False, replicas=3):
         self.calls = []
         self.tick = 0
         old = pool()
+        old['spec']['replicas'] = replicas
         pools = [old] if not present else [pool('popot-workers')]
         new = None
         failed = False
@@ -55,12 +56,12 @@ class WorkerPoolTests(unittest.TestCase):
                                                 'namespace': NAMESPACE},
                                    'status': {'podIP': f'10.0.0.{i}', 'conditions': [
                                        {'type': 'Ready', 'status': 'True' if ready else 'False'}]}}
-                                  for i in range(3)]}
+                                  for i in range(replicas)]}
             elif 'workers' in args:
                 data = {'workers': [{'workerNamespace': NAMESPACE, 'workerPool': 'popot-workers',
                                      'workerPod': f'popot-workers-{i}', 'workerPodUid': f'u{i}',
                                      'ip': f'10.0.0.{i}', 'status': {'state': 'WORKER_STATE_ACTIVE'}}
-                                    for i in range(3)]}
+                                    for i in range(replicas)]}
             else:
                 data = {'actors': [{'status': {'state': 'ACTOR_STATE_RUNNING',
                                                'workerAssignment': {'workerNamespace': NAMESPACE,
@@ -90,6 +91,12 @@ class WorkerPoolTests(unittest.TestCase):
     def test_unready_replacement_never_deletes_old_pool(self):
         with self.assertRaises(TimeoutError):
             self.migrate(ready=False)
+        self.assertFalse(any('delete' in args for args, _ in self.calls))
+
+    def test_zero_replica_migration_still_checks_legacy_assignments(self):
+        self.assertEqual(self.migrate(replicas=0)['spec']['replicas'], 0)
+        with self.assertRaises(TimeoutError):
+            self.migrate(replicas=0, active=True)
         self.assertFalse(any('delete' in args for args, _ in self.calls))
 
     def test_active_actor_in_any_atespace_prevents_legacy_deletion(self):

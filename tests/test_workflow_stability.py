@@ -112,6 +112,8 @@ class WorkflowStabilityTests(unittest.TestCase):
             self.assertIn(outcome['errors'][0], message)
             self.assertIn(outcome['revision'], message)
             self.assertLessEqual(len(message), limit)
+            if compact:
+                self.assertNotIn('older tool output', message)
         self.assertEqual(run.meta['outcome']['evidence'], outcome['evidence'])
 
     def test_repeated_no_progress_stop_preserves_a_single_recovery_instruction(self):

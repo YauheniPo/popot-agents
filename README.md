@@ -21,9 +21,8 @@ You can run the shell examples from any directory in this Git checkout.
 cd "$(git rev-parse --show-toplevel)" && (test -f .env || cp .env.example .env)
 ```
 
-Set `POPOT_DB_PASSWORD` and `SOPHEA_API_KEY` in the root `.env` for the
-default Sophea profile. The bundled OmniRoute gateway also uses its dashboard
-password, gateway key and upstream keys. Then start AX:
+Set `POPOT_DB_PASSWORD`, the OmniRoute dashboard password, gateway key and
+upstream keys in the root `.env`. The default combo uses `SOPHEA_API_KEY` for its first model. Then start AX:
 
 ```bash
 bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
@@ -85,7 +84,7 @@ runtime-evals описаны в [руководстве evals](evals/README.md).
 Сравнение моделей и параметров на одинаковых сценариях:
 
 ```bash
-cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness4
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness
 ```
 
 После сбоя: та же команда с `--resume` продолжает публикацию сохранённых
@@ -1046,9 +1045,9 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 ## Select a model and provider
 
-The supplied `.env.example` sets `AX_PRIMARY_PROFILE=sophea` for new sessions,
-delegations and scheduled tasks. Set `SOPHEA_API_KEY` in `.env` for direct access
-to `qwen4-max:free`. The proxy pins this model for the session. Existing sessions
+The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
+`OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
+OmniRoute tries Sophea Qwen4 Max Free first, then local Ollama Inkling 2 Mini, NVIDIA Nemotron and OpenRouter North Mini Code. Existing sessions
 use their saved profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
@@ -1070,7 +1069,7 @@ profile's `HARNESS_BASE_URL` if your host uses another endpoint. AX uses the HTT
 harness and does not deploy custom Claude/Hermes CLI images. The old standalone
 Docker profiles `ollama_claude` and `ollama_claude_local` have been removed.
 
-For routing across free provider models, follow the optional
+For routing across free provider models, follow the
 [OmniRoute setup for AX](ax_local/README.md#omniroute-для-ax). It uses named
 combos of explicitly selected models, recorded in `config/omniroute/combos.json`.
 With per-role routing, engineers use `ax-ollama` and chat uses `ax-free`.

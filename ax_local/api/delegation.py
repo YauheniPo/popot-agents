@@ -47,6 +47,14 @@ def _revision_observations(saved):
     for r in config.get('_work_evidence', []):
         if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
             continue
+        if (r.get('kind') == 'checks' and r.get('tool') in {'bash', 'run_checks'}
+                and isinstance(r.get('revision'), str) and re.fullmatch(r'[a-f0-9]{40}', r['revision'])):
+            check_fields = {'kind', 'source', 'status', 'revision', 'runId', 'callId', 'observedAt', 'tool',
+                            'command', 'commandSha256', 'commandTruncated', 'outputSha256', 'exitCode', 'summary',
+                            'workingTreeClean', 'skipCount', 'skippedTests', 'skipsTruncated',
+                            'unknownSkipReasons', 'outcomeUnknown'}
+            observations.append({**{key: r[key] for key in check_fields if key in r}, 'sourceSessionId': saved['sessionId']})
+            continue
         push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
                 and r.get('status') == 'observed' and r.get('exitCode') == 0)
         head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
@@ -84,6 +92,11 @@ def _bounded_progress(entry: dict, limit: int) -> dict | None:
     preview = {'event': native['event'][:128], 'truncated': True,
                'model': native['model'][:300] if isinstance(native.get('model'), str) else None,
                'original_bytes': original_bytes, 'preview': ''}
+    for key in ('requested_model', 'provider', 'model_id', 'route_state', 'fallback_reason', 'request_id'):
+        if isinstance(native.get(key), str):
+            preview[key] = native[key][:300]
+    if type(native.get('route_index')) is int:
+        preview['route_index'] = native['route_index']
     if isinstance(native.get('agent_role'), str):
         preview['agent_role'] = native['agent_role'][:128]
     for key in ('agent_session_id', 'root_session_id', 'parent_session_id'):
@@ -494,6 +507,9 @@ class DelegationService:
             receipt['observations'] = _revision_observations(saved)
             if meta.get('outcomeRecordedAt'):
                 receipt['reportedAt'] = meta['outcomeRecordedAt']
+            if isinstance(meta.get('failure'), dict):
+                receipt['failure'] = {key: meta['failure'][key] for key in ('code', 'stage', 'error_type')
+                                      if key in meta['failure']}
             if meta.get('error'):
                 receipt.update(isError=True,error=meta['error'])
             receipts[sid] = receipt
@@ -1077,7 +1093,8 @@ class DelegationService:
                 config = self._probe_config(parent, probe, self.roles[role])
                 deadline = min(deadline, time.monotonic() + probe['timeout_seconds'])
             job = Job(session_id, config, task, grant.run, deadline, chat=chat, messages=previous_messages,
-                      progress_model=ProgressModel(getattr(self.runners[config['agent']], 'model', None)))
+                      progress_model=ProgressModel(getattr(self.runners[config['agent']], 'model', None),
+                          provider=getattr(self.runners[config['agent']], 'model_provider', None)))
             try:
                 self._save(job, "TASK_STATE_SUBMITTED")
                 self.jobs[session_id] = job

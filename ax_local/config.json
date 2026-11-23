@@ -26,7 +26,7 @@
   "suspend_retention_seconds": 86400,
   "snapshot_mode": "data",
   "max_workers": 16,
-  "warm_workers": 3,
+  "warm_workers": 0,
   "worker_pool_idle_seconds": 60,
   "worker_queue_timeout_seconds": 3600,
   "delegation": {

@@ -1,4 +1,4 @@
-"""Optional live contract test: run inside the local Cognee container."""
+"""Live session contracts. Use the browser-facing URL to also test gateway routing."""
 import json
 import os
 import unittest
@@ -11,6 +11,13 @@ from popot_agents.worker.cognee_memory import CogneeMemory
 
 @unittest.skipUnless(os.getenv('COGNEE_SESSION_TEST_URL'), 'local Cognee integration opt-in')
 class SessionContractTests(unittest.TestCase):
+    def test_dashboard_can_check_health_and_read_sessions_on_the_same_origin(self):
+        origin = os.environ['COGNEE_SESSION_TEST_URL']
+        with request.urlopen(origin + '/health', timeout=5) as response:
+            self.assertEqual(json.load(response)['health'], 'healthy')
+        client = CogneeMemory(origin, os.environ['DEFAULT_USER_PASSWORD'], timeout=10)
+        self.assertIsInstance(client._request('/api/v1/sessions?limit=1')['sessions'], list)
+
     def test_capture_timeout_phase_is_preserved_without_failing_main_work(self):
         client = CogneeMemory(os.environ['COGNEE_SESSION_TEST_URL'],
                               os.environ['DEFAULT_USER_PASSWORD'], timeout=10)

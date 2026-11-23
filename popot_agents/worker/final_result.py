@@ -202,6 +202,8 @@ def _observation_receipt(item, chars):
     receipt = (f"Observed {item['kind']} {item.get('tool')} ({item.get('callId')}): "
                f"{item.get('status')}; {item.get('summary')}; "
                f"revision={item.get('revision') or 'unverified'}")
+    if item.get('sourceSessionId'):
+        receipt += f"; child_session={item['sourceSessionId']}"
     if 'exitCode' in item:
         receipt += f"; exit_code={item['exitCode']}"
     if 'skipCount' in item:

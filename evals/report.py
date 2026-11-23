@@ -113,7 +113,8 @@ def enrich(report, calls, directory, config):
     report['summary'] = summarize(report['results'])
     report['summary']['model_pin_verified'] = all(r['model_pin_verified'] for r in report['results'])
     report['summary']['gateway_calls'] = len(calls)
-    report['summary']['observed_models'] = dict(Counter(c.get('model') for c in calls))
+    report['summary']['observed_models'] = dict(Counter(
+        c.get('model') for row in report['results'] for c in row['gateway_calls']))
     return report
 
 

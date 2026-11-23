@@ -94,6 +94,28 @@ class EvalComparisonTests(unittest.TestCase):
         self.assertEqual(metrics['coordination_turns'], 1)
         self.assertIsNone(metrics['total_tokens'])
 
+    def test_request_count_keeps_gateway_retries_and_attempts_missing_from_receipts(self):
+        from evals.metrics import measure
+        row = {'passed': False, 'elapsed_seconds': 1, 'gateway_calls': [
+            {'session_id': 'parent', 'request_id': 'one'},
+            {'session_id': 'parent', 'request_id': 'one'}]}
+        events = [{'event': 'model_request', 'agent_session_id': session, 'request_id': 'one'}
+                  for session in ('parent', 'child')]
+        self.assertEqual(measure(row, events)['llm_requests'], 3)
+        # A historical receipt without IDs could already cover the child request.
+        row['gateway_calls'].append({'tokens': 4})
+        self.assertEqual(measure(row, events)['llm_requests'], 3)
+        row['gateway_calls'] = []
+        self.assertEqual(measure(row, events)['llm_requests'], 2)
+
+    def test_replayed_child_requests_do_not_create_steps_or_retries(self):
+        from evals.metrics import measure
+        row = {'passed': False, 'elapsed_seconds': 1}
+        attempts = [{'event': 'model_request', 'agent_session_id': 'child', 'request_id': str(i), 'attempt': i}
+                    for i in (1, 2)]
+        metrics = measure(row, attempts + attempts)
+        self.assertEqual((metrics['llm_requests'], metrics['steps'], metrics['model_retries']), (2, 1, 1))
+
     def test_higher_self_score_does_not_establish_better_quality(self):
         from evals.compare import compare
         candidate = experiment()
