@@ -198,6 +198,15 @@ class ProviderProxyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_upstream_request(selected, b'{"model":"other","messages":[]}')
 
+    def test_sophea_forwards_tools_without_unsupported_response_format(self):
+        from ax_local.api.provider_proxy import Provider
+        selected = Provider('sophea', 'qwen4-max:free', 'https://platform.sophea.ai/api/v1', 'test-key')
+        body = {'model': selected.model, 'tools': [{'type': 'function'}],
+                'messages': [{'role': 'user', 'content': 'Return JSON'}]}
+        payload = dict(body, response_format={'type': 'json_object'})
+        call = make_upstream_request(selected, json.dumps(payload).encode())
+        self.assertEqual(json.loads(call.data), body)
+
     def test_other_http_providers_use_their_own_endpoints_and_keys(self):
         for name, key_name, endpoint in (
             ("nous", "NOUS_API_KEY", "https://inference-api.nousresearch.com/v1"),

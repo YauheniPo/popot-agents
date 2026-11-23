@@ -21,9 +21,9 @@ You can run the shell examples from any directory in this Git checkout.
 cd "$(git rev-parse --show-toplevel)" && (test -f .env || cp .env.example .env)
 ```
 
-Set `POPOT_DB_PASSWORD` and the credentials and models for your roles in the root
-`.env`. OmniRoute roles also need its dashboard password, gateway key and upstream
-keys. Then start AX:
+Set `POPOT_DB_PASSWORD` and `SOPHEA_API_KEY` in the root `.env` for the
+default Sophea profile. The bundled OmniRoute gateway also uses its dashboard
+password, gateway key and upstream keys. Then start AX:
 
 ```bash
 bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
@@ -229,7 +229,7 @@ The optional `nous` profile retains its provider-default reasoning setting,
 but Solar Mini 4 is excluded from AX combos after malformed tool arguments in
 the 2026-10-20 experiment.
 Ollama's configured `qwen2.5-coder:14b` does not advertise a separate thinking
-mode. Planner, tech lead, backend, frontend, code review and QA use `omniroute_cloud` with
+mode. When `AX_PRIMARY_PROFILE` is empty, planner, tech lead, backend, frontend, code review and QA use `omniroute_cloud` with
 `OMNIROUTE_CLOUD_MODEL=ax-ollama`. The AX provider proxy forwards requests to
 OmniRoute, which selects the configured Ollama Cloud targets. Direct profiles
 remain available for explicit assignments.
@@ -256,10 +256,9 @@ budgets and multi-turn behavior for that exact model.
 Changing `NVIDIA_MODEL` configures the `nvidia_nim` profile. To use it in AX,
 set the relevant role's `agent` to `nvidia_nim` in `config/roles/` and rebuild.
 
-AX uses the role's profile from `config/agents.json`: its
-`model_env` names the model variable in `.env`, and `model_parameters` reaches
-the worker via `HARNESS_MODEL_PARAMETERS_JSON`. Delegated and scheduled tasks
-use their own role's profile. These are deployment settings, not additional
+AX loads the effective profile from `config/agents.json`. A profile can pin
+`HARNESS_MODEL` or read a model name from `model_env`. Its `model_parameters`
+reach the worker via `HARNESS_MODEL_PARAMETERS_JSON`. These are deployment settings, not additional
 `run_task` arguments. Rebuild after editing the profile (`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`
 for AX); new workers receive the settings.
 
@@ -387,8 +386,15 @@ before sending, without dropping or replacing characters. The API's configured
 message length limit still applies (`limits.message_chars`, currently 30000).
 
 `TASK` is the request. Empty `ROLE` uses `config/runtime.json → mcp.default_role`;
-set a role such as `backend_engineer` to select it explicitly. Empty `SESSION_ID`
-starts a new session; set it to a returned ID to continue an existing session.
+set a role such as `backend_engineer` to select it explicitly.
+With one full GitHub PR URL and an empty `SESSION_ID`, the launcher looks for
+suspended, unfinished root sessions for that role whose saved report references
+the same PR. In a terminal, choose a session by number or enter `0` to start
+fresh. In batch mode, available choices are printed and the launcher exits
+with status 2 before starting work. Set `SESSION_ID=<id>` to continue or
+`NEW_SESSION=true` to start fresh. Requests with no matches start normally.
+An explicit `CALL_ID` skips discovery so a retry reaches the original request.
+MCP clients can use `list_chats(task=...)` for read-only discovery.
 Set `DISABLE_DELEGATION=true` to make the selected agent work alone with its own
 tools. This is fixed for the session; omit it when continuing that session.
 For example:
@@ -632,9 +638,9 @@ The feature team roles are:
 | `qa_engineer` | Test scenarios, executable checks and regression risks | Workspace, bash/file tools, Fetch/Git and read-only GitHub MCP; Node.js/npm and Python Playwright/Chromium |
 | `project_operator` | Analyze local services, model routing, metrics, memory and pods; prepare and apply reviewed local changes | Real Holmes jobs, project inspection/change tools, PromQL and Cognee memory; no shell or worker admin credentials |
 
-The `chat` and `analyst` roles also remain available. `analyst` uses the
-`omniroute_free` profile; planner, tech lead, backend, frontend, code review, security and QA use `omniroute_cloud`. Change a role's `agent` field to another configured
-profile if needed, and set that profile's model and credentials in `.env`.
+The `chat` and `analyst` roles also remain available. All roles use the primary
+profile selected in `.env`. Clear `AX_PRIMARY_PROFILE` to use each role’s
+configured `agent` profile.
 
 Select any configured role explicitly; its coordination settings determine whether it owns an autonomous workflow.
 
@@ -1040,13 +1046,14 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 ## Select a model and provider
 
-Set model names and credentials in `.env`, then assign the profile to a role's
-`agent` field in `config/roles/`. AX creates provider routes for profiles used
-by roles. Missing settings for a selected provider fail API startup. Delegated and
-scheduled work uses the receiving role's own profile.
+The supplied `.env.example` sets `AX_PRIMARY_PROFILE=sophea` for new sessions,
+delegations and scheduled tasks. Set `SOPHEA_API_KEY` in `.env` for direct access
+to `qwen4-max:free`. The proxy pins this model for the session. Existing sessions
+use their saved profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
 | --- | --- | --- |
+| `sophea` | Sophea chat API, `qwen4-max:free` | `SOPHEA_API_KEY` |
 | `openrouter` | OpenRouter chat API | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` |
 | `omniroute_free` | Local OmniRoute gateway | `OMNIROUTE_API_KEY`, `OMNIROUTE_FREE_MODEL` |
 | `omniroute_cloud` | OmniRoute combo for code | `OMNIROUTE_API_KEY`, `OMNIROUTE_CLOUD_MODEL` |
@@ -1066,10 +1073,9 @@ Docker profiles `ollama_claude` and `ollama_claude_local` have been removed.
 For routing across free provider models, follow the optional
 [OmniRoute setup for AX](ax_local/README.md#omniroute-для-ax). It uses named
 combos of explicitly selected models, recorded in `config/omniroute/combos.json`.
-Planner, tech lead, engineers, QA and the reviewer use `ax-ollama`; other configured roles use
-`ax-free`. The launcher provisions the gateway from the repository configuration
-and `.env` secrets before starting AX. Assign those roles to another configured
-profile to run without OmniRoute.
+With per-role routing, engineers use `ax-ollama` and chat uses `ax-free`.
+The launcher provisions the gateway from the repository configuration and
+`.env` secrets before starting AX.
 
 ## Local checks
 

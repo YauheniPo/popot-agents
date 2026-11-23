@@ -64,6 +64,10 @@ def make_upstream_request(selected: Provider, body: bytes, *, correlation=None) 
         raise ValueError("model request must contain JSON") from exc
     if not isinstance(payload, dict) or payload.get("model") != selected.model:
         raise ValueError("model request does not match the selected model")
+    if selected.name == 'sophea' and 'response_format' in payload:
+        # Sophea rejects this field; the worker validates its JSON report locally.
+        del payload['response_format']
+        body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
     for name, size in CORRELATION_HEADERS.items():
         value = (correlation or {}).get(name)

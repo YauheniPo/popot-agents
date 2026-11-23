@@ -14,6 +14,39 @@ from ax_local.api.server import kind_control_plane_host, make_server
 
 
 class AxServerTests(unittest.TestCase):
+    def test_sophea_primary_profile_for_new_roles_and_saved_sessions(self):
+        environment = {
+            'AX_LOCAL_WORKER_IMAGE': 'worker@sha256:' + 'a' * 64, 'AX_LOCAL_BASE_URL': 'http://proxy.test/v1',
+            'AX_LOCAL_SESSION_BACKEND': 'file', 'AX_PRIMARY_PROFILE': 'sophea',
+            'SOPHEA_API_KEY': 'private-sophea-key',
+            'HARNESS2_IMPROVER_PROFILE': 'sophea', 'HARNESS2_IMPROVER_MODEL': 'qwen4-max:free',
+            'OMNIROUTE_CLOUD_MODEL': 'ax-ollama', 'OMNIROUTE_API_KEY': 'saved-session-key',
+        }
+        with patch.dict(os.environ, environment, clear=True), \
+             patch('ax_local.api.server.create_server') as create:
+            server = make_server()
+        roles = create.call_args.kwargs['roles']
+        runners = create.call_args.args[0]
+        self.addCleanup(runners['sophea'].shutdown_worker_queue)
+        self.assertEqual({role['agent'] for role in roles.values()}, {'sophea'})
+        self.assertIs(server.delegation.runners['sophea'], runners['sophea'])
+        self.assertEqual(server.cron.roles['cron_demo']['agent'], 'sophea')
+        self.assertEqual(runners['omniroute_cloud'].model, 'ax-ollama')
+        self.assertNotIn('omniroute_free', runners)  # No model configured for this old profile.
+        runner = runners['sophea']
+        for token in (runner.proxy_token, runner.harness2_environment['HARNESS2_PROXY_TOKEN']):
+            route = server.provider_routes[token]
+            self.assertEqual((route.base_url, route.model, route.api_key),
+                             ('https://platform.sophea.ai/api/v1', 'qwen4-max:free', 'private-sophea-key'))
+        with patch.dict(os.environ, {**environment, 'COGNEE_API_URL': 'http://memory.test',
+                                     'COGNEE_PASSWORD': 'memory-test-key'}, clear=True):
+            manifest = runner.task_manifest('0123456789abcdef', roles['analyst'])
+        self.assertNotIn('private-sophea-key', json.dumps(manifest))
+
+        del environment['SOPHEA_API_KEY']
+        with patch.dict(os.environ, environment, clear=True), self.assertRaisesRegex(ValueError, 'SOPHEA_API_KEY'):
+            make_server()
+
     def test_api_reuses_one_ax_tunnel_for_all_cli_calls(self):
         from ax_local.api.server import configure_ax_server_tunnel
         listing = ('CONTEXT LOCAL PORT REMOTE SERVICE PID STATUS CREATED\n'

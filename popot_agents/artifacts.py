@@ -24,6 +24,12 @@ _ERRORS = {
                           'clean tracked files and bundle size, or use an accessible repository/ref.',
     'repository_dirty': 'Commit tracked changes before handing off the repository. A partial checkpoint '
                         'may contain failing tests; preserve their results and do not claim final acceptance.',
+    'repository_bundle_limit': 'Repository bundle exceeds the transfer limit. Use a shared base commit '
+                               'to transfer only the local changes, or supply an accessible ref containing them.',
+    'repository_git_timeout': 'Git timed out during repository export. Retry the export from the saved checkout.',
+    'repository_git_failed': 'Git failed during repository export. Check the local checkout and its refs.',
+    'repository_io': 'Repository export could not access its files. Check workspace permissions and free space.',
+    'repository_revision': 'The checkout differs from the assigned revision. Verify its HEAD before retrying.',
     # Accept diagnostics from older workers during a rolling rebuild.
     'readable_utf8': 'Artifacts must be readable UTF-8 files without symlinks.',
     'readable_file': 'Artifacts must be readable files without symlinks.',

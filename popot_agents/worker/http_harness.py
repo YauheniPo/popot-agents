@@ -18,14 +18,14 @@ from urllib.parse import urlsplit
 
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME, validate_model_parameters
-from popot_agents.progress import trace_event, trace_output, redact_text
+from popot_agents.progress import trace_event, trace_output, redact_text, select_worker_model, worker_model_scope
 from popot_agents.skills import prepare_role_config
 from popot_agents.telemetry import payload_attributes, VERSION
 from popot_agents.tools import (
     TOOL_SCHEMAS, READ_CHILD_ARTIFACT_SCHEMA, SavedToolOutputUnavailable, ToolExecutionError,
     ToolInputError, execute_tool, save_tool_output, safe_tool_env, export_artifacts, read_repository_context,
 )
-from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, validate_artifacts
+from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, artifact_error_message, validate_artifacts
 from popot_agents.repository_handoff import bundle_from_artifacts
 from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
@@ -138,25 +138,29 @@ class _ChildRecoveryDenied(ToolInputError):
 
 
 class _ModelRequestError(RuntimeError):
-    def __init__(self, message, *, retryable):
+    def __init__(self, message, *, retryable, retry_after=None):
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
-def _model_request(call, *, round_number, messages, schemas, remaining_seconds, final=False):
+def _model_request(call, *, round_number, messages, schemas, remaining_seconds, final=False, model=None):
     """Retry only completion generation; tools run after a complete response."""
     configured_attempts = 1 + RUNTIME["model"]["request_retries"]
     attempts = configured_attempts if final else max(2, configured_attempts)
     retry_deadline = None
+    failure = _ModelRequestError('Insufficient model request budget', retryable=True)
+    last_retry = False
     for attempt in range(1, attempts + 1):
-        request_timeout = min(RUNTIME["timeouts"]["model_request_seconds"], remaining_seconds())
+        request_timeout = min(RUNTIME["timeouts"]["model_request_seconds"], remaining_seconds() or 0)
         if retry_deadline is not None:
             request_timeout = min(request_timeout, retry_deadline - time.monotonic())
         if request_timeout < RUNTIME['timeouts']['min_turn_seconds']:
-            raise _ModelRequestError('Insufficient model request budget', retryable=True)
+            raise failure
         started_at = time.monotonic()
         request_id = uuid.uuid4().hex
         call.add_header('X-Popot-Request-Id', request_id)
+        select_worker_model(model)
         _trace("model_request", round=round_number, attempt=attempt, message_count=len(messages),
                request_id=request_id,
                timeout_seconds=round(request_timeout, 3),
@@ -170,18 +174,18 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
         except error.HTTPError as exc:
             code = exc.code
             hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-            if code == 429 and hint:
+            if code in {429, 503} and hint:
                 try:
                     retry_after = (int(hint) if hint.isascii() and hint.isdecimal() else
                                    max(0, parsedate_to_datetime(hint).timestamp() - time.time()))
                 except (ValueError, TypeError, OverflowError):
                     pass
             exc.close()
-            failure = f"model endpoint returned HTTP {code}"
+            error_message = f"model endpoint returned HTTP {code}"
             retryable = code in {429, 502, 503, 504}
             _trace("model_http_error", round=round_number, attempt=attempt, status=code, request_id=request_id)
         except ConnectionResetError:
-            failure = "model connection reset before a complete response"
+            error_message = "model connection reset before a complete response"
             retryable = reset = True
             _trace("model_transport_error", round=round_number, attempt=attempt,
                    error_type="ConnectionResetError", request_id=request_id)
@@ -190,40 +194,49 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
                 elapsed = time.monotonic() - started_at
                 _trace("model_timeout", round=round_number, attempt=attempt,
                        elapsed_seconds=round(elapsed, 1), timeout_seconds=round(request_timeout, 3), request_id=request_id)
-                failure = (f"model request timed out (round={round_number}, "
-                           f"socket timeout={request_timeout:.1f}s, elapsed={elapsed:.1f}s, "
-                           f"attempt={attempt}/{configured_attempts})")
+                error_message = (f"model request timed out (round={round_number}, "
+                                 f"socket timeout={request_timeout:.1f}s, elapsed={elapsed:.1f}s, "
+                                 f"attempt={attempt}/{configured_attempts})")
                 retryable = True
             else:
                 _trace('model_transport_error', round=round_number, attempt=attempt,
                        request_id=request_id, error_type=type(exc).__name__)
-                failure = "model endpoint is unreachable"
+                error_message = "model endpoint is unreachable"
                 retryable = not isinstance(getattr(exc, 'reason', exc), ssl.SSLError)
         else:
+            select_worker_model(result.get('model'))
             trace_output(f"LLM response received after {time.monotonic() - started_at:.1f}s")
             choices = result.get('choices') or []
             message = (choices[0].get('message') or {}) if choices else {}
             _trace('model_response', round=round_number, attempt=attempt, request_id=request_id,
                    tool_calls=len(message.get('tool_calls') or []))
             return result
-        if retryable and not final:
-            remaining_seconds()  # Preserve the reserved final-answer budget, even on the last attempt.
-        if not retryable or attempt >= (attempts if reset else configured_attempts):
-            raise _ModelRequestError(failure, retryable=retryable) from None
-        remaining = remaining_seconds()
+        failure = _ModelRequestError(error_message, retryable=retryable, retry_after=retry_after)
+        if not retryable:
+            raise failure
+        try:
+            remaining = remaining_seconds() or 0
+        except RuntimeError:
+            # A provider cooldown also applies to a request using the final-answer reserve.
+            if retry_after:
+                raise failure from None
+            raise
+        if last_retry or attempt >= (attempts if reset else configured_attempts):
+            raise failure
         if retry_deadline is None:
             retry_deadline = time.monotonic() + RUNTIME['model']['request_retry_window_seconds']
         available = min(remaining, retry_deadline - time.monotonic()) - RUNTIME['timeouts']['min_turn_seconds']
-        if available <= 0:
-            raise _ModelRequestError(failure, retryable=True) from None
-        delay = min(2 ** min(attempt, 4), 15, available)
-        if retry_after is not None:
-            if retry_after > available:
-                raise _ModelRequestError(failure, retryable=True) from None
-            delay = max(delay, retry_after)
+        if available <= (retry_after or 0):
+            raise failure
+        delay = max(min(2 ** min(attempt, 4), 15), retry_after or 0)
+        if delay >= available:
+            # Keep the last viable request window without retrying in a tight loop.
+            delay = retry_after or 0
+            last_retry = True
         _trace("model_retry", round=round_number, next_attempt=attempt + 1,
-               reason=failure, remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
-        time.sleep(delay)
+               reason=error_message, remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
+        if delay:
+            time.sleep(delay)
 
 
 def _turn_budget(timeout_seconds: float | None) -> float:
@@ -259,6 +272,7 @@ def _checkpoint_matches_run(state, run_context):
                 (not run_id or state.get('run_id') == run_id))
 
 
+@worker_model_scope()
 def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
              *, extra_tools: dict | None = None, timeout_seconds: float | None = None,
              state: dict | None = None, discovery_cache=None, run_context=None) -> str:
@@ -598,10 +612,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         budget - MEMORY["timeouts"]["memory_capture_margin_seconds"])
                     transport_attempt = 0
                     while True:
+                        select_worker_model(model)
                         try:
                             with request.urlopen(summary_call,
                                     timeout=max(.1, summary_deadline - time.monotonic())) as response:
                                 extraction = json.load(response)
+                            if isinstance(extraction, dict):
+                                select_worker_model(extraction.get('model'))
                             break
                         except ConnectionResetError:
                             remaining = summary_deadline - time.monotonic()
@@ -804,6 +821,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             elif code == 'repository_handoff':
                 recovery = ('Verify the committed local repository, assigned revision, clean tracked files and bundle size. '
                     'Use an accessible repository/ref if no unpublished local revision needs transfer.')
+            elif code.startswith('repository_') and (hint := artifact_error_message(code)):
+                recovery = hint
             elif code in {'count_limit', 'byte_limit', 'total_byte_limit'}:
                 recovery = (f'Fix the artifact export error before completing: keep at most {MAX_ARTIFACTS} regular '
                     f'files, {RUNTIME["limits"]["tool_output_chars"]} bytes of UTF-8 text and '
@@ -1118,8 +1137,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 data=json.dumps(body).encode('utf-8'), headers=headers, method='POST')
             try:
                 response = _model_request(call, round_number=round_number, messages=request_messages,
-                    schemas=selected_schemas, remaining_seconds=remaining_seconds if final else work_seconds,
-                    final=final)
+                    schemas=selected_schemas, remaining_seconds=remaining_or_none if final else work_seconds,
+                    final=final, model=body['model'])
                 break
             except _ModelRequestError as exc:
                 if attempt >= len(fallback_formats) or str(exc) not in {
@@ -1150,9 +1169,11 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 result = completion(round_number, forced_final)
             except (_FinalAnswerRequired, _ModelRequestError) as exc:
                 if isinstance(exc, _ModelRequestError):
-                    if str(exc) == 'model endpoint returned HTTP 429':
+                    rate_limited = str(exc) == 'model endpoint returned HTTP 429'
+                    if rate_limited or exc.retry_after:
                         model_failure = str(exc)
-                        _trace('turn_partial', round=round_number, reason='model_rate_limited')
+                        _trace('turn_partial', round=round_number, error=model_failure,
+                               reason='model_rate_limited' if rate_limited else 'model_http_error')
                         return partial_answer()
                     if forced_final or not schemas or not exc.retryable:
                         raise
@@ -1165,9 +1186,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             retryable_final_failure = forced_final and (
                 isinstance(exc, _ModelRequestError) and exc.retryable or 'timed out' in str(exc))
             if deadline_exhausted or retryable_final_failure:
-                _trace('turn_partial', round=round_number,
-                       reason='turn_deadline_exhausted' if deadline_exhausted else 'final_model_timeout')
                 model_failure = str(exc)
+                reason = 'turn_deadline_exhausted' if deadline_exhausted else 'final_model_timeout'
+                if isinstance(exc, _ModelRequestError) and 'timed out' not in model_failure:
+                    reason = 'final_model_error'
+                _trace('turn_partial', round=round_number, reason=reason,
+                       **({'error': model_failure} if isinstance(exc, _ModelRequestError) else {}))
                 return partial_answer()
             raise
         memory.record_usage(result)

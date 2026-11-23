@@ -59,13 +59,14 @@ def configure_harness2(roles, profiles, runners, routes):
         raise ValueError('Set HARNESS2_IMPROVER_MODEL in .env for roles using Harness2')
     if model != 'ax-free' and not model.endswith(':free'):
         raise ValueError('HARNESS2_IMPROVER_MODEL requires a free model')
-    selected = resolve_provider('omniroute_free', model, profiles, os.environ)
+    profile = os.getenv('HARNESS2_IMPROVER_PROFILE', 'omniroute_free')
+    selected = resolve_provider(profile, model, profiles, os.environ)
     token = secrets.token_urlsafe(32)
     routes[token] = selected
     for runner in runners.values():
         runner.harness2_environment = {
             'HARNESS2_IMPROVER_MODEL': model, 'HARNESS2_PROXY_TOKEN': token,
-            'HARNESS2_MODEL_PARAMETERS_JSON': json.dumps(profiles['omniroute_free'].get('model_parameters', {})),
+            'HARNESS2_MODEL_PARAMETERS_JSON': json.dumps(profiles[profile].get('model_parameters', {})),
         }
 
 
@@ -96,11 +97,24 @@ def make_server():
         raise ValueError('workflow concurrency/delegation depth exceeds worker capacity')
     queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
     runners, routes = {}, {}
-    for name in sorted({config['agent'] for config in roles.values()}):
+    configured_profiles = {config['agent'] for config in roles.values()}
+    primary = os.getenv('AX_PRIMARY_PROFILE', '').strip()
+    if primary:
+        if primary not in profiles:
+            raise ValueError(f'Unknown AX_PRIMARY_PROFILE: {primary}')
+        configured_profiles.add(primary)
+        for config in roles.values():
+            config['agent'] = primary
+    for name in sorted(configured_profiles):
         profile = profiles[name]
         model_env = profile.get('model_env')
         model = (os.getenv(model_env, '') if model_env else
                  profile.get('environment', {}).get('HARNESS_MODEL', ''))
+        if primary and name != primary:
+            # Saved sessions retain their original profile when its connection is configured.
+            key = profile.get('environment', {}).get('HARNESS_API_KEY_ENV')
+            if not model or (key and not os.getenv(key)):
+                continue
         selected = resolve_provider(name, model, profiles, os.environ)
         token = secrets.token_urlsafe(32)
         routes[token] = selected

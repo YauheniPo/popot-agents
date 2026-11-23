@@ -49,12 +49,12 @@ def export_repository(path, revision=None):
         try:
             return subprocess.check_output(['git', *args], cwd=directory, timeout=10,
                                            stderr=subprocess.PIPE, env=tools.safe_tool_env()).decode().strip()
-        except subprocess.CalledProcessError as exc:
-            raise ValueError('Repository handoff git operation failed: ' + exc.stderr.decode(errors='replace')[:500]) from None
+        except subprocess.CalledProcessError:
+            raise ArtifactError('repository_git_failed') from None
 
     actual = git('rev-parse', 'HEAD')
     if revision is not None and actual != revision:
-        raise ValueError('Repository revision differs from assigned revision')
+        raise ArtifactError('repository_revision')
     if git('status', '--porcelain', '--untracked-files=no'):
         raise ArtifactError('repository_dirty')
     with tempfile.TemporaryDirectory() as tmp:
@@ -72,6 +72,8 @@ def export_repository(path, revision=None):
         git('bundle', 'create', str(bundle), 'HEAD', *(['^' + base] if base else []))
         with bundle.open('rb') as source:
             data = source.read(limit + 1)
+        if len(data) > limit:
+            raise ArtifactError('repository_bundle_limit')
     payload = {'revision': actual, 'sha256': hashlib.sha256(data).hexdigest(),
                'content': base64.b64encode(data).decode()}
     if base:
@@ -124,7 +126,7 @@ def capture_repository_artifacts(revision, *, published=False):
                 previous = json.loads(metadata.read_text())
                 if not isinstance(previous, dict) or hashlib.sha256(target.read_bytes()).hexdigest() != previous.get('sha256'):
                     raise ValueError('Repository artifact checksum mismatch')
-            except (ValueError, OSError) as exc:
+            except ValueError as exc:
                 raise ValueError('Reserved repository artifact names contain unrecognized files') from exc
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         target.write_bytes(validate_bundle(payload))

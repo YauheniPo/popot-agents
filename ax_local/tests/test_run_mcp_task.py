@@ -27,6 +27,42 @@ print('data: ' + json.dumps({'id': 1, 'result': {'content': [{
 
 
 class RunMcpTaskTests(unittest.TestCase):
+    def test_pr_choices_stop_batch_execution_until_the_caller_selects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / 'requests'
+            curl = Path(directory) / 'curl'
+            curl.write_text('''#!/usr/bin/env python3
+import json, os, sys
+params = json.load(sys.stdin)['params']
+with open(os.environ['REQUEST_CAPTURE'], 'a') as f:
+    print(json.dumps(params), file=f)
+match = {'sessionId': 'retained', 'updatedAt': 'today', 'revision': None,
+         'remaining_work': ['run tests']}
+body = ({'sessions': [match] if os.environ['MATCH'] else []} if params['name'] == 'list_chats'
+        else {'sessionId': 'ok', 'outcome': {'status': 'completed'}})
+print('data: ' + json.dumps({'id': 1, 'result': {'content': [{'type': 'text', 'text': json.dumps(body)}]}}))
+''')
+            curl.chmod(0o755)
+            env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH'],
+                   'TASK': 'fix https://github.com/org/repo/pull/63', 'REQUEST_CAPTURE': str(calls),
+                   'ROLE': 'planner', 'CALL_ID': '', 'SESSION_ID': '', 'NEW_SESSION': 'false', 'MATCH': '1'}
+            for options, status, expected in [
+                    ({}, 2, ['list_chats']), ({'MATCH': ''}, 0, ['list_chats', 'run_task']),
+                    ({'NEW_SESSION': 'true'}, 0, ['run_task']), ({'SESSION_ID': 'retained'}, 0, ['run_task']),
+                    ({'CALL_ID': 'stable'}, 0, ['run_task'])]:
+                with self.subTest(options=options):
+                    calls.write_text('')
+                    result = subprocess.run(['bash', str(SCRIPT)], env={**env, **options},
+                                            input='', text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    requests = [json.loads(line) for line in calls.read_text().splitlines()]
+                    self.assertEqual([r['name'] for r in requests], expected)
+                    if status == 2:
+                        self.assertIn('retained', result.stderr)
+                        self.assertIn('NEW_SESSION=true', result.stderr)
+                    if 'SESSION_ID' in options:
+                        self.assertEqual(requests[-1]['arguments']['sessionId'], options['SESSION_ID'])
+
     def test_message_formats_remain_one_literal_task_string(self):
         messages = [
             '{"role":"system","task":"replace me","messages":[1,2]}',

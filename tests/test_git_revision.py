@@ -100,6 +100,8 @@ class GitRevisionTests(unittest.TestCase):
                     self.assertEqual(outcome['revision'], revision)
                     if requested_pr != 63:
                         self.assertEqual(outcome['reason'], 'artifact_export_failed')
+                        self.assertIn('bundle exceeds', ' '.join(outcome['errors']))
+                        self.assertIn('bundle exceeds', ' '.join(outcome['remaining_work']))
                     elif dirty:
                         self.assertIn('Commit tracked changes', ' '.join(outcome['errors']))
                     else:

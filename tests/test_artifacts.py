@@ -51,6 +51,26 @@ class ArtifactTests(unittest.TestCase):
         self.assertIn('Repository', str(caught.exception))
         self.assertNotIn('PRIVATE_GIT_STDERR', str(caught.exception))
 
+    def test_repository_export_reports_git_timeout_and_filesystem_errors_on_both_paths(self):
+        from popot_agents import tools
+        from popot_agents.worker import file_worker
+        for action, operation, args in (
+                ('export_artifacts', 'capture_repository_artifacts', {'repository_revision': 'a' * 40}),
+                ('export_repository', 'export_repository', {'path': 'repo'})):
+            for error, code in ((subprocess.TimeoutExpired('PRIVATE', 10), 'repository_git_timeout'),
+                                (OSError('PRIVATE'), 'repository_io')):
+                output = io.StringIO()
+                with self.subTest(action=action, code=code), \
+                     patch('popot_agents.repository_handoff.' + operation, side_effect=error), \
+                     patch('sys.argv', ['file_worker.py', action]), patch('sys.stdout', output), \
+                     patch('sys.stdin', io.StringIO(json.dumps(args))), self.assertRaises(SystemExit) as caught:
+                    file_worker.main()
+                result = subprocess.CompletedProcess([], caught.exception.code,
+                    stdout=output.getvalue().encode(), stderr=b'PRIVATE')
+                failure = tools._action_failure(action, result)
+                self.assertEqual(failure.code, 'artifact_' + code)
+                self.assertNotIn('PRIVATE', str(failure))
+
     def export_workspace(self, root):
         from popot_agents import tools
         if os.geteuid() == 0:

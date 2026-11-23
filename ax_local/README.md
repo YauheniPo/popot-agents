@@ -31,10 +31,9 @@ ate-controller. Далее схема показывает создание sand
 {"role":"project_operator","task":"Проверь здоровье проекта через Holmes, метрики Prometheus, маршруты моделей и память Cognee. Найди причины сбоев и предложи улучшения. Ничего не меняй."}
 ```
 
-Роль использует профиль `omniroute_ops` и `OMNIROUTE_CLOUD_MODEL=ax-ollama`
-из `.env`, с параметрами модели инженерных ролей. Holmes
-настроен на `HOLMES_MODEL=ax-free`; состав комбо находится в
-`config/omniroute/combos.json`. Маршруты остальных ролей не меняются. Для неё Harness²
+Основной профиль оператора задаёт `AX_PRIMARY_PROFILE`. При выборе модели
+по ролям он использует `omniroute_ops`. Для диагностики через Holmes действует
+отдельная настройка `HOLMES_MODEL=ax-free`. Для неё Harness²
 выключен: расследования и предложения изменений не нужно выполнять повторно.
 `chat`, `planner` и `tech_lead` могут передавать ей аналитические подзадачи.
 Делегированные запросы не могут подтверждать изменения.
@@ -216,8 +215,9 @@ GitHub отключены. Ключ GitHub доступен MCP-клиенту �
 Модель роли выполняет пробы, `HARNESS2_IMPROVER_MODEL` предлагает дополнения,
 сравнивает варианты и формирует reflection. Переменная обязательна, когда
 Harness² включён хотя бы у одной роли; резервной модели в коде нет.
-`HARNESS2_IMPROVER_MODEL=ax-free` и состав комбо задаются в `.env` и
-`config/omniroute/combos.json`. Новые ключи провайдеров для этого режима не нужны.
+`HARNESS2_IMPROVER_PROFILE=sophea` и `HARNESS2_IMPROVER_MODEL=qwen4-max:free`
+направляют запросы оптимизатора в Sophea. Для прежнего маршрута используйте
+`omniroute_free` и `ax-free` соответственно.
 API выдаёт отдельные ограниченные токены для модели оптимизатора и запуска проб;
 пробные workers эти возможности не получают.
 В Task эти внутренние параметры упакованы в `AX_CAPABILITIES_JSON`, чтобы
@@ -536,6 +536,11 @@ reasoning без видимого ответа, наблюдавшийся в э
 стандартные MCP `notifications/progress`. Поле `message` содержит JSON события
 с его исходным `event` и полями: `assistant_message`/`assistant_answer` с текстом,
 `tool_call`, `tool_result`, `tool_error`, события модели, памяти и сессии.
+Поле `model` указывает модель сессии, которая породила событие. До ответа
+провайдера AX показывает запрошенное имя (включая алиас маршрута), а с момента
+ответа — имя из поля `model` провайдера, если оно указано. При следующем запросе
+AX выбирает имя заново. События дочерней роли и оптимизатора Harness² содержат
+их собственную модель. Если ошибка произошла до выбора модели, поле равно `null`.
 Событие `assistant_reasoning` передаёт возвращённые провайдером поля `reasoning`,
 `reasoning_content` и `reasoning_details`, если они есть. Harness получает ответ
 модели целиком: это событие приходит после каждого ответа модели, до её
@@ -655,17 +660,13 @@ Compose API/MCP. Уже запущенные контейнеры Compose при
 до отправки новых запросов. Это проверка при запуске, а не постоянный монитор:
 после следующего перезапуска кластера нужно снова выполнить `up.sh`.
 
-Роль выбирает профиль через `agent` в `config/roles/`. Профиль из
-`config/agents.json` задаёт endpoint, имя переменной модели (`model_env`) и
-параметры модели. Значение модели берётся из `.env`: например,
-`planner / backend_engineer / frontend_engineer / code_reviewer / security_engineer / qa_engineer → omniroute_cloud → OMNIROUTE_CLOUD_MODEL`,
-`frontend_engineer → omniroute_cloud → OMNIROUTE_CLOUD_MODEL`,
-`analyst → omniroute_free → OMNIROUTE_FREE_MODEL`,
-`chat → openrouter → OPENROUTER_MODEL`. Общего провайдера или модели AX нет.
-Дочерние A2A-задачи и cron также используют профиль своей роли. Все профили
+Для новых сессий, A2A и cron `AX_PRIMARY_PROFILE=sophea` выбирает модель
+`qwen4-max:free` у Sophea. Задайте `SOPHEA_API_KEY` в корневом `.env`.
+При пустом `AX_PRIMARY_PROFILE` действует поле `agent` в `config/roles/`.
+Адрес провайдера и параметры запросов берутся из `config/agents.json`. Все профили
 делят одну очередь с общим лимитом `max_workers`.
 
-Поддерживаются профили с OpenAI-совместимым HTTP API: `openrouter`, `ollama_local`,
+Поддерживаются профили с OpenAI-совместимым HTTP API: `sophea`, `openrouter`, `ollama_local`,
 `ollama_cloud`, `nous`, `nvidia_nim`, `omniroute_free` и `omniroute_cloud`. CLI-профили `ollama_claude` и
 `ollama_claude_local` удалены: AX использует HTTP harness. API при старте проверяет
 модели и необходимые ключи только для профилей, используемых ролями; отсутствие
@@ -747,7 +748,7 @@ bundle через ConfigMap; проверки TLS у Python, Node и Holmes ос
 Super VL отвечает с настроенным ключом: на сохранённых запросах продолжил нужного
 ребёнка в 2 из 3 проб, формат отчёта прошёл строгую проверку в 2 из 2 проб.
 Инструменты при сравнении не выполнялись; это не гарантия завершения любого
-workflow. Порядок целей в `priority`:
+workflow. При выборе профилей OmniRoute порядок целей в `priority` задаётся так:
 
 | Комбо | Роли | Порядок моделей |
 | --- | --- | --- |

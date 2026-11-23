@@ -15,7 +15,7 @@ from .context import REPOSITORY_HANDOFF_PREFIX
 from .http_harness import run_http
 from .mcp_client import DiscoveryCache
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.progress import trace_event, observe_progress, is_progress_message
+from popot_agents.progress import trace_event, observe_progress, is_progress_message, worker_model_scope
 from popot_agents.skills import prepare_role_config
 
 
@@ -23,6 +23,7 @@ SOCKET_PATH = os.getenv("HARNESS_SOCKET_PATH", "/workspace/chat.sock")
 MAX_HISTORY_BYTES = RUNTIME["limits"]["history_bytes"]
 
 
+@worker_model_scope()
 def _trace(event: str, **fields) -> None:
     trace_event(event, **fields)
 
@@ -32,6 +33,7 @@ class Conversation:
         self.answer = answer
         self.messages = []
 
+    @worker_model_scope()
     def ask(self, message: str, *, timeout_seconds: float | None = None, run_context=None) -> str:
         if not isinstance(message, str) or not message.strip() \
                 or len(message) > RUNTIME["limits"]["message_chars"]:

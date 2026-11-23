@@ -86,8 +86,14 @@ class ModelTimeoutTests(unittest.TestCase):
                      patch('popot_agents.worker.http_harness.request.urlopen', side_effect=[
                          io.BytesIO(json.dumps(first).encode()), failure, failure]) as model, \
                      patch('popot_agents.worker.http_harness.execute_tool', return_value='saved') as tool, \
-                     redirect_stderr(io.StringIO()):
+                     patch('popot_agents.worker.http_harness._trace') as trace, redirect_stderr(io.StringIO()):
                     answer = run_http('Write then verify', {'tools': ['write_file']}, state=state)
+                partial = next(c.kwargs for c in trace.call_args_list if c.args == ('turn_partial',))
+                if isinstance(failure, HTTPError):
+                    self.assertEqual(partial['reason'], 'final_model_error')
+                    self.assertEqual(partial['error'], 'model endpoint returned HTTP 503')
+                else:
+                    self.assertEqual(partial['reason'], 'final_model_timeout')
                 self.assertIn('model request failed', answer)
                 self.assertEqual(state['outcome']['status'], 'partial')
                 self.assertEqual(state['outcome']['reason'], 'model_request_failed')
@@ -385,6 +391,78 @@ class ModelTimeoutTests(unittest.TestCase):
             self.assertEqual(_model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
                                             remaining_seconds=lambda: 300), {'choices': []})
         self.assertEqual(call.call_count, 2)
+
+    def test_short_final_budget_allows_only_one_immediate_retry(self):
+        def unavailable(*args, **kwargs):
+            raise HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())
+
+        with patch.dict(RUNTIME['model'], request_retries=8), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
+             patch('popot_agents.worker.http_harness.time.sleep') as sleep, redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 503'):
+                _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
+                               remaining_seconds=lambda: 3.749, final=True)
+        self.assertEqual(model.call_count, 2)
+        sleep.assert_not_called()
+
+    def test_retry_budget_lost_after_backoff_preserves_http_error(self):
+        remaining = iter([8.0, 7.0, 1.999])
+        with patch.dict(RUNTIME['model'], request_retries=1), \
+             patch('popot_agents.worker.http_harness.request.urlopen',
+                   side_effect=HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())) as model, \
+             patch('popot_agents.worker.http_harness.time.sleep'), redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 503'):
+                _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
+                               remaining_seconds=remaining.__next__, final=True)
+        model.assert_called_once()
+
+    def test_short_budget_respects_provider_retry_after(self):
+        for code in (429, 503):
+            with self.subTest(code=code), patch.dict(RUNTIME['model'], request_retries=2), \
+                 patch('popot_agents.worker.http_harness.request.urlopen',
+                       side_effect=HTTPError('http://model', code, '', {'Retry-After': '2'}, io.BytesIO())) as model, \
+                 patch('popot_agents.worker.http_harness.time.sleep') as sleep, redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, f'HTTP {code}'):
+                    _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
+                                   remaining_seconds=lambda: 3.749, final=True)
+                model.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_final_503_at_deadline_reaches_saved_outcome(self):
+        state = {}
+        now = [0.0]
+
+        def unavailable(call, timeout):
+            now[0] += timeout
+            raise HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())
+
+        with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example',
+                                     'HARNESS_TURN_TIMEOUT_SECONDS': '6'}, clear=True), \
+             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
+             patch('popot_agents.worker.http_harness._trace') as trace, redirect_stderr(io.StringIO()):
+            run_http('task', {'max_tool_rounds': 0}, state=state)
+        model.assert_called_once()
+        self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
+        partial = next(c.kwargs for c in trace.call_args_list if c.args == ('turn_partial',))
+        self.assertEqual(partial['error'], 'model endpoint returned HTTP 503')
+
+    def test_service_retry_after_cannot_be_bypassed_by_final_fallback(self):
+        for elapsed in (0, 41):
+            state, now = {}, [0.0]
+
+            def unavailable(call, timeout):
+                now[0] += elapsed
+                raise HTTPError('http://model', 503, '', {'Retry-After': '120'}, io.BytesIO())
+
+            with self.subTest(elapsed=elapsed), patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
+                    'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
+                 patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
+                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
+                 redirect_stderr(io.StringIO()):
+                run_http('task', {'tools': ['calculate']}, state=state)
+                model.assert_called_once()
+                self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
 
     def test_retries_are_bounded_and_permanent_errors_are_not_retried(self):
         for code, expected in ((401, 1), (403, 1), (400, 1), (504, 2), (503, 2)):

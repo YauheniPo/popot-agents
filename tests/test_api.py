@@ -406,7 +406,8 @@ class HttpHarnessTests(unittest.TestCase):
         self.assertIn("LLM request started", logs)
         self.assertIn("round=1", logs)
         self.assertIn("LLM response received", logs)
-        self.assertNotIn("openrouter/free", logs)
+        events = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
+        self.assertEqual({event['model'] for event in events}, {'openrouter/free'})
         self.assertNotIn("private-value", logs)
         self.assertNotIn("private prompt", logs)
 

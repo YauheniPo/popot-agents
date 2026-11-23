@@ -31,7 +31,7 @@ from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
 from popot_agents.workflow_config import role_policy
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError, WorkerCapacityTimeout
-from popot_agents.progress import emit_progress, observe_progress, scoped_progress, forward_progress
+from popot_agents.progress import emit_progress, observe_progress, scoped_progress, forward_progress, ProgressModel
 
 ACTIVE = {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}
 TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
@@ -74,6 +74,7 @@ def _bounded_progress(entry: dict, limit: int) -> dict | None:
     # Keep native event attribution and a raw preview; never synthesize a summary
     # that could be mistaken for harness output. Truncation is explicit.
     preview = {'event': native['event'][:128], 'truncated': True,
+               'model': native['model'][:300] if isinstance(native.get('model'), str) else None,
                'original_bytes': original_bytes, 'preview': ''}
     if isinstance(native.get('agent_role'), str):
         preview['agent_role'] = native['agent_role'][:128]
@@ -241,6 +242,7 @@ class Job:
     activity_seq: int = 0
     messages: list = field(default_factory=list)
     waiting_for: str | None = None
+    progress_model: ProgressModel = field(default_factory=ProgressModel)
 
 
 class DelegationService:
@@ -1066,7 +1068,8 @@ class DelegationService:
                                    if name in self.roles[role].get('tools', [])]
                 config = self._probe_config(parent, probe, self.roles[role])
                 deadline = min(deadline, time.monotonic() + probe['timeout_seconds'])
-            job = Job(session_id, config, task, grant.run, deadline, chat=chat, messages=previous_messages)
+            job = Job(session_id, config, task, grant.run, deadline, chat=chat, messages=previous_messages,
+                      progress_model=ProgressModel(getattr(self.runners[config['agent']], 'model', None)))
             try:
                 self._save(job, "TASK_STATE_SUBMITTED")
                 self.jobs[session_id] = job
@@ -1172,7 +1175,8 @@ class DelegationService:
     def _record_progress(self, job: Job, message: str):
         meta = job.config.get('_ax_delegation', {})
         message = scoped_progress(job.config['_ax_role'], message, session_id=job.session_id,
-            root_session_id=meta.get('root_session_id'), parent_session_id=meta.get('parent_session_id'))
+            root_session_id=meta.get('root_session_id'), parent_session_id=meta.get('parent_session_id'),
+            model=job.progress_model)
         if message is None:
             return
         event = json.loads(message)

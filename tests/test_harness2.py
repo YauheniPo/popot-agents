@@ -51,19 +51,23 @@ class Harness2RoleTests(unittest.TestCase):
 
     def test_worker_applies_addendum_once_and_preserves_original_configuration(self):
         from popot_agents.worker.harness2 import refine_role
+        from popot_agents.progress import observe_progress
+        events = []
         role = {'name': 'reviewer', 'instructions': 'Keep the original policy.',
                 'tools': [], 'harness2': {'enabled': True, 'timeout_seconds': 5}}
         environment = {'HARNESS_BASE_URL': 'http://model.test/v1', 'HARNESS_MODEL': 'ax-ollama',
                        'HARNESS2_IMPROVER_MODEL': 'ax-free',
                        'HARNESS2_PROXY_TOKEN': 'opaque-improver-token'}
-        with tempfile.TemporaryDirectory() as directory, \
+        with tempfile.TemporaryDirectory() as directory, observe_progress(events.append), \
              patch.dict(os.environ, {**environment, 'HARNESS_SOCKET_PATH': directory + '/chat.sock'}), \
              patch('popot_agents.worker.harness2.subprocess.run', return_value=subprocess.CompletedProcess(
                  [], 0, json.dumps({'prompt': 'Check the full source before reporting a defect.',
+                                    'model': 'resolved-improver',
                                     'experience': {'lesson': 'Verify surrounding code.'}}), '')) as child:
             updated = refine_role([{'role': 'user', 'content': 'Review this change'}], role,
                                   deadline=time.monotonic() + 20, tool_names=[])
             self.assertIn(role['instructions'], updated['instructions'])
+            self.assertEqual([json.loads(message)['model'] for message in events], ['ax-free', 'resolved-improver'])
             self.assertIn('Check the full source', updated['instructions'])
             self.assertEqual(role['instructions'], 'Keep the original policy.')
             child.assert_called_once()
@@ -201,7 +205,7 @@ class PlanningClientTests(unittest.TestCase):
 
     def test_proposals_use_improver_capability_and_only_the_prompt_tool(self):
         self.client.payload['session_id'] = 'a' * 16
-        answer = b'{"choices":[{"message":{"content":"plan"}}]}'
+        answer = b'{"model":"resolved-improver","choices":[{"message":{"content":"plan"}}]}'
         with patch('urllib.request.urlopen', return_value=io.BytesIO(answer)) as upstream:
             self.client([{'role': 'user', 'content': 'Plan'}], improver=True, proposal=True)
         call = upstream.call_args.args[0]
@@ -209,6 +213,7 @@ class PlanningClientTests(unittest.TestCase):
         self.assertEqual(call.get_header('Authorization'), 'Bearer planning-token')
         self.assertEqual(call.get_header('X-popot-session-id'), 'a' * 16)
         self.assertEqual(body['model'], 'ax-free')
+        self.assertEqual(self.client.model.name, 'resolved-improver')
         self.assertEqual(body['max_tokens'], 2048)
         self.assertEqual([tool['function']['name'] for tool in body['tools']], ['propose_prompt'])
         self.assertEqual(body['tool_choice']['function']['name'], 'propose_prompt')
