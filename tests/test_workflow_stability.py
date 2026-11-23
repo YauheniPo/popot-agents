@@ -8,6 +8,94 @@ from tests import test_agent_reliability as reliability
 
 
 class WorkflowStabilityTests(unittest.TestCase):
+    def test_push_after_pr_read_refreshes_head_and_checks_before_reporting(self):
+        from unittest.mock import patch
+        from popot_agents.work_evidence import observe_tool_result
+
+        old, new = 'a' * 40, 'b' * 40
+        name = 'mcp__github__pull_request_read'
+        args = {'owner': 'example', 'repo': 'repo', 'pullNumber': 63}
+        old_read = observe_tool_result(name, args, json.dumps({'head': {'sha': old}}), 'old')
+        push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                                   'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> topic', 'publish')
+        helper = reliability.AgentReliabilityTests()
+        schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        def read(server, tool, arguments, **kwargs):
+            self.assertEqual(tool, 'pull_request_read')
+            if arguments['method'] == 'get':
+                return json.dumps({'head': {'sha': next(heads)}})
+            self.assertEqual(arguments['method'], 'get_check_runs')
+            return json.dumps({'total_count': 1, 'check_runs': [check]})
+
+        for available, minimal, moved in ((False, False, False), (True, False, False),
+                                          (True, True, False), (True, True, True)):
+            latest = 'c' * 40 if moved else new
+            heads = iter([new, latest])
+            check = {'name': 'CI', 'conclusion': 'success'}
+            if not minimal:
+                check['head_sha'] = new
+            with self.subTest(available=available, minimal=minimal, moved=moved), \
+                 patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+                       return_value={name: schema} if available else {}), \
+                 patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=read) as remote:
+                child = {'role': 'backend_engineer', 'session_id': 'child', 'status': 'blocked',
+                         'error': 'Repository export failed', 'outcome': {'status': 'blocked', 'revision': old},
+                         'observations': [{**push, 'sourceSessionId': 'child'}]}
+                state = {'messages': [{'role': 'user', 'content': 'Verify the PR'}],
+                         'outcome': {'status': 'partial'}, 'tool_evidence': [old_read],
+                         'failed_delegations': [[['backend_engineer', 'implement'], child]]}
+                _, state, _ = helper.run_sequence([helper.result('partial', remaining=['Verify review'])],
+                    role={'name': 'planner', 'tools': [], 'mcpServers': {'github': {}}}, state=state,
+                    run_context={'authorization': ['Verify https://github.com/example/repo/pull/63']})
+                self.assertEqual(state['outcome'].get('revision'), latest if available else None)
+                self.assertEqual(remote.call_count, (3 if minimal else 2) if available else 0)
+                if available and not moved:
+                    self.assertIn(f'head {latest}, check runs passed', ' '.join(state['outcome']['evidence']))
+                else:
+                    self.assertIn('check runs', ' '.join(state['outcome']['remaining_work']).lower())
+
+    def test_repository_io_after_clean_published_head_preserves_file_handoff(self):
+        import hashlib
+        from unittest.mock import patch
+        from popot_agents.artifacts import ArtifactError
+        from popot_agents.work_evidence import observe_tool_result
+
+        helper = reliability.AgentReliabilityTests()
+        sha = 'b' * 40
+        note = {'name': 'qa.txt', 'content': 'QA', 'sha256': hashlib.sha256(b'QA').hexdigest()}
+        for dirty, remote, edited in ((0, sha, False), (1, sha, False), (0, 'a' * 40, False), (0, sha, True)):
+            with self.subTest(dirty=dirty, remote=remote, edited=edited), \
+                 patch('popot_agents.worker.http_harness.export_artifacts',
+                       side_effect=[ArtifactError('repository_io'), [note]]) as export:
+                local = observe_tool_result('bash', {'command': 'git rev-parse HEAD && git status --porcelain | wc -l'},
+                                            f'exit_code=0\n{sha}\n{dirty}', 'local')
+                pr = observe_tool_result('mcp__github__pull_request_read',
+                    {'owner': 'example', 'repo': 'repo', 'pullNumber': 63},
+                    json.dumps({'head': {'sha': remote}}), 'read')
+                history = [{'role': 'user', 'content': 'Verify the PR'},
+                           {'role': 'assistant', 'tool_calls': [{'id': 'local', 'function': {
+                               'name': 'bash', 'arguments': '{}'}}]},
+                           {'role': 'tool', 'tool_call_id': 'local', 'content': sha}]
+                if edited:
+                    history += [{'role': 'assistant', 'tool_calls': [{'id': 'edit', 'function': {
+                        'name': 'write_file', 'arguments': '{}'}}]},
+                        {'role': 'tool', 'tool_call_id': 'edit', 'content': 'file written'}]
+                _, state, _ = helper.run_sequence([helper.result('partial', remaining=['Verify review'])],
+                    role={'_ax_role': 'backend_engineer', 'tools': ['bash'], 'permissions': {'shell': True}},
+                    state={'messages': history, 'outcome': {'status': 'partial'}, 'tool_evidence': [local, pr]},
+                    run_context={'authorization': ['Verify https://github.com/example/repo/pull/63']})
+                outcome = state['outcome']
+                if not dirty and remote == sha and not edited:
+                    self.assertNotEqual(outcome['reason'], 'artifact_export_failed')
+                    self.assertIn('Repository export', ' '.join(outcome['warnings']))
+                    self.assertEqual(outcome['artifacts'], [note])
+                    self.assertEqual(export.call_count, 2)
+                    self.assertNotIn('repository_revision', export.call_args.kwargs)
+                else:
+                    self.assertEqual(outcome['reason'], 'artifact_export_failed')
+                    self.assertEqual(export.call_count, 1)
+
     def test_large_checkpoint_preserves_next_action_and_failure_in_continuation(self):
         from popot_agents.runtime_config import RUNTIME
         limit = RUNTIME['limits']['message_chars']

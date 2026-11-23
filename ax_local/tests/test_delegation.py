@@ -406,11 +406,16 @@ class DelegationTests(unittest.TestCase):
                 'revision': 'a' * 40, 'revisionSource': 'pr_head', 'repository': 'example/repo',
                 'pullRequest': 46, 'observedAt': '2026-11-05T22:19:00Z', 'runId': 'current-run',
                 'callId': 'head-read', 'outputSha256': 'b' * 64, 'tool': 'mcp__github__pull_request_read'}
+            push = {k: receipt[k] for k in ('runId', 'source', 'status', 'repository', 'pullRequest')}
+            push.update(kind='publication', tool='bash', exitCode=0, callId='push', observedAt='2026-11-05T22:20:00Z')
+            checks = {**receipt, 'kind': 'ci', 'revisionSource': 'pr_checks', 'status': 'failed',
+                      'summary': 'CI failures: suite', 'callId': 'checks', 'observedAt': '2026-11-05T22:21:00Z'}
             saved['roleConfig']['_work_evidence'] = [{**receipt, 'command': 'private command', 'raw_output': 'private'},
+                {**push, 'command': 'private command'}, {**push, 'exitCode': 1}, checks,
                 {**receipt, 'runId': 'old-run'}, {**receipt, 'revisionSource': 'git_head'},
                 {**receipt, 'status': 'failed'}, {**receipt, 'revision': 'not-a-sha'}]
             self.store.save(task['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
-            expected = [{**receipt, 'sourceSessionId': task['id']}]
+            expected = [{**r, 'sourceSessionId': task['id']} for r in (receipt, push, checks)]
             self.assertEqual(self.service._task(self.store.get(task['id']))['metadata'].get('observations'), expected)
             class Parent:
                 def get_checkpoint(inner):

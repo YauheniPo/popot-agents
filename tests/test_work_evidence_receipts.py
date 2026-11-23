@@ -17,9 +17,32 @@ def test_git_commit_is_observed_as_publication_pending_not_published():
 
 
 def test_git_push_is_observed_as_publication():
-    receipt = bash(' \t882eea2..15d3e77 HEAD -> feat/async\n', 'git push origin HEAD:feat/async')
-    assert receipt['kind'] == 'publication'
-    assert receipt['status'] == 'observed'
+    for output in (' \t882eea2..15d3e77 HEAD -> feat/async\n',
+                   ' * [new branch] HEAD -> feat/async\n',
+                   ' + 882eea2...15d3e77 HEAD -> feat/async (forced update)\n',
+                   ' - [deleted]         feat/async\n',
+                   '*\tHEAD:refs/heads/feat/async\t[new branch]\n'):
+        receipt = bash(output, 'git push origin HEAD:feat/async')
+        assert receipt['kind'] == 'publication'
+        assert receipt['status'] == 'observed'
+
+
+def test_push_during_checks_keeps_both_effects_and_dry_run_is_not_a_publication():
+    output = '1 passed\n   882eea2..15d3e77 HEAD -> topic\n'
+    receipt = bash(output, 'python -m pytest -q && git push origin HEAD:topic')
+    assert receipt['kind'] == 'checks'
+    assert receipt['updatedRemoteRef'] is True
+    assert bash(output, 'git push --dry-run origin HEAD:topic') is None
+
+
+def test_push_survives_the_receipt_window_until_another_push():
+    from popot_agents.work_evidence import MAX_RECEIPTS, retain_evidence
+    push = bash('   882eea2..15d3e77 HEAD -> topic', 'git push origin HEAD:topic')
+    receipts = [push]
+    for i in range(MAX_RECEIPTS + 3):
+        receipts = retain_evidence(receipts, {**push, 'callId': str(i), 'kind': 'checks'})
+    assert len(receipts) == MAX_RECEIPTS
+    assert push in receipts
 
 
 def test_revision_read_back_is_recorded_for_git_rev_parse():

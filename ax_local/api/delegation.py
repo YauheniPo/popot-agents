@@ -43,16 +43,24 @@ def _revision_observations(saved):
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
               'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool'}
-    return [{**{key: value for key, value in receipt.items() if key in fields},
-             'sourceSessionId': saved['sessionId']}
-            for receipt in config.get('_work_evidence', [])
-            if run_id and receipt.get('runId') == run_id
-            and receipt.get('source') == 'tool_result' and receipt.get('kind') == 'revision'
-            and receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
-            and re.fullmatch(r'[a-f0-9]{40}', receipt.get('revision', ''))
-            and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt.get('repository', ''))
-            and isinstance(receipt.get('pullRequest'), int) and receipt['pullRequest'] > 0
-            and isinstance(receipt.get('observedAt'), str)][-MAX_RECEIPTS:]
+    observations = []
+    for r in config.get('_work_evidence', []):
+        if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
+            continue
+        push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
+                and r.get('status') == 'observed' and r.get('exitCode') == 0)
+        head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
+                and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')))
+        checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
+                  and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
+                  and ('revision' not in r or re.fullmatch(r'[a-f0-9]{40}', r['revision'])))
+        scoped = (re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
+                  and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
+        if not (push or scoped and (head or checks)):
+            continue
+        selected = fields | {'exitCode', 'summary'} if push or checks else fields
+        observations.append({**{key: r[key] for key in selected if key in r}, 'sourceSessionId': saved['sessionId']})
+    return observations[-MAX_RECEIPTS:]
 
 
 def _json_bytes(value) -> int:

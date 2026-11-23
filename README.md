@@ -343,7 +343,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/63 порешай проблемы и комменты и порезолвь их и подготовь к merge и sonarqube все порешай и подтяни main, порезолвь конфликты и https://github.com/YauheniPo/popot-agents/security/code-scanning
+https://github.com/YauheniPo/popot-agents/pull/63 порезолвь все комменты и исправь по актуальным комментам и sonarqube test covearge 100% должен быть
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```

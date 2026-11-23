@@ -27,14 +27,14 @@ from popot_agents.tools import (
 )
 from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, artifact_error_message, validate_artifacts
 from popot_agents.repository_handoff import bundle_from_artifacts
-from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head
+from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head, last_clean_checkout
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
 from popot_agents.workflow_config import role_policy
 from .context import compact_tool_results, upsert_context, model_tool_output, refresh_repository_handoff
 from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
-from .verification import (observed_revision, acceptance_revision, requested_pull_request,
+from .verification import (observed_revision, acceptance_revision, requested_pull_request, published_pr_state,
                            verified_roles, latest_verification, unresolved_findings, verification_failed)
 from .turn_memory import TurnMemory, parse_summary
 from .final_result import RESULT_SCHEMA, evidence_transcript, parse_result, retained_receipts, without_format_repairs
@@ -663,6 +663,65 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return acceptance_revision(list(completed_delegations.values()),
             [*tool_evidence, *child_results.observations()], requested_pull_request(user_context))
 
+    def record_receipt(receipt):
+        if run_id:
+            receipt['runId'] = run_id
+        if receipt.pop('updatedRemoteRef', False):
+            record_receipt({**receipt, 'kind': 'publication', 'status': 'observed',
+                            'callId': receipt['callId'][:120] + '/push',
+                            'summary': 'Git push returned a remote-ref update; verify the remote head and CI.'})
+        if receipt['kind'] == 'publication':
+            scope = requested_pull_request(user_context)
+            if isinstance(scope, dict):
+                receipt.update(scope)
+        tool_evidence[:] = retain_evidence(tool_evidence, receipt)
+        _trace('work_evidence', receipt={k:v for k,v in receipt.items() if k != 'command'})
+
+    refresh_attempted = set()
+
+    def refresh_publication():
+        target = requested_pull_request(user_context)
+        publication = published_pr_state([*tool_evidence, *child_results.observations()], target)
+        if not publication:
+            return
+        push, head, checks = publication
+        key = (target['repository'], target['pullRequest'], push['observedAt'], push.get('callId'))
+        if key in refresh_attempted:
+            return
+        refresh_attempted.add(key)
+        name = 'mcp__github__pull_request_read'
+        owner, repo = target['repository'].split('/')
+        args = {'owner': owner, 'repo': repo, 'pullNumber': target['pullRequest']}
+
+        def read(method):
+            budget = tool_seconds()
+            if budget <= 0:
+                return None
+            arguments = {**args, 'method': method}
+            if method == 'get_check_runs':
+                arguments['perPage'] = 100
+            selected = mcp_tools[name]
+            output = mcp_client.call_tool(mcp_servers[selected['server']], selected['native_name'], arguments,
+                                          timeout_seconds=budget)
+            receipt = observe_tool_result(name, arguments, output, uuid.uuid4().hex)
+            if receipt:
+                record_receipt(receipt)
+            return receipt
+
+        if name in mcp_tools and not checks:
+            try:
+                head = read('get')
+                if head and head.get('revisionSource') == 'pr_head' and head['status'] == 'observed':
+                    receipt = read('get_check_runs')
+                    if receipt and receipt.get('revisionSource') == 'pr_checks' and receipt.get('revision') != head['revision']:
+                        read('get')
+            except RuntimeError as exc:
+                _trace('pr_readback_failed', error=redact_text(str(exc))[:320])
+        _, head, checks = published_pr_state([*tool_evidence, *child_results.observations()], target)
+        upsert_context(messages, {'role': 'system', 'content': render_prompt('workflow/published_pr',
+            observation=json.dumps({**target, 'head': head and head['revision'],
+                                    'check_runs': checks and checks['status']}))})
+
     def save_result(answer, status, reason, report=None):
         claimed_completed = status == 'completed'
         role_name = role_config.get('name', role_config.get('_ax_role'))
@@ -676,6 +735,19 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         # A scoped assessment stays bound to its assignment when the PR moves.
         # The verification owner still requires review and QA of the current head.
         target = pinned_revision or current_revision()
+        publication = published_pr_state([*tool_evidence, *child_results.observations()], pull_request)
+        if publication and not pinned_revision and not publication[1]:
+            revision = None
+        if publication and not pinned_revision and not publication[2] and reason != 'child_pending':
+            if status == 'completed':
+                status, reason = 'partial', 'publication_readback_missing'
+            report = {**(report or {}), 'evidence': (report or {}).get('evidence', []),
+                      'errors': (report or {}).get('errors', []),
+                      'remaining_work': (report or {}).get('remaining_work', []) + [
+                          'Read back the PR head and check runs after the latest push. '
+                          'Use an authorized read-only specialist if needed.']}
+            if report.get('verification_status') == 'passed':
+                report.pop('verification_status')
         findings = list((report or {}).get('findings', []))
         if owns_verification:
             for child in latest_verification(children, target):
@@ -776,6 +848,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             outcome['warnings'] = warnings
         if revision or target:
             outcome['revision'] = target or revision
+        if publication and publication[2] and not pinned_revision:
+            checks = publication[2]
+            outcome['evidence'].insert(0, f"Post-push PR head {checks['revision']}, check runs {checks['status']}. "
+                                       + checks.get('summary', ''))
         if (report or {}).get('verification_status') in {'passed', 'failed'}:
             outcome['verification_status'] = report['verification_status']
         if 'findings' in (report or {}):
@@ -795,10 +871,19 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             repository_export = {'repository_revision': export_revision} if export_revision else {}
             if export_revision and isinstance(pull_request, dict):
                 # A push from a shallow clone may leave no remote-tracking branch for the PR.
-                pr_reads = [r for r in tool_evidence if r.get('tool') == 'mcp__github__pull_request_read']
+                pr_reads = [r for r in tool_evidence if r.get('tool') == 'mcp__github__pull_request_read'
+                            or r.get('kind') == 'publication']
                 if acceptance_revision([], pr_reads, pull_request) == export_revision:
                     repository_export['repository_published'] = True
-            exported = export_artifacts(timeout_seconds=max(0, export_deadline - time.monotonic()), **repository_export)
+            try:
+                exported = export_artifacts(timeout_seconds=max(0, export_deadline - time.monotonic()), **repository_export)
+            except (ArtifactError, ToolExecutionError) as exc:
+                code = (getattr(exc, 'code', '') or '').removeprefix('artifact_')
+                if (code != 'repository_io' or not repository_export.get('repository_published')
+                        or last_clean_checkout(messages, tool_evidence) != export_revision):
+                    raise
+                outcome.setdefault('warnings', []).append(str(exc))
+                exported = export_artifacts(timeout_seconds=max(0, export_deadline - time.monotonic()))
             if checkout and checkout != outcome.get('revision'):
                 try:
                     if bundle_from_artifacts(exported, checkout):
@@ -1156,6 +1241,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     max_tool_rounds = role_config.get('max_tool_rounds', RUNTIME['model']['default_max_tool_rounds'])
     submission_budget = 10 if run_context is not None else 60
     for round_number in range(1, max_tool_rounds + 3):
+        refresh_publication()
         # Leave a useful model-call window, including on short resumed turns.
         remaining = remaining_or_none()
         if remaining is None:
@@ -1595,10 +1681,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": model_output})
                 receipt = observe_tool_result(name, arguments, output, call_id)
                 if receipt:
-                    if (run_context or {}).get('run_id'):
-                        receipt['runId'] = run_context['run_id']
-                    tool_evidence[:] = retain_evidence(tool_evidence, receipt)
-                    _trace('work_evidence', receipt={k:v for k,v in receipt.items() if k != 'command'})
+                    record_receipt(receipt)
                 memory.observe(call_id, name, arguments, model_output)
             if role_config.get('_workflow_coordinator') and 'bash' not in allowed and all(
                     call.get('function', {}).get('name') == 'write_file' for call in calls):
