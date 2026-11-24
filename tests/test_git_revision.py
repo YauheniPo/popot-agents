@@ -69,11 +69,12 @@ class GitRevisionTests(unittest.TestCase):
 
     def test_pr_head_readback_avoids_repacking_a_published_checkpoint(self):
         import random
+        from popot_agents.repository_handoff import _bundle_limit
         from tests.test_agent_reliability import AgentReliabilityTests
 
         self.clone(self.sha)
         checkout = self.root / 'checkout'
-        (checkout / 'version.txt').write_bytes(random.Random(9).randbytes(250000))
+        (checkout / 'version.txt').write_bytes(random.Random(9).randbytes(_bundle_limit() + 4096))
         subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
                         'commit', '-qam', 'Publish fix'], cwd=checkout, check=True)
         subprocess.run(['git', 'push', '-q', 'origin', 'HEAD:review'], cwd=checkout, check=True)

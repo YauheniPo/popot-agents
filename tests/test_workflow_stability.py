@@ -299,11 +299,13 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertRegex(continuation, r'\d+ seconds remain')
 
     def test_optional_prior_answer_cannot_displace_authorization(self):
-        authority = 'Do not push. ' + 'x'*27500
+        from popot_agents.runtime_config import RUNTIME
+        limit = RUNTIME['limits']['message_chars']
+        authority = 'Do not push. ' + 'x' * (limit - 2500)
         text = handoff_task('Review the requested revision', [
             {'role':'user','content':authority}, {'role':'assistant','content':'old claim '*2000}], {})
         self.assertIn(authority, text)
-        self.assertLessEqual(len(text), 30000)
+        self.assertLessEqual(len(text), limit)
 
     def test_failed_tool_calls_do_not_count_as_progress(self):
         run = WorkflowRun(POLICY, 'fix')

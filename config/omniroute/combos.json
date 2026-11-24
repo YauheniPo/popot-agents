@@ -24,8 +24,8 @@
       }
     ],
     "config": {
-      "targetTimeoutMs": 120000,
-      "comboTimeoutMs": 270000
+      "targetTimeoutMs": 180000,
+      "comboTimeoutMs": 480000
     }
   },
   "ax-ollama": {
@@ -52,8 +52,8 @@
       }
     ],
     "config": {
-      "targetTimeoutMs": 600000,
-      "comboTimeoutMs": 870000,
+      "targetTimeoutMs": 750000,
+      "comboTimeoutMs": 1230000,
       "nestedComboMode": "execute"
     }
   }

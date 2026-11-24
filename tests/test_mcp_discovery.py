@@ -62,7 +62,7 @@ class DiscoveryRetryTests(unittest.TestCase):
             mcp_client.discover_tools({'cognee':cognee}, cache=cache)
             self.assertEqual(discover.await_count, 1)
             self.assertTrue(cache.warnings)
-            clock.return_value = 61
+            clock.return_value = mcp_client.RUNTIME['timeouts']['mcp_discovery_seconds'] + 1
             mcp_client.discover_tools({'cognee':cognee}, cache=cache)
             self.assertEqual(discover.await_count, 2)
             self.assertEqual(cache.warnings, [])

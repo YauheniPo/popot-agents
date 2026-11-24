@@ -376,6 +376,7 @@ class HttpHarnessTests(unittest.TestCase):
 
     @patch("popot_agents.worker.http_harness.request.urlopen")
     def test_tool_trace_retains_unexpected_secret_argument_for_diagnostics(self, urlopen):
+        from popot_agents.runtime_config import RUNTIME
         from popot_agents.worker.http_harness import run_http
 
         message = {"choices": [{"message": {"content": None, "tool_calls": [{
@@ -384,9 +385,10 @@ class HttpHarnessTests(unittest.TestCase):
                 "arguments": '{"expression":"2+3","token":"private-token"}'}}]}}]}
         urlopen.side_effect = lambda *args, **kwargs: io.BytesIO(json.dumps(message).encode())
         output = io.StringIO()
+        rounds = RUNTIME['workflow']['max_no_progress']
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://example.test/v1",
                                   "HARNESS_MODEL": "example-model"}), redirect_stderr(output):
-            answer = run_http("calculate", {"tools": ["calculate"], "max_tool_rounds": 2})
+            answer = run_http("calculate", {"tools": ["calculate"], "max_tool_rounds": rounds})
             self.assertIn('Tool input requires reconciliation', answer)
         self.assertIn("private-token", output.getvalue())
 

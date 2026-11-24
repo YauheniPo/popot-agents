@@ -19,6 +19,7 @@ from ax_local.tests.test_worker_queue import wait_for
 from popot_agents.orchestrator.main import create_server
 from popot_agents.orchestrator.session_store import SessionStore
 from popot_agents.progress import emit_progress, observe_progress
+from popot_agents.runtime_config import RUNTIME
 
 
 class FakeChat:
@@ -348,6 +349,7 @@ class DelegationTests(unittest.TestCase):
         reopened = SessionStore(self.temporary.name)
         self.assertEqual(reopened.get(task['id'])['roleConfig']['_ax_delegation']['outcome']['artifacts'], [artifact])
 
+    @patch.dict(RUNTIME['limits'], artifact_bytes=300 * 1024)
     def test_binary_artifact_is_durable_before_cleanup_and_readable_after_api_reopen(self):
         import base64
         import hashlib

@@ -298,6 +298,6 @@ Lifecycle failures include a redacted error message and the start/finish phase.
 
 Optional memory summary requests are capped by `x-agent.timeouts.memory_summary_seconds`
 (in `memory/config.json`)
-(default 30 seconds). Capture failures record `phase=summary` or `phase=save` and
+(default 120 seconds, subject to remaining turn time). Capture failures record `phase=summary` or `phase=save` and
 the exception type in `memory.capture`, so model extraction timeouts are distinguishable
 from writes to Cognee. They remain separate from the main task outcome.

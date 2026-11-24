@@ -1166,6 +1166,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             if invalid_results or repairing_checkpoint:
                 final_instructions = render_prompt('reporting/repair', reason=format_error,
                     result_contract='') + '\n\n' + final_instructions
+                final_instructions += ('\nReturn a shorter JSON object. Summarize the evidence and keep '
+                                       'unresolved items in remaining_work. Omit repeated tool output.')
             request_messages = [{'role': 'system', 'content': final_instructions},
                 {'role': 'user', 'content': json.dumps(
                     evidence_transcript(messages, context=user_context), ensure_ascii=False)}]
@@ -1183,7 +1185,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))}]
         checks = child_checks()
         if checks:
-            brief = [{k: v for k, v in r.items() if k != 'skippedTests'} for r in checks[-8:]]
+            brief = [{k: v for k, v in receipt.items() if k not in {'skippedTests', 'outputArtifact'}}
+                     for receipt in checks[-8:]]
             request_messages = [*request_messages, {'role': 'user', 'content':
                 render_prompt('workflow/child_checks', checks=json.dumps(brief, ensure_ascii=False))}]
         body = {"model": model, "messages": request_messages, **model_parameters}
@@ -1758,7 +1761,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     request_child_reconciliation()
                     continue
                 final_validation_error = 'model returned an invalid final result: ' + reason
-                if forced_final and reason == 'truncated_result':
+                if forced_final and reason == 'truncated_result' and not answer:
                     return partial_answer()
                 time_left = deadline - time.monotonic()
                 round_duration = remaining - time_left

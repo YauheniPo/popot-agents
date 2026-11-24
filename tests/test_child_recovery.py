@@ -228,7 +228,9 @@ class ChildRecoveryTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
         self.assertIn('artifact already written', state['outcome']['evidence'])
         self.assertIn('Read back the artifact', state['outcome']['remaining_work'])
-        self.assertIn('1 of 2', ' '.join(state['outcome']['errors']))
+        from popot_agents.runtime_config import RUNTIME
+        limit = RUNTIME['workflow']['max_child_recoveries']
+        self.assertIn(f'1 of {limit}', ' '.join(state['outcome']['errors']))
         self.assertIn('a' * 16, answer)
         receipts = [json.loads(message['content']) for message in state['messages'] if message['role'] == 'tool']
         self.assertEqual([receipt['code'] for receipt in receipts], ['child_recovery_denied'] * 2)

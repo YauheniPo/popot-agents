@@ -300,6 +300,7 @@ class AxAgentRunner:
             raise AgentConfigurationError('AX CLI is not installed') from exc
         deadline = time.monotonic() + timeout
         pending, answer, stderr = b'', None, b''
+        line_limit = RUNTIME['limits']['socket_message_bytes']
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ, 'out')
@@ -321,10 +322,10 @@ class AxAgentRunner:
                             stderr = (stderr + chunk)[-8192:]
                             continue
                         pending += chunk
-                        if len(pending) > 8 * 1024 * 1024:
-                            raise AgentRunError('AX worker response is too large')
                         while b'\n' in pending:
                             line, pending = pending.split(b'\n', 1)
+                            if len(line) >= line_limit:
+                                raise AgentRunError('AX worker response is too large')
                             if line.startswith(PROGRESS_PREFIX.encode()):
                                 try:
                                     message = json.loads(line[len(PROGRESS_PREFIX):])
@@ -334,6 +335,8 @@ class AxAgentRunner:
                                     on_progress(message)
                             elif line.startswith(RESPONSE_PREFIX.encode()):
                                 answer = line.decode('utf-8')
+                        if len(pending) >= line_limit:
+                            raise AgentRunError('AX worker response is too large')
                 code = process.wait(timeout=max(.001, deadline - time.monotonic()))
                 if code:
                     raise self._command_error(args[0], subprocess.CompletedProcess(

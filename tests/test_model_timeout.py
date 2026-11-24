@@ -180,7 +180,8 @@ class ModelTimeoutTests(unittest.TestCase):
 
     def setUp(self):
         # Explicit test budgets, independent of the operator's runtime.json values.
-        for settings, overrides in ((RUNTIME['model'], {'request_retries': 1}),
+        for settings, overrides in ((RUNTIME['model'], {'request_retries': 1, 'final_answer_reserve_seconds': 120,
+                                                       'final_answer_reserve_divisor': 3}),
                                     (RUNTIME['timeouts'], {'model_request_seconds': 45})):
             patcher = patch.dict(settings, overrides)
             patcher.start()

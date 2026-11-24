@@ -14,13 +14,13 @@
     }
   },
   "task_debug": true,
-  "cli_timeout_seconds": 60,
-  "route_timeout_seconds": 1920,
-  "startup_timeout_seconds": 300,
+  "cli_timeout_seconds": 90,
+  "route_timeout_seconds": 3600,
+  "startup_timeout_seconds": 420,
   "startup_probe_interval_seconds": 1,
   "session_backend": "postgres",
-  "probe_timeout_seconds": 15,
-  "restore_timeout_seconds": 30,
+  "probe_timeout_seconds": 30,
+  "restore_timeout_seconds": 90,
   "response_margin_seconds": 10,
   "delete_timeout_seconds": 5,
   "suspend_retention_seconds": 86400,
@@ -28,19 +28,19 @@
   "max_workers": 16,
   "warm_workers": 0,
   "worker_pool_idle_seconds": 60,
-  "worker_queue_timeout_seconds": 3600,
+  "worker_queue_timeout_seconds": 5400,
   "delegation": {
     "enabled": true,
     "port": 8005,
     "max_depth": 2,
-    "max_calls_per_turn": 8,
-    "turn_timeout_seconds": 900,
+    "max_calls_per_turn": 16,
+    "turn_timeout_seconds": 2400,
     "poll_interval_seconds": 0.5
   },
   "proxy": {
     "port": 8004,
     "response_margin_seconds": 5,
-    "max_request_bytes": 8388608,
-    "max_response_bytes": 4194304
+    "max_request_bytes": 16777216,
+    "max_response_bytes": 8388608
   }
 }

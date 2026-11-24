@@ -9,7 +9,7 @@ from pathlib import Path
 
 from popot_agents.runtime_config import RUNTIME
 
-MAX_ARTIFACTS = 16
+MAX_ARTIFACTS = 32
 _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}')
 _ERRORS = {
     'count_limit': f'At most {MAX_ARTIFACTS} artifacts can be handed off.',

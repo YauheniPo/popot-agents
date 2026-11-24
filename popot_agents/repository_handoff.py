@@ -45,9 +45,9 @@ def export_repository(path, revision=None):
     if not directory.is_relative_to(root):
         raise ValueError('Repository path is outside workspace')
 
-    def git(*args):
+    def git(*args, timeout=10):
         try:
-            return subprocess.check_output(['git', *args], cwd=directory, timeout=10,
+            return subprocess.check_output(['git', *args], cwd=directory, timeout=timeout,
                                            stderr=subprocess.PIPE, env=tools.safe_tool_env()).decode().strip()
         except subprocess.CalledProcessError:
             raise ArtifactError('repository_git_failed') from None
@@ -69,7 +69,8 @@ def export_repository(path, revision=None):
             except ValueError:
                 continue
         base = min(bases)[1] if bases else None
-        git('bundle', 'create', str(bundle), 'HEAD', *(['^' + base] if base else []))
+        git('bundle', 'create', str(bundle), 'HEAD', *(['^' + base] if base else []),
+            timeout=RUNTIME['timeouts']['file_action_seconds'])
         with bundle.open('rb') as source:
             data = source.read(limit + 1)
         if len(data) > limit:

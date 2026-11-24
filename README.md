@@ -289,23 +289,22 @@ checkpoint for retry and returns HTTP 503. After Task deletion, only the saved
 transcript is restored in a new worker. See
 [AX session lifecycle](ax_local/README.md#suspend-и-продолжение-сессии).
 AX limits each API process to 10 created workers, including suspended sessions.
-New worker starts wait in FIFO order for up to 3600 seconds; continuation of an
+New worker starts wait in FIFO order for up to 5400 seconds. Continuation of an
 existing worker does not acquire another slot. The shared MCP upstream budget
-is 7200 seconds to cover queueing, startup and the model turn. See
+is 28800 seconds to cover queueing, startup and the workflow. See
 [AX worker queue](ax_local/README.md#лимит-worker-и-очередь-запуска).
-Model requests keep a 120-second socket timeout to cover OmniRoute's 105-second
-fallback budget. Harness retries default to zero: the gateway already switches
-providers, so a failed chain is not repeated in full. The remaining turn budget
-still caps every request; partial-result finalization remains available. Direct
-provider deployments can configure `model.request_retries` if needed.
-Successful MCP output longer than 24,000 characters is saved in full under
+Model requests have a socket timeout of up to 1800 seconds, bounded by the
+remaining turn time. OmniRoute applies the fallback budgets from
+`config/omniroute/combos.json`. Harness retries transient errors within
+`model.request_retry_window_seconds`.
+Successful MCP output longer than 48,000 characters is saved in full under
 `.tool-results/` in the sandbox. The model receives a preview and path, and can use
 `read_tool_output` (available whenever MCP tools are present) to read later pages.
-`read_file` also accepts zero-based character `offset` and `limit` (up to 24,000).
+`read_file` also accepts zero-based character `offset` and `limit` (up to 48,000).
 These artifacts survive DATA snapshots with the workspace. Shell output still uses
 its preview limit; redirect large command logs to a workspace file and page it.
-History/checkpoints allow 2,000,000 UTF-8 bytes, with a 16 MiB socket envelope and an
-8 MiB AX model-proxy request limit. These are finite limits, not automatic history
+History/checkpoints allow 8,000,000 UTF-8 bytes, with a 32 MiB socket envelope and a
+16 MiB AX model-proxy request limit. These are finite limits, not automatic history
 summarization; the selected model's context window remains an independent limit.
 Longer snapshot retention also keeps worker slots occupied longer. API restarts
 still do not recover in-flight delegated calls automatically.
@@ -482,13 +481,13 @@ Waiting for durable children (`child_pending`) does not trigger memory extractio
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
 
-[config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults: eight turns,
-900 seconds per turn, 7200 seconds including startup, two unchanged partial
+[config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults of sixteen turns,
+1800 seconds per turn, 14400 seconds including startup, two unchanged partial
 outcomes without new tool receipts before stopping, and four concurrent workflows.
 Roles may override `max_turns`, `total_seconds`, `turn_seconds`, `max_no_progress`,
 `verification_reserve_seconds` and `max_child_recoveries`. The default verification
-reserve is 1800 seconds; a child can recover twice from its turn limit, with new
-check receipts required for the second recovery.
+reserve is 3600 seconds. A child can recover up to four times from its turn
+limit. Each recovery after the first requires new check receipts.
 `max_concurrent` is always server-wide. `partial` resumes internally from the
 checkpoint; blockers and failures return immediately. Completion requires reported
 evidence; delegated implementation also requires completed reviewer and QA receipts.
@@ -595,7 +594,7 @@ The worker emits a `skills_loaded` event containing names and prompt size.
 Scripts are bundled but never executed by the loader; skills do not grant tools
 or change permissions. Unknown paths, duplicates, symlinks and oversized content
 fail validation. The total skill prompt budget is
-`limits.skill_prompt_bytes` in `config/runtime.json` (currently 262144 bytes).
+`limits.skill_prompt_bytes` in [config/runtime.json](config/runtime.json).
 
 The selected files are baked into the images. After changing skills, rebuild:
 

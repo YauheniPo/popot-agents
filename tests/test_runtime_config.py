@@ -99,6 +99,7 @@ class RuntimeConfigTests(unittest.TestCase):
         runtime['timeouts']['max_turn_seconds'] = 2000
         settings = load_ax_config()
         settings['route_timeout_seconds'] = 1920
+        settings['delegation']['turn_timeout_seconds'] = 1200
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'ax.json'
             path.write_text(json.dumps(settings))
@@ -108,7 +109,7 @@ class RuntimeConfigTests(unittest.TestCase):
             path.write_text(json.dumps(settings))
             self.assertEqual(load_ax_config(path, runtime=runtime)['route_timeout_seconds'], 2100)
 
-    def test_expanded_budget_reaches_worker_and_ax_transport(self):
+    def test_configured_budget_reaches_worker_and_ax_transport(self):
         from popot_agents.runtime_config import RUNTIME
         from ax_local.api.ax_runner import AxAgentRunner
         from ax_local.config import AX_CONFIG

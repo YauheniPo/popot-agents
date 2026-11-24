@@ -8,6 +8,7 @@ import pytest
 from ax_local.api.delegation import A2AError, Job
 from ax_local.api.worker_queue import WorkerQueue
 from ax_local.tests import test_delegation as delegation_tests
+from popot_agents.runtime_config import RUNTIME
 
 
 @pytest.fixture
@@ -49,9 +50,12 @@ def test_implementation_keeps_hard_deadline_and_verification_gets_full_budget(he
         implementation_meta = helper.store.get(implementation['id'])['roleConfig']['_ax_delegation']
         verification_meta = helper.store.get(verification['id'])['roleConfig']['_ax_delegation']
         assert implementation_meta['implementationDeadlineAt'] == run.metadata['implementationDeadlineAt']
-        assert implementation_meta['deadlineAt'] > run.metadata['implementationDeadlineAt'] + 700
+        model = RUNTIME['model']
+        parent_reserve = min(model['final_answer_reserve_seconds'], 3600 / model['final_answer_reserve_divisor'])
+        work_window = run.metadata['verificationReserveSeconds'] - parent_reserve
+        assert implementation_meta['deadlineAt'] == pytest.approx(run.metadata['implementationDeadlineAt'] + work_window, abs=2)
         assert 'implementationDeadlineAt' not in verification_meta
-        assert verification_meta['deadlineAt'] > run.metadata['implementationDeadlineAt'] + 700
+        assert verification_meta['deadlineAt'] == pytest.approx(run.metadata['implementationDeadlineAt'] + work_window, abs=2)
 
 
 @pytest.mark.parametrize('changed,expected', [({}, True), ({'run_id': 'old-run'}, False),
@@ -275,7 +279,9 @@ def test_soft_cutoff_returns_resumable_checkpoint_through_real_child_execution(h
     checkpoint = {'messages': [{'role': 'tool', 'content': 'patch saved'}]}
     with workflow(helper) as run:
         started = run.deadline - 3600
-        clock = [started + 2655]
+        timeouts = RUNTIME['timeouts']
+        remaining_at_send = timeouts['turn_response_margin_seconds'] + timeouts['min_turn_seconds'] + 10
+        clock = [started + 2700 - remaining_at_send]
         calls = []
         original_send = delegation_tests.FakeChat.send
         def send(chat, task, *, timeout_seconds=None):
@@ -299,7 +305,7 @@ def test_soft_cutoff_returns_resumable_checkpoint_through_real_child_execution(h
              patch('time.monotonic', side_effect=lambda: clock[0]):
             helper.service._execute(job)
         saved = helper.store.get(job.session_id)['roleConfig']['_ax_delegation']
-        assert calls == [pytest.approx(45, abs=.1)]
+        assert calls == [pytest.approx(remaining_at_send, abs=.1)]
         assert saved['outcome']['status'] == 'partial'
         assert saved['outcome']['reason'] == 'verification_reserve'
         assert saved['resumable'] is True

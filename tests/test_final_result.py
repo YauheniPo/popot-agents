@@ -25,14 +25,17 @@ class FinalResultTests(unittest.TestCase):
         sid = 'a' * 16
         check = {'source': 'tool_result', 'kind': 'checks', 'status': 'passed', 'tool': 'run_checks',
                  'revision': 'b' * 40, 'callId': 'qa-suite', 'sourceSessionId': sid, 'exitCode': 0,
-                 'workingTreeClean': True, 'summary': '1641 passed, 32 skipped', 'skipCount': 32}
+                 'workingTreeClean': True, 'summary': '1641 passed, 32 skipped', 'skipCount': 32,
+                 'outputArtifact': '.tool-results/' + 'c' * 32 + '.txt'}
         child = {'session_id': sid, 'role': 'qa_engineer', 'status': 'blocked', 'pending': False,
                  'error': 'report truncated', 'outcome': {'status': 'blocked', 'remaining_work': ['Check coverage']},
                  'observations': [check]}
         state = {'messages': [{'role': 'user', 'content': 'QA was pending'}],
                  'outcome': {'status': 'partial'}, 'failed_delegations': [[['qa_engineer', 'QA'], child]]}
         _, state, bodies = self.run_sequence([self.result('partial', remaining=['Check coverage'])], state=state)
-        self.assertIn('1641 passed, 32 skipped', json.dumps(bodies[0]['messages']))
+        model_context = json.dumps(bodies[0]['messages'])
+        self.assertIn('1641 passed, 32 skipped', model_context)
+        self.assertNotIn(check['outputArtifact'], model_context)
         self.assertIn(check, state['outcome']['checks'])
         self.assertNotEqual('completed', state['outcome']['status'])
 
@@ -45,6 +48,19 @@ class FinalResultTests(unittest.TestCase):
         self.assertEqual(state['outcome']['status'], 'partial')
         self.assertIn('calculate', answer)
         self.assertIn('truncated_result', ' '.join(state['outcome']['errors']))
+
+    def test_truncated_nonempty_final_can_be_replaced_by_a_short_report(self):
+        call = {'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate',
+                               'arguments': '{"expression":"2+2"}'}}]}
+        answer, state, bodies = self.run_sequence(
+            [call, ({'content': '{"status":"completed","answer":"unfinished'}, 'length'), self.result()],
+            role={'tools': ['calculate'], 'max_tool_rounds': 1})
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertIn('truncated_result', bodies[-1]['messages'][0]['content'])
+        self.assertIn('Return a shorter JSON object', bodies[-1]['messages'][0]['content'])
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertEqual(answer, 'Result verified')
 
     def test_resumed_sophea_request_excludes_previous_turn_reasoning(self):
         prior = {'role': 'assistant', 'content': 'Inspect file', 'reasoning_content': 'r' * 32000,
