@@ -339,8 +339,15 @@ class DelegationService:
                 # The coordinator can keep working, but its implementation
                 # delegations still inherit this cutoff in _submit.
                 cutoff = run.metadata.get('implementationDeadlineAt')
+            child_sessions = {sid for sid, child in self.jobs.items()
+                              if child.config['_ax_delegation']['parent_session_id'] == session_id}
+            child_sessions.update(sid for sid, (chat, _) in self.retained.items()
+                                  if not chat.closed and sid in self.grants
+                                  and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id')
+                                  == session_id)
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
                 'session_id':session_id,'role':grant.role,
+                'available_child_sessions':sorted(child_sessions),
                 'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),

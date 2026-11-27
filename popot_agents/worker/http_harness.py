@@ -35,7 +35,8 @@ from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
 from .verification import (observed_revision, acceptance_revision, requested_pull_request, published_pr_state,
-                           verified_roles, latest_verification, unresolved_findings, verification_failed)
+                           pr_read_repository_after_not_found, verified_roles, latest_verification,
+                           unresolved_findings, verification_failed)
 from .turn_memory import TurnMemory, parse_summary
 from .final_result import RESULT_SCHEMA, evidence_transcript, parse_result, retained_receipts, without_format_repairs
 from .review_progress import ReviewProgress, NAME as REVIEW_CHECKPOINT, SCHEMA as REVIEW_SCHEMA
@@ -457,6 +458,23 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         extra_tools['read_child_artifact'] = {'schema': READ_CHILD_ARTIFACT_SCHEMA, 'call': read_child_artifact}
     failed_delegations = child_results.failed
     completed_delegations = child_results.completed
+    available_children = (run_context or {}).get('available_child_sessions')
+    if available_children is not None:
+        available_children = set(available_children)
+        for child in failed_delegations.values():
+            if (child.get('resumable') and not child.get('pending') and child.get('session_id')
+                    and child['session_id'] not in available_children):
+                child.update(resumable=False, continuation_unavailable=True)
+        workspace_header = 'AX child sandboxes unavailable for continuation:'
+        messages = [item for item in messages if item.get('role') != 'system'
+                    or not item.get('content', '').startswith(workspace_header)]
+        lost_children = [{'role': child['role'], 'replaces_session_id': child['session_id']}
+                         for child in failed_delegations.values() if child.get('continuation_unavailable')]
+        if lost_children:
+            messages.append({'role': 'system', 'content': workspace_header + '\n' +
+                json.dumps(lost_children) + '\nReconcile saved child evidence and prior external effects. '
+                'If replacement is needed, pass the matching role and replaces_session_id to delegate_task '
+                'with a concrete task limited to remaining work.'})
     child_recoveries = dict(state.get('child_recoveries', {})) if resuming else {}
     resolved_delegations = child_results.resolved
     tool_evidence = list(state.get('tool_evidence', [])) if resuming else []
@@ -1352,6 +1370,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 completed_child = None
                 delegation_succeeded = False
                 delegation_scope = 'subtask'
+                continuation_args = None
+                replacements = []
+                review_action = None
                 unavailable_tool = False
                 tool_started_at = time.monotonic()
                 try:
@@ -1437,10 +1458,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                     or child_sessions().get(session_id) != arguments['role']):
                                 raise ToolInputError('session_id must identify a known direct child of the selected role. '
                                     'Copy its returned sessionId. Omit session_id entirely for a new task.')
-                            recovering_child = next((value for value in failed_delegations.values()
-                                if value.get('session_id') == session_id and value.get('role') == arguments['role']
-                                and (value.get('outcome', {}).get('reason') == 'workflow_turn_limit'
-                                     or model_outage_recovery(value))), None) if session_id else None
+                            continued_key = next((key for key, value in failed_delegations.items()
+                                if value.get('session_id') == session_id and key[0] == arguments['role']),
+                                None) if session_id else None
+                            continued_child = failed_delegations.get(continued_key, {})
+                            recovering_child = (continued_child if
+                                continued_child.get('outcome', {}).get('reason') == 'workflow_turn_limit'
+                                or model_outage_recovery(continued_child) else None)
                             if recovering_child:
                                 enforce_child_recovery(recovering_child)
                             completed_child = (completed_delegations.get(session_id)
@@ -1449,10 +1473,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                 completed_child = None
                             if completed_child and revision and completed_child.get('outcome',{}).get('revision') != revision.lower():
                                 raise ToolInputError('Completed child verified a different revision; start fresh verification without session_id')
-                            # Only a successful retry of the same role AND task
-                            # can resolve its failure. Another job for that role
-                            # (even with a reused model call ID) proves nothing.
-                            delegation_key = (arguments['role'], assignment)
+                            # An explicit continuation owns that child's checkpoint even when
+                            # the corrective instructions differ from the original assignment.
+                            delegation_key = continued_key or (arguments['role'], assignment)
                             legacy_key = (arguments['role'], arguments['task'].strip())
                             if delegation_key not in failed_delegations and legacy_key in failed_delegations:
                                 delegation_key = legacy_key
@@ -1484,11 +1507,24 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                     raise ToolInputError('Replacement requires a known non-resumable failed child '
                                                          'of the same role. Continue resumable work with session_id.')
                                 delegation_key = replaced
+                            lost = [value['session_id'] for key, value in failed_delegations.items()
+                                    if key[0] == arguments['role'] and value.get('continuation_unavailable')
+                                    and (session_id is None or value['session_id'] == session_id)]
                             previous = next((value for key, value in failed_delegations.items()
                                 if key[0] == arguments['role'] and value.get('resumable')), {})
-                            if previous.get('resumable') and not arguments.get('session_id'):
+                            if lost and replacement is None and (session_id or not previous):
+                                delegation_key = None
+                                if running and running.get('session_id') in lost:
+                                    lost = [running['session_id']]
+                                replacements = [{'role': arguments['role'], 'replaces_session_id': sid}
+                                                for sid in dict.fromkeys(lost)]
+                                raise ToolInputError('Saved child sandbox unavailable: ' + ', '.join(lost) +
+                                                     '. Reconcile saved evidence and prior effects before '
+                                                     'submitting an explicit replacement.')
+                            if previous.get('resumable') and not arguments.get('session_id') and replacement is None:
                                 delegation_key = None
                                 enforce_child_recovery(previous)
+                                continuation_args = {'role': arguments['role'], 'session_id': previous['session_id']}
                                 if previous.get('outcome', {}).get('reason') == 'workflow_no_progress':
                                     raise ToolInputError('Child made no progress. Reconcile external effects and '
                                                          'local work in the saved session_id=' + previous['session_id'] +
@@ -1544,7 +1580,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                        tool_work_finished=review_progress.finished)
                     elif name in mcp_tools:
                         selected = mcp_tools[name]
-                        review_action = None
                         if reviewer and selected['server'] == 'github' \
                                 and selected['native_name'] == 'pull_request_review_write':
                             review_action = arguments.get('method')
@@ -1572,24 +1607,35 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             if arguments.get('dataset_name', memory.dataset) != memory.dataset:
                                 raise ToolInputError('Memory is scoped to this task project: ' + memory.dataset)
                             arguments['dataset_name'] = memory.dataset
-                        mcp_request = (name, json.dumps(arguments, sort_keys=True))
-                        if mcp_request in round_mcp_errors:
-                            raise mcp_client.MCPToolError(
-                                'Identical MCP call already failed in this batch; not executed again: '
-                                + round_mcp_errors[mcp_request])
-                        try:
-                            output = mcp_client.call_tool(
-                                mcp_servers[selected["server"]], selected["native_name"], arguments,
-                                timeout_seconds=tool_seconds())
-                        except RuntimeError as exc:
-                            if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):
-                                round_mcp_errors[mcp_request] = str(exc)
-                            elif discovery_cache is not None:
-                                discovery_cache.invalidate(selected['server'])
-                            if selected['server'] != 'cognee':
-                                raise
-                            raise mcp_client.MCPToolError(
-                                'Project memory is unavailable; continue using current sources.') from None
+                        while True:
+                            mcp_request = (name, json.dumps(arguments, sort_keys=True))
+                            if mcp_request in round_mcp_errors:
+                                raise mcp_client.MCPToolError(
+                                    'Identical MCP call already failed in this batch; not executed again: '
+                                    + round_mcp_errors[mcp_request])
+                            try:
+                                output = mcp_client.call_tool(
+                                    mcp_servers[selected["server"]], selected["native_name"], arguments,
+                                    timeout_seconds=tool_seconds())
+                                break
+                            except RuntimeError as exc:
+                                if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):
+                                    round_mcp_errors[mcp_request] = str(exc)
+                                    if (selected['server'] == 'github'
+                                            and selected['native_name'] == 'pull_request_read'
+                                            and re.search(r'\b404\s+not found\b', str(exc), re.IGNORECASE)
+                                            and tool_seconds() > 0
+                                            and (repo := pr_read_repository_after_not_found(arguments, user_context))):
+                                        _trace('github_pr_read_retry', call_id=call_id,
+                                               owner=arguments['owner'], repo=repo, pullNumber=arguments['pullNumber'])
+                                        arguments = {**arguments, 'repo': repo}
+                                        continue
+                                elif discovery_cache is not None:
+                                    discovery_cache.invalidate(selected['server'])
+                                if selected['server'] != 'cognee':
+                                    raise
+                                raise mcp_client.MCPToolError(
+                                    'Project memory is unavailable; continue using current sources.') from None
                     else:
                         exported = (re.fullmatch(r'(?:/workspace/)?artifacts/([A-Za-z0-9][A-Za-z0-9._-]{0,199})',
                                                 arguments['path'])
@@ -1610,6 +1656,11 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 except (ToolInputError, ToolExecutionError, mcp_client.MCPToolError) as exc:
                     missing_output = isinstance(exc, SavedToolOutputUnavailable)
                     recovery_denied = isinstance(exc, _ChildRecoveryDenied)
+                    pending_review_missing = (
+                        review_action in {'comment', 'submit_pending'}
+                        and isinstance(exc, mcp_client.MCPToolError)
+                        and not isinstance(exc, mcp_client.MCPTransportError)
+                        and 'no pending review found' in str(exc).casefold())
                     _trace("tool_error", round=round_number, name=name, call_id=call_id,
                            error_type=type(exc).__name__,
                            **_trace_payload('input', arguments),
@@ -1627,6 +1678,18 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     elif recovery_denied:
                         next_step = ('Use the retained child report and any exported artifacts. Continue independent work '
                                      'within your capabilities, then report remaining work and the blocked child.')
+                    elif continuation_args:
+                        next_step = ('Use delegate_task with required_arguments and a task describing the concrete '
+                                     'remaining work. Reconcile prior effects before repeating writes. If that work '
+                                     'cannot proceed, return the saved evidence and blocker.')
+                    elif replacements:
+                        next_step = ('Read saved child evidence and check prior external effects. If replacement is needed, '
+                                     'select the matching role and replaces_session_id and delegate only the remaining work.')
+                    elif pending_review_missing:
+                        next_step = ('Read get_reviews and get_review_comments for this PR before writing again. '
+                                     'For a new finding, create or verify a pending draft on the current PR head '
+                                     'before adding an inline comment. For an existing thread, use only the '
+                                     'authorized thread operation after verifying that thread.')
                     else:
                         next_step = ('Correct the arguments or choose another permitted step. '
                                      'Inspect any partial effects before repeating a write. '
@@ -1637,6 +1700,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         **({'code':exc.code,'retryable':False} if getattr(exc,'retryable',None) is False else {}),
                         **({'session_id': exc.session_id, 'executed': False, 'recoveries_used': exc.used,
                             'recovery_limit': exc.limit} if recovery_denied else {}),
+                        **({'code': 'child_continuation_required', 'executed': False,
+                            'required_arguments': continuation_args} if continuation_args else {}),
+                        **({'code': 'child_replacement_required', 'executed': False,
+                            **({'required_arguments': replacements[0]} if len(replacements) == 1
+                               else {'replacement_candidates': replacements})} if replacements else {}),
+                        **({'code': 'pending_review_missing'} if pending_review_missing else {}),
                         **({'outcome_unknown': True} if isinstance(exc, mcp_client.MCPTransportError) else {}),
                         **({'code': 'tool_not_available', 'executed': False, 'available_tools': names,
                             'unfinished_children': [{'role': child['role'],

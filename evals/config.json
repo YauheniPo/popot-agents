@@ -1,16 +1,17 @@
 {
   "x-scoring": {
     "self_assessment": true,
-    "judge": {"enabled": true, "model": "sophea/qwen4-max:free"}
+    "judge": {"enabled": true, "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"}
   },
   "x-evals": {
-    "baseline": "qwen4-max-xhigh",
+    "baseline": "nemotron-3.5-super-vl",
     "parallel_models": 4,
     "variants": [
-      {"name": "qwen4-max-xhigh", "model": "sophea/qwen4-max:free", "parameters": {"max_tokens": 8192, "reasoning_effort": "xhigh"}},
-      {"name": "inkling-mini-local-high", "model": "ollama-local/inkling-2-mini:latest", "parameters": {"max_tokens": 8192, "reasoning_effort": "high"}}
+      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 8192}},
+      {"name": "nemotron-3.5-lightning", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 8192}},
+      {"name": "ernie-5.5-flash-preview-free", "model": "openrouter/baidu/ernie-5.5-flash-preview:free", "parameters": {"max_tokens": 8192}}
     ],
-    "repetitions": 4,
+    "repetitions": 2,
     "workflow": {
       "total_seconds": 600,
       "turn_seconds": 300,
@@ -40,7 +41,7 @@
     {
       "name": "Sophea", "provider": "sophea",
       "base_url": "https://platform.sophea.ai/api/v1", "api_key_env": "SOPHEA_API_KEY",
-      "models": ["qwen4-max:free"]
+      "models": []
     },
     {
       "name": "OpenRouter", "provider": "openrouter",
@@ -50,7 +51,7 @@
     {
       "name": "NVIDIA NIM", "provider": "nvidia",
       "base_url": "https://integrate.api.nvidia.com/v1", "api_key_env": "NVIDIA_API_KEY",
-      "models": ["nvidia/nemotron-3.5-bolt-e4b", "nvidia/nemotron-3.5-lightning-30b-a3b"]
+      "models": ["nvidia/nemotron-3.5-bolt-e4b", "nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-super-vl-120b-a12b"]
     },
     {
       "name": "Ollama Cloud", "provider": "ollama", "route": "ollama-cloud",

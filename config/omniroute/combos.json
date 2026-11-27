@@ -1,26 +1,21 @@
 {
   "ax-free": {
-    "description": "Shared free route: Sophea Qwen4 Max Free, local Ollama Inkling 2 Mini, NVIDIA Nemotron 3.5 Super VL, then OpenRouter North Mini Code.",
+    "description": "Shared free route: NVIDIA Nemotron 3.5 Lightning, OpenRouter ERNIE 5.5 Flash Preview, then NVIDIA Nemotron 3.5 Super VL.",
     "models": [
       {
         "kind": "model",
-        "providerId": "sophea",
-        "model": "sophea/qwen4-max:free"
+        "providerId": "nvidia",
+        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
       },
       {
         "kind": "model",
-        "providerId": "ollama-local",
-        "model": "ollama-local/inkling-2-mini:latest"
+        "providerId": "openrouter",
+        "model": "openrouter/baidu/ernie-5.5-flash-preview:free"
       },
       {
         "kind": "model",
         "providerId": "nvidia",
         "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
-      },
-      {
-        "kind": "model",
-        "providerId": "openrouter",
-        "model": "openrouter/cohere/north-mini-code:free"
       }
     ],
     "config": {

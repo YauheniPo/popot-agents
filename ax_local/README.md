@@ -215,7 +215,7 @@ GitHub отключены. Ключ GitHub доступен MCP-клиенту �
 Модель роли выполняет пробы. Оптимизатор предлагает дополнения, сравнивает варианты
 и формирует reflection. По умолчанию он использует профиль `omniroute_free` и модель
 из `OMNIROUTE_FREE_MODEL`, даже если основная роль использует другой профиль.
-Чтобы выбрать прямой Sophea, достаточно `HARNESS2_IMPROVER_PROFILE=sophea`.
+Для прямого Sophea задайте `HARNESS2_IMPROVER_PROFILE=sophea` и ID доступной бесплатной модели в `SOPHEA_MODEL`.
 Явный `HARNESS2_IMPROVER_MODEL` имеет приоритет над моделью выбранного профиля.
 Оптимизатор принимает комбо `ax-free` или модель с суффиксом `:free`.
 API выдаёт отдельные ограниченные токены для модели оптимизатора и запуска проб;
@@ -536,7 +536,7 @@ Cognee и совместимые Fetch/Git используют SDK 2.x. Пос�
 `chat_template_kwargs.enable_thinking=false`. Оба параметра проверены через
 шлюз 2026-10-20. Это предотвращает расход всего выходного бюджета только на
 reasoning без видимого ответа, наблюдавшийся в эксперименте с Nemotron Super VL.
-Прямые профили сохранены для ручного назначения ролям: `OPENROUTER_MODEL=cohere/north-mini-code:free`,
+Прямые профили сохранены для ручного назначения ролям: `OPENROUTER_MODEL=baidu/ernie-5.5-flash-preview:free`,
 `NVIDIA_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b`. У них thinking тоже отключён.
 Профиль Nous сохранён для ручного выбора; Solar Mini 4 исключена из рабочих
 цепочек из-за некорректных аргументов инструментов.
@@ -552,7 +552,7 @@ reasoning без видимого ответа, наблюдавшийся в э
 с его исходным `event` и полями: `assistant_message`/`assistant_answer` с текстом,
 `tool_call`, `tool_result`, `tool_error`, события модели, памяти и сессии.
 Поле `model` содержит провайдера и модель источника события, например
-`sophea/qwen4-max:free`. Для комбо поле `requested_model` сохраняет имя
+`ollama-local/inkling-2-mini:latest`. Для комбо поле `requested_model` сохраняет имя
 маршрута, например `ax-free`. До выбора цели событие содержит
 `route_state=pending` и `model=null`. При выборе цели OmniRoute отправляет событие
 `model_route` с `request_id`, порядковым номером `route_index` и выбранной
@@ -690,7 +690,7 @@ Compose API/MCP. Уже запущенные контейнеры Compose при
 после следующего перезапуска кластера нужно снова выполнить `up.sh`.
 
 Для новых сессий, A2A и cron `AX_PRIMARY_PROFILE=omniroute_free` выбирает
-комбо `OMNIROUTE_FREE_MODEL=ax-free`. Для его первой модели нужен `SOPHEA_API_KEY`.
+комбо `OMNIROUTE_FREE_MODEL=ax-free`. Его первая модель — NVIDIA Nemotron 3.5 Lightning.
 При пустом `AX_PRIMARY_PROFILE` действует поле `agent` в `config/roles/`.
 Адрес провайдера и параметры запросов берутся из `config/agents.json`. Все профили
 делят одну очередь с общим лимитом `max_workers`.
@@ -788,11 +788,12 @@ workflow. При выборе профилей OmniRoute порядок целе
 
 | Комбо | Роли | Порядок моделей |
 | --- | --- | --- |
-| `ax-free` | Все роли по умолчанию, Holmes, Harness² | Sophea Qwen4 Max Free → локальная Ollama Inkling 2 Mini → NVIDIA Nemotron 3.5 Super VL → OpenRouter North Mini Code `:free` |
+| `ax-free` | Все роли по умолчанию, Holmes, Harness² | NVIDIA Nemotron 3.5 Lightning → OpenRouter ERNIE 5.5 Flash Preview `:free` → NVIDIA Nemotron 3.5 Super VL |
 | `ax-ollama` | При пустом `AX_PRIMARY_PROFILE` — `planner`, `backend_engineer`, `frontend_engineer`, `code_reviewer`, `security_engineer`, `qa_engineer`, `project_operator` | DeepSeek V4.1 Flash 1017 → GLM 5.3 Flash → DeepSeek V4 Pro 0813 → `ax-free` |
 
-Первая модель в `ax-free` — `qwen4-max:free` у Sophea, далее `inkling-2-mini:latest` у локальной Ollama, `nvidia/nemotron-3.5-super-vl-120b-a12b` у NVIDIA
-и `cohere/north-mini-code:free` у OpenRouter. Отдельных комбо для кода,
+Первая модель в `ax-free` — `nvidia/nemotron-3.5-lightning-30b-a3b` у NVIDIA,
+далее `baidu/ernie-5.5-flash-preview:free` у OpenRouter и
+`nvidia/nemotron-3.5-super-vl-120b-a12b` у NVIDIA. Отдельных комбо для кода,
 операций и Harness² больше нет: используются только два маршрута выше.
 Комбо и fallback-цепочки заданы в `config/omniroute/combos.json`, настройки,
 cooldown, circuit breaker и ссылки на секреты — в `config/omniroute/settings.json`.
@@ -927,7 +928,7 @@ Bootstrap требует существующий `OLLAMA_API_KEY`, переда
 
 ### Применение конфигурации
 
-1. В корневом `.env` задайте `SOPHEA_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `OLLAMA_API_KEY`, стойкий
+1. В корневом `.env` задайте `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `OLLAMA_API_KEY`, стойкий
    `OMNIROUTE_INITIAL_PASSWORD` и ключ шлюза:
 
    ```dotenv
@@ -990,7 +991,7 @@ Bootstrap требует существующий `OLLAMA_API_KEY`, переда
 
 Для запуска AX без шлюза выберите прямой профиль в настройках ролей и
 в `AX_PRIMARY_PROFILE`, если он задан. Если у ролей включён Harness², укажите
-для оптимизатора прямой профиль с бесплатной моделью, например `HARNESS2_IMPROVER_PROFILE=sophea`.
+для оптимизатора прямой профиль с настроенной бесплатной моделью.
 Ключ провайдера остаётся в AX API,
 worker получает только токен прокси. Сервис настройки получает только пароль
 панели, ключ шлюза и ключи настроенных upstream-провайдеров; секреты не записываются
@@ -2177,7 +2178,7 @@ Holmes использует OpenAI-совместимый endpoint шлюза н
 Ключ передаётся через stdin в Kubernetes Secret, в аргументы команд и ConfigMap
 не попадает. Платные/автоматические маршруты ограничены разрешениями этого ключа.
 Holmes использует fallback комбо из `HOLMES_MODEL`; по умолчанию это маршрут
-оператора `ax-free` с Sophea Qwen4 Max Free первой.
+оператора `ax-free` с NVIDIA Nemotron 3.5 Lightning первой.
 Runner отключает thinking и задаёт выходной бюджет 8192 токена. Старый
 закреплённый Nemotron Super удалён из настройки из-за HTTP 404.
 

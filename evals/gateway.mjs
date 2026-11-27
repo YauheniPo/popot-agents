@@ -24,16 +24,32 @@ export function baselineCall(artifact, roots) {
     tokens, usage:safeUsage, error:Boolean(artifact.error) || summary.status >= 400};
 }
 
+function readIfPresent(read) {
+  try {
+    return read();
+  } catch (error) {
+    // OmniRoute can rotate entries after readdir or stat.
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
   const roots = new Set(report.results.map(r => r.session_id).filter(x => /^[a-f0-9]{16}$/.test(x)));
+  const startedAt = Date.parse(report.started_at);
   const calls = [];
   function walk(directory) {
-    for (const item of readdirSync(directory, {withFileTypes:true})) {
+    const entries = readIfPresent(() => readdirSync(directory, {withFileTypes:true}));
+    for (const item of entries ?? []) {
       const path = directory + '/' + item.name;
       if (item.isDirectory()) {walk(path);continue;}
-      if (!item.name.endsWith('.json') || statSync(path).mtimeMs < Date.parse(report.started_at)) continue;
-      const row = baselineCall(JSON.parse(readFileSync(path,'utf8')), roots);
+      if (!item.name.endsWith('.json')) continue;
+      const stat = readIfPresent(() => statSync(path));
+      if (!stat || stat.mtimeMs < startedAt) continue;
+      const content = readIfPresent(() => readFileSync(path, 'utf8'));
+      if (content === null) continue;
+      const row = baselineCall(JSON.parse(content), roots);
       if (row) calls.push(row);
     }
   }

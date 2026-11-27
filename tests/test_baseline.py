@@ -177,14 +177,15 @@ class BaselineTests(unittest.TestCase):
             self.assertTrue(all(p['model_parameters'] == params for p in frozen['profiles'].values()))
 
     def test_direct_matrix_variants_use_the_selected_provider_for_every_runner(self):
-        from evals.baseline import SETTINGS, start_server
+        from evals.baseline import start_server
         from evals.report import enrich
-        variants = {v['model']: v for v in SETTINGS['variants']}
         cases = [
-            ('sophea/qwen4-max:free', 'sophea', 'platform.sophea.ai', 'xhigh', 'test-key'),
-            ('ollama-local/inkling-2-mini:latest', 'ollama_local', 'host.docker.internal', 'high', None),
+            ('sophea/example-chat:free', 'sophea', 'platform.sophea.ai',
+             {'max_tokens': 1024, 'reasoning_effort': 'low'}, 'test-key'),
+            ('ollama-local/inkling-2-mini:latest', 'ollama_local', 'host.docker.internal',
+             {'max_tokens': 2048, 'reasoning_effort': 'high'}, None),
         ]
-        for route, profile, host, effort, key in cases:
+        for route, profile, host, params, key in cases:
             with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 directory = Path(tmp)
                 image = directory / 'worker-image'
@@ -198,8 +199,6 @@ class BaselineTests(unittest.TestCase):
                     stack.enter_context(patch(target))
                 proxy = stack.enter_context(patch('ax_local.api.provider_proxy.start_proxy'))
                 runner = stack.enter_context(patch('ax_local.api.ax_runner.AxAgentRunner'))
-                params = variants[route]['parameters']
-                self.assertEqual(params, {'max_tokens': 8192, 'reasoning_effort': effort})
                 _, _, _, config = start_server(directory, route, parameters=params)
                 short_model = route.split('/', 1)[1]
                 self.assertTrue(runner.call_args_list)

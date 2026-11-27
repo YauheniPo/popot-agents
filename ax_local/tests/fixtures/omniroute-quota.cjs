@@ -12,13 +12,12 @@ globalThis.fetch = async function (input, init) {
     routeReports.set(ticket, reports);
     return new Response(null, {status: 204});
   }
-  if (!['ollama.com', 'api.ollama.com', 'openrouter.ai', 'integrate.api.nvidia.com', 'platform.sophea.ai', 'host.docker.internal'].includes(url.hostname)) {
+  if (!['ollama.com', 'api.ollama.com', 'openrouter.ai', 'integrate.api.nvidia.com'].includes(url.hostname)) {
     return originalFetch(input, init);
   }
-  const local = url.host === 'host.docker.internal:11434';
   const body = JSON.parse(init?.body ?? '{}');
   if (!url.pathname.endsWith('/chat/completions')) {
-    return new Response(JSON.stringify(url.pathname.endsWith('/models') ? { data: url.hostname === 'platform.sophea.ai' ? [{id:'qwen4-max:free'}] : local ? [{id:'inkling-2-mini:latest'}] : [] } :
+    return new Response(JSON.stringify(url.pathname.endsWith('/models') ? { data: [] } :
       { data: { limit: null, limit_remaining: 1000, usage: 0, is_free_tier: true }, models: [] }),
     { headers: { 'Content-Type': 'application/json' } });
   }
@@ -32,8 +31,6 @@ globalThis.fetch = async function (input, init) {
     return Response.json({error: 'temporary provider failure'}, {status: 503});
   }
   if ((paid && !prompt.includes('paid-available')) ||
-      (url.hostname === 'platform.sophea.ai' && (prompt.includes('sophea-unavailable') || prompt.includes('local-unavailable') || prompt.includes('free-primary-unavailable'))) ||
-      (local && (prompt.includes('local-unavailable') || prompt.includes('free-primary-unavailable'))) ||
       (url.hostname === 'integrate.api.nvidia.com' && prompt.includes('free-primary-unavailable'))) {
     return new Response(JSON.stringify({ error: 'you have reached your monthly usage limit' }), {
       status: 429, headers: { 'Content-Type': 'application/json' },
@@ -45,8 +42,8 @@ globalThis.fetch = async function (input, init) {
       JSON.stringify(routeReports.get('t'.repeat(32)) ?? []) : prompt.includes('compression-canary') ?
       JSON.stringify({messages: body.messages, tools: body.tools}) : prompt.includes('run-cooldown-probe') ?
       body.model : prompt.includes('quota-repeat-probe') ?
-      'OLLAMA_CALLS=' + paidCalls : paid ? 'PAID_OK' : local ? 'LOCAL_OK' :
-      url.hostname === 'platform.sophea.ai' ? 'SOPHEA_OK' : url.hostname === 'integrate.api.nvidia.com' ? 'FREE_PRIMARY_OK' : 'FREE_SECONDARY_OK' }, finish_reason: 'stop' }],
+      'OLLAMA_CALLS=' + paidCalls : paid ? 'PAID_OK' :
+      url.hostname === 'integrate.api.nvidia.com' ? 'FREE_PRIMARY_OK' : 'FREE_SECONDARY_OK' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
   }), { headers: { 'Content-Type': 'application/json' } });
 };

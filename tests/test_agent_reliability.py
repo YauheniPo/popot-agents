@@ -19,6 +19,56 @@ TEST_FINAL_RESERVE_SECONDS = 120
 
 
 class AgentReliabilityTests(unittest.TestCase):
+    def test_github_pr_read_retries_repository_typo_against_explicit_target(self):
+        name = 'mcp__github__pull_request_read'
+        schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        correct = {'owner': 'YauheniPo', 'repo': 'popot-agents', 'pullNumber': 63, 'method': 'get'}
+        typo = {**correct, 'repo': 'potot-agents'}
+        head = 'a' * 40
+        call = {'tool_calls': [{'id': 'pr', 'function': {
+            'name': name, 'arguments': json.dumps(typo)}}]}
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=[
+                 mcp_client.MCPToolError('failed to get pull request: 404 Not Found'),
+                 json.dumps({'number': 63, 'head': {'sha': head}})]) as github:
+            _, state, _ = self.run_sequence([call, self.result()], role={
+                'tools': [], 'mcpServers': {'github': {}}}, run_context={
+                    'authorization': ['Review https://github.com/YauheniPo/popot-agents/pull/63']})
+        self.assertEqual([attempt.args[2] for attempt in github.call_args_list], [typo, correct])
+        receipt = next(item for item in state['tool_evidence'] if item.get('revision') == head)
+        self.assertEqual(receipt['repository'], 'yauhenipo/popot-agents')
+
+    def test_github_pr_retry_requires_read_method_not_found_and_unambiguous_scope(self):
+        url = 'https://github.com/YauheniPo/popot-agents/pull/63'
+        target = {'owner': 'YauheniPo', 'repo': 'potot-agents', 'pullNumber': 63, 'method': 'get'}
+        not_found = mcp_client.MCPToolError('failed to get pull request: 404 Not Found')
+        read = 'pull_request_read'
+        cases = (
+            (read, target, [url], mcp_client.MCPToolError('403 Forbidden')),
+            (read, target, [url], mcp_client.MCPTransportError('upstream returned 404 Not Found')),
+            ('pull_request_review_write', target, [url], not_found),
+            (read, {**target, 'owner': 'other'}, [url], not_found),
+            (read, {**target, 'pullNumber': 64}, [url], not_found),
+            (read, {**target, 'repo': 'other-repository'}, [url], not_found),
+            (read, target, [url, url.replace('63', '64')], not_found),
+            (read, target, [url.replace('github.com', 'notgithub.com')], not_found),
+            (read, {**target, 'repo': 'popot-agents'}, [url], not_found),
+        )
+        for native, args, links, failure in cases:
+            with self.subTest(native=native, args=args, links=links, failure=failure):
+                name = 'mcp__github__' + native
+                schema = {'server': 'github', 'native_name': native, 'schema': {
+                    'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+                call = {'tool_calls': [{'id': 'pr', 'function': {
+                    'name': name, 'arguments': json.dumps(args)}}]}
+                with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+                     patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=failure) as github:
+                    self.run_sequence([call, self.result('partial')], role={
+                        'tools': [], 'mcpServers': {'github': {}}}, run_context={'authorization': links})
+                github.assert_called_once()
+                self.assertEqual(github.call_args.args[2], args)
+
     def test_repeated_mcp_errors_stop_instead_of_repeating_the_same_rejection(self):
         name = 'mcp__github__get_job_logs'
         schema = {'server': 'github', 'native_name': 'get_job_logs', 'schema': {
@@ -1202,7 +1252,31 @@ class AgentReliabilityTests(unittest.TestCase):
         tool_result = json.loads(bodies[-1]['messages'][-1]['content'])
         self.assertIn(child_id, tool_result['error'])
         self.assertIn('reconcile', tool_result['error'].lower())
+        self.assertEqual(tool_result['code'], 'child_continuation_required')
+        self.assertFalse(tool_result['executed'])
+        self.assertEqual(tool_result['required_arguments'], {'role': 'qa_engineer', 'session_id': child_id})
         self.assertTrue(state['failed_delegations'][0][1]['resumable'])
+
+    def test_corrective_child_assignment_receives_prior_result_by_session_id(self):
+        from unittest.mock import Mock
+        child_id = 'a' * 16
+        delegate = Mock(side_effect=[
+            json.dumps({'sessionId': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                'resumable': True, 'answer': 'Read-back remains', 'outcome': {
+                    'status': 'blocked', 'reason': 'non_retryable_tool_input',
+                    'evidence': ['previous remote effects may exist'],
+                    'remaining_work': ['check remote head'], 'errors': []}}),
+            json.dumps({'sessionId': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                'answer': 'Remote head verified', 'outcome': {
+                    'status': 'completed', 'evidence': ['remote head verified'],
+                    'remaining_work': [], 'errors': []}})])
+        continuation = self.delegate_call()
+        continuation['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'task': 'Read the correct remote head', 'session_id': child_id})
+        _, state, _ = self.run_sequence([self.delegate_call(), continuation, self.result()], delegate=delegate)
+        self.assertEqual(delegate.call_args.args[0]['session_id'], child_id)
+        self.assertIn('previous remote effects may exist', delegate.call_args.args[0]['task'])
+        self.assertEqual(state['failed_delegations'], [])
 
     def test_terminal_worker_failure_does_not_repeat_coordinator_turn(self):
         from unittest.mock import Mock
@@ -1218,6 +1292,66 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
         self.assertIn(child_id, state['messages'][-1]['content'])
         self.assertEqual(len(bodies), 2)
+
+    def test_expired_sandbox_requires_explicit_replacement_after_resuming(self):
+        from copy import deepcopy
+        from unittest.mock import Mock
+        old, new = 'a' * 16, 'b' * 16
+        assignment = 'Run the required tests'
+        run_id = 'saved-workflow'
+        state = {'run_id': run_id, 'messages': [{'role': 'user', 'content': assignment}],
+                 'outcome': {'status': 'blocked'}, 'failed_delegations': [
+                     [['qa_engineer', assignment], {
+                         'session_id': old, 'role': 'qa_engineer', 'resumable': True,
+                         'status': 'blocked', 'error': 'Child returned incomplete work',
+                         'outcome': {'status': 'blocked',
+                             'evidence': ['remote changes may exist'],
+                             'remaining_work': ['verify remote head'], 'errors': []}}]]}
+        delegate = Mock(return_value=json.dumps({'sessionId': new, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_COMPLETED', 'answer': 'Remote head verified',
+            'outcome': {'status': 'completed', 'evidence': ['remote head verified'],
+                        'remaining_work': [], 'errors': []}}))
+        stale_continuation = self.delegate_call()
+        stale_continuation['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'task': 'Resume tests', 'session_id': old})
+        replacement = self.delegate_call()
+        replacement['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'task': 'Verify remote effects before continuing', 'replaces_session_id': old})
+        for call in (self.delegate_call(), stale_continuation):
+            with self.subTest(arguments=call['tool_calls'][0]['function']['arguments']):
+                delegate.reset_mock()
+                _, saved, bodies = self.run_sequence([call, replacement, self.result()], delegate=delegate,
+                    state=deepcopy(state), run_context={'run_id': run_id, 'available_child_sessions': []})
+                self.assertTrue(any(message['role'] == 'system'
+                                    and 'replaces_session_id' in message['content'] and old in message['content']
+                                    for message in bodies[0]['messages']))
+                result = next(json.loads(message['content']) for message in reversed(bodies[1]['messages'])
+                              if message['role'] == 'tool')
+                self.assertEqual(result['code'], 'child_replacement_required')
+                self.assertEqual(result['required_arguments'], {'role': 'qa_engineer', 'replaces_session_id': old})
+                self.assertFalse(result['executed'])
+                delegate.assert_called_once()
+                self.assertIn('remote changes may exist', delegate.call_args.args[0]['task'])
+                self.assertEqual(saved['failed_delegations'], [])
+        delegate.reset_mock()
+        _, saved, _ = self.run_sequence([self.delegate_call(), self.delegate_call()], delegate=delegate,
+            state=deepcopy(state), run_context={'run_id': run_id, 'available_child_sessions': [old]})
+        delegate.assert_not_called()
+        self.assertTrue(saved['failed_delegations'][0][1]['resumable'])
+        other = 'c' * 16
+        state['failed_delegations'].append([['qa_engineer', 'Check a different ref'], {
+            **state['failed_delegations'][0][1], 'session_id': other}])
+        ambiguous = self.delegate_call()
+        ambiguous['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'task': 'Try something new'})
+        _, _, bodies = self.run_sequence([ambiguous, self.result('partial')], delegate=delegate,
+            state=state, run_context={'run_id': run_id, 'available_child_sessions': []})
+        result = next(json.loads(message['content']) for message in reversed(bodies[1]['messages'])
+                      if message['role'] == 'tool')
+        self.assertFalse(result['executed'])
+        self.assertEqual(result['replacement_candidates'], [
+            {'role': 'qa_engineer', 'replaces_session_id': sid} for sid in (old, other)])
+        delegate.assert_not_called()
 
     def test_lost_child_sandbox_allows_explicit_replacement_after_reconciliation(self):
         from unittest.mock import Mock
