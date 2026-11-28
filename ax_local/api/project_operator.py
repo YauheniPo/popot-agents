@@ -26,8 +26,15 @@ COMBOS_PATH = '/api/combos'
 
 
 def safe_result(value):
-    """Keep the operations/RPC result unchanged."""
-    return value
+    sensitive = {'apikey', 'apikeys', 'key', 'keyhash', 'password', 'secret', 'authorization',
+                 'cookie', 'token', 'accesstoken', 'refreshtoken', 'providerspecificdata',
+                 'byapikey', 'byaccount'}
+    if isinstance(value, dict):
+        return {k: '[REDACTED]' if re.sub('[^a-z]', '', k.lower()) in sensitive else safe_result(v)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [safe_result(v) for v in value]
+    return redact_text(value) if isinstance(value, str) else value
 
 
 class ProjectOperations:
@@ -195,28 +202,38 @@ class ProjectOperations:
             'resources': [{'container': c['name'], 'resources': c.get('resources', {})}
                           for c in r['spec']['containers']]} for r in rows]
 
+    @staticmethod
+    def _metric_range(args, params):
+        if 'start' not in params and 'end' not in params:
+            return
+        start, end, step = params.get('start'), params.get('end'), params.get('step', 60)
+        if any(type(v) not in {int, float} for v in (start, end, step)) \
+                or not 0 < end - start <= 7 * 86400 or step < 15 or (end-start)/step > 1500:
+            raise ValueError('range must be <=7d, step>=15s and <=1500 points')
+        args.update(start=start, end=end, step=step)
+
+    @staticmethod
+    def _metric_availability(result, data):
+        if result.get('status') != 'success' or not isinstance(data.get('result'), list):
+            return 'unknown'
+        samples = data['result']
+        if data.get('resultType') == 'matrix':
+            return 'available' if any(row.get('values') or row.get('histograms')
+                                      for row in samples) else 'no_data'
+        if data.get('resultType') in ('vector', 'scalar', 'string'):
+            return 'available' if samples else 'no_data'
+        return 'unknown'
+
     def _metrics(self, params):
         query = params.get('query', '')
         if not isinstance(query, str) or not query.strip() or len(query) > 3000:
             raise ValueError('PromQL query of 1..3000 characters is required')
         args = {'query': query, 'timeout':'5s'}
-        if 'start' in params or 'end' in params:
-            start, end, step = params.get('start'), params.get('end'), params.get('step', 60)
-            if any(type(v) not in {int, float} for v in (start, end, step)) \
-                    or not 0 < end - start <= 7 * 86400 or step < 15 or (end-start)/step > 1500:
-                raise ValueError('range must be <=7d, step>=15s and <=1500 points')
-            args.update(start=start, end=end, step=step)
+        self._metric_range(args, params)
         endpoint = 'query_range' if 'start' in args else 'query'
         result = self._proxy('prometheus', '/api/v1/' + endpoint + '?' + urlencode(args))
         data = result.get('data', {})
-        availability = 'unknown'
-        if result.get('status') == 'success' and isinstance(data.get('result'), list):
-            samples = data['result']
-            if data.get('resultType') == 'matrix':
-                availability = 'available' if any(row.get('values') or row.get('histograms')
-                                                  for row in samples) else 'no_data'
-            elif data.get('resultType') in ('vector', 'scalar', 'string'):
-                availability = 'available' if samples else 'no_data'
+        availability = self._metric_availability(result, data)
         return {**result, 'observation': {
             'source_type': 'observation', 'observed_at': datetime.now(timezone.utc).isoformat(),
             'query': query, 'range': {key: args[key] for key in ('start', 'end', 'step') if key in args},

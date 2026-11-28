@@ -166,6 +166,15 @@ def apply_combos(api, combos, connections, existing_combos):
             api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), combo)
 
 
+def _direct_models(routes, providers, label, accepted_types):
+    if not isinstance(routes, accepted_types) or any(
+            not isinstance(model, str) or '*' in model or any(char.isspace() for char in model)
+            or model.partition('/')[0] not in providers or not model.partition('/')[2]
+            for model in routes):
+        raise ProvisionError(f'{label} must reference explicit models of configured providers')
+    return routes
+
+
 def provision(api, config, combos, environ, *, eval_models=()):
     # Resolve every reference and secret before the first remote mutation.
     config, combos = copy.deepcopy(config), copy.deepcopy(combos)
@@ -176,18 +185,8 @@ def provision(api, config, combos, environ, *, eval_models=()):
     credentials = {provider: secret(environ, item['apiKeyEnv'])
                    for provider, item in providers.items()}
     models = configured_models(providers, combos)
-    direct_models = key_config['permissions'].get('allowedModels', [])
-    for label, routes in (('Direct allowedModels', direct_models), ('Eval models', eval_models)):
-        error_message = f'{label} must reference explicit models of configured providers'
-        if not isinstance(routes, (list, tuple)):
-            raise ProvisionError(error_message)
-        for model in routes:
-            if not isinstance(model, str) or '*' in model or any(char.isspace() for char in model):
-                raise ProvisionError(error_message)
-            provider, _, model_name = model.partition('/')
-            if provider not in providers or not model_name:
-                raise ProvisionError(error_message)
-        models.extend(routes)
+    models.extend(_direct_models(key_config['permissions'].get('allowedModels', []), providers, 'Direct allowedModels', list))
+    models.extend(_direct_models(eval_models, providers, 'Eval models', (list, tuple)))
 
     api.request('POST', '/api/auth/login', {'password': password})
     # The native export is kept only in memory. It lets us match an existing

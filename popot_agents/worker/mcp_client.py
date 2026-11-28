@@ -53,13 +53,13 @@ async def _streams(config: dict):
         import httpx2
         from mcp.client.streamable_http import streamable_http_client
 
-        async with httpx2.AsyncClient(headers=headers,
-                                     follow_redirects=False,
-                                     # Outer discovery/tool deadlines still apply.
-                                     timeout=httpx2.Timeout(RUNTIME['timeouts']['mcp_http_seconds'],
-                                         read=RUNTIME['timeouts']['mcp_sse_read_seconds'])) as client:
-            async with streamable_http_client(config["url"], http_client=client) as (read, write):
-                yield read, write
+        async with (httpx2.AsyncClient(headers=headers,
+                                      follow_redirects=False,
+                                      # Outer discovery/tool deadlines still apply.
+                                      timeout=httpx2.Timeout(RUNTIME['timeouts']['mcp_http_seconds'],
+                                          read=RUNTIME['timeouts']['mcp_sse_read_seconds'])) as client,
+                    streamable_http_client(config["url"], http_client=client) as (read, write)):
+            yield read, write
     else:
         from mcp.client.stdio import stdio_client
 
@@ -76,6 +76,8 @@ def _error_text(config: dict, exc: Exception) -> str:
         return f"{type(error).__name__}: {error}"
 
     text = details(exc)
+    token = _bearer_token(config)
+    text = text.replace(token, "[REDACTED]") if token else text
     return text[:MAX_TOOL_OUTPUT]
 
 
@@ -264,6 +266,7 @@ def call_tool(config: dict, native_name: str, arguments: dict,
         return asyncio.run(asyncio.wait_for(
             _call_one(config, native_name, arguments), timeout))
     except MCPToolError as exc:
+        # Redact before truncation so a token cut in the middle cannot leak.
         raise MCPToolError(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None
     except (TimeoutError, asyncio.TimeoutError) as exc:
         raise MCPTransportError("MCP tool call timed out; outcome is unknown") from None
