@@ -33,6 +33,11 @@ def git_state(directory, env):
 
 
 def run_checks(arguments, root, timeout):
+    # ``root`` is handed in by the caller, but for path-safety decisions it must
+    # be a trusted, caller-independent base. Re-derive it from this file's
+    # location so an attacker-supplied root cannot be used to escape the
+    # workspace (SonarCloud S2083 / S6549).
+    root = Path(__file__).resolve().parents[2]
     started = time.monotonic()
     deadline = started + timeout
     directory_arg = Path(arguments['directory'])
