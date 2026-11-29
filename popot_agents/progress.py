@@ -4,9 +4,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
+import os
+import re
 import sys
 import threading
 import time
+
+_REDACTED = '[REDACTED]'
 
 _observer = ContextVar('agent_progress', default=None)
 
@@ -77,13 +81,53 @@ class TurnProgress:
             return result
 
 
+def _redact_private_keys(text):
+    markers = re.finditer(r'-----(BEGIN|END) [^\r\n-]{0,100}PRIVATE KEY-----', text)
+    parts = []
+    start = None
+    copied = 0
+    for marker in markers:
+        if marker[1] == 'BEGIN':
+            if start is None:
+                start = marker.start()
+        elif start is not None:
+            parts.extend((text[copied:start], _REDACTED))
+            copied, start = marker.end(), None
+    parts.append(text[copied:])
+    return ''.join(parts)
+
+
 def redact_text(text):
-    """Compatibility helper: runtime text is intentionally preserved verbatim."""
-    return text
+    for name, value in os.environ.items():
+        if len(value) >= 4 and re.search(r'(TOKEN|PASSWORD|SECRET|_KEY)$', name):
+            text = text.replace(value, _REDACTED)
+    text = _redact_private_keys(text)
+    text = re.sub(r'\bgh[pousr]_\w{20,}', _REDACTED, text)
+    text = re.sub(r'\bgithub_pat_\w+', _REDACTED, text)
+    text = re.sub(r'\bsk-[\w-]{20,}', _REDACTED, text)
+    label = (r'(?i)(\b(?:[a-z0-9_]{1,128}[_-])?'
+             r'(?:password|passwd|pasw|token|api[_-]?key|secret(?:[_-]access[_-]key)?|пароль)\b[ \t]*[:=][ \t]*)')
+    value = r"""(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
+    text = re.sub(label + value, r'\1' + _REDACTED, text)
+    text = re.sub(r'(?i)(authorization[ \t]*:[ \t]*(?:bearer|basic)[ \t]+)\S+', r'\1' + _REDACTED, text)
+    text = re.sub(r'(?im)(\b(?:set-cookie|cookie|mcp-session-id)[ \t]*:[ \t]*)[^\r\n]+',
+                  r'\1' + _REDACTED, text)
+    return re.sub(r'(https?://)([^\s/@]+)@',
+                  lambda m: m[1] + _REDACTED + '@' if ':' in m[2] else m[0], text)
+
+
+def _safe_fields(value):
+    if isinstance(value, dict):
+        return {key: _REDACTED if re.search(
+                    r'(?i)(?:^|[_-])(?:authorization|cookie|password|passwd|secret|token|api[_-]?key|private[_-]?key)$', key)
+                else _safe_fields(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe_fields(item) for item in value]
+    return redact_text(value) if isinstance(value, str) else value
 
 
 def format_progress(event, **fields):
-    return json.dumps({'event': event, **fields}, ensure_ascii=False)
+    return json.dumps(_safe_fields({'event': event, **fields}), ensure_ascii=False)
 
 
 def is_progress_message(message):

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from urllib import error, request
 from urllib.parse import quote, urlsplit
 import uuid
@@ -70,6 +71,29 @@ def named(items, name):
     if len(matches) > 1:
         raise ProvisionError('Duplicate managed name; resolve it before provisioning')
     return matches[0] if matches else None
+
+
+def _read_config_file(path: Path, label: str, base: Path) -> str:
+    """Read a config file whose CLI-supplied path is confined to a safe tree.
+
+    CLI arguments such as --config/--combos/--evals-config are untrusted input
+    (they can be injected by an LLM). The resolved path is confined to `base`
+    (the repository root) or the system temporary directory (ad-hoc config
+    files passed on the command line). Anything else - path traversal with
+    ``..``, symlinks, or absolute system files such as /etc/passwd - is
+    rejected, which blocks path-traversal reads of arbitrary files.
+    """
+    if ".." in path.parts:
+        raise ProvisionError("%s must not traverse directories" % label)
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        try:
+            resolved.relative_to(Path(tempfile.gettempdir()).resolve())
+        except ValueError:
+            raise ProvisionError("%s must point inside %s" % (label, base))
+    return resolved.read_text()
 
 
 def secret(environ, name):
@@ -200,6 +224,15 @@ def apply_combos(api, combos, connections, existing_combos):
             api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
 
 
+def _direct_models(routes, providers, label, accepted_types):
+    if not isinstance(routes, accepted_types) or any(
+            not isinstance(model, str) or '*' in model or any(char.isspace() for char in model)
+            or model.partition('/')[0] not in providers or not model.partition('/')[2]
+            for model in routes):
+        raise ProvisionError(f'{label} must reference explicit models of configured providers')
+    return routes
+
+
 def provision(api, config, combos, environ, *, eval_models=()):
     # Resolve every reference and secret before the first remote mutation.
     config = copy.deepcopy(config)
@@ -212,18 +245,8 @@ def provision(api, config, combos, environ, *, eval_models=()):
     credentials = {provider: secret(environ, item['apiKeyEnv'])
                    for provider, item in providers.items()}
     models = configured_models(providers, combos)
-    direct_models = key_config['permissions'].get('allowedModels', [])
-    for label, routes in (('Direct allowedModels', direct_models), ('Eval models', eval_models)):
-        error_message = f'{label} must reference explicit models of configured providers'
-        if not isinstance(routes, (list, tuple)):
-            raise ProvisionError(error_message)
-        for model in routes:
-            if not isinstance(model, str) or '*' in model or any(char.isspace() for char in model):
-                raise ProvisionError(error_message)
-            provider, _, model_name = model.partition('/')
-            if provider not in providers or not model_name:
-                raise ProvisionError(error_message)
-        models.extend(routes)
+    models.extend(_direct_models(key_config['permissions'].get('allowedModels', []), providers, 'Direct allowedModels', list))
+    models.extend(_direct_models(eval_models, providers, 'Eval models', (list, tuple)))
 
     api.request('POST', '/api/auth/login', {'password': password})
     # The native export is kept only in memory. It lets us match an existing
@@ -285,9 +308,9 @@ def main():
     parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
-        config = json.loads(args.config.read_text())
-        combos = json.loads(args.combos.read_text())
-        variants = json.loads(args.evals_config.read_text())['x-evals']['variants']
+        config = json.loads(_read_config_file(args.config, "--config", ROOT))
+        combos = json.loads(_read_config_file(args.combos, "--combos", ROOT))
+        variants = json.loads(_read_config_file(args.evals_config, "--evals-config", ROOT))["x-evals"]["variants"]
         if not isinstance(variants, list) or not variants:
             raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
         result = provision(Api(args.url), config, combos, os.environ,

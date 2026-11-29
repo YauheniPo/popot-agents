@@ -54,10 +54,24 @@ class ManagedConfigTests(unittest.TestCase):
         manual = set(config['apiKey']['permissions'].get('allowedModels', []))
         self.assertFalse(manual & {variant['model'] for variant in variants})
 
-    def test_gateway_provisions_unmasked_credentials(self):
+    def test_gateway_enables_credential_redaction(self):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
-        self.assertIs(config['settings']['credentialRedactionEnabled'], False)
+        self.assertIs(config['settings']['credentialRedactionEnabled'], True)
+
+    def test_restricted_key_covers_each_managed_eval_variant(self):
+        root = Path(__file__).resolve().parents[2]
+        settings = json.loads((root / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        variants = json.loads((root / 'evals/config.json').read_text())['x-evals']['variants']
+        models = [variant['model'] for variant in variants]
+        environment = {item['apiKeyEnv']: 'test-' + provider for provider, item in settings['providers'].items()}
+        environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
+        gateway = Gateway()
+        provision(gateway, settings, combos, environment, eval_models=models)
+        key = gateway.state['apiKeys'][0]
+        self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertLessEqual(set(models), set(key['allowedModels']))
 
     def test_only_two_distinct_managed_routes_remain(self):
         root = Path(__file__).resolve().parents[2]
@@ -542,6 +556,46 @@ class ApiTests(unittest.TestCase):
                 api.request('POST', '/api/providers', {'apiKey': 'private-secret'})
         self.assertNotIn('private-secret', str(result.exception))
         self.assertIn('HTTP 400', str(result.exception))
+
+
+class ConfigPathSafetyTests(unittest.TestCase):
+    """CLI-supplied config paths must not escape the repository (path traversal)."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[2]
+
+    def test_read_config_accepts_in_repo_path(self):
+        from ax_local.omniroute import _read_config_file
+        cfg = self.root / 'config/omniroute/settings.json'
+        self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_accepts_temp_path(self):
+        from ax_local.omniroute import _read_config_file
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'settings.json'
+            cfg.write_text('{"settings": "custom"}')
+            self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_rejects_absolute_system_path(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "must point inside"):
+            _read_config_file(Path("/etc/passwd"), "--evals-config", self.root)
+
+    def test_read_config_rejects_relative_traversal(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "traverse|point inside"):
+            _read_config_file(Path("../README.md"), "--combos", self.root)
+
+    def test_read_config_rejects_symlink_outside_repo(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        link = self.root / "config/omniroute/evil-link.json"
+        try:
+            link.symlink_to("/etc/passwd")
+            with self.assertRaisesRegex(ProvisionError, "must point inside"):
+                _read_config_file(link, "--config", self.root)
+        finally:
+            if link.exists() or link.is_symlink():
+                link.unlink()
 
 
 if __name__ == '__main__':
