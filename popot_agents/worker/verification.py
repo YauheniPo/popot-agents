@@ -151,19 +151,26 @@ def merge_assessment(messages):
                and isinstance(m.get('content'), str))
 
 
+def _coverage_target(text):
+    pattern = r'(?:покрыти[еяю]|coverage)[^\n%\d]{0,36}(\d{1,3}(?:[.,]\d+)?)\s*%'
+    match = re.search(pattern, text, re.I) or re.search(r'(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:покрыти|coverage)', text, re.I)
+    if match:
+        percent = float(match[1].replace(',', '.'))
+        if percent <= 100:
+            patch = re.search(r'\bpatch\b|new code|changed (?:code|lines)|измен[её]нн|ново(?:го|м) код', text, re.I)
+            return ('patch' if patch else 'project', percent)
+    return None
+
+
 def requested_coverage(messages):
     """An explicit numeric coverage target on a PR needs a scoped evidence receipt."""
     for msg in reversed(messages or []):
         text = msg.get('content') if msg.get('role') in {'user', 'assigning_agent'} else None
         if not isinstance(text, str):
             continue
-        pattern = r'(?:покрыти[еяю]|coverage)[^\n%\d]{0,36}(\d{1,3}(?:[.,]\d+)?)\s*%'
-        match = re.search(pattern, text, re.I) or re.search(r'(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:покрыти|coverage)', text, re.I)
-        if match:
-            percent = float(match[1].replace(',', '.'))
-            if percent <= 100:
-                patch = re.search(r'\bpatch\b|new code|changed (?:code|lines)|измен[её]нн|ново(?:го|м) код', text, re.I)
-                return ('patch' if patch else 'project', percent)
+        target = _coverage_target(text)
+        if target:
+            return target
     return None
 
 

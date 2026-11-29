@@ -42,6 +42,21 @@ TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
 SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
+def _pr_observation(receipt):
+    if receipt.get('kind') == 'publication':
+        return receipt.get('tool') == 'bash' and receipt.get('exitCode') == 0 and receipt.get('status') == 'observed'
+    if not (isinstance(receipt.get('revision'), str) and isinstance(receipt.get('repository'), str)
+            and re.fullmatch(r'[a-f0-9]{40}', receipt['revision'])
+            and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt['repository'])
+            and type(receipt.get('pullRequest')) is int and receipt['pullRequest'] > 0):
+        return False
+    head = (receipt.get('kind') == 'revision' and receipt.get('revisionSource') == 'pr_head'
+            and receipt.get('status') == 'observed')
+    readiness = (receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
+                 and receipt.get('status') in {'passed', 'failed'})
+    return head or readiness
+
+
 def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
@@ -54,19 +69,8 @@ def _revision_observations(saved):
             continue
         if not isinstance(receipt.get('observedAt'), str):
             continue
-        publication = (receipt.get('kind') == 'publication' and receipt.get('tool') == 'bash'
-                       and receipt.get('exitCode') == 0 and receipt.get('status') == 'observed')
-        if not publication:
-            if not (re.fullmatch(r'[a-f0-9]{40}', receipt.get('revision', ''))
-                    and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt.get('repository', ''))
-                    and type(receipt.get('pullRequest')) is int and receipt['pullRequest'] > 0):
-                continue
-            head = (receipt.get('kind') == 'revision' and receipt.get('revisionSource') == 'pr_head'
-                    and receipt.get('status') == 'observed')
-            readiness = (receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
-                         and receipt.get('status') in {'passed', 'failed'})
-            if not (head or readiness):
-                continue
+        if not _pr_observation(receipt):
+            continue
         observations.append({**{k: v for k, v in receipt.items() if k in fields}, 'sourceSessionId': saved['sessionId']})
     return observations[-MAX_RECEIPTS:]
 

@@ -64,29 +64,54 @@ def remaining_threads(repository, number):
         variables['after'] = cursor
 
 
-def security_result(runs):
-    if not runs:
+def incident_resolved(incident_id, token):
+    incident = api('api.gitguardian.com', '/v1/incidents/secrets/' + incident_id,
+                   {'Authorization': 'Token ' + token})
+    if str(incident.get('id')) != incident_id:
         return None
-    for run in runs:
-        status = guardian_status(run)
-        if status == 'passed':
-            continue
-        output = run.get('output') or {}
-        count = finding_count(run)
-        ids = set(re.findall(r'https://dashboard\.gitguardian\.com/workspace/\d+/incidents/(\d+)\b',
-                             output.get('text') or ''))
-        token = os.getenv('GITGUARDIAN_API_KEY')
-        if not (count and token and len(ids) == count):
-            return False if status == 'failed' else None
-        for incident_id in ids:
-            incident = api('api.gitguardian.com', '/v1/incidents/secrets/' + incident_id,
-                           {'Authorization': 'Token ' + token})
-            if str(incident.get('id')) != incident_id:
-                return None
-            if incident['status'] != 'RESOLVED' and not (
-                    incident['status'] == 'IGNORED' and incident.get('ignore_reason') == 'false_positive'):
-                return False
-    return True
+    return (incident['status'] == 'RESOLVED' or
+            incident['status'] == 'IGNORED' and incident.get('ignore_reason') == 'false_positive')
+
+
+def all_clean(results):
+    if False in results:
+        return False
+    return True if results and None not in results else None
+
+
+def guardian_run_result(run):
+    status = guardian_status(run)
+    if status == 'passed':
+        return True
+    count = finding_count(run)
+    output = run.get('output') or {}
+    ids = set(re.findall(r'https://dashboard\.gitguardian\.com/workspace/\d+/incidents/(\d+)\b',
+                         output.get('text') or ''))
+    token = os.getenv('GITGUARDIAN_API_KEY')
+    if not (count and token and len(ids) == count):
+        return False if status == 'failed' else None
+    return all_clean([incident_resolved(incident_id, token) for incident_id in ids])
+
+
+def security_result(runs):
+    return all_clean([guardian_run_result(run) for run in runs])
+
+
+def sonar_coverage(project, number, sha):
+    if not project:
+        return None
+    measures = sonar_read(project, number, sha, '/api/measures/component?', {
+        'component': project, 'pullRequest': number, 'metricKeys':
+        'new_lines_to_cover,new_uncovered_lines,new_conditions_to_cover,new_uncovered_conditions'})
+    if not measures:
+        return None
+    values = {m['metric']: int(m['periods'][0]['value']) for m in measures['component']['measures']}
+    lines = values['new_lines_to_cover'] + values['new_conditions_to_cover']
+    missed = values['new_uncovered_lines'] + values['new_uncovered_conditions']
+    if 0 <= missed <= lines and lines > 0:
+        return {'source': 'sonar_new_code', 'covered': lines - missed, 'lines_and_conditions': lines,
+                'percent': (lines - missed) * 100 / lines}
+    return None
 
 
 def coverage(repository, number, sha, scope, project):
@@ -101,20 +126,7 @@ def coverage(repository, number, sha, scope, project):
         except (OSError, RuntimeError):
             # Codecov can rate-limit GitHub comparisons. Sonar reports new code
             # separately, with a denominator including both lines and conditions.
-            if not project:
-                return None
-            measures = sonar_read(project, number, sha, '/api/measures/component?', {
-                'component': project, 'pullRequest': number, 'metricKeys':
-                'new_lines_to_cover,new_uncovered_lines,new_conditions_to_cover,new_uncovered_conditions'})
-            if not measures:
-                return None
-            values = {m['metric']: int(m['periods'][0]['value']) for m in measures['component']['measures']}
-            lines = values['new_lines_to_cover'] + values['new_conditions_to_cover']
-            missed = values['new_uncovered_lines'] + values['new_uncovered_conditions']
-            if 0 <= missed <= lines and lines > 0:
-                return {'source': 'sonar_new_code', 'covered': lines - missed, 'lines_and_conditions': lines,
-                        'percent': (lines - missed) * 100 / lines}
-            return None
+            return sonar_coverage(project, number, sha)
         totals = data['totals']['patch'] if data['head_commit'] == sha else {}
     hits, lines = totals.get('hits'), totals.get('lines')
     if type(hits) is int and type(lines) is int and 0 <= hits <= lines and lines > 0:
@@ -139,26 +151,17 @@ def sonar_issues(project, number, sha):
     return data['total'] if data else None
 
 
-def readiness(repository, number, project, scope, minimum):
-    root = 'repos/' + repository
-    pr = f'{root}/pulls/{number}'
-    initial = github(pr)
-    sha = initial['head']['sha']
-    runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
-    if any(run.get('head_sha') != sha for run in runs):
-        raise RuntimeError('Check run revision differs from PR head')
-    guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
-    criteria = {}
+def criterion(read, passes):
+    try:
+        value = read()
+        if value is None:
+            return {'state': 'unknown', 'value': None}
+        return {'state': 'passed' if passes(value) else 'failed', 'value': value}
+    except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError) as exc:
+        return {'state': 'unknown', 'error': type(exc).__name__}
 
-    def record(name, read, passes):
-        try:
-            value = read()
-            state = ('passed' if passes(value) else 'failed') if value is not None else 'unknown'
-            criteria[name] = {'state': state, 'value': value}
-        except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError) as exc:
-            criteria[name] = {'state': 'unknown', 'error': type(exc).__name__}
 
-    combined = github(f'{root}/commits/{sha}/status?per_page=100')
+def ci_criterion(runs, guardian, combined, basic):
     ci, detail = ci_result([r for r in runs if r not in guardian])
     if not runs and combined.get('state') == 'success' and combined['total_count']:
         ci, detail = 'passed', 'GitHub commit statuses passed'
@@ -169,34 +172,55 @@ def readiness(repository, number, project, scope, minimum):
         elif legacy != 'success' and ci != 'failed':
             ci, detail = 'observed', 'A GitHub commit status is pending'
 
-    if not runs and not combined['total_count'] and scope == 'none' and not project:
-        criteria['ci'] = {'state': 'not_configured', 'value': 'No GitHub checks or statuses were reported'}
-    else:
-        criteria['ci'] = {'state': 'unknown' if ci == 'observed' else ci, 'value': detail}
-    if guardian or project:
-        record('gitguardian', lambda: security_result(guardian), lambda clean: clean is True)
-    if scope != 'none':
-        record('coverage_' + scope, lambda: coverage(repository, number, sha, scope, project), lambda v: v['percent'] >= minimum)
-    if project:
-        record('sonar_open_issues', lambda: sonar_issues(project, number, sha), lambda n: n == 0)
-    record('open_review_threads', lambda: remaining_threads(repository, number), lambda n: n == 0)
+    if not runs and not combined['total_count'] and basic:
+        return {'state': 'not_configured', 'value': 'No GitHub checks or statuses were reported'}
+    return {'state': 'unknown' if ci == 'observed' else ci, 'value': detail}
+
+
+def scan_alerts(root, number, revisions):
     ref = quote(f'refs/pull/{number}/merge', safe='')
+    analyses = pages(f'{root}/code-scanning/analyses?ref={ref}&per_page=100')
+    if not any(a.get('commit_sha') in revisions and not a.get('error') for a in analyses):
+        return None
+    return len(pages(f'{root}/code-scanning/alerts?state=open&ref={ref}&per_page=100'))
+
+
+def mergeability(current):
+    merge_state = current.get('mergeable_state')
+    state = 'failed'
+    if current['state'] == 'open':
+        if merge_state == 'unknown':
+            state = 'unknown'
+        elif current.get('draft') is False and current.get('mergeable') is True and merge_state in {'clean', 'has_hooks'}:
+            state = 'passed'
+    return {'state': state, 'value': {'state': current['state'], 'draft': current.get('draft'),
+                                     'mergeable_state': merge_state}}
+
+
+def readiness(repository, number, project, scope, minimum):
+    root = 'repos/' + repository
+    pr = f'{root}/pulls/{number}'
+    initial = github(pr)
+    sha = initial['head']['sha']
+    runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
+    if any(run.get('head_sha') != sha for run in runs):
+        raise RuntimeError('Check run revision differs from PR head')
+    guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
+    combined = github(f'{root}/commits/{sha}/status?per_page=100')
+    criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not project)}
+    if guardian or project:
+        criteria['gitguardian'] = criterion(lambda: security_result(guardian), lambda clean: clean is True)
+    if scope != 'none':
+        criteria['coverage_' + scope] = criterion(lambda: coverage(repository, number, sha, scope, project), lambda v: v['percent'] >= minimum)
     if project:
-        def scan_alerts():
-            analyses = pages(f'{root}/code-scanning/analyses?ref={ref}&per_page=100')
-            revisions = {sha, initial.get('merge_commit_sha')} - {None}
-            if not any(a.get('commit_sha') in revisions and not a.get('error') for a in analyses):
-                return None
-            return len(pages(f'{root}/code-scanning/alerts?state=open&ref={ref}&per_page=100'))
-        record('code_scanning_alerts', scan_alerts, lambda n: n == 0)
+        criteria['sonar_open_issues'] = criterion(lambda: sonar_issues(project, number, sha), lambda n: n == 0)
+    criteria['open_review_threads'] = criterion(lambda: remaining_threads(repository, number), lambda n: n == 0)
+    if project:
+        revisions = {sha, initial.get('merge_commit_sha')} - {None}
+        criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions), lambda n: n == 0)
     current = github(pr)
     stable = (current['head']['sha'] == sha and initial.get('base', {}).get('sha') == current.get('base', {}).get('sha'))
-    merge_state = current.get('mergeable_state')
-    mergeable = current['state'] == 'open' and current.get('draft') is False and current.get('mergeable') is True
-    criteria['mergeable'] = {'state': ('unknown' if current['state'] == 'open' and merge_state == 'unknown' else
-                                    'passed' if mergeable and merge_state in {'clean', 'has_hooks'} else 'failed'),
-                             'value': {'state': current['state'], 'draft': current.get('draft'),
-                                       'mergeable_state': merge_state}}
+    criteria['mergeable'] = mergeability(current)
     return {'repository': repository, 'pull_request': number, 'revision': sha, 'current': stable,
             'minimum_coverage': minimum, 'criteria': criteria,
             'ready': stable and all(item['state'] in {'passed', 'not_configured'} for item in criteria.values())}

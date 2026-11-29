@@ -116,7 +116,8 @@ def test_harness_reconciles_create_using_only_discovered_tools(can_list):
             return_value='[{"number": 42}]') as rpc:
         _, _, bodies = helper.run_sequence([call,helper.result()], role={'tools': [], 'mcpServers':{'github':{}}})
     if can_list:
-        assert rpc.call_count == 1 and rpc.call_args.args[1] == 'list_pull_requests'
+        assert rpc.call_count == 1
+        assert rpc.call_args.args[1] == 'list_pull_requests'
         assert any('github.com/o/r/pull/42' in str(m) for m in bodies[-1]['messages'])
     else:
         rpc.assert_not_called()

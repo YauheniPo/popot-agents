@@ -246,7 +246,8 @@ def test_task_usage_includes_children_retries_and_unpriced_calls():
                              'llm.token_count.total': 10, 'llm.cost.total': 0.02})]
     report = workflow_usage(rows)
     assert report['requests'] == 3
-    assert report['tokens_known'] == 30 and report['cost_usd_known'] == 0.03
+    assert report['tokens_known'] == 30
+    assert report['cost_usd_known'] == 0.03
     assert report['unpriced_requests'] == report['unknown_token_requests'] == 1
     assert report['by_role']['qa_engineer']['requests'] == 2
 
@@ -260,7 +261,8 @@ def test_reported_provider_cost_includes_final_attempt_only():
     assert output.data['attributes']['llm.cost.total'] == 0.12
     row = span(**{'baseline.gateway_attempts': 2, 'output.value': '{"usage":{"cost":0.12}}'})
     result = workflow_usage([row])
-    assert result['requests'] == 2 and result['unpriced_requests'] == 1
+    assert result['requests'] == 2
+    assert result['unpriced_requests'] == 1
     assert result['cost_usd_known'] == 0.12
 
 
@@ -268,5 +270,6 @@ def test_budget_uses_both_token_components_and_preserves_reported_zero():
     from evals.trace_analysis import workflow_usage
     row = span(**{'llm.token_count.prompt': 7, 'llm.token_count.completion': 3, 'llm.cost.total': 0})
     result = workflow_usage([row])
-    assert result['tokens_known'] == 10 and result['unknown_token_requests'] == 0
+    assert result['tokens_known'] == 10
+    assert result['unknown_token_requests'] == 0
     assert result['cost_usd_known'] == result['unpriced_requests'] == 0

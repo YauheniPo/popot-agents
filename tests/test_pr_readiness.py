@@ -52,7 +52,8 @@ def check(scope='patch'):
 
 def test_scope_state_and_head_are_independent(remote):
     report = check()
-    assert report['ready'] and report['criteria']['coverage_patch']['value']['lines'] == 10
+    assert report['ready']
+    assert report['criteria']['coverage_patch']['value']['lines'] == 10
     assert check('project')['criteria']['coverage_project']['state'] == 'failed'
     remote['threads'] = remote['issues'] = 1
     remote['combined'] = {'total_count': 1, 'state': 'failure'}
@@ -229,7 +230,8 @@ def test_native_tool_uses_role_context_and_bounded_timeout(monkeypatch):
         tools.execute_tool('pr_readiness', args, ['pr_readiness'], timeout_seconds=5)
     monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test', 'UNRELATED': 'x'})
     def execute(command, **options):
-        assert 'UNRELATED' not in options['env'] and options['timeout'] == 5
+        assert 'UNRELATED' not in options['env']
+        assert options['timeout'] == 5
         assert command[1:3] == ['-m','popot_agents.pr_readiness']
         return SimpleNamespace(returncode=0, stdout='{"ready":true}')
     monkeypatch.setattr(tools.subprocess, 'run', execute)
@@ -326,7 +328,8 @@ def test_local_cli_authentication_does_not_export_secrets_to_other_tasks(monkeyp
 def test_github_only_repository_can_merge_without_configured_ci(remote):
     remote['runs'] = []
     report = pr.readiness('team/repo', 74, '', 'none', 0)
-    assert report['ready'] and report['criteria']['ci']['state'] == 'not_configured'
+    assert report['ready']
+    assert report['criteria']['ci']['state'] == 'not_configured'
     assert not check()['ready']
 
 
@@ -352,3 +355,13 @@ def test_old_or_malformed_observations_cannot_unlock_readiness():
     event['receipt'].update(kind='pr_readiness', runId='run', observedAt=None)
     assert _revision_observations({'sessionId':'child','roleConfig':{
         '_ax_delegation':{'run_id':'run'}, '_work_evidence':[event['receipt']]}}) == []
+
+
+def test_receipt_requires_all_requested_security_criteria(remote):
+    result = check()
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch', 'sonar_project': 'project'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'read')
+    assert receipt['status'] == 'passed'
+    del result['criteria']['gitguardian']
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'read')
+    assert receipt['status'] == 'failed'
