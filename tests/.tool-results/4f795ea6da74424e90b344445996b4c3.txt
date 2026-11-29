@@ -1,2 +1,0 @@
-clean
-2 passed, 1 skipped
