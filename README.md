@@ -135,6 +135,18 @@ the GitHub repository in SonarCloud for PR decoration. To enforce checks before
 merging, add **Python, AX and graph tests** and **SonarQube Cloud Quality Gate**
 to the repository's branch rules; this workflow does not change branch protection.
 
+### Verify merge readiness
+
+For a GitHub PR, the `pr_readiness` role tool returns a separate verdict for each requested check and the observed head SHA. When checking coverage, choose `patch` or `project` explicitly. The project threshold uses the Codecov commit report. The patch threshold uses Codecov's PR comparison, with separately labelled SonarCloud new-code measurements if the comparison service is unavailable. An outstanding GitGuardian incident or an unavailable required result prevents a positive verdict.
+
+Run the same read-only check locally using your GitHub CLI login or `GH_TOKEN`. Set `GITGUARDIAN_API_KEY` if an older GitGuardian check still links to incidents whose current dispositions need verification.
+
+```bash
+python -m popot_agents.pr_readiness YauheniPo/popot-agents 74 --coverage-scope patch --minimum-coverage 100 --sonar-project YauheniPo_popot-agents
+```
+
+For the basic GitHub assessment, use `--coverage-scope none`. Omit `--sonar-project` for Codecov coverage alone. A changed head invalidates the report. A closed or draft PR cannot receive a merge-ready verdict.
+
 ## Security checks
 
 [Security](.github/workflows/security.yml) runs alongside CI:

@@ -6,6 +6,7 @@ import re
 import shlex
 from datetime import datetime, timezone
 
+from popot_agents.pr_checks import ci_result
 from popot_agents.progress import redact_text
 
 MAX_RECEIPTS = 16
@@ -965,6 +966,36 @@ def observe_tool_result(name, arguments, output, call_id):
         if clone and isinstance(requested, str) and clone[1].lower() == requested.lower():
             revision = clone[1].lower()
             exit_code, kind, summary = 0, 'revision', 'Git clone HEAD verified against the requested commit.'
+    if name == 'pr_readiness' and not error:
+        criteria = data.get('criteria', {})
+        scope = arguments.get('coverage_scope')
+        if (scope not in ('none', 'patch', 'project') or not isinstance(criteria, dict)
+                or data.get('repository') != arguments.get('repository') or data.get('pull_request') != arguments.get('number')
+                or not re.fullmatch(_SHA, str(data.get('revision', '')))):
+            return None
+        required = {'ci', 'mergeable', 'open_review_threads'}
+        if scope != 'none':
+            required.add('coverage_' + scope)
+        if arguments.get('sonar_project'):
+            required.update({'code_scanning_alerts', 'gitguardian', 'sonar_open_issues'})
+        states = {k: criteria.get(k, {}).get('state') for k in sorted(required | criteria.keys())}
+        details = []
+        for key, item in criteria.items():
+            value = item.get('value')
+            if key == 'coverage_' + scope and isinstance(value, dict) and type(value.get('percent')) in (int, float):
+                details.append(f"{scope} coverage {value['percent']:.4g}%")
+            elif key in {'open_review_threads', 'code_scanning_alerts', 'sonar_open_issues'} and type(value) is int:
+                details.append(f'{key}={value}')
+        passed = data.get('current') is True and data.get('ready') is True and all(
+            v == 'passed' or (k == 'ci' and scope == 'none' and v == 'not_configured') for k, v in states.items())
+        return {'callId': str(call_id)[:128], 'tool': name, 'kind': name, 'source': 'tool_result',
+                'status': 'passed' if passed else 'failed', 'observedAt': datetime.now(timezone.utc).isoformat(),
+                'outputSha256': hashlib.sha256(output.encode()).hexdigest(), 'revision': data['revision'].lower(),
+                'repository': data['repository'].lower(), 'pullRequest': data['pull_request'],
+                'coverageScope': scope, 'minimumCoverage': data['minimum_coverage'],
+                'issuesChecked': {'sonar_open_issues', 'code_scanning_alerts', 'gitguardian'} <= states.keys(),
+                **({'revisionSource': 'pr_assessment'} if data.get('current') is True else {}),
+                'summary': ', '.join([*details, *(f'{k}={v}' for k, v in states.items())])[:320]}
     if name == 'bash':
         checks = _check_summary(text)
         if checks and _runs_checks(command):
@@ -999,15 +1030,9 @@ def observe_tool_result(name, arguments, output, call_id):
             kind, summary = 'ci', 'GitHub check-run results observed; inspect individual conclusions.'
             records = data.get('check_runs', data.get('statusCheckRollup', []))
             records = [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
-            failed = [str(r.get('name','check'))[:80] for r in records
-                      if str(r.get('conclusion','')).lower() in {'failure','error','timed_out','action_required','cancelled'}]
-            if failed:
-                status, summary = 'failed', 'CI failures: ' + ', '.join(failed[:4])
-            elif records and all(str(r.get('conclusion','')).lower() in {'success','neutral','skipped'} for r in records):
-                status, summary = 'passed', 'All returned CI checks finished successfully, neutral or skipped.'
-            elif records:
-                summary = 'CI pending: ' + ', '.join(str(r.get('name','check'))[:80] for r in records
-                    if not r.get('conclusion'))[:250]
+            status, summary = ci_result(records)
+            if type(data.get('total_count')) is int and data['total_count'] > len(records) and status == 'passed':
+                status, summary = 'observed', 'Additional check runs were not returned on this page.'
     if error:
         kind = kind or 'blocker'
         timed_out = name == 'bash' and str(data.get('error', '')).startswith('command timed out')
@@ -1070,7 +1095,7 @@ def evidence_event(message):
     value = event.get('receipt') if isinstance(event, dict) and event.get('event') == 'work_evidence' else None
     if not isinstance(value, dict) or value.get('source') != 'tool_result':
         return None
-    if value.get('kind') not in {'commit','publication','revision','checks','ci','blocker'} or value.get('status') not in {'observed','passed','failed','unknown'}:
+    if value.get('kind') not in {'commit','publication','revision','checks','ci','blocker','pr_readiness'} or value.get('status') not in {'observed','passed','failed','unknown'}:
         return None
     result = {}
     for key, size in (('callId',128),('tool',160),('kind',32),('status',32),('source',32),
@@ -1081,8 +1106,13 @@ def evidence_event(message):
         return None
     if isinstance(value.get('revision'), str) and re.fullmatch(_SHA, value['revision']):
         result['revision'] = value['revision'].lower()
-    if value.get('revisionSource') in {'pr_head', 'repository_content'}:
+    if value.get('revisionSource') in {'pr_head', 'repository_content', 'pr_assessment'}:
         result['revisionSource'] = value['revisionSource']
+    if result['kind'] == 'pr_readiness' and result['tool'] == 'pr_readiness':
+        if value.get('coverageScope') in ('none', 'project', 'patch') and type(value.get('minimumCoverage')) in (int, float):
+            result.update(coverageScope=value['coverageScope'], minimumCoverage=value['minimumCoverage'],
+                          issuesChecked=value.get('issuesChecked') is True)
+    if 'revisionSource' in result or value.get('kind') in {'publication', 'pr_readiness'}:
         if isinstance(value.get('repository'), str) and re.fullmatch(_NAME + '/' + _NAME, value['repository']):
             result['repository'] = value['repository'].lower()
         if type(value.get('pullRequest')) is int and value['pullRequest'] > 0:

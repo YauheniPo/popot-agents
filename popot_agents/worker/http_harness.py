@@ -28,6 +28,8 @@ from .context import compact_tool_results
 from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
+from .pr_publication import create_or_find
+from .verification import merge_assessment, readiness_observation, requested_coverage, requires_issue_check
 from .verification import (observed_revision, acceptance_revision, requested_pull_request,
                            verified_roles, latest_verification, unresolved_findings, verification_failed)
 from .turn_memory import TurnMemory, parse_summary
@@ -579,6 +581,17 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         # A scoped assessment stays bound to its assignment when the PR moves.
         # The verification owner still requires review and QA of the current head.
         target = pinned_revision or acceptance_revision(children, tool_evidence, pull_request)
+        if (status == 'completed' and not pinned_revision and isinstance(pull_request, dict)
+                and merge_assessment(user_context) and (report or {}).get('verification_status') != 'failed'):
+            receipts = [*tool_evidence, *(r for child in children for r in child.get('observations', [])
+                        if child.get('sessionId') and r.get('sourceSessionId') == child['sessionId'])]
+            requirement = requested_coverage(user_context)
+            evidence = readiness_observation(receipts, pull_request, target, requirement, issues=requires_issue_check(user_context))
+            if not evidence or evidence['status'] != 'passed':
+                status, reason = 'partial', 'publication_checks_unverified'
+                report = {**(report or {}), 'remaining_work': [*(report or {}).get('remaining_work', []),
+                          'Read or delegate pr_readiness for the current head and requested coverage scope. '
+                          + ((evidence or {}).get('summary') or 'Acceptance evidence is missing.')]}
         findings = list((report or {}).get('findings', []))
         if owns_verification:
             for child in latest_verification(children, target):
@@ -1171,9 +1184,16 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                 raise ToolInputError('Memory is scoped to this task project: ' + memory.dataset)
                             arguments['dataset_name'] = memory.dataset
                         try:
-                            output = mcp_client.call_tool(
-                                mcp_servers[selected["server"]], selected["native_name"], arguments,
-                                timeout_seconds=tool_seconds())
+                            def call_native(native, params):
+                                return mcp_client.call_tool(mcp_servers[selected['server']], native, params,
+                                                            timeout_seconds=tool_seconds())
+
+                            if name == 'mcp__github__create_pull_request':
+                                if 'mcp__github__list_pull_requests' not in mcp_tools:
+                                    raise ToolInputError('PR creation needs list_pull_requests to verify its remote result')
+                                output = create_or_find(arguments, call_native)
+                            else:
+                                output = call_native(selected['native_name'], arguments)
                         except RuntimeError as exc:
                             if discovery_cache is not None:
                                 discovery_cache.invalidate(selected['server'])

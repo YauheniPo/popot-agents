@@ -46,17 +46,29 @@ def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
-              'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool'}
-    return [{**{key: value for key, value in receipt.items() if key in fields},
-             'sourceSessionId': saved['sessionId']}
-            for receipt in config.get('_work_evidence', [])
-            if run_id and receipt.get('runId') == run_id
-            and receipt.get('source') == 'tool_result' and receipt.get('kind') == 'revision'
-            and receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
-            and re.fullmatch(r'[a-f0-9]{40}', receipt.get('revision', ''))
-            and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt.get('repository', ''))
-            and isinstance(receipt.get('pullRequest'), int) and receipt['pullRequest'] > 0
-            and isinstance(receipt.get('observedAt'), str)][-MAX_RECEIPTS:]
+              'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool', 'coverageScope',
+              'minimumCoverage', 'issuesChecked', 'summary'}
+    observations = []
+    for receipt in config.get('_work_evidence', []):
+        if not run_id or receipt.get('runId') != run_id or receipt.get('source') != 'tool_result':
+            continue
+        if not isinstance(receipt.get('observedAt'), str):
+            continue
+        publication = (receipt.get('kind') == 'publication' and receipt.get('tool') == 'bash'
+                       and receipt.get('exitCode') == 0 and receipt.get('status') == 'observed')
+        if not publication:
+            if not (re.fullmatch(r'[a-f0-9]{40}', receipt.get('revision', ''))
+                    and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt.get('repository', ''))
+                    and type(receipt.get('pullRequest')) is int and receipt['pullRequest'] > 0):
+                continue
+            head = (receipt.get('kind') == 'revision' and receipt.get('revisionSource') == 'pr_head'
+                    and receipt.get('status') == 'observed')
+            readiness = (receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
+                         and receipt.get('status') in {'passed', 'failed'})
+            if not (head or readiness):
+                continue
+        observations.append({**{k: v for k, v in receipt.items() if k in fields}, 'sourceSessionId': saved['sessionId']})
+    return observations[-MAX_RECEIPTS:]
 
 
 def _json_bytes(value) -> int:

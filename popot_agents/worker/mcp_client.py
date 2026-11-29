@@ -259,15 +259,26 @@ async def _call_one(config: dict, native_name: str, arguments: dict) -> str:
 
 def call_tool(config: dict, native_name: str, arguments: dict,
               *, timeout_seconds: float | None = None) -> str:
+    async def invoke(timeout):
+        deadline = time.monotonic() + timeout
+        read = (config.get('url', '').startswith('https://api.githubcopilot.com/mcp/')
+                and (native_name == 'list_pull_requests' or native_name == 'pull_request_read'
+                     and arguments.get('method') in {'get', 'get_check_runs', 'get_status'}))
+        try:
+            return await asyncio.wait_for(_call_one(config, native_name, arguments), timeout)
+        except Exception as exc:
+            if not isinstance(exc, (OSError, MCPTransportError)) and not _retryable_discovery_error(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if not read or remaining <= 0:
+                raise
+            return await asyncio.wait_for(_call_one(config, native_name, arguments), remaining)
+
     try:
-        timeout = RUNTIME["timeouts"]["mcp_tool_seconds"]
-        if timeout_seconds is not None:
-            timeout = min(timeout, timeout_seconds)
-        return asyncio.run(asyncio.wait_for(
-            _call_one(config, native_name, arguments), timeout))
+        limit = RUNTIME["timeouts"]["mcp_tool_seconds"]
+        return asyncio.run(invoke(min(limit, timeout_seconds) if timeout_seconds is not None else limit))
     except MCPToolError as exc:
-        # Redact before truncation so a token cut in the middle cannot leak.
-        raise MCPToolError(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None
+        raise type(exc)(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None
     except (TimeoutError, asyncio.TimeoutError) as exc:
         raise MCPTransportError("MCP tool call timed out; outcome is unknown") from None
     except Exception as exc:
