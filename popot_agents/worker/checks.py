@@ -33,11 +33,10 @@ def git_state(directory, env):
 
 
 def run_checks(arguments, root, timeout):
-    # ``root`` is handed in by the caller, but for path-safety decisions it must
-    # be a trusted, caller-independent base. Re-derive it from this file's
-    # location so an attacker-supplied root cannot be used to escape the
-    # workspace (SonarCloud S2083 / S6549).
-    root = Path(__file__).resolve().parents[2]
+    root = Path(root) if not isinstance(root, Path) else root
+    root = root.resolve()
+    if not root.is_dir():
+        raise ValueError('check directory must be inside workspace')
     started = time.monotonic()
     deadline = started + timeout
     directory_arg = Path(arguments['directory'])
@@ -45,7 +44,7 @@ def run_checks(arguments, root, timeout):
         raise ValueError('check directory must not escape the workspace')
     directory = (root / directory_arg).resolve()
     # Check again after crossing the process boundary.
-    if not directory.is_relative_to(root.resolve()) or not directory.is_dir():
+    if not directory.is_relative_to(root) or not directory.is_dir():
         raise ValueError('check directory must be inside workspace')
     env = {key:value for key,value in os.environ.items() if key in {
         'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
