@@ -479,8 +479,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             render_prompt('memory/lifecycle') +
             (memory.dataset if memory.dataset else
              render_prompt('memory/unknown_project'))}, index=0)
-    recall_budget = (max(0.0, deadline - time.monotonic() - (final_reserve if schemas else 0))
-                     if not repairing_checkpoint else 0.0)
+    if repairing_checkpoint:
+        recall_budget = 0.0
+    else:
+        recall_budget_arg = deadline - time.monotonic()
+        if schemas:
+            recall_budget_arg -= final_reserve
+        recall_budget = max(0.0, recall_budget_arg)
     context = (memory.context(min(MEMORY["timeouts"]["memory_recall_seconds"], recall_budget))
                if recall_budget else '')
     if context:
@@ -949,24 +954,21 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 ' child with session_id=' + value['session_id'] +
                 ': verify existing effects and finish its concrete remaining deliverables; do not repeat writes. '
                 + recovery_limit_detail)
-        status = ('Partial result: coordinator repeated file writes without inspecting or delegating work. '
-                  'Saved files are retained; writing a script does not execute it.'
-                  if tool_loop_detected else
-                  'Partial result: a delegated task is blocked; resolve its reported precondition.'
-                  if blocked_child else
-                  'Partial result: repeated output-read errors stopped tool use. Collected reports are retained.'
-                  if output_read_loop else
-                  'Partial result: model endpoint returned HTTP 429; rate limit or quota exhausted. Saved work is retained.'
-                  if rate_limited else
-                  'Partial result: the model returned an invalid final result; inspect the saved evidence.'
-                  if final_validation_error else
-                  'Partial result: the model request failed; task completeness is unverified.'
-                  if model_failure else
-                  'Partial result: a delegated task is incomplete. Inspect its evidence before retrying.'
-                  if incomplete_child else
-                  'Partial result: work budget exhausted. '
-                  'Task completeness is unverified. External actions may have persisted; '
-                  'inspect their results before retrying.')
+        if tool_loop_detected:
+            status = ('Partial result: coordinator repeated file writes without inspecting or delegating work. '
+                      'Saved files are retained; writing a script does not execute it.')
+        elif blocked_child:
+            status = 'Partial result: a delegated task is blocked; resolve its reported precondition.'
+        elif output_read_loop:
+            status = 'Partial result: repeated output-read errors stopped tool use. Collected reports are retained.'
+        elif rate_limited:
+            status = 'Partial result: model endpoint returned HTTP 429; rate limit or quota exhausted. Saved work is retained.'
+        elif final_validation_error:
+            status = 'Partial result: the model returned an invalid final result; inspect the saved evidence.'
+        elif model_failure:
+            status = 'Partial result: the model request failed; task completeness is unverified.'
+        else:
+            status = 'Partial result: a delegated task is incomplete. Inspect its evidence before retrying.'
         reason = 'work_budget_exhausted'
         for flag, candidate in ((tool_loop_detected, 'tool_loop_detected'),
                                 (blocked_child, 'delegated_task_blocked'),

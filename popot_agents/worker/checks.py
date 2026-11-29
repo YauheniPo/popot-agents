@@ -37,6 +37,31 @@ def git_state(directory, env):
 TRUSTED_ROOT = Path(__file__).resolve().parents[2]  # repository checkout root
 
 
+def _start_postgres(directory, env, output, remaining, timeout, temp_dir):
+    """Start a temporary PostgreSQL instance for the check."""
+    initdb = shutil.which('initdb')
+    if not initdb:
+        raise RuntimeError('PostgreSQL binaries unavailable; rebuild the worker image')
+    cluster = str(Path(temp_dir) / 'data')
+    subprocess.run([initdb, '-D', cluster, '-U', 'popot_checks', '-A', 'trust',
+                    '--no-locale', '--encoding=UTF8'],
+                   env=env, stdout=output, stderr=subprocess.STDOUT,
+                   check=True, timeout=remaining())
+    server = subprocess.Popen(['postgres', '-D', cluster, '-k', str(temp_dir), '-h', '',
+                               '-c', 'fsync=off'], env=env, stdout=output,
+                              stderr=subprocess.STDOUT, start_new_session=True)
+    env.update(PGHOST=str(temp_dir), PGPORT='5432', PGUSER='popot_checks',
+               PGDATABASE='postgres', AGENT_TEST_POSTGRES='1')
+    while True:
+        if server.poll() is not None:
+            raise RuntimeError('Temporary PostgreSQL failed to start; inspect the check log')
+        probe = subprocess.run(['pg_isready', '-q'], env=env, timeout=remaining())
+        if probe.returncode == 0:
+            break
+        time.sleep(min(.05, remaining()))
+    return server
+
+
 def run_checks(arguments, timeout):
     started = time.monotonic()
     deadline = started + timeout
@@ -66,28 +91,7 @@ def run_checks(arguments, timeout):
     with output_path.open('x', encoding='utf-8') as output, tempfile.TemporaryDirectory(prefix='pc-') as temp:
         try:
             if arguments.get('postgres', False):
-                initdb = shutil.which('initdb')
-                if not initdb:
-                    raise RuntimeError('PostgreSQL binaries unavailable; rebuild the worker image')
-                cluster = str(Path(temp) / 'data')
-                subprocess.run([initdb, '-D', cluster, '-U', 'popot_checks', '-A', 'trust',
-                                '--no-locale', '--encoding=UTF8'],
-                               env=env, stdout=output, stderr=subprocess.STDOUT,
-                               check=True, timeout=remaining())
-                server = subprocess.Popen(['postgres', '-D', cluster, '-k', temp, '-h', '',
-                                           '-c', 'fsync=off'], env=env, stdout=output,
-                                          stderr=subprocess.STDOUT, start_new_session=True)
-                env.update(PGHOST=temp, PGPORT='5432', PGUSER='popot_checks',
-                           PGDATABASE='postgres', AGENT_TEST_POSTGRES='1')
-                while True:
-                    if server.poll() is not None:
-                        raise RuntimeError('Temporary PostgreSQL failed to start; inspect the check log')
-                    probe = subprocess.run(['pg_isready', '-q'], env=env, timeout=remaining())
-                    if probe.returncode == 0:
-                        break
-                    time.sleep(min(.05, remaining()))
-                output.write('\n--- checks ---\n')
-                output.flush()
+                server = _start_postgres(directory, env, output, remaining, timeout, temp)
             process = subprocess.Popen(arguments['command'], cwd=directory, env=env,
                                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
             result['exit_code'] = process.wait(timeout=remaining())
@@ -111,7 +115,7 @@ def run_checks(arguments, timeout):
         for chunk in iter(lambda: output.read(8192), ''):
             tail = (tail + chunk)[-12000:]
     result['output_tail'] = tail
-    summaries = re.findall(r'[^\n]*\b\d+ (?:passed|failed|skipped|error)[^\n]*', tail)
+    summaries = re.findall(r'\b\d+ (?:passed|failed|skipped|error)\b', tail)
     result['summary'] = summaries[-1].strip('= ') if summaries else None
     return result
 

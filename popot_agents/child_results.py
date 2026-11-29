@@ -24,6 +24,23 @@ _TOOL_RECEIPT = re.compile(
     r' \[sha256=([a-f0-9]{64})\](?: Full output: \S+)?')
 
 
+def _should_skip_receipt(item):
+    """Decide whether a receipt entry should be skipped."""
+    if not isinstance(item, str):
+        return True
+    match = _TOOL_RECEIPT.fullmatch(item.strip())
+    if not match:
+        return True
+    tool, preview, digest = match.groups()
+    if tool in {'await_tasks', 'read_tool_output', 'read_child_artifact'}:
+        return True
+    if 'context_compacted' in preview or '.tool-results/' in preview or re.search(
+            r'^exit_code=(?!0(?:\D|$))|"(?:isError|outcome_unknown|pending)"\s*:\s*true|^\{\s*"error"\s*:',
+            preview):
+        return True
+    return False
+
+
 def _outage_receipts(outcome):
     """Compare tool output independently of invocation IDs and archived filenames."""
     evidence = outcome.get('evidence')
@@ -31,18 +48,9 @@ def _outage_receipts(outcome):
         return set()
     receipts = set()
     for item in evidence:
-        match = _TOOL_RECEIPT.fullmatch(item.strip()) if isinstance(item, str) else None
-        if not match:
+        if _should_skip_receipt(item):
             continue
-        tool, preview, digest = match.groups()
-        if tool in {'await_tasks', 'read_tool_output', 'read_child_artifact'}:
-            continue
-        # Compacted output digests can change when the archive path changes.
-        # Count fresh original observations and ignore known failed calls.
-        if 'context_compacted' in preview or '.tool-results/' in preview or re.search(
-                r'^exit_code=(?!0(?:\D|$))|"(?:isError|outcome_unknown|pending)"\s*:\s*true|^\{\s*"error"\s*:',
-                preview):
-            continue
+        tool, preview, digest = _TOOL_RECEIPT.fullmatch(item.strip()).groups()
         receipts.add(f'{tool}:{digest}')
     return receipts
 

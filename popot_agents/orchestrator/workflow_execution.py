@@ -15,19 +15,23 @@ def _at_implementation_boundary(remaining):
         RUNTIME['timeouts']['turn_response_margin_seconds'] + RUNTIME['timeouts']['min_turn_seconds'])
 
 
+def _execute_turn(execution):
+    execution.stage = 'begin_turn'
+    terminal = execution.begin()
+    if terminal is not None:
+        return terminal
+    emit_progress('turn_started')
+    execution.stage = 'worker_send'
+    result = execution.send()
+    terminal = execution.record_result(result)
+    if terminal is not None:
+        return terminal
+    return execution.advance(result)
+
+
 def _run_turns(execution):
     while True:
-        execution.stage = 'begin_turn'
-        terminal = execution.begin()
-        if terminal is not None:
-            return terminal
-        emit_progress('turn_started')
-        execution.stage = 'worker_send'
-        result = execution.send()
-        terminal = execution.record_result(result)
-        if terminal is not None:
-            return terminal
-        terminal = execution.advance(result)
+        terminal = _execute_turn(execution)
         if terminal is not None:
             return terminal
 

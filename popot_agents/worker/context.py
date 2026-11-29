@@ -4,18 +4,24 @@ import re
 import hashlib
 
 
+def _should_keep_message(saved, message, seen_system):
+    """Decide whether to keep a saved message in the upserted context."""
+    role, content = saved.get('role'), saved.get('content')
+    if role == message['role'] and content == message['content']:
+        return False
+    if role == 'system' and isinstance(content, str):
+        if content in seen_system:
+            return False
+        seen_system.add(content)
+    return True
+
+
 def upsert_context(messages, message, *, index=None):
     """Refresh context; retain the latest copy of each identical system message."""
     retained, seen_system = [], set()
     for saved in reversed(messages):
-        role, content = saved.get('role'), saved.get('content')
-        if role == message['role'] and content == message['content']:
-            continue
-        if role == 'system' and isinstance(content, str):
-            if content in seen_system:
-                continue
-            seen_system.add(content)
-        retained.append(saved)
+        if _should_keep_message(saved, message, seen_system):
+            retained.append(saved)
     messages[:] = reversed(retained)
     messages.insert(len(messages) if index is None else index, message)
 

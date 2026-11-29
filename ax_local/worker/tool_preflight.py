@@ -8,6 +8,25 @@ import sys
 from popot_agents.worker.mcp_client import discover_tools
 
 
+def _check_single_role(path, env_names_env):
+    """Check a single role config file; return (name, count) or (name, error)."""
+    role = json.loads(path.read_text())
+    server = role.get('mcpServers', {}).get('github')
+    if server is None:
+        return path.stem, None
+    os.environ['HARNESS_TOOL_ENV_NAMES_JSON'] = json.dumps(role.get('env_names', []))
+    try:
+        tools = discover_tools({'github': server})
+        return path.stem, len(tools)
+    except Exception as exc:
+        detail = str(exc)
+        for name in role.get('env_names', []):
+            value = os.environ.get(name)
+            if value:
+                detail = detail.replace(value, '<REDACTED>')
+        return path.stem, detail[:1500]
+
+
 def check_github_roles(directory):
     if not Path(directory).is_dir():
         raise RuntimeError('GitHub MCP role directory is missing: ' + str(directory))
@@ -15,21 +34,11 @@ def check_github_roles(directory):
     previous = os.environ.get('HARNESS_TOOL_ENV_NAMES_JSON')
     try:
         for path in sorted(Path(directory).glob('*.json')):
-            role = json.loads(path.read_text())
-            server = role.get('mcpServers', {}).get('github')
-            if server is None:
-                continue
-            os.environ['HARNESS_TOOL_ENV_NAMES_JSON'] = json.dumps(role.get('env_names', []))
-            try:
-                tools = discover_tools({'github':server})
-                results[path.stem] = len(tools)
-            except Exception as exc:
-                detail = str(exc)
-                for name in role.get('env_names', []):
-                    value = os.environ.get(name)
-                    if value:
-                        detail = detail.replace(value, '<REDACTED>')
-                failures.append(path.stem + ': ' + detail[:1500])
+            name, result = _check_single_role(path, previous)
+            if isinstance(result, int):
+                results[name] = result
+            else:
+                failures.append(name + ': ' + result)
     finally:
         if previous is None:
             os.environ.pop('HARNESS_TOOL_ENV_NAMES_JSON', None)

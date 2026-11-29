@@ -34,8 +34,11 @@ export class RunCooldown {
     }
     const key = model => `${root}:${run}:${model}`;
     return {...options,
-      isModelAvailable: (model, target) => this.blocked(key(model)) ? false :
-        options.isModelAvailable ? options.isModelAvailable(model, target) : true,
+      isModelAvailable: (model, target) => {
+        if (this.blocked(key(model))) return false;
+        if (options.isModelAvailable) return options.isModelAvailable(model, target);
+        return true;
+      },
       handleSingleModel: async (body, model, target) => {
         const until = this.blocked(key(model));
         if (until) {

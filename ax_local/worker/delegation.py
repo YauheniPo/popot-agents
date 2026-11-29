@@ -24,6 +24,8 @@ from popot_agents.progress import forward_progress, is_progress_message, format_
 from popot_agents.tools import ToolInputError
 from popot_agents import tools as native_tools
 
+SESSION_ID_PATTERN = r"^[0-9a-f]{16}$"
+
 
 def _can_handoff_repository(config, recipients, probe):
     return (probe is None and 'bash' in config.get('tools', [])
@@ -57,15 +59,15 @@ def make_tools(environ: dict | None = None, *, probe: dict | None = None) -> dic
             "repository_path": {"type": "string", "description":
                 "Local committed repository to transfer natively to code_reviewer or qa_engineer. "
                 "Runtime transfers verified bundle bytes and pins HEAD; no base64 in task text. Requires bash/shell permission."},
-            "session_id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "minLength": 16, "maxLength": 16,
+            "session_id": {"type": "string", "pattern": SESSION_ID_PATTERN, "minLength": 16, "maxLength": 16,
                            "description": "Continue unfinished work using that child's exact returned sessionId. "
                                           "await_tasks and depends_on do not resume it. "
                                           "Omit this property entirely for a new task; never use None, null or an empty string."},
-            "depends_on": {"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{16}$"},
+            "depends_on": {"type":"array","items":{"type":"string","pattern":SESSION_ID_PATTERN},
                 "uniqueItems":True,"maxItems":16,
                 "description":"Successful direct child sessionIds required before a new task starts. "
                               "This does not resume a child; use session_id to continue unfinished work. Omit for independent work."},
-            "replaces_session_id": {"type": "string", "pattern": "^[0-9a-f]{16}$",
+            "replaces_session_id": {"type": "string", "pattern": SESSION_ID_PATTERN,
                 "description": "Failed non-resumable child being replaced for the same subtask. "
                                "Runtime carries its prior result and resolves that failure on success. "
                                "Combine with session_id only to reuse a retained completed replacement. "

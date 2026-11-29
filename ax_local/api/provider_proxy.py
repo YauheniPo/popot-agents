@@ -99,6 +99,17 @@ def _observe_http_error(error_observer, exc):
             observe(error_observer, {'status': exc.code, 'error_type': type(failure).__name__})
 
 
+def _handle_retry_after(exc, response_headers):
+    """Handle Retry-After header for 429 responses."""
+    hint = exc.headers.get('Retry-After', '') if exc.headers else ''
+    if exc.code == 429 and response_headers is not None and hint and len(hint) <= 128:
+        try:
+            response_headers['Retry-After'] = (str(int(hint)) if hint.isascii() and hint.isdecimal()
+                else format_datetime(parsedate_to_datetime(hint), usegmt=True))
+        except (ValueError, TypeError, OverflowError):
+            pass
+
+
 def dispatch_request(routes: dict[str, Provider], path: str,
                      authorization: str, body: bytes, *, correlation=None, error_observer=None,
                      response_headers=None) -> tuple[int, bytes]:
@@ -125,13 +136,7 @@ def dispatch_request(routes: dict[str, Provider], path: str,
                 return 502, b'{}'
             return response.status, answer
     except error.HTTPError as exc:
-        hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-        if exc.code == 429 and response_headers is not None and hint and len(hint) <= 128:
-            try:
-                response_headers['Retry-After'] = (str(int(hint)) if hint.isascii() and hint.isdecimal()
-                    else format_datetime(parsedate_to_datetime(hint), usegmt=True))
-            except (ValueError, TypeError, OverflowError):
-                pass
+        _handle_retry_after(exc, response_headers)
         _observe_http_error(error_observer, exc)
         exc.close()
         return exc.code, b'{}'

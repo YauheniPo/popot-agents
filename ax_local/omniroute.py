@@ -205,23 +205,28 @@ def apply_connections(api, providers, credentials, existing_providers):
     return connections
 
 
+def _apply_single_combo(api, combo, connections, existing_combos):
+    """Apply a single combo to the API."""
+    for target in combo['models']:
+        if target['kind'] == 'model':
+            target['connectionId'] = connections[target['providerId']]
+    existing = existing_combos[combo['name']]
+    previous_config = (existing or {}).get('config') or {}
+    inherit_compression = 'compressionMode' not in combo['config']
+    if existing is None:
+        api.request('POST', '/api/combos', combo)
+    elif not contains(existing, combo) or inherit_compression and 'compressionMode' in previous_config:
+        body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
+        if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
+            body['config'] = {**previous_config, **combo['config']}
+            if inherit_compression:
+                body['config'].pop('compressionMode', None)
+        api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
+
+
 def apply_combos(api, combos, connections, existing_combos):
     for name, combo in combos.items():
-        for target in combo['models']:
-            if target['kind'] == 'model':
-                target['connectionId'] = connections[target['providerId']]
-        existing = existing_combos[name]
-        previous_config = (existing or {}).get('config') or {}
-        inherit_compression = 'compressionMode' not in combo['config']
-        if existing is None:
-            api.request('POST', '/api/combos', combo)
-        elif not contains(existing, combo) or inherit_compression and 'compressionMode' in previous_config:
-            body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
-            if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
-                body['config'] = {**previous_config, **combo['config']}
-                if inherit_compression:
-                    body['config'].pop('compressionMode', None)
-            api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
+        _apply_single_combo(api, combo, connections, existing_combos)
 
 
 def _direct_models(routes, providers, label, accepted_types):
@@ -231,6 +236,24 @@ def _direct_models(routes, providers, label, accepted_types):
             for model in routes):
         raise ProvisionError(f'{label} must reference explicit models of configured providers')
     return routes
+
+
+def _validate_gateway_key(key, gateway_key, before):
+    """Validate the gateway key against config and existing keys."""
+    if key is not None and not key_matches(key, gateway_key):
+        raise ProvisionError('OMNIROUTE_API_KEY does not match the managed gateway key')
+    if key and (key.get('isActive') is False or key.get('revokedAt') or key.get('isBanned')):
+        raise ProvisionError('Managed gateway key is inactive, revoked or banned')
+    if key is None and any(key_matches(item, gateway_key) for item in before['apiKeys']):
+        raise ProvisionError('Gateway secret already belongs to another named API key')
+
+
+def _verify_checks(checks):
+    """Verify all expected checks pass."""
+    for label, actual, expected in checks:
+        for field, value in expected.items():
+            if not contains(actual, {field: value}):
+                raise ProvisionError(f'{label} verification failed for field {field}')
 
 
 def provision(api, config, combos, environ, *, eval_models=()):
@@ -253,12 +276,7 @@ def provision(api, config, combos, environ, *, eval_models=()):
     # gateway secret exactly, including legacy keys without a stored hash.
     before = api.request('GET', '/api/settings/export-json')
     key = named(before['apiKeys'], key_config['name'])
-    if key is not None and not key_matches(key, gateway_key):
-        raise ProvisionError('OMNIROUTE_API_KEY does not match the managed gateway key')
-    if key and (key.get('isActive') is False or key.get('revokedAt') or key.get('isBanned')):
-        raise ProvisionError('Managed gateway key is inactive, revoked or banned')
-    if key is None and any(key_matches(item, gateway_key) for item in before['apiKeys']):
-        raise ProvisionError('Gateway secret already belongs to another named API key')
+    _validate_gateway_key(key, gateway_key, before)
     existing_providers = existing_connections(before, providers, credentials)
     existing_combos = {name: named(before['combos'], name) for name in combos}
 
@@ -293,11 +311,18 @@ def provision(api, config, combos, environ, *, eval_models=()):
     checks.extend(('provider ' + provider, by_id.get(connections[provider]), {
         'id': connections[provider], 'provider': provider, 'apiKey': credentials[provider]})
         for provider in providers)
-    for label, actual, expected in checks:
-        for field, value in expected.items():
-            if not contains(actual, {field: value}):
-                raise ProvisionError(f'{label} verification failed for field {field}')
+    _verify_checks(checks)
     return {'providers': len(connections), 'combos': len(combos), 'apiKeys': 1}
+
+
+def _load_config(args):
+    """Load and validate configuration from command-line arguments."""
+    config = json.loads(_read_config_file(args.config, "--config", ROOT))
+    combos = json.loads(_read_config_file(args.combos, "--combos", ROOT))
+    variants = json.loads(_read_config_file(args.evals_config, "--evals-config", ROOT))["x-evals"]["variants"]
+    if not isinstance(variants, list) or not variants:
+        raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
+    return config, combos, variants
 
 
 def main():
@@ -308,11 +333,7 @@ def main():
     parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
-        config = json.loads(_read_config_file(args.config, "--config", ROOT))
-        combos = json.loads(_read_config_file(args.combos, "--combos", ROOT))
-        variants = json.loads(_read_config_file(args.evals_config, "--evals-config", ROOT))["x-evals"]["variants"]
-        if not isinstance(variants, list) or not variants:
-            raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
+        config, combos, variants = _load_config(args)
         result = provision(Api(args.url), config, combos, os.environ,
                            eval_models=[variant['model'] for variant in variants])
     except ProvisionError as exc:

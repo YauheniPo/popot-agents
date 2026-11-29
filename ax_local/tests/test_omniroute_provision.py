@@ -116,7 +116,7 @@ class ManagedConfigTests(unittest.TestCase):
         self.assertTrue(all(t['connectionId'] == ollama['id'] for t in actual['models']
                             if t['kind'] == 'model'))
         self.assertNotIn('connectionId', actual['models'][-1])
-        self.assertTrue({t['model'] for t in paid_targets} <= set(gateway.state['apiKeys'][0]['allowedModels']))
+        self.assertLessEqual({t['model'] for t in paid_targets}, set(gateway.state['apiKeys'][0]['allowedModels']))
         writes = len(gateway.writes)
         provision(gateway, config, combos, environment)
         self.assertEqual(len(gateway.writes), writes)
