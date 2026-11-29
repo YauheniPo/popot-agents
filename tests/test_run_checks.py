@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from popot_agents import tools
+
+TEST_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _checkout_workspace_root():
+    tools.WORKSPACE_ROOT = TEST_ROOT
 
 
 def run(command, **options):
@@ -19,12 +27,13 @@ def run(command, **options):
 
 @pytest.fixture(autouse=True)
 def repo():
-    (tools.WORKSPACE_ROOT / 'repo').mkdir()
+    (tools.WORKSPACE_ROOT / 'repo').mkdir(exist_ok=True)
 
 
 def test_failed_check_keeps_exit_code_and_log_without_role_credentials(monkeypatch):
     monkeypatch.setenv('SONAR_TOKEN', 'must-not-reach-tests')
     monkeypatch.setenv('HARNESS_TOOL_ENV_NAMES_JSON', '["SONAR_TOKEN"]')
+    subprocess.run(['git', 'init', '-q', str(tools.WORKSPACE_ROOT / 'repo')], check=True)
     result = run([sys.executable, '-c',
         'import os,sys; print(os.getenv("SONAR_TOKEN", "clean")); print("2 passed, 1 skipped"); sys.exit(3)'])
     assert result['exit_code'] == 3

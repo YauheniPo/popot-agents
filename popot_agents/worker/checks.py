@@ -8,6 +8,8 @@ import shutil
 import signal
 import subprocess
 import sys
+
+TRUSTED_ROOT = Path(__file__).resolve().parents[2]  # repository checkout root
 import tempfile
 import time
 import uuid
@@ -32,26 +34,28 @@ def git_state(directory, env):
     return revision, None if status is None else len(status.splitlines())
 
 
-def run_checks(arguments, root, timeout):
-    root = Path(root) if not isinstance(root, Path) else root
+TRUSTED_ROOT = Path(__file__).resolve().parents[2]  # repository checkout root
+
+
+def run_checks(arguments, timeout):
     started = time.monotonic()
     deadline = started + timeout
     directory_arg = Path(arguments['directory'])
     if directory_arg.is_absolute() or '..' in directory_arg.parts:
         raise ValueError('check directory must not escape the workspace')
-    directory = (root / directory_arg).resolve()
+    directory = (TRUSTED_ROOT / directory_arg).resolve()
     if not directory.is_dir():
         raise ValueError('check directory must be inside workspace')
     env = {key:value for key,value in os.environ.items() if key in {
         'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
     revision, dirty = git_state(directory, env)
     result = {'revision':revision, 'dirty':dirty, 'exit_code':None, 'timed_out':False}
-    output_dir = root / '.tool-results'
+    output_dir = TRUSTED_ROOT / '.tool-results'
     output_dir.mkdir(mode=0o700, exist_ok=True)
     if output_dir.is_symlink():
         raise ValueError('check output directory must not be a symlink')
     output_path = output_dir / (uuid.uuid4().hex + '.txt')
-    result['output_path'] = str(output_path.relative_to(root))
+    result['output_path'] = str(output_path.relative_to(TRUSTED_ROOT))
     server = None
     process = None
     def remaining():
@@ -117,4 +121,4 @@ if __name__ == '__main__':
         raise KeyboardInterrupt('Check runner interrupted')
     signal.signal(signal.SIGTERM, interrupted)
     payload = json.load(sys.stdin)
-    print(json.dumps(run_checks(payload['arguments'], Path(payload['root']), payload['timeout'])))
+    print(json.dumps(run_checks(payload['arguments'], payload['timeout'])))
