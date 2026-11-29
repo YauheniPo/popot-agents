@@ -106,12 +106,18 @@ bash memory/up.sh
 python3 -m ax_local.cluster.resource_monitoring install
 ```
 
-Установщик проверяет конфигурацию Prometheus через `promtool`, обновляет
+Установщик сначала применяет изменённые ресурсы Prometheus и ждёт его готовности,
+чтобы восстановить pod после OOM. Затем проверяет конфигурацию через `promtool`, обновляет
 ConfigMap/deployment и дожидается готовности Grafana, Prometheus и
-kube-state-metrics. Если заданы ресурсы OTEL, проверяйте его rollout отдельно.
+kube-state-metrics и Collector. После готовности сервисов установщик восстанавливает
+последние опубликованные метрики из постоянной базы Prometheus, без файлов
+`reports/evals/` и повторных вызовов моделей. История хранится на PVC
+`prometheus-resource-data`; срок хранения — 150 дней (5 месяцев по 30 дней), удаление по размеру отключено.
+Свободное место на диске нужно контролировать; раскатка не удаляет PVC.
+Те же настройки применяются при `up.sh` и `rebuild-worker.sh`.
 У каждого сервиса CPU/память лежат рядом с остальными настройками, в `resources`.
-Сохранены текущие значения кластера: Prometheus имеет лимит памяти 512Mi и
-requests 100m/128Mi; у OTEL `resources: {}`. Пропущенный лимит означает отсутствие
+Prometheus имеет лимит памяти 2Gi и requests 100m/512Mi: лимита 512Mi
+оказалось недостаточно при накоплении истории метрик. У OTEL `resources: {}`. Пропущенный лимит означает отсутствие
 этого ограничения; пустой блок сохраняет работу без явно заданных ресурсов.
 Заданные значения проверяются: 25m–4 CPU и 32Mi–4Gi, requests ≤ limits.
 Оператор при изменении ресурсов требует полный блок requests/limits с CPU/памятью.
@@ -130,7 +136,8 @@ python3 -m ax_local.cluster.holmes --prepare
 в native `OVERRIDE_MAX_OUTPUT_TOKEN`, `llm_args` — аргументы клиента LLM.
 Модель и ключ берутся из `.env`, а не из `holmes.json`.
 
-**OmniRoute** — после правок `omniroute/settings.json` и `omniroute/combos.json`:
+**OmniRoute** — после правок `omniroute/settings.json`, `omniroute/combos.json`
+или моделей в `../evals/config.json → x-evals.variants`:
 
 ```bash
 bash ax_local/compose.sh run --rm omniroute-init
@@ -138,6 +145,11 @@ bash ax_local/compose.sh run --rm omniroute-init
 
 Bootstrap использует секреты из `.env` и сверяет результат с JSON. Повторный
 запуск применяет конфигурацию репозитория, включая сохранённые оператором комбо.
+Модели evals автоматически добавляются в разрешения ключа вместе с targets комбо
+и ручными `apiKey.permissions.allowedModels`. Дублировать варианты evals в этом
+списке не нужно. Провайдер модели должен быть настроен в `omniroute/settings.json`.
+При раскатке через `ax_local/up.sh` или `ax_local/rebuild-worker.sh` изменение
+любого из трёх конфигов или `ax_local/omniroute.py` повторно запускает настройку шлюза.
 
 **Роли, профили, runtime, `.env`** — перезапустите API/MCP со свежим worker:
 

@@ -20,6 +20,16 @@ def span(kind='LLM', sid='1', **attributes):
 
 
 class RuntimeEvalTests(unittest.TestCase):
+    def test_content_and_structured_evidence_survive_capture(self):
+        from evals.runtime import sanitize_span
+        source = span(**{'input.value': '{"messages":[]}', 'output.value': '{"checks":{"test":true}}',
+                         'llm.invocation_parameters': '{"temperature":0.8}', 'popot.role.sha256': 'role'})
+        source['events'] = [{'name': 'harness_started', 'attributes': {
+            'popot.event.value': '{"run_id":"run-a"}'}}]
+        cleaned = sanitize_span(source)
+        self.assertEqual(cleaned['attributes']['input.value'], source['attributes']['input.value'])
+        self.assertEqual(cleaned['events'][0]['attributes']['popot.event.value'], '{"run_id":"run-a"}')
+
     def test_missing_usage_is_unknown_and_never_a_zero_token_total(self):
         from evals.runtime import build_report, evaluate_span
         known = span(**{'llm.token_count.total': 10, 'llm.token_count.prompt': 7,
@@ -86,7 +96,7 @@ class RuntimeEvalTests(unittest.TestCase):
         self.assertEqual(report['sessions'][0]['observed_wall_seconds'], 10)
         self.assertEqual(report['summary']['tokens'], 10)
 
-    def test_only_metadata_allowlist_is_saved(self):
+    def test_original_payload_is_saved_but_unrelated_headers_are_not(self):
         from evals.runtime import sanitize_span
         raw = span(**{'input.value': 'private task', 'output.value': 'private answer',
                       'tool.parameters': 'secret args', 'metadata': json.dumps({
@@ -95,8 +105,10 @@ class RuntimeEvalTests(unittest.TestCase):
         raw['status_message'] = 'private failure'
         cleaned = sanitize_span(raw)
         self.assertNotIn('secret', json.dumps(cleaned))
-        self.assertNotIn('private', json.dumps(cleaned))
-        self.assertEqual(cleaned['events'], [{'name': 'work_evidence'}])
+        self.assertEqual(cleaned['attributes']['input.value'], 'private task')
+        self.assertEqual(cleaned['attributes']['output.value'], 'private answer')
+        self.assertNotIn('private failure', json.dumps(cleaned))
+        self.assertEqual(cleaned['events'], [{'name': 'work_evidence', 'attributes': {}}])
         self.assertEqual(cleaned['attributes']['metadata'], {'session_id': 'root'})
 
     def test_oversize_phoenix_response_is_rejected_before_json_decoding(self):
@@ -125,7 +137,7 @@ class RuntimeEvalTests(unittest.TestCase):
             fetch_spans(api, 'project', 'start', 'end')
 
     def test_annotation_retry_uses_stable_identity_and_skips_unknown_scores(self):
-        from evals.runtime import annotate
+        from evals.runtime import VERSION, annotate
         api = Mock()
         api.call.side_effect = lambda *a, **kw: {'data': [{'id': str(i)} for i, _ in enumerate(kw['payload']['data'])]}
         source = span()
@@ -136,9 +148,37 @@ class RuntimeEvalTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(payload, api.call.call_args.kwargs['payload'])
         self.assertEqual(source, original)
-        self.assertTrue(all(a['annotator_kind'] == 'CODE' and a['identifier'] == 'harness-baseline-v1'
-                            for a in payload['data']))
+        self.assertTrue(all(a['annotator_kind'] == 'CODE' and a['identifier'] == VERSION
+                            for a in payload['data'] if a['name'].startswith('harness.')))
         self.assertFalse(any(a['name'] == 'harness.tokens_total' for a in payload['data']))
+
+    def test_capture_expands_a_session_outside_the_selection_window(self):
+        from evals.runtime import fetch_spans
+        api = Mock()
+        child, root = span('TOOL', 'child'), span('AGENT', 'root')
+        child['parent_id'] = 'root'
+        api.call.side_effect = [{'data': [child], 'next_cursor': None},
+                                {'data': [root, child], 'next_cursor': None}]
+        rows = fetch_spans(api, 'project', 'start', 'end', complete=True)
+        self.assertEqual({s['context']['span_id'] for s in rows}, {'child', 'root'})
+        expanded = api.call.call_args.kwargs['params']
+        self.assertNotIn('start_time', expanded)
+        self.assertNotIn('end_time', expanded)
+        self.assertEqual(expanded['attribute'], 'popot.root_session_id:"root"')
+
+    def test_report_and_annotations_include_verifiable_workflow_evidence(self):
+        from evals.runtime import annotate, build_report
+        from tests.test_trace_analysis import execution
+        spans = execution()
+        report = build_report(spans, {'project': 'project'})
+        self.assertEqual(report['summary']['verified_workflows'], 1)
+        self.assertEqual(report['workflows'][0]['quality'], 1)
+        api = Mock()
+        api.call.side_effect = lambda *a, **kw: {'data': [{} for _ in kw['payload']['data']]}
+        annotate(api, spans, report)
+        workflow = [a for a in api.call.call_args.kwargs['payload']['data'] if a['name'] == 'workflow.quality']
+        self.assertEqual(workflow[0]['result']['score'], 1)
+        self.assertIn('trace-a-root', workflow[0]['metadata']['evidence_span_ids'])
 
     def test_http_client_does_not_forward_credentials_through_redirects_or_error_bodies(self):
         from evals.runtime import API

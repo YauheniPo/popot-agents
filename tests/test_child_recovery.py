@@ -10,6 +10,60 @@ class ChildRecoveryTests(unittest.TestCase):
     run_sequence = reliability.AgentReliabilityTests.run_sequence
     result = staticmethod(reliability.AgentReliabilityTests.result)
 
+    def test_partial_report_can_resume_a_recoverable_child_before_yielding(self):
+        delegate = Mock(return_value=self.completed())
+        _, state, bodies = self.run_sequence([
+            self.result('partial', remaining=['Read back the artifact']),
+            self.continuation(), self.result()], delegate=delegate, state=self.checkpoint())
+        delegate.assert_called_once()
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertEqual(len(state['resolved_delegations']), 1)
+        self.assertTrue(bodies[1].get('tools'))
+
+    def test_partial_recovery_guidance_is_bounded_when_the_model_does_not_act(self):
+        delegate = Mock()
+        _, state, bodies = self.run_sequence([
+            self.result('partial', remaining=['Read back the artifact']),
+            self.result('partial', remaining=['Read back the artifact'])],
+            delegate=delegate, state=self.checkpoint())
+        delegate.assert_not_called()
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(state['outcome']['reason'], 'child_recovery_required')
+
+    def test_partial_does_not_retry_a_real_child_blocker(self):
+        delegate = Mock()
+        _, state, bodies = self.run_sequence([self.result('partial', remaining=['Obtain access'])],
+            delegate=delegate, state=self.checkpoint('permission_required'))
+        delegate.assert_not_called()
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(state['outcome']['status'], 'blocked')
+
+    def test_partial_does_not_spend_the_final_reserve_on_child_recovery(self):
+        clock = [0]
+        def partial():
+            clock[0] = 890
+            return self.result('partial', remaining=['Read back the artifact'])
+        delegate = Mock()
+        _, state, bodies = self.run_sequence([partial], delegate=delegate,
+            clock=clock, state=self.checkpoint())
+        delegate.assert_not_called()
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(state['outcome']['reason'], 'child_recovery_required')
+
+    def test_continuation_replaces_obsolete_budget_instructions(self):
+        context = {'run_id': 'a' * 32, 'budget': {'workflow_seconds_remaining': 1000,
+                   'implementation_seconds_remaining': 500, 'implementation_limited': True}}
+        _, state, _ = self.run_sequence([self.result('partial', remaining=['verify'])],
+                                         run_context=context)
+        context['budget'] = {'workflow_seconds_remaining': 600,
+                             'implementation_seconds_remaining': 0, 'implementation_limited': False}
+        _, _, bodies = self.run_sequence([self.result()], state=state, run_context=context)
+        budgets = [message['content'] for message in bodies[0]['messages']
+                   if message['role'] == 'system'
+                   and message['content'].startswith('Server-managed workflow budget')]
+        self.assertEqual(len(budgets), 1)
+        self.assertIn('"workflow_seconds_remaining": 600', budgets[0])
+
     def test_malformed_child_check_claims_cannot_unlock_recovery(self):
         from popot_agents.child_results import budget_recovery_allowed
         receipt = {'kind': 'checks', 'source': 'tool_result', 'status': 'passed', 'revision': 'b' * 40,
@@ -50,6 +104,7 @@ class ChildRecoveryTests(unittest.TestCase):
                 delegate = Mock(return_value=self.completed())
                 with patch.dict(RUNTIME['workflow'], max_child_recoveries=2):
                     _, state, _ = self.run_sequence([
+                        self.result('partial', remaining=['Read back the artifact']),
                         self.continuation('b' * 40), self.result('partial', remaining=['verify'])],
                         delegate=delegate, state=checkpoint)
                 self.assertEqual(delegate.call_count, int(progress))

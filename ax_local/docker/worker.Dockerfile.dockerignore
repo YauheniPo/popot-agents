@@ -5,6 +5,7 @@
 !popot_agents/tools.py
 !popot_agents/runtime_config.py
 !popot_agents/role_env.py
+!popot_agents/repository_handoff.py
 !popot_agents/skills.py
 !popot_agents/prompts.py
 !popot_agents/progress.py
@@ -22,6 +23,9 @@
 !evals/
 !evals/__init__.py
 !evals/runtime.py
+!evals/trace_analysis.py
+!evals/rating_policy.py
+!evals/rating-policy.json
 !evals/operator_tools.py
 !evals/config.json
 !ax_local/

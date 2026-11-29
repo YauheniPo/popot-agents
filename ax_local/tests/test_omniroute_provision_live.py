@@ -64,9 +64,11 @@ class LiveProvisionTests(unittest.TestCase):
             command += ['-e', name]
         command += ['-v', str(ROOT / 'ax_local/omniroute.py') + ':/bootstrap/omniroute.py:ro',
                     '-v', str(ROOT / 'config') + ':/config:ro',
+                    '-v', str(ROOT / 'evals/config.json') + ':/evals/config.json:ro',
                     self.versions['PYTHON_IMAGE'], 'python', '/bootstrap/omniroute.py',
                     '--config', '/config/omniroute/settings.json',
-                    '--combos', '/config/omniroute/combos.json']
+                    '--combos', '/config/omniroute/combos.json',
+                    '--evals-config', '/evals/config.json']
         output = self.docker(*command, env={**os.environ, **self.env})
         self.assertIn('configuration verified', output)
         for secret in self.env.values():
@@ -79,6 +81,7 @@ class LiveProvisionTests(unittest.TestCase):
         for path in ['ax_local/omniroute.py', 'ax_local/tests/test_omniroute_provision_live.py']:
             check += ['-v', str(ROOT / path) + ':/project/' + path + ':ro']
         check += ['-v', str(ROOT / 'config') + ':/project/config:ro',
+                  '-v', str(ROOT / 'evals/config.json') + ':/project/evals/config.json:ro',
                   self.versions['PYTHON_IMAGE'], 'python', '-m', 'unittest',
                   'ax_local.tests.test_omniroute_provision_live.InnerProvisionTests']
         self.docker(*check, env={**os.environ, **self.env})
@@ -115,9 +118,11 @@ class InnerProvisionTests(unittest.TestCase):
         api = Api('http://127.0.0.1:20128')
         config = json.loads((ROOT / 'config/omniroute/settings.json').read_text())
         combos = json.loads((ROOT / 'config/omniroute/combos.json').read_text())
-        provision(api, config, combos, env)
+        variants = json.loads((ROOT / 'evals/config.json').read_text())['x-evals']['variants']
+        eval_models = [variant['model'] for variant in variants]
+        provision(api, config, combos, env, eval_models=eval_models)
         before = api.request('GET', '/api/settings/export-json')
-        provision(api, config, combos, env)
+        provision(api, config, combos, env, eval_models=eval_models)
         after = api.request('GET', '/api/settings/export-json')
         for field in ('providerConnections', 'combos', 'apiKeys'):
             self.assertEqual([x['id'] for x in before[field]], [x['id'] for x in after[field]])
@@ -126,6 +131,7 @@ class InnerProvisionTests(unittest.TestCase):
         self.assertEqual(len(after['apiKeys']), 1)
         key = after['apiKeys'][0]
         self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertLessEqual(set(eval_models), set(key['allowedModels']))
         self.assertFalse(key['compressionEnabled'])
         self.assertFalse(key['allowAutoCombos'])
         self.assertEqual(key['cacheDefaultMode'], 'bypass')
@@ -153,7 +159,8 @@ class InnerProvisionTests(unittest.TestCase):
         denied.exception.close()
         with self.assertRaisesRegex(ProvisionError, 'does not match'):
             provision(api, config, combos,
-                      {**env, 'OMNIROUTE_API_KEY': 'different-private-secret'})
+                      {**env, 'OMNIROUTE_API_KEY': 'different-private-secret'},
+                      eval_models=eval_models)
 
 
 if __name__ == '__main__':

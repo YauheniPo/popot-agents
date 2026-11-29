@@ -50,6 +50,7 @@ COPY popot_agents/telemetry.py /app/popot_agents/
 COPY popot_agents/work_evidence.py popot_agents/child_results.py /app/popot_agents/
 COPY popot_agents/workflow_config.py /app/popot_agents/
 COPY popot_agents/artifacts.py /app/popot_agents/
+COPY popot_agents/repository_handoff.py /app/popot_agents/
 COPY skills /app/skills
 COPY popot_agents/worker /app/popot_agents/worker
 COPY ax_local/__init__.py /app/ax_local/
@@ -57,7 +58,7 @@ COPY ax_local/worker /app/ax_local/worker
 COPY config/runtime.json /app/config/runtime.json
 COPY memory/config.json /app/memory/config.json
 COPY config/prompts /app/config/prompts
-COPY evals/__init__.py evals/runtime.py evals/operator_tools.py evals/config.json /app/evals/
+COPY evals/__init__.py evals/runtime.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
 RUN python -c 'import popot_agents.worker.http_harness, ax_local.worker.entrypoint'
 ENV PYTHONPATH=/app
 ENTRYPOINT ["/usr/local/bin/ax-task-runner"]

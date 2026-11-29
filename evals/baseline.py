@@ -16,7 +16,7 @@ import time
 from urllib import request
 
 from evals import save
-from evals.settings import load_config
+from evals.settings import load_config, positive_count
 from popot_agents.artifacts import validate_artifacts
 from ax_local.api.phoenix import Span
 from popot_agents.telemetry import VERSION, PAYLOAD_LIMIT
@@ -148,7 +148,8 @@ def frozen_config(roles, profiles, model, image):
              *sorted((ROOT / 'skills').rglob('*.md'))]
     hashes = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     evaluator = Path(__file__).parent
-    for path in [*sorted(evaluator.glob('*.py')), evaluator / 'config.json', evaluator / 'cases.json']:
+    for path in [*sorted(evaluator.glob('*.py')), evaluator / 'config.json', evaluator / 'cases.json',
+                 evaluator / 'rating-policy.json']:
         hashes['evals/' + path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     return {'harness': 'popot-http', 'worker_image': image, 'primary_model': model, 'memory_mode': 'disabled',
             'telemetry_version': VERSION, 'payload_limit_bytes': PAYLOAD_LIMIT,
@@ -294,8 +295,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--model', default=baseline['model'])
-    parser.add_argument('--repetitions', type=int, default=SETTINGS['repetitions'], choices=range(1, 4))
-    parser.add_argument('--repetition-start', type=int, default=1, choices=range(1, 4))
+    parser.add_argument('--repetitions', type=positive_count, default=SETTINGS['repetitions'])
+    parser.add_argument('--repetition-start', type=positive_count, default=1)
     parser.add_argument('--case', action='append')
     parser.add_argument('--source-revision', default='unknown')
     parser.add_argument('--parameters', type=json.loads, default=baseline['parameters'],

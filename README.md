@@ -79,7 +79,7 @@ runtime-evals описаны в [руководстве evals](evals/README.md).
 Сравнение моделей и параметров на одинаковых сценариях:
 
 ```bash
-python3 -m evals.matrix --output reports/evals/models-before-harness
+python3 -m evals.matrix --output reports/evals/models-before-harness3
 ```
 
 После сбоя: та же команда с `--resume` продолжает публикацию сохранённых
@@ -338,7 +338,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/61 порешай проблемы и подготовь к merge и sonarqube все порешай
+https://github.com/YauheniPo/popot-agents/pull/63 порешай проблемы и подготовь к merge и sonarqube все порешай и подтяни main и порезолвь конфликты
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash ax_local/run-mcp-task.sh
 ```

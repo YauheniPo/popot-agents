@@ -1,23 +1,22 @@
 {
   "x-scoring": {
     "self_assessment": true,
-    "judge": {"enabled": true, "provider": "Ollama Cloud", "model": "deepseek-v4.1-flash:1017"}
+    "judge": {"enabled": true, "model": "ollama-cloud/deepseek-v4.1-flash:1017"}
   },
   "x-evals": {
-    "baseline": "flash-max",
-    "parallel_models": 3,
+    "baseline": "deepseek-flash-max",
+    "parallel_models": 4,
     "variants": [
-      {"name": "flash-max", "model": "ollama-cloud/deepseek-v4.1-flash:1017", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "glm-max", "model": "ollama-cloud/glm-5.3-flash", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "mistral-max", "model": "ollama-cloud/mistral-large-4", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "minimax-max", "model": "ollama-cloud/minimax-m3.1-flash", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "nemotron-free", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 64000}}
+      {"name": "deepseek-flash-max", "model": "ollama-cloud/deepseek-v4.1-flash:1017", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
+      {"name": "kimi-code-max", "model": "ollama-cloud/kimi-k2.7-code", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
+      {"name": "mimo-pro-max", "model": "ollama-cloud/mimo-v2.6-pro", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
+      {"name": "inkling-max", "model": "ollama-cloud/inkling-2-small", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}}
     ],
-    "repetitions": 2,
+    "repetitions": 4,
     "workflow": {
       "total_seconds": 600,
       "turn_seconds": 300,
-      "max_turns": 2,
+      "max_turns": 4,
       "max_no_progress": 1,
       "verification_reserve_seconds": 60,
       "max_child_recoveries": 1,
@@ -51,7 +50,7 @@
       "models": ["nvidia/nemotron-3.5-bolt-e4b", "nvidia/nemotron-3.5-lightning-30b-a3b"]
     },
     {
-      "name": "Ollama Cloud", "provider": "ollama",
+      "name": "Ollama Cloud", "provider": "ollama", "route": "ollama-cloud",
       "base_url": "https://ollama.com/v1", "api_key_env": "OLLAMA_API_KEY",
       "models": ["deepseek-v4.1-flash:1017", "glm-5.3-flash", "deepseek-v4-pro:0813", "mimo-v2.6-pro", "minimax-m3.1-flash", "mistral-large-4"]
     },

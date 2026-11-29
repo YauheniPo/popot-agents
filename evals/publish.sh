@@ -34,5 +34,18 @@ fi
 bash "$ROOT/compose.sh" --env-file "$ROOT/.env" -f "$ROOT/evals/compose.yaml" run --rm --no-deps -T \
   --volume "$DIRECTORY:/eval-run" --volume "$EVALS:/opt/popot/evals:ro" phoenix-import -u -m evals.phoenix /eval-run \
   --endpoint http://phoenix:6006 "$@"
+# Read full payloads in a fresh process after the heavy SDK has released memory.
+bash "$ROOT/compose.sh" --env-file "$ROOT/.env" -f "$ROOT/evals/compose.yaml" run --rm --no-deps -T \
+  --volume "$DIRECTORY:/eval-run" --volume "$EVALS:/opt/popot/evals:ro" phoenix-import -u -m evals.trace_metrics \
+  --capture-experiment /eval-run --endpoint http://phoenix:6006 --api-key-env PHOENIX_ADMIN_SECRET
 (cd "$(dirname "$EVALS")"; PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -m evals.metrics "$DIRECTORY")
+(cd "$(dirname "$EVALS")"; PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -m evals.trace_metrics "$DIRECTORY/trace-analysis/report.json")
+if [[ "${POPOT_EVAL_MATRIX_RUN:-0}" != 1 ]]; then
+  RATING_DIRECTORY="$DIRECTORY"
+  MATRIX_DIRECTORY="$(dirname "$(dirname "$DIRECTORY")")"
+  if [[ -f "$MATRIX_DIRECTORY/matrix.json" ]]; then RATING_DIRECTORY="$MATRIX_DIRECTORY"; fi
+  RATING_ARGS=("$RATING_DIRECTORY" --publish)
+  if [[ -n "${POPOT_EVAL_RATING_REFERENCE:-}" ]]; then RATING_ARGS+=(--reference "$POPOT_EVAL_RATING_REFERENCE"); fi
+  (cd "$(dirname "$EVALS")"; PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 -m evals.rating "${RATING_ARGS[@]}")
+fi
 printf 'Eval reports: %s\n' "$DIRECTORY"

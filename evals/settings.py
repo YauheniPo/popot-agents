@@ -6,6 +6,13 @@ import re
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters, validate_workflow_policy
 
 
+def positive_count(value):
+    value = int(value)
+    if value < 1:
+        raise ValueError('Count must be a positive integer')
+    return value
+
+
 def validate_config(settings):
     if not isinstance(settings, dict) or set(settings) - {'parallel_models'} != {
             'baseline', 'variants', 'repetitions', 'workflow',
@@ -31,8 +38,8 @@ def validate_config(settings):
         validate_model_parameters(variant['parameters'])
     if not isinstance(settings['baseline'], str) or settings['baseline'] not in names:
         raise ValueError('x-evals.baseline must name one of the variants')
-    if type(settings['repetitions']) is not int or not 1 <= settings['repetitions'] <= 3:
-        raise ValueError('x-evals.repetitions must be between 1 and 3')
+    if type(settings['repetitions']) is not int or settings['repetitions'] < 1:
+        raise ValueError('x-evals.repetitions must be a positive integer')
     validate_workflow_policy(settings['workflow'], RUNTIME['timeouts']['max_turn_seconds'])
     for key in ('request_timeout_seconds', 'inspection_timeout_seconds'):
         if type(settings[key]) is not int or settings[key] <= 0:

@@ -17,6 +17,16 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class AxRunnerTests(unittest.TestCase):
+    def test_repository_bundle_uses_control_payload_instead_of_bounded_environment(self):
+        payload = {'revision': 'a' * 40, 'sha256': 'b' * 64, 'content': 'x' * 40000}
+        manifest = self.runner.task_manifest('c' * 16, {'_ax_delegation': {'repository_bundle': payload}})
+        environment = {e['name']: e['value'] for e in manifest['spec']['env']}
+        self.assertNotIn('_ax_delegation', json.loads(environment['HARNESS_ROLE_JSON']))
+        chat = AxChat(self.runner, 'popot-chat-' + 'c' * 16, 30, _repository_bundle=payload)
+        with patch.object(chat, 'resume'), patch.object(self.runner, 'remote', return_value={'answer': 'verified'}) as remote:
+            chat.send('verify source')
+        self.assertEqual(remote.call_args.args[1]['repository_bundle'], payload)
+
     def test_missing_capacity_condition_does_not_retry(self):
         for status, stdout in [(1, ''), (0, 'Conditions:\n  Status Unknown'), (0, 'Phase: Failed')]:
             with self.subTest(status=status, stdout=stdout), patch.object(

@@ -22,6 +22,7 @@ from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import forward_progress, is_progress_message, format_progress
 from popot_agents.tools import ToolInputError
+from popot_agents import tools as native_tools
 
 
 def make_tools(environ: dict | None = None, *, probe: dict | None = None) -> dict:
@@ -43,6 +44,9 @@ def make_tools(environ: dict | None = None, *, probe: dict | None = None) -> dic
         "parameters": {"type": "object", "properties": {
             "role": {"type": "string", "enum": allowed},
             "task": {"type": "string", "description": "Task or corrective instructions with requirements and relevant input data"},
+            "repository_path": {"type": "string", "description":
+                "Local committed repository to transfer natively to code_reviewer or qa_engineer. "
+                "Runtime transfers verified bundle bytes and pins HEAD; no base64 in task text. Requires bash/shell permission."},
             "session_id": {"type": "string", "pattern": "^[0-9a-f]{16}$",
                            "description": "Existing unfinished child sessionId, or retained completed child result to reuse; omit for a new task"},
             "depends_on": {"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{16}$"},
@@ -81,11 +85,12 @@ def await_tasks(arguments, **_options):
 
 
 def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_interval, probe):
+    started = time.monotonic()
     arguments = dict(arguments) if isinstance(arguments, dict) else arguments
     scope_assignment = arguments.pop('_scope_assignment', None) if isinstance(arguments, dict) else None
     revision = arguments.pop('_scope_revision', None) if isinstance(arguments, dict) else None
     if not isinstance(arguments, dict) or not {'role', 'task'} <= set(arguments) \
-            or set(arguments) - {'role', 'task', 'session_id', 'depends_on'} \
+            or set(arguments) - {'role', 'task', 'session_id', 'depends_on', 'repository_path'} \
             or ('session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
                 or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id']))) \
             or arguments["role"] not in allowed or not isinstance(arguments["task"], str) \
@@ -93,8 +98,21 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
             or len(arguments["task"]) > RUNTIME["limits"]["message_chars"]:
         return json.dumps({"isError": True,
                            "error": "delegate_task requires an allowed role and a nonempty task"})
-    invocation = DelegationRequest(arguments, url, token, poll_interval, probe, timeout_seconds, call_id)
+    bundle = None
+    if 'repository_path' in arguments:
+        config = json.loads(os.getenv('HARNESS_ROLE_JSON', '{}'))
+        if (arguments['role'] not in {'code_reviewer', 'qa_engineer'} or probe is not None
+                or 'bash' not in config.get('tools', []) or config.get('permissions', {}).get('shell') is not True):
+            raise ToolInputError('Repository handoff requires a shell-authorized sender and a reviewer/QA recipient')
+        bundle = json.loads(native_tools._file_action('export_repository',
+            {'path': arguments.pop('repository_path'), 'revision': revision}, timeout_seconds))
+        revision = bundle['revision']
+    remaining = timeout_seconds - (time.monotonic() - started)
+    if remaining <= 0:
+        raise TimeoutError('Repository handoff exhausted delegation budget; no child submitted')
+    invocation = DelegationRequest(arguments, url, token, poll_interval, probe, remaining, call_id)
     invocation.scope_assignment, invocation.revision = scope_assignment, revision
+    invocation.repository_bundle = bundle
     return asyncio.run(invocation.execute())
 
 
@@ -149,6 +167,7 @@ class DelegationRequest:
         self.task_id = None
         self.progress_seq = 0
         self.scope_assignment = self.revision = None
+        self.repository_bundle = None
 
     def forward_task_progress(self, task):
         activity = MessageToDict(task).get('metadata', {}).get('activity', [])
@@ -182,6 +201,8 @@ class DelegationRequest:
             params.message.metadata.update({'scope_assignment':self.scope_assignment})
         if self.revision is not None:
             params.message.metadata.update({'revision':self.revision})
+        if self.repository_bundle is not None:
+            params.message.metadata.update({'repository_bundle': self.repository_bundle})
         if 'depends_on' in self.arguments:
             params.message.metadata.update({'depends_on':self.arguments['depends_on']})
         if self.probe is not None:

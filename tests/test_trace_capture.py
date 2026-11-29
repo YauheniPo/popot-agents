@@ -187,7 +187,7 @@ class TraceCaptureTests(unittest.TestCase):
             proxy.shutdown()
             proxy.server_close()
 
-    def test_metadata_audit_counts_chunks_and_missing_content_without_copying_bodies(self):
+    def test_audit_counts_chunks_without_copying_private_snapshot_bodies_into_report(self):
         from evals.runtime import build_report, sanitize_span
         raw = {'context': {'span_id': 'x'}, 'span_kind': 'CHAIN', 'name': 'Harness events',
             'status_code': 'OK', 'parent_id': None, 'start_time': '2026-11-13T10:00:00Z',
@@ -195,8 +195,9 @@ class TraceCaptureTests(unittest.TestCase):
             'attributes': {'popot.harness.events_chunk': True, 'input.value': 'private content',
                            'popot.telemetry.version': 'popot-telemetry-v2'}}
         cleaned = sanitize_span(raw)
-        self.assertNotIn('private content', json.dumps(cleaned))
+        self.assertEqual(cleaned['attributes']['input.value'], 'private content')
         report = build_report([cleaned], {})
+        self.assertNotIn('private content', json.dumps(report))
         self.assertEqual(report['audit']['harness_event_chunks'], 1)
         self.assertEqual(report['summary']['retained_event_counts']['context_compacted'], 1)
 

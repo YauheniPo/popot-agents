@@ -44,13 +44,13 @@ class PhoenixProviderTests(unittest.TestCase):
                           'base_url': 'https://test.example/v1',
                           'api_key_env': 'TEST_API_KEY', 'models': ['test/model']}]
 
-    def test_configuration_declares_real_models_and_nous_defaults(self):
-        settings = self.module.load_settings()
-        self.assertEqual({p['name'] for p in settings},
-                         {'OpenRouter', 'NVIDIA NIM', 'Ollama Cloud', 'Nous Research'})
-        nous = next(p for p in settings if p['name'] == 'Nous Research')
-        self.assertIn('user=phoenix-local', nous['extra_body']['tags'])
-        self.assertTrue(all(p['models'] and p['api_key_env'] for p in settings))
+    def test_catalog_and_body_defaults_are_preserved_for_configured_providers(self):
+        import tempfile
+        configured = [{**self.settings[0], 'route': 'custom-route', 'extra_body': {'tags': ['fixture-tag']}}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text(json.dumps({'x-providers': configured}))
+            self.assertEqual(self.module.load_settings(path), configured)
 
     def test_redeploy_preserves_ids_rotates_keys_and_leaves_other_providers_alone(self):
         api = FakeAPI()
@@ -88,6 +88,7 @@ class PhoenixProviderTests(unittest.TestCase):
         import tempfile
         for change in ({'base_url': 'https://user:secret@example.com/v1'},
                        {'models': []}, {'models': ['same', 'same']},
+                       {'route': 'invalid/route'},
                        {'api_key_env': 'a secret value'}, {'extra_body': []}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'config.json'

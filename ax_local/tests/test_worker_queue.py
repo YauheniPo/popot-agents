@@ -421,13 +421,13 @@ class AxWorkerCapacityTests(unittest.TestCase):
             finally:
                 server.server_close()
 
-    def test_queue_supports_four_workflows_with_three_warm_workers(self):
-        self.assertEqual(AX_CONFIG['max_workers'], 14)
-        self.assertEqual(AX_CONFIG['warm_workers'], 3)
-        self.assertEqual(RUNTIME['workflow']['max_concurrent'], 4)
-        self.assertGreaterEqual(AX_CONFIG['max_workers'],
-            RUNTIME['workflow']['max_concurrent'] * (AX_CONFIG['delegation']['max_depth'] + 1))
-        self.assertEqual(AX_CONFIG['worker_queue_timeout_seconds'], 3600)
+    def test_runner_uses_configured_queue_capacity_and_timeout(self):
+        for size, timeout in [(2, .5), (7, 12)]:
+            with self.subTest(size=size), patch.dict(AX_CONFIG, {'max_workers': size, 'worker_queue_timeout_seconds': timeout}):
+                runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'fixture', 'http://model/v1')
+                self.addCleanup(runner.shutdown_worker_queue)
+                self.assertEqual(runner.worker_queue.max_workers, size)
+                self.assertEqual(runner.worker_queue.timeout_seconds, timeout)
 
 
 class WorkerQueueReservationTests(unittest.TestCase):

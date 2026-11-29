@@ -1,5 +1,6 @@
 """Run frozen model/parameter variants with bounded parallelism and publish paired comparisons."""
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 import json
@@ -10,14 +11,14 @@ import shutil
 
 from evals import exclusive, save
 from evals.compare import compare, load, render
-from evals.settings import load_config, validate_config
+from evals.settings import load_config, validate_config, positive_count
 from evals.names import experiment_name
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_models=None):
+def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_models=None, rating_reference=None):
     config = dict(config)
     if repetitions is not None:
         config['repetitions'] = repetitions
@@ -29,13 +30,24 @@ def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_mo
     slots = concurrency * (AX_CONFIG['delegation']['max_depth'] + 1) + AX_CONFIG['warm_workers']
     if concurrency > 1 and slots > AX_CONFIG['max_workers']:
         raise ValueError(f'Parallel evals need {slots} worker slots including reserve; max_workers={AX_CONFIG["max_workers"]}')
-    known = {c['id'] for c in json.loads((ROOT / 'evals/cases.json').read_text())}
+    all_cases = json.loads((ROOT / 'evals/cases.json').read_text())
+    known = {c['id'] for c in all_cases}
     if set(cases) - known:
         raise ValueError('Unknown case')
+    if rating_reference is not None and not resume:
+        from evals.rating import validate_reference
+        from evals.scoring import settings, SELF_INSTRUCTION
+        reference = json.loads(Path(rating_reference).read_text())
+        validate_reference(reference)
+        instruction = SELF_INSTRUCTION if settings()['self_assessment'] else ''
+        selected = [{**c, 'task': c['task'] + instruction} for c in all_cases if not cases or c['id'] in cases]
+        suite = hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+        if reference.get('suite_sha256') != suite or reference.get('memory_mode') != 'disabled':
+            raise ValueError('Rating reference is incompatible with this suite/memory mode; no agents started')
     if not resume:
         output.mkdir(parents=True, exist_ok=False)
     with exclusive(output / '.matrix.lock'):
-        return _run(output, config, cases=cases, resume=resume)
+        return _run(output, config, cases=cases, resume=resume, rating_reference=rating_reference)
 
 
 def _launch(job):
@@ -57,7 +69,7 @@ def _cancel(jobs):
     return errors
 
 
-def _run(output, config, *, cases, resume):
+def _run(output, config, *, cases, resume, rating_reference=None):
     if resume:
         manifest = json.loads((output / 'matrix.json').read_text())
         previous = {**manifest['configuration'], 'parallel_models': manifest['configuration'].get('parallel_models', 1)}
@@ -119,6 +131,7 @@ def _run(output, config, *, cases, resume):
             if name == config['baseline']:
                 command.append('--baseline')
         env = {**os.environ, 'POPOT_EVAL_REPO_ROOT': str(ROOT),
+               'POPOT_EVAL_MATRIX_RUN': '1',
                'POPOT_EVAL_LAUNCHER_ROOT': str(snapshot), 'POPOT_EVAL_OUTPUT': str(output / name), 'POPOT_EVAL_SKIP_RUNTIME': '1',
                'POPOT_EVAL_BASELINE': '1' if name == config['baseline'] else '0'}
         jobs.append({'name': name, 'command': command, 'env': env, 'cancel_file': cancel,
@@ -145,6 +158,19 @@ def _run(output, config, *, cases, resume):
                 manifest['comparisons'][name] = result
             except Exception as exc:
                 failed(name, exc)
+        try:
+            from evals.rating import write_ratings, policy
+            save(output / 'matrix.json', manifest)
+            baseline = load(output / config['baseline'] / 'baseline')
+            rated = write_ratings(output, reference=rating_reference,
+                                  rules=policy(snapshot / 'rating-policy.json') if (snapshot / 'rating-policy.json').exists() else policy(),
+                                  publish_metrics=baseline['config'].get('monitoring_enabled') is True)
+            manifest['ratings'] = {name: {k: row[k] for k in ('score', 'lower', 'upper', 'provisional', 'recommendation')}
+                                   for name, row in rated.items()}
+            if any(r.get('monitoring', {}).get('ok') is False for r in rated.values()):
+                raise RuntimeError('Rating publication failed; saved measurements can be resumed')
+        except Exception as exc:
+            failed('rating', exc)
 
     pending, queue = {}, iter(jobs)
     executor = ThreadPoolExecutor(max_workers=concurrency)
@@ -206,8 +232,9 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--variant', action='append', help='Select configured variants; include the baseline')
     parser.add_argument('--baseline', help='Override the configured baseline variant')
+    parser.add_argument('--rating-reference', type=Path, help='Frozen rating-reference.json to reuse across matrices')
     parser.add_argument('--case', action='append', default=[])
-    parser.add_argument('--repetitions', type=int, choices=range(1, 4))
+    parser.add_argument('--repetitions', type=positive_count)
     parser.add_argument('--parallel-models', type=int, choices=range(1, 6), help='Maximum simultaneously measured model variants')
     parser.add_argument('--resume', action='store_true', help='Resume saved publication; never repeat an incomplete capture')
     args = parser.parse_args()
@@ -219,7 +246,7 @@ def main():
     if args.baseline:
         config['baseline'] = args.baseline
     run(args.output.resolve(), config, cases=args.case, repetitions=args.repetitions, resume=args.resume,
-        parallel_models=args.parallel_models)
+        parallel_models=args.parallel_models, rating_reference=args.rating_reference)
 
 
 if __name__ == '__main__':

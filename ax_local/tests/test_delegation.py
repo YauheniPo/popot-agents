@@ -63,6 +63,31 @@ class FakeRunner:
 
 
 class DelegationTests(unittest.TestCase):
+    def test_repository_bundle_is_validated_pinned_and_stored_only_for_authorized_sender(self):
+        import base64
+        import hashlib
+        payload = {'revision': 'a' * 40, 'content': base64.b64encode(b'bundle fixture').decode(),
+                   'sha256': hashlib.sha256(b'bundle fixture').hexdigest()}
+        grant = self.service.grants[self.parent]
+        grant.config.update(tools=['bash'], permissions={'shell': True}, allowed_roles=['qa_engineer'])
+        self.roles['tech_lead'].update(grant.config)
+        params = {'message': {'messageId': 'bundle', 'role': 'ROLE_USER', 'parts': [{'text': 'verify'}],
+                             'metadata': {'revision': payload['revision'], 'repository_bundle': payload}}}
+        with self.service.turn(self.parent, 5):
+            task = self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', params)['task']
+            self.wait_task(task['id'], role='qa_engineer')
+            saved = self.store.get(task['id'])['roleConfig']['_ax_delegation']
+            self.assertEqual(saved.get('repository_bundle'), payload)
+            bad = json.loads(json.dumps(params))
+            bad['message']['messageId'] = 'bad-bundle'
+            bad['message']['metadata']['repository_bundle']['sha256'] = '0' * 64
+            with self.assertRaises(A2AError):
+                self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', bad)
+            grant.config['permissions']['shell'] = False
+            params['message']['messageId'] = 'no-shell'
+            with self.assertRaises(A2AError):
+                self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', params)
+
     def test_retained_verifiers_leave_capacity_for_fixes_and_can_resume(self):
         from ax_local.api.worker_queue import WorkerQueue
         self.runner.worker_queue = pool = WorkerQueue(7, 1)

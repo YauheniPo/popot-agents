@@ -3,6 +3,7 @@
 Uses Phoenix's installed SDK in its container. No model calls or task replay.
 """
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,7 +18,7 @@ def identifier(value, width=16):
     return hashlib.sha256(value.encode()).hexdigest()[:width]
 
 
-def build_spans(row, events, experiment, *, model_records=()):
+def build_spans(row, events, experiment, *, model_records=(), config=None):
     root_key = f"{experiment}/{row['case_id']}/{row['repetition']}"
     trace_id, root_id = identifier(root_key, 32), identifier(root_key)
     root_sid = row.get('session_id') or 'root'
@@ -45,6 +46,20 @@ def build_spans(row, events, experiment, *, model_records=()):
     spans[0]['attributes'].update(payload_attributes('output', {
         'answer': row.get('result', {}).get('answer'), 'outcome': row.get('outcome'),
         'checks': row.get('checks'), 'passed': row['passed']}))
+    if config is not None:
+        def fingerprint(value):
+            return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+        fixed = {k: config.get(k) for k in ('suite_sha256', 'memory_mode', 'harness', 'worker_image', 'source_sha256', 'roles')}
+        settings = config.get('evals', config.get('baseline', {}))
+        fixed.update(workflow=settings.get('workflow'), parallel_models=settings.get('parallel_models', 1))
+        spans[0]['attributes'].update({
+            'baseline.task_sha256': fingerprint({'suite': config.get('suite_sha256'), 'case': row['case_id']}),
+            'baseline.parameters_sha256': fingerprint(config.get('profiles')),
+            'baseline.observed': json.dumps({'metrics': row.get('metrics', {}),
+                'usage_complete': row.get('usage_complete'), 'model_pin_verified': row.get('model_pin_verified')})})
+        if all(fixed[k] for k in ('suite_sha256', 'memory_mode', 'harness', 'worker_image', 'source_sha256', 'roles', 'workflow')):
+            spans[0]['attributes']['baseline.environment_sha256'] = fingerprint(fixed)
     sessions = {}
     for event in events:
         event = safe_value(event, sensitive_values(event))
@@ -225,6 +240,9 @@ def build_spans(row, events, experiment, *, model_records=()):
                       'start': judged['started_at_ns'], 'end': judged['finished_at_ns'],
                       'attributes': {'llm.model_name': judged.get('model') or judged['requested_model'],
                                      'popot.evaluation': 'judge_score',
+                                     **({'popot.evaluation.raw_score': judged['raw_score'],
+                                         'popot.evaluation.constraints': judged.get('constraints', [])}
+                                        if judged.get('raw_score') is not None else {}),
                                      **({'llm.token_count.total': judged['tokens']} if judged.get('tokens') is not None else {})},
                       'events': [], 'error': judged.get('status') != 'ok'})
     return spans
@@ -373,7 +391,7 @@ def _export(directory, *, baseline, endpoint):
             with (directory / row['trace_file']).open() as source:
                 events = [json.loads(line) for line in source]
             sessions = {row.get('session_id'), *(e.get('agent_session_id') for e in events)}
-            records = build_spans(row, events, experiment['id'],
+            records = build_spans(row, events, experiment['id'], config=config,
                                   model_records=model_records(capture_path, sessions))
             contexts = {s['id']: SpanContext(int(s['trace'], 16), int(s['id'], 16), False, TraceFlags(1)) for s in records}
             spans = [ReadableSpan(name=s['name'], context=contexts[s['id']], parent=contexts.get(s['parent']),
@@ -403,7 +421,8 @@ def _export(directory, *, baseline, endpoint):
                     run = recorded_run(endpoint, key, experiment['id'], examples[row['case_id']],
                                        row['repetition'], records[0]['trace'])
                 journal['runs'][row_key] = {'run_id': run['id'], 'trace_id': records[0]['trace'],
-                                            'spans': len(spans), 'evaluations_complete': False}
+                                            'spans': len(spans), 'trace_spans': dict(Counter(s['trace'] for s in records)),
+                                            'evaluations_complete': False}
                 save(journal_path, journal)
             for name, value in {'success': row['passed'], 'functional_success': row['functional_passed'],
                                 'false_completion': row['false_completion'], **row['checks']}.items():
@@ -427,7 +446,9 @@ def _export(directory, *, baseline, endpoint):
                     explanation=safe_value(source.get('explanation')),
                     metadata={'optimization_direction': METRICS[name][0], 'source': name,
                               'judge_fingerprint': config.get('judge_fingerprint'),
-                              'measurement_status': source.get('status'), 'error_type': source.get('error_type')},
+                              'measurement_status': source.get('status'), 'error_type': source.get('error_type'),
+                              **({'raw_score': source.get('raw_score'), 'constraints': source.get('constraints', [])}
+                                 if name == 'judge_score' else {})},
                     trace_id=judge_trace if name == 'judge_score' else records[0]['trace'])
             journal['runs'][row_key]['evaluations_complete'] = True
             save(journal_path, journal)
@@ -438,6 +459,7 @@ def _export(directory, *, baseline, endpoint):
     from evals.phoenix_providers import API
     api = API(endpoint, key)
     journal['display_name'] = rename(api, config, experiment['id'])
+    journal['project_name'] = experiment['project_name']
     journal['series_display_name'] = dataset_label(api, dataset.id)
     if baseline:
         api.query(

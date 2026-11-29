@@ -17,6 +17,13 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ManagedConfigTests(unittest.TestCase):
+    def test_eval_permissions_do_not_duplicate_manual_grants(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        variants = json.loads((root / 'evals/config.json').read_text())['x-evals']['variants']
+        manual = set(config['apiKey']['permissions'].get('allowedModels', []))
+        self.assertFalse(manual & {variant['model'] for variant in variants})
+
     def test_gateway_enables_credential_redaction(self):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
@@ -26,10 +33,15 @@ class ManagedConfigTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         settings = json.loads((root / 'config/omniroute/settings.json').read_text())
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
-        allowed = {target['model'] for combo in combos.values() for target in combo['models']}
-        allowed.update(settings['apiKey']['permissions'].get('allowedModels', []))
         variants = json.loads((root / 'evals/config.json').read_text())['x-evals']['variants']
-        self.assertEqual({variant['model'] for variant in variants} - allowed, set())
+        models = [variant['model'] for variant in variants]
+        environment = {item['apiKeyEnv']: 'test-' + provider for provider, item in settings['providers'].items()}
+        environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
+        gateway = Gateway()
+        provision(gateway, settings, combos, environment, eval_models=models)
+        key = gateway.state['apiKeys'][0]
+        self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertLessEqual(set(models), set(key['allowedModels']))
 
     def test_only_two_distinct_managed_routes_remain(self):
         root = Path(__file__).resolve().parents[2]
@@ -165,6 +177,30 @@ class ProvisionTests(unittest.TestCase):
 
     def apply(self):
         return provision(self.gateway, self.config, self.combos, self.env)
+
+    def test_eval_models_extend_permissions_and_reconcile_removal_without_changing_combos(self):
+        self.config['apiKey']['permissions']['allowedModels'] = ['nvidia/manual']
+        models = ['nvidia/eval-only', 'openrouter/code:free', 'nvidia/eval-only']
+        provision(self.gateway, self.config, self.combos, self.env, eval_models=models)
+        key = self.gateway.state['apiKeys'][0]
+        self.assertEqual(key['allowedModels'], ['openrouter/code:free', 'nvidia/backup',
+                                                'nvidia/manual', 'nvidia/eval-only'])
+        self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertEqual([t['model'] for t in self.gateway.state['combos'][0]['models']],
+                         ['openrouter/code:free', 'nvidia/backup'])
+        writes = len(self.gateway.writes)
+        provision(self.gateway, self.config, self.combos, self.env, eval_models=models)
+        self.assertEqual(len(self.gateway.writes), writes)
+        provision(self.gateway, self.config, self.combos, self.env, eval_models=['nvidia/new-eval'])
+        self.assertEqual(key['allowedModels'], ['openrouter/code:free', 'nvidia/backup',
+                                                'nvidia/manual', 'nvidia/new-eval'])
+
+    def test_invalid_eval_routes_are_rejected_before_any_gateway_request(self):
+        for models in (['*'], ['unknown/model'], ['nvidia/'], ['nvidia/model with spaces'], [None], 'nvidia/model'):
+            with self.subTest(models=models), patch.object(self.gateway, 'request') as request:
+                with self.assertRaises(ProvisionError):
+                    provision(self.gateway, self.config, self.combos, self.env, eval_models=models)
+                request.assert_not_called()
 
     def test_explicit_direct_models_extend_allowlist_without_changing_fallbacks(self):
         self.config['apiKey']['permissions']['allowedModels'] = ['nvidia/eval-only', 'nvidia/backup']
@@ -314,13 +350,16 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings = Path(directory) / 'settings.json'
             combos = Path(directory) / 'combos.json'
+            evals = Path(directory) / 'evals.json'
             settings.write_text('{"settings":"custom"}')
             combos.write_text('{"combos":"custom"}')
-            args = ['omniroute', '--config', str(settings), '--combos', str(combos)]
+            evals.write_text('{"x-evals":{"variants":[{"model":"nvidia/eval-only"}]}}')
+            args = ['omniroute', '--config', str(settings), '--combos', str(combos), '--evals-config', str(evals)]
             with patch('sys.argv', args), patch('ax_local.omniroute.provision', return_value={'apiKeys': 1}) as apply, \
                  redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(main(), 0)
             self.assertEqual(apply.call_args.args[1:3], ({'settings': 'custom'}, {'combos': 'custom'}))
+            self.assertEqual(apply.call_args.kwargs['eval_models'], ['nvidia/eval-only'])
             self.assertIn('configuration verified', output.getvalue())
             settings.write_text('not JSON')
             with patch('sys.argv', args), patch('ax_local.omniroute.provision') as apply, \
@@ -328,6 +367,17 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
             apply.assert_not_called()
             self.assertIn('check configuration files', output.getvalue())
+
+    def test_invalid_eval_configuration_fails_before_provisioning(self):
+        from ax_local.omniroute import main
+        with tempfile.TemporaryDirectory() as directory:
+            evals = Path(directory) / 'evals.json'
+            for variants in ([], {}, [None], [{}]):
+                evals.write_text(json.dumps({'x-evals': {'variants': variants}}))
+                with self.subTest(variants=variants), patch('sys.argv', ['omniroute', '--evals-config', str(evals)]), \
+                        patch('ax_local.omniroute.provision') as provision, redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(), 1)
+                provision.assert_not_called()
 
     def test_provisioning_failure_is_reported_as_a_failed_command(self):
         from ax_local.omniroute import main
@@ -397,6 +447,46 @@ class ApiTests(unittest.TestCase):
                 api.request('POST', '/api/providers', {'apiKey': 'private-secret'})
         self.assertNotIn('private-secret', str(result.exception))
         self.assertIn('HTTP 400', str(result.exception))
+
+
+class ConfigPathSafetyTests(unittest.TestCase):
+    """CLI-supplied config paths must not escape the repository (path traversal)."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[2]
+
+    def test_read_config_accepts_in_repo_path(self):
+        from ax_local.omniroute import _read_config_file
+        cfg = self.root / 'config/omniroute/settings.json'
+        self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_accepts_temp_path(self):
+        from ax_local.omniroute import _read_config_file
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'settings.json'
+            cfg.write_text('{"settings": "custom"}')
+            self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_rejects_absolute_system_path(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "must point inside"):
+            _read_config_file(Path("/etc/passwd"), "--evals-config", self.root)
+
+    def test_read_config_rejects_relative_traversal(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "traverse|point inside"):
+            _read_config_file(Path("../README.md"), "--combos", self.root)
+
+    def test_read_config_rejects_symlink_outside_repo(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        link = self.root / "config/omniroute/evil-link.json"
+        try:
+            link.symlink_to("/etc/passwd")
+            with self.assertRaisesRegex(ProvisionError, "must point inside"):
+                _read_config_file(link, "--config", self.root)
+        finally:
+            if link.exists() or link.is_symlink():
+                link.unlink()
 
 
 if __name__ == '__main__':

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from urllib import error, request
 from urllib.parse import quote, urlsplit
 import uuid
@@ -69,6 +70,29 @@ def named(items, name):
     if len(matches) > 1:
         raise ProvisionError('Duplicate managed name; resolve it before provisioning')
     return matches[0] if matches else None
+
+
+def _read_config_file(path: Path, label: str, base: Path) -> str:
+    """Read a config file whose CLI-supplied path is confined to a safe tree.
+
+    CLI arguments such as --config/--combos/--evals-config are untrusted input
+    (they can be injected by an LLM). The resolved path is confined to `base`
+    (the repository root) or the system temporary directory (ad-hoc config
+    files passed on the command line). Anything else - path traversal with
+    ``..``, symlinks, or absolute system files such as /etc/passwd - is
+    rejected, which blocks path-traversal reads of arbitrary files.
+    """
+    if ".." in path.parts:
+        raise ProvisionError("%s must not traverse directories" % label)
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        try:
+            resolved.relative_to(Path(tempfile.gettempdir()).resolve())
+        except ValueError:
+            raise ProvisionError("%s must point inside %s" % (label, base))
+    return resolved.read_text()
 
 
 def secret(environ, name):
@@ -166,17 +190,16 @@ def apply_combos(api, combos, connections, existing_combos):
             api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), combo)
 
 
-def _direct_models(key_config, providers):
-    direct_models = key_config['permissions'].get('allowedModels', [])
-    if not isinstance(direct_models, list) or any(
+def _direct_models(routes, providers, label, accepted_types):
+    if not isinstance(routes, accepted_types) or any(
             not isinstance(model, str) or '*' in model or any(char.isspace() for char in model)
             or model.partition('/')[0] not in providers or not model.partition('/')[2]
-            for model in direct_models):
-        raise ProvisionError('Direct allowedModels must reference explicit models of configured providers')
-    return direct_models
+            for model in routes):
+        raise ProvisionError(f'{label} must reference explicit models of configured providers')
+    return routes
 
 
-def provision(api, config, combos, environ):
+def provision(api, config, combos, environ, *, eval_models=()):
     # Resolve every reference and secret before the first remote mutation.
     config, combos = copy.deepcopy(config), copy.deepcopy(combos)
     providers = config['providers']
@@ -186,7 +209,8 @@ def provision(api, config, combos, environ):
     credentials = {provider: secret(environ, item['apiKeyEnv'])
                    for provider, item in providers.items()}
     models = configured_models(providers, combos)
-    models.extend(_direct_models(key_config, providers))
+    models.extend(_direct_models(key_config['permissions'].get('allowedModels', []), providers, 'Direct allowedModels', list))
+    models.extend(_direct_models(eval_models, providers, 'Eval models', (list, tuple)))
 
     api.request('POST', '/api/auth/login', {'password': password})
     # The native export is kept only in memory. It lets us match an existing
@@ -241,11 +265,16 @@ def main():
     parser.add_argument('--url', default=os.environ.get('OMNIROUTE_URL', 'https://127.0.0.1:20128'))
     parser.add_argument('--config', type=Path, default=ROOT / 'config/omniroute/settings.json')
     parser.add_argument('--combos', type=Path, default=ROOT / 'config/omniroute/combos.json')
+    parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
-        config = json.loads(args.config.read_text())
-        combos = json.loads(args.combos.read_text())
-        result = provision(Api(args.url), config, combos, os.environ)
+        config = json.loads(_read_config_file(args.config, "--config", ROOT))
+        combos = json.loads(_read_config_file(args.combos, "--combos", ROOT))
+        variants = json.loads(_read_config_file(args.evals_config, "--evals-config", ROOT))["x-evals"]["variants"]
+        if not isinstance(variants, list) or not variants:
+            raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
+        result = provision(Api(args.url), config, combos, os.environ,
+                           eval_models=[variant['model'] for variant in variants])
     except ProvisionError as exc:
         print(f'OmniRoute provisioning failed: {exc}', file=sys.stderr)
         return 1

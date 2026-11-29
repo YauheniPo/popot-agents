@@ -65,6 +65,7 @@ services:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
+      POPOT_OMNIROUTE_CONFIG_SHA256: ${POPOT_OMNIROUTE_CONFIG_SHA256:-}
       PYTHONDONTWRITEBYTECODE: "1"
     command:
       - python
@@ -73,9 +74,12 @@ services:
       - /config/omniroute/settings.json
       - --combos
       - /config/omniroute/combos.json
+      - --evals-config
+      - /evals/config.json
     volumes:
       - ./omniroute.py:/bootstrap/omniroute.py:ro
       - ../config:/config:ro
+      - ../evals/config.json:/evals/config.json:ro
       - type: volume
         source: omniroute-tls
         target: /run/popot-tls

@@ -12,7 +12,63 @@ from evals.metrics import measure, publish_report
 from popot_agents.artifacts import validate_artifacts
 
 
+def proxy_receipts(directory):
+    path = directory / 'model-spans.jsonl'
+    if not path.exists():
+        return []
+    calls = []
+    with path.open() as capture:
+        for line in capture:
+            span = json.loads(line)
+            attrs = span['attributes']
+            sid, rid = attrs.get('popot.agent_session_id'), attrs.get('popot.request_id')
+            if not sid or not rid:
+                continue
+            requested = attrs.get('popot.requested_model', '')
+            usage = {field + '_tokens': attrs['llm.token_count.' + field]
+                     for field in ('prompt', 'completion', 'total')
+                     if type(attrs.get('llm.token_count.' + field)) is int
+                     and attrs['llm.token_count.' + field] >= 0}
+            tokens = usage.get('total_tokens')
+            if tokens is None and {'prompt_tokens', 'completion_tokens'} <= usage.keys():
+                tokens = usage['prompt_tokens'] + usage['completion_tokens']
+            status = attrs.get('http.response.status_code', 502)
+            calls.append({'id': span['context']['span_id'], 'session_id': sid, 'request_id': rid,
+                          'requested_model': requested, 'provider': requested.partition('/')[0],
+                          'model': attrs.get('llm.model_name') if status < 400 else None,
+                          'started_at': span['start_time'], 'status': status,
+                          'error': status >= 400, 'tokens': tokens, 'usage': usage, 'source': 'proxy'})
+    return calls
+
+
+def merge_receipts(gateway, proxy):
+    # A gateway can make multiple billed attempts for one worker request.
+    # Keep those receipts; proxy usage is a fallback, never an added charge.
+    merged, requests, seen = [], {}, set()
+    for index, call in enumerate(gateway):
+        key = (call.get('session_id'), call.get('request_id'))
+        receipt = (*key, call.get('id', index))
+        if receipt not in seen:
+            seen.add(receipt)
+            merged.append(dict(call))
+            requests.setdefault(key, []).append(merged[-1])
+    for call in proxy:
+        key = (call.get('session_id'), call.get('request_id'))
+        matches = requests.get(key, [])
+        if not matches:
+            merged.append(dict(call))
+            requests[key] = [merged[-1]]
+        elif len(matches) == 1:
+            existing = matches[0]
+            if existing.get('tokens') is None:
+                existing['tokens'] = call.get('tokens')
+            existing['usage'] = {**(call.get('usage') or {}), **(existing.get('usage') or {})}
+    return merged
+
+
 def enrich(report, calls, directory, config):
+    proxy = proxy_receipts(directory)
+
     # Older captures stored evaluator failures in the scored results.
     measured = []
     for row in report['results']:
@@ -32,9 +88,11 @@ def enrich(report, calls, directory, config):
                 artifacts = validate_artifacts(meta.get('outcome', {}).get('artifacts', []))
                 delivered |= any(a.get('name') == 'handoff.txt' and a.get('content') == 'CHILD_HANDOFF_OK\n' for a in artifacts)
             row['observed'].update(child_ids=children, child_artifact=delivered)
-        own = [c for c in calls if c['root_session_id'] == row['session_id']]
-        row['gateway_calls'] = own
         events = [json.loads(x) for x in (directory / row['trace_file']).read_text().splitlines()]
+        sessions = {row['session_id'], *(e.get('agent_session_id') for e in events)}
+        own = merge_receipts([c for c in calls if c.get('root_session_id') == row['session_id']],
+                             [{**c, 'root_session_id': row['session_id']} for c in proxy if c['session_id'] in sessions])
+        row['gateway_calls'] = own
         row['event_counts'] = dict(Counter(e.get('event') for e in events))
         counts = row['event_counts']
         row['tokens_known'] = sum(c['tokens'] for c in own if c['tokens'] is not None)
@@ -47,9 +105,11 @@ def enrich(report, calls, directory, config):
             expected = {(e.get('agent_session_id'), e['request_id']) for e in requests}
             captured = {(c.get('session_id'), c.get('request_id')) for c in own}
             requests_matched = expected == captured
-            row['usage_complete'] = bool(own) and requests_matched and all(c['tokens'] is not None for c in own)
+            row['usage_complete'] = bool(own) and expected <= captured and all(c['tokens'] is not None for c in own)
             row['usage_audit'] = {'method': 'request_id', 'expected_requests': len(expected),
-                                 'captured_requests': len(captured), 'missing_requests': len(expected - captured)}
+                                 'captured_requests': len(captured), 'missing_requests': len(expected - captured),
+                                 'extra_requests': len(captured - expected),
+                                 'unknown_usage_requests': sum(c['tokens'] is None for c in own)}
         row['tokens'] = row['tokens_known'] if row['usage_complete'] else None
         model = config['primary_model']
         provider, _, short_model = model.partition('/')

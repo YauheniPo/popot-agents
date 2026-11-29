@@ -12,10 +12,12 @@ from urllib.parse import urlsplit
 
 def load_settings(path=None):
     settings = json.loads(Path(path or Path(__file__).with_name('config.json')).read_text())['x-providers']
-    names, endpoints = set(), set()
+    names, endpoints, routes = set(), set(), set()
     for item in settings:
         url = urlsplit(item['base_url'])
+        route = item.get('route', item['provider'])
         if (not item['name'] or item['name'] in names or item['base_url'] in endpoints
+                or not isinstance(route, str) or not re.fullmatch(r'[a-z][a-z0-9-]*', route) or route in routes
                 or url.scheme != 'https' or not url.hostname or url.username or url.password
                 or url.query or url.fragment
                 or not re.fullmatch(r'[A-Z][A-Z0-9_]*', item['api_key_env'])
@@ -25,6 +27,7 @@ def load_settings(path=None):
             raise ValueError('Invalid Phoenix provider configuration')
         names.add(item['name'])
         endpoints.add(item['base_url'])
+        routes.add(route)
     return settings
 
 

@@ -1,4 +1,4 @@
-"""Run-level observations and OTLP gauges for the existing local collector."""
+"""Run-level observations and OTLP gauges persisted by the local Prometheus."""
 from collections import Counter
 import json
 import hashlib
@@ -16,7 +16,7 @@ from urllib import request
 METRICS = {
     'objective_score': ('MAXIMIZE', 'Проверенный успех', 'percentunit'),
     'functional_success': ('MAXIMIZE', 'Функциональные проверки', 'percentunit'),
-    'judge_score': ('MAXIMIZE', 'Оценка judge', 'percentunit'),
+    'judge_score': ('MAXIMIZE', 'Оценка LLM judge (вес 0%)', 'percentunit'),
     'self_score': ('NONE', 'Самооценка агента', 'percentunit'),
     'false_completion': ('MINIMIZE', 'Ложное завершение', 'percentunit'),
     'latency_seconds': ('MINIMIZE', 'Длительность', 's'),
@@ -82,17 +82,38 @@ def publish_report(report, config, *, phoenix_url='', display_name='', series_di
     identity = labels(config)
     done, planned = len(report['results']), report.get('planned_runs', 0)
     result = emit(identity, {'completed_runs': done, 'planned_runs': planned,
-                            'progress': done / planned if planned else 0}, kind='progress')
+                            'progress': done / planned if planned else 0,
+                            **{metric + '_scored_runs': sum(numeric(row.get('metrics', {}).get(metric + '_score'))
+                                                          for row in report['results'])
+                               for metric in ('judge', 'self')}}, kind='progress')
     complete = bool(report.get('finished_at')) and done == planned and planned > 0
     if complete:
         values = aggregate(report['results'])
         sent = emit(identity, values)
         result['ok'] &= sent['ok']
+        result['ok'] &= publish_capture(report, config)['ok']
     if phoenix_url:
         sent = publish_info(config, phoenix_url=phoenix_url, display_name=display_name,
                             series_display_name=series_display_name)
         result['ok'] &= sent['ok']
     return result
+
+
+def publish_capture(report, config):
+    """Persist the comparison guards without task content or raw model receipts."""
+    from evals.compare import compare
+
+    trials = [(row.get('case_id'), row.get('repetition')) for row in report['results']]
+    known = bool(trials) and all(isinstance(case, str) and case and type(repetition) is int
+                                for case, repetition in trials)
+    capture = {'config': config, 'report': report}
+    verified = known and compare(capture, capture)['comparable']
+    identity = {**labels(config), 'suite_sha256': config.get('suite_sha256') or '',
+                'memory_mode': config.get('memory_mode') or '',
+                'matrix': config.get('run_id') or '',
+                'judge_fingerprint': config.get('judge_fingerprint') or '',
+                'trial_set': hashlib.sha256(json.dumps(sorted(trials)).encode()).hexdigest() if known else ''}
+    return emit(identity, {'verified': int(verified)}, kind='capture')
 
 
 def publish_info(config, *, phoenix_url, display_name='', series_display_name=''):
@@ -108,11 +129,38 @@ def publish_info(config, *, phoenix_url, display_name='', series_display_name=''
 
 
 def publish_comparison(result, baseline, candidate):
-    identity = {**labels(candidate), 'baseline': baseline['experiment_name']}
-    first = emit(identity, {k: v['improvement'] for k, v in result['metrics'].items()}, kind='improvement')
+    return publish_comparisons([(result, baseline, candidate)])
+
+
+def publish_comparisons(comparisons):
+    """Bound OTLP requests while publishing the saved baseline/candidate pairs."""
     verdicts = {'worse': -1, 'same': 0, 'better': 1, 'tradeoff': 2, 'insufficient_data': 3}
-    second = emit(identity, {'comparable': int(result['comparable']), 'verdict': verdicts[result['verdict']]}, kind='comparison')
-    return {'ok': first['ok'] and second['ok']}
+
+    def gauges():
+        for result, baseline, candidate in comparisons:
+            identity = {**labels(candidate), 'baseline': baseline['experiment_name']}
+            yield {'labels': identity, 'values': {k: v['improvement'] for k, v in result['metrics'].items()},
+                   'kind': 'improvement'}
+            yield {'labels': identity, 'values': {'comparable': int(result['comparable']),
+                                                'verdict': verdicts[result['verdict']]}, 'kind': 'comparison'}
+
+    return publish_gauges(gauges())
+
+
+def publish_gauges(gauges):
+    """Replay numeric observations with fresh OTLP timestamps in bounded requests."""
+    body = {'resourceMetrics': []}
+    try:
+        for item in gauges:
+            body['resourceMetrics'].extend(payload(**item)['resourceMetrics'])
+            if len(body['resourceMetrics']) == 64:
+                _post(body)
+                body = {'resourceMetrics': []}
+        if body['resourceMetrics']:
+            _post(body)
+        return {'ok': True}
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {'ok': False, 'error_type': type(exc).__name__}
 
 
 def payload(labels, values, *, kind='value'):
@@ -133,7 +181,7 @@ def _post(body):
     """Let kubectl own credentials; expose only this OTLP path on loopback."""
     from ax_local.config import AX_CONFIG
 
-    path = '/api/v1/namespaces/otel-system/services/http:opentelemetry-collector:4318/proxy/v1/metrics'
+    path = '/api/v1/namespaces/otel-system/services/http:prometheus:9090/proxy/api/v1/otlp/v1/metrics'
     command = ['kubectl', '--context=' + AX_CONFIG['context'], 'proxy', '--address=127.0.0.1',
                '--port=0', '--accept-paths=^' + path + '$']
     if not AX_CONFIG['context'].startswith('kind-'):
@@ -152,9 +200,10 @@ def _post(body):
         call = request.Request('http://127.0.0.1:' + match[1] + path,
                                data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
         with request.build_opener(request.ProxyHandler({})).open(call, timeout=8) as response:
-            result = json.load(response)
+            content = response.read()
+            result = json.loads(content) if content else {}
         if result.get('partialSuccess', {}).get('rejectedDataPoints', 0):
-            raise RuntimeError('Collector rejected eval points')
+            raise RuntimeError('Prometheus rejected eval points')
     finally:
         if child.poll() is None:
             child.terminate()

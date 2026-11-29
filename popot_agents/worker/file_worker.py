@@ -132,6 +132,12 @@ def main() -> None:
         sys.stdout.write(str(path.relative_to(WORKSPACE_ROOT.resolve())))
         return
     arguments = json.load(sys.stdin)
+    if action in {'export_repository', 'receive_repository'}:
+        from popot_agents.repository_handoff import export_repository, receive_repository
+        value = (export_repository(arguments['path'], arguments.get('revision'))
+                 if action == 'export_repository' else receive_repository(arguments))
+        sys.stdout.write(json.dumps(value))
+        return
     if action == 'repository_context':
         sys.stdout.write(json.dumps(repository_context(), ensure_ascii=False))
         return
