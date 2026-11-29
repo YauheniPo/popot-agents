@@ -12,7 +12,7 @@ globalThis.fetch = async function (input, init) {
       { data: { limit: null, limit_remaining: 1000, usage: 0, is_free_tier: true }, models: [] }),
     { headers: { 'Content-Type': 'application/json' } });
   }
-  const paid = url.hostname.endsWith('ollama.com');
+  const paid = url.hostname === 'ollama.com';
   if (paid) paidCalls += 1;
   const prompt = JSON.stringify(body.messages ?? []);
   if (prompt.includes('run-cooldown-primary-failure') && body.model === 'deepseek-v4.1-flash:1017') {

@@ -35,7 +35,10 @@ def git_state(directory, env):
 def run_checks(arguments, root, timeout):
     started = time.monotonic()
     deadline = started + timeout
-    directory = (root / arguments['directory']).resolve()
+    directory_arg = Path(arguments['directory'])
+    if directory_arg.is_absolute() or '..' in directory_arg.parts:
+        raise ValueError('check directory must not escape the workspace')
+    directory = (root / directory_arg).resolve()
     # Check again after crossing the process boundary.
     if not directory.is_relative_to(root.resolve()) or not directory.is_dir():
         raise ValueError('check directory must be inside workspace')
