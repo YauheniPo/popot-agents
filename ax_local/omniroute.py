@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from urllib import error, request
 from urllib.parse import quote, urlsplit
 import uuid
@@ -69,6 +70,29 @@ def named(items, name):
     if len(matches) > 1:
         raise ProvisionError('Duplicate managed name; resolve it before provisioning')
     return matches[0] if matches else None
+
+
+def _read_config_file(path: Path, label: str, base: Path) -> str:
+    """Read a config file whose CLI-supplied path is confined to a safe tree.
+
+    CLI arguments such as --config/--combos/--evals-config are untrusted input
+    (they can be injected by an LLM). The resolved path is confined to `base`
+    (the repository root) or the system temporary directory (ad-hoc config
+    files passed on the command line). Anything else - path traversal with
+    ``..``, symlinks, or absolute system files such as /etc/passwd - is
+    rejected, which blocks path-traversal reads of arbitrary files.
+    """
+    if ".." in path.parts:
+        raise ProvisionError("%s must not traverse directories" % label)
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        try:
+            resolved.relative_to(Path(tempfile.gettempdir()).resolve())
+        except ValueError:
+            raise ProvisionError("%s must point inside %s" % (label, base))
+    return resolved.read_text()
 
 
 def secret(environ, name):
@@ -244,9 +268,9 @@ def main():
     parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
-        config = json.loads(args.config.read_text())
-        combos = json.loads(args.combos.read_text())
-        variants = json.loads(args.evals_config.read_text())['x-evals']['variants']
+        config = json.loads(_read_config_file(args.config, "--config", ROOT))
+        combos = json.loads(_read_config_file(args.combos, "--combos", ROOT))
+        variants = json.loads(_read_config_file(args.evals_config, "--evals-config", ROOT))["x-evals"]["variants"]
         if not isinstance(variants, list) or not variants:
             raise ProvisionError('Eval configuration must contain a nonempty x-evals.variants list')
         result = provision(Api(args.url), config, combos, os.environ,

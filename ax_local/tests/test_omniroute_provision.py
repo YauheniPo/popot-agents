@@ -449,5 +449,45 @@ class ApiTests(unittest.TestCase):
         self.assertIn('HTTP 400', str(result.exception))
 
 
+class ConfigPathSafetyTests(unittest.TestCase):
+    """CLI-supplied config paths must not escape the repository (path traversal)."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[2]
+
+    def test_read_config_accepts_in_repo_path(self):
+        from ax_local.omniroute import _read_config_file
+        cfg = self.root / 'config/omniroute/settings.json'
+        self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_accepts_temp_path(self):
+        from ax_local.omniroute import _read_config_file
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'settings.json'
+            cfg.write_text('{"settings": "custom"}')
+            self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_rejects_absolute_system_path(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "must point inside"):
+            _read_config_file(Path("/etc/passwd"), "--evals-config", self.root)
+
+    def test_read_config_rejects_relative_traversal(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "traverse|point inside"):
+            _read_config_file(Path("../README.md"), "--combos", self.root)
+
+    def test_read_config_rejects_symlink_outside_repo(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        link = self.root / "config/omniroute/evil-link.json"
+        try:
+            link.symlink_to("/etc/passwd")
+            with self.assertRaisesRegex(ProvisionError, "must point inside"):
+                _read_config_file(link, "--config", self.root)
+        finally:
+            if link.exists() or link.is_symlink():
+                link.unlink()
+
+
 if __name__ == '__main__':
     unittest.main()
