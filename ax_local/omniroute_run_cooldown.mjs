@@ -91,9 +91,11 @@ export function installRunCooldown(seconds, root = '/app/.build/next/server/chun
   }});
 }
 
-if (process.env.POPOT_OMNIROUTE_RUN_COOLDOWN === '1') {
-  const version = JSON.parse(readFileSync('/app/package.json', 'utf8')).version;
+export function installPinnedRunCooldown(root) {
+  const version = JSON.parse(readFileSync(root + '/package.json', 'utf8')).version;
   if (version !== '3.8.51') throw new Error('Unsupported OmniRoute run cooldown version ' + version);
-  const config = JSON.parse(readFileSync('/app/popot-omniroute-settings.json', 'utf8'));
-  installRunCooldown(config.routing?.failedTargetCooldownSeconds);
+  const config = JSON.parse(readFileSync(root + '/popot-omniroute-settings.json', 'utf8'));
+  return installRunCooldown(config.routing.failedTargetCooldownSeconds, root + '/.build/next/server/chunks');
 }
+
+if (process.env.POPOT_OMNIROUTE_RUN_COOLDOWN === '1') installPinnedRunCooldown('/app');

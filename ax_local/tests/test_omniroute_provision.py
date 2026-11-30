@@ -257,6 +257,32 @@ class ProvisionTests(unittest.TestCase):
     def apply(self):
         return provision(self.gateway, self.config, self.combos, self.env)
 
+    def test_explicit_compression_can_be_updated(self):
+        self.apply()
+        self.combos['ax-free']['config']['compressionMode'] = 'lite'
+        self.apply()
+        self.assertEqual(self.gateway.state['combos'][0]['config']['compressionMode'], 'lite')
+
+    def test_existing_key_with_another_name_is_not_reassigned(self):
+        self.apply()
+        self.gateway.state['apiKeys'][0]['name'] = 'other'
+        with self.assertRaisesRegex(ProvisionError, 'another named API key'):
+            self.apply()
+
+    def test_refused_compression_reset_is_reported(self):
+        self.apply()
+        self.gateway.state['combos'][0]['config']['compressionMode'] = 'lite'
+        request = self.gateway.request
+
+        def ignore_combo_write(method, path, body=None):
+            if method == 'PUT' and path.startswith('/api/combos/'):
+                return {}
+            return request(method, path, body)
+
+        with patch.object(self.gateway, 'request', side_effect=ignore_combo_write):
+            with self.assertRaisesRegex(ProvisionError, 'inheritance'):
+                self.apply()
+
     def test_nested_combo_is_provisioned_after_its_dependency_without_expanding_permissions(self):
         self.combos = {'paid': {
             'name': 'paid', 'strategy': 'priority',

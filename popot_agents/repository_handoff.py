@@ -37,9 +37,7 @@ def _is_valid_payload(payload):
         return False
     if not isinstance(payload['sha256'], str) or not re.fullmatch(SHA256_PATTERN, payload['sha256']):
         return False
-    if not isinstance(payload['content'], str):
-        return False
-    return True
+    return isinstance(payload['content'], str)
 
 
 def _is_valid_base_revision(payload):
@@ -123,11 +121,7 @@ def export_repository(path, revision=None):
     return payload
 
 
-def capture_repository_artifacts(revision):
-    """Export a local implementation for sibling verification without publishing it."""
-    if not isinstance(revision, str) or not re.fullmatch(REVISION_PATTERN, revision):
-        return False
-    root = tools.WORKSPACE_ROOT.resolve()
+def _workspace_repositories(root):
     inspected = 0
     for directory, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in {
@@ -138,7 +132,34 @@ def capture_repository_artifacts(revision):
             continue
         inspected += 1
         if inspected > 16:
-            break
+            return
+        yield Path(directory)
+
+
+def _write_repository_artifacts(root, payload):
+    if (root / 'artifacts').is_symlink() or any((root / 'artifacts' / name).is_symlink()
+            for name in (REVIEW_REPOSITORY_BUNDLE, REVIEW_REPOSITORY_JSON)):
+        raise ValueError('Repository artifacts must not be symlinks')
+    target = tools.workspace_path('artifacts/' + REVIEW_REPOSITORY_BUNDLE)
+    metadata = tools.workspace_path('artifacts/' + REVIEW_REPOSITORY_JSON)
+    if target.exists() or metadata.exists():
+        try:
+            previous = json.loads(metadata.read_text())
+            if not isinstance(previous, dict) or hashlib.sha256(target.read_bytes()).hexdigest() != previous.get('sha256'):
+                raise ValueError('Repository artifact checksum mismatch')
+        except (ValueError, OSError) as exc:
+            raise ValueError('Reserved repository artifact names contain unrecognized files') from exc
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target.write_bytes(validate_bundle(payload))
+    metadata.write_text(json.dumps({k: v for k, v in payload.items() if k != 'content'}))
+
+
+def capture_repository_artifacts(revision):
+    """Export a local implementation for sibling verification without publishing it."""
+    if not isinstance(revision, str) or not re.fullmatch(REVISION_PATTERN, revision):
+        return False
+    root = tools.WORKSPACE_ROOT.resolve()
+    for directory in _workspace_repositories(root):
         try:
             actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=directory,
                 timeout=5, stderr=subprocess.DEVNULL, env=tools.safe_tool_env()).decode().strip()
@@ -157,21 +178,7 @@ def capture_repository_artifacts(revision):
             # work, rather than packing an unchanged clone's entire history.
             return False
         payload = export_repository(str(Path(directory).relative_to(root)), revision)
-        if (root / 'artifacts').is_symlink() or any((root / 'artifacts' / name).is_symlink()
-                for name in (REVIEW_REPOSITORY_BUNDLE, REVIEW_REPOSITORY_JSON)):
-            raise ValueError('Repository artifacts must not be symlinks')
-        target = tools.workspace_path('artifacts/' + REVIEW_REPOSITORY_BUNDLE)
-        metadata = tools.workspace_path('artifacts/' + REVIEW_REPOSITORY_JSON)
-        if target.exists() or metadata.exists():
-            try:
-                previous = json.loads(metadata.read_text())
-                if not isinstance(previous, dict) or hashlib.sha256(target.read_bytes()).hexdigest() != previous.get('sha256'):
-                    raise ValueError('Repository artifact checksum mismatch')
-            except (ValueError, OSError) as exc:
-                raise ValueError('Reserved repository artifact names contain unrecognized files') from exc
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.write_bytes(validate_bundle(payload))
-        metadata.write_text(json.dumps({k: v for k, v in payload.items() if k != 'content'}))
+        _write_repository_artifacts(root, payload)
         return True
     return False
 

@@ -497,3 +497,15 @@ class ChildRecoveryTests(unittest.TestCase):
         instructions = ' '.join(m['content'] for m in bodies[0]['messages'] if m['role'] == 'system')
         self.assertIn('verification owner', instructions.lower())
 
+
+
+def test_outage_recovery_handles_legacy_or_malformed_receipts():
+    from popot_agents.child_results import ChildResults, _outage_receipts, child_recovery_allowed
+    assert not _outage_receipts({})
+    read = ChildRecoveryTests.tool_receipt('call', 'a')
+    assert not _outage_receipts({'evidence': [None, read.replace('mcp__github__get_file_contents', 'await_tasks')]})
+    failure = ChildRecoveryTests().outage_checkpoint()['failed_delegations'][0][1]
+    failure['previous_recovery_receipts'] = [None]
+    assert not child_recovery_allowed(failure, 1, 2)
+    children = ChildResults({'completed_delegations': {'old': {'outcome': {'artifacts': None}}}})
+    assert children.artifact_catalog() == []

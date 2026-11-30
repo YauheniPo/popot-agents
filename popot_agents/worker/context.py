@@ -26,6 +26,18 @@ def upsert_context(messages, message, *, index=None):
     messages.insert(len(messages) if index is None else index, message)
 
 
+def _artifact_entries(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from _artifact_entries(item)
+    elif isinstance(value, dict):
+        artifacts = value.get('artifacts')
+        if isinstance(artifacts, list):
+            yield from (item for item in artifacts if isinstance(item, dict) and {'name', 'sha256', 'content'} <= item.keys())
+        for item in value.values():
+            yield from _artifact_entries(item)
+
+
 def model_tool_output(output, save_output):
     """Keep native artifact bytes in durable storage rather than the model prompt."""
     try:
@@ -35,25 +47,12 @@ def model_tool_output(output, save_output):
     if not isinstance(data, dict):
         return output
     changed = False
-    def strip(value):
-        nonlocal changed
-        if isinstance(value, list):
-            for item in value:
-                strip(item)
-        elif isinstance(value, dict):
-            artifacts = value.get('artifacts')
-            if isinstance(artifacts, list):
-                for artifact in artifacts:
-                    if isinstance(artifact, dict) and 'name' in artifact and 'sha256' in artifact and 'content' in artifact:
-                        artifact.pop('content')
-                        changed = True
-            for item in value.values():
-                strip(item)
-    strip(data)
+    for artifact in _artifact_entries(data):
+        artifact.pop('content')
+        changed = True
     if not changed:
         return output
-    if isinstance(data, dict):
-        data['outputArtifact'] = save_output(output)
+    data['outputArtifact'] = save_output(output)
     return json.dumps(data, ensure_ascii=False)
 
 

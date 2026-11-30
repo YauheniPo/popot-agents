@@ -24,21 +24,21 @@ _TOOL_RECEIPT = re.compile(
     r' \[sha256=([a-f0-9]{64})\](?: Full output: \S+)?')
 
 
-def _should_skip_receipt(item):
-    """Decide whether a receipt entry should be skipped."""
+def _outage_receipt(item):
+    """Identify a successful tool observation that can justify another attempt."""
     if not isinstance(item, str):
-        return True
+        return None
     match = _TOOL_RECEIPT.fullmatch(item.strip())
     if not match:
-        return True
+        return None
     tool, preview, digest = match.groups()
     if tool in {'await_tasks', 'read_tool_output', 'read_child_artifact'}:
-        return True
+        return None
     if 'context_compacted' in preview or '.tool-results/' in preview or re.search(
             r'^exit_code=(?!0(?:\D|$))|"(?:isError|outcome_unknown|pending)"\s*:\s*true|^\{\s*"error"\s*:',
             preview):
-        return True
-    return False
+        return None
+    return f'{tool}:{digest}'
 
 
 def _outage_receipts(outcome):
@@ -46,13 +46,7 @@ def _outage_receipts(outcome):
     evidence = outcome.get('evidence')
     if not isinstance(evidence, list):
         return set()
-    receipts = set()
-    for item in evidence:
-        if _should_skip_receipt(item):
-            continue
-        tool, preview, digest = _TOOL_RECEIPT.fullmatch(item.strip()).groups()
-        receipts.add(f'{tool}:{digest}')
-    return receipts
+    return {receipt for item in evidence if (receipt := _outage_receipt(item)) is not None}
 
 
 def model_outage_recovery(failure):
@@ -67,6 +61,17 @@ def model_outage_recovery(failure):
         return False
     reported = set(errors)
     return bool(reported & _UPSTREAM_RETRY_ERRORS and reported <= _UPSTREAM_RETRY_ERRORS | _OUTAGE_COMPANION_ERRORS)
+
+
+def _has_new_outage_receipts(failure, outcome, previous):
+    baseline = failure.get('previous_recovery_receipts')
+    if baseline is None:
+        if not previous:
+            return False
+        baseline = _outage_receipts(previous)
+    elif not isinstance(baseline, list) or not all(isinstance(item, str) for item in baseline):
+        return False
+    return bool(_outage_receipts(outcome).difference(baseline))
 
 
 def child_recovery_allowed(failure, used, limit):
@@ -85,14 +90,7 @@ def child_recovery_allowed(failure, used, limit):
                 and outcome['errors'] == previous.get('errors')
                 and set(outcome['errors']) <= _UPSTREAM_RETRY_ERRORS):
             return True
-        baseline = failure.get('previous_recovery_receipts')
-        if baseline is None:
-            if not previous:
-                return False
-            baseline = _outage_receipts(previous)
-        elif not isinstance(baseline, list) or not all(isinstance(item, str) for item in baseline):
-            return False
-        return bool(_outage_receipts(outcome).difference(baseline))
+        return _has_new_outage_receipts(failure, outcome, previous)
     return False
 
 

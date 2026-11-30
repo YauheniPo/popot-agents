@@ -195,6 +195,20 @@ class OperatorChangeTests(unittest.TestCase):
         saved = json.loads((self.root / 'config/omniroute/combos.json').read_text())
         self.assertEqual(saved['ax-free']['models'], desired['models'])
 
+    def test_combo_edit_keeps_gateway_strategy_and_explicit_compression(self):
+        name = 'ax-free'
+        source = self.ops._combos()
+        source[name].pop('strategy', None)
+        source[name]['config']['compressionMode'] = 'lite'
+        before = self.combos[name]
+        models = [target['model'] for target in before['models']]
+        with patch.object(self.ops, '_combos', return_value=source), \
+             patch.object(self.ops, '_combo_defaults', return_value={}), \
+             patch.object(self.ops, 'read_combo', return_value=before):
+            _, _, after, _ = self.ops._combo_change({'name': name, 'models': models})
+        self.assertEqual(after['strategy'], before['strategy'])
+        self.assertEqual(after['config']['compressionMode'], 'lite')
+
     def test_reordering_paid_models_preserves_the_free_combo_fallback(self):
         combo = self.combos['ax-ollama']
         models = [target['model'] for target in reversed(combo['models']) if target['kind'] == 'model']

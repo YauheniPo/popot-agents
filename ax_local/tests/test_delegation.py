@@ -98,6 +98,14 @@ class DelegationTests(unittest.TestCase):
                     self.assertEqual(saved.get('repository_bundle') is not None, expected)
                     if expected:
                         self.assertEqual(saved['repository_bundle']['revision'], revision)
+                        meta['outcome']['artifacts'][0] = {**artifacts[0], 'sha256': '0' * 64}
+                        self.store.save(owner, 'test', [], 'backend_engineer', {
+                            'tools': ['bash'], 'permissions': {'shell': True}, '_ax_delegation': meta})
+                        with self.service.turn(self.parent, 5), self.assertRaisesRegex(A2AError, 'handoff is invalid'):
+                            self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', {
+                                'message': {'messageId': 'invalid-bundle', 'role': 'ROLE_USER',
+                                            'parts': [{'text': 'Verify'}], 'metadata': {'revision': revision}}})
+
 
     def test_catalog_exposes_configured_capabilities_without_credentials(self):
         self.roles['backend_engineer'].update(tools=['bash', 'git_clone'],

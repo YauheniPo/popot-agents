@@ -1,6 +1,10 @@
+import fs, {mkdtempSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {RunCooldown, patchComboRunCooldown} from '../ax_local/omniroute_run_cooldown.mjs';
+import {RunCooldown, installRunCooldown, patchComboRunCooldown} from '../ax_local/omniroute_run_cooldown.mjs';
 
 const headers = run => new Headers({'X-Popot-Root-Session-Id': 'a'.repeat(16),
   'X-Popot-Run-Id': run.repeat(32)});
@@ -129,4 +133,30 @@ test('pinned bundle patch wraps the real combo entry exactly once and rejects dr
   assert.match(patched, /a=globalThis\.__popotRunCooldown\(a\)/);
   assert.equal(patchComboRunCooldown(patched), patched);
   assert.throws(() => patchComboRunCooldown('async function changed(){}'), /Unsupported OmniRoute/);
+});
+
+const comboEntry = 'async function _(a){let b=a.combo?.traceInvocationId;return b}';
+const comboSource = comboEntry + '\nexport const combo = _; // X-OmniRoute-Combo-Trace\n';
+
+function chunkDirectory(t) {
+  const root = mkdtempSync(join(tmpdir(), 'popot-combo-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  return root;
+}
+
+test('cooldown wraps only pinned gateway chunks and keeps requests without run headers unchanged', async t => {
+  const root = chunkDirectory(t);
+  writeFileSync(join(root, 'other.js'), 'export const other = true;');
+  assert.throws(() => installRunCooldown(3, root), /module not found/);
+  const path = join(root, 'combo.js');
+  writeFileSync(path, comboSource);
+  const hooks = installRunCooldown(3, root);
+  t.after(() => { hooks.deregister(); delete globalThis.__popotRunCooldown; });
+  const options = {combo: {traceInvocationId: 'expected'}};
+  const policy = new RunCooldown(1);
+  assert.equal(policy.wrap(options), options);
+  assert.equal(policy.wrap({...options, requestHeaders: {'x-popot-run-id': 'a'.repeat(32)}}).combo, options.combo);
+  assert.equal((await import(pathToFileURL(join(root, 'other.js')))).other, true);
+  const loaded = await import(pathToFileURL(path));
+  assert.equal(await loaded.combo(options), 'expected');
 });

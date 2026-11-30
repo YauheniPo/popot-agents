@@ -118,6 +118,19 @@ def resolve_combo(name, combo, defaults):
     return result
 
 
+def _order_combo_dependencies(combos):
+    try:
+        order = tuple(TopologicalSorter({name: [target['comboName'] for target in combo['models']
+                                              if target.get('kind') == 'combo-ref']
+                                        for name, combo in combos.items()}).static_order())
+    except CycleError:
+        raise ProvisionError('Combo references must not contain cycles') from None
+    # Provision referenced combos before their callers, regardless of JSON key order.
+    ordered = {name: combos[name] for name in order}
+    combos.clear()
+    combos.update(ordered)
+
+
 def configured_models(providers, combos):
     if not combos or not providers:
         raise ProvisionError('At least one provider and combo are required')
@@ -141,17 +154,7 @@ def configured_models(providers, combos):
     if used_providers != set(providers):
         raise ProvisionError('Each configured provider must be used by a combo')
 
-    try:
-        order = tuple(TopologicalSorter({name: [target['comboName'] for target in combo['models']
-                                              if target.get('kind') == 'combo-ref']
-                                        for name, combo in combos.items()}).static_order())
-    except CycleError:
-        raise ProvisionError('Combo references must not contain cycles') from None
-    # Provision referenced combos before their callers, regardless of JSON key order.
-    ordered = {name: combos[name] for name in order}
-    combos.clear()
-    combos.update(ordered)
-
+    _order_combo_dependencies(combos)
     return models
 
 
@@ -205,6 +208,16 @@ def apply_connections(api, providers, credentials, existing_providers):
     return connections
 
 
+def _combo_update(combo, existing, inherit_compression):
+    previous_config = existing.get('config') or {}
+    body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
+    if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
+        body['config'] = {**previous_config, **combo['config']}
+        if inherit_compression:
+            body['config'].pop('compressionMode', None)
+    return body
+
+
 def _apply_single_combo(api, combo, connections, existing_combos):
     """Apply a single combo to the API."""
     for target in combo['models']:
@@ -216,11 +229,7 @@ def _apply_single_combo(api, combo, connections, existing_combos):
     if existing is None:
         api.request('POST', '/api/combos', combo)
     elif not contains(existing, combo) or inherit_compression and 'compressionMode' in previous_config:
-        body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
-        if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
-            body['config'] = {**previous_config, **combo['config']}
-            if inherit_compression:
-                body['config'].pop('compressionMode', None)
+        body = _combo_update(combo, existing, inherit_compression)
         api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
 
 

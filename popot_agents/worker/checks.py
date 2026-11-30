@@ -60,16 +60,21 @@ def _wait_for_postgres(server, env, remaining):
         time.sleep(min(.05, remaining()))
 
 
-def run_checks(arguments, root, timeout):
-    root = Path(root).resolve()
-    started = time.monotonic()
-    deadline = started + timeout
-    directory_arg = Path(arguments['directory'])
+def _check_directory(root, directory):
+    directory_arg = Path(directory)
     if directory_arg.is_absolute() or '..' in directory_arg.parts:
         raise ValueError('check directory must not escape the workspace')
     directory = (root / directory_arg).resolve()
     if not directory.is_relative_to(root) or not directory.is_dir():
         raise ValueError('check directory must be inside workspace')
+    return directory
+
+
+def run_checks(arguments, root, timeout):
+    root = Path(root).resolve()
+    started = time.monotonic()
+    deadline = started + timeout
+    directory = _check_directory(root, arguments['directory'])
     env = {key:value for key,value in os.environ.items() if key in {
         'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
     revision, dirty = git_state(directory, env)
@@ -128,4 +133,4 @@ if __name__ == '__main__':
         raise KeyboardInterrupt('Check runner interrupted')
     signal.signal(signal.SIGTERM, interrupted)
     payload = json.load(sys.stdin)
-    print(json.dumps(run_checks(payload['arguments'], payload['root'], payload['timeout'])))
+    print(json.dumps(run_checks(payload['arguments'], os.environ['TOOL_WORKSPACE_ROOT'], payload['timeout'])))

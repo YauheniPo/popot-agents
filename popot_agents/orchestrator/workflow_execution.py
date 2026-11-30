@@ -36,6 +36,18 @@ def _run_turns(execution):
             return terminal
 
 
+def _interruption_code(stage, exc, rate_limited):
+    if rate_limited:
+        code = 'model_http_429'
+    elif isinstance(exc, AgentRunError):
+        code = 'agent_run_error'
+    elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        code = 'child_wait_interrupted' if stage == 'waiting_for_children' else 'worker_timeout'
+    else:
+        code = 'os_error'
+    return code
+
+
 class _RootExecution:
     def __init__(self, server, session_id, record, message, workflow, role_config, delegation):
         self.server, self.session_id, self.record = server, session_id, record
@@ -136,14 +148,7 @@ class _RootExecution:
                    if isinstance(value, dict) and value.get('pending')]
         rate_limited = (self.stage == 'worker_send' and isinstance(exc, AgentRunError)
                         and str(exc) == 'model endpoint returned HTTP 429')
-        if rate_limited:
-            code = 'model_http_429'
-        elif isinstance(exc, AgentRunError):
-            code = 'agent_run_error'
-        elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-            code = 'child_wait_interrupted' if self.stage == 'waiting_for_children' else 'worker_timeout'
-        else:
-            code = 'os_error'
+        code = _interruption_code(self.stage, exc, rate_limited)
         failure = {'code': code, 'stage': self.stage, 'error_type': type(exc).__name__,
                    'childSessionIds': list(dict.fromkeys(sid for sid in pending if isinstance(sid, str))),
                    'deadlineExpired': workflow.remaining() <= 0}

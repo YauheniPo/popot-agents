@@ -300,6 +300,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             if timeout_seconds is not None else RUNTIME['timeouts']['tool_command_seconds']
         env = {key:value for key,value in safe_tool_env().items() if key in {
             'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
+        env['TOOL_WORKSPACE_ROOT'] = str(WORKSPACE_ROOT.resolve())
         options = {'env':env, 'stdin':subprocess.PIPE, 'stdout':subprocess.PIPE,
                    'stderr':subprocess.PIPE, 'text':True, 'start_new_session':True}
         if os.geteuid() == 0:
@@ -308,7 +309,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                               **options) as process:
             try:
                 stdout, stderr = process.communicate(
-                    json.dumps({'root':str(WORKSPACE_ROOT), 'arguments':arguments, 'timeout':timeout}),
+                    json.dumps({'arguments':arguments, 'timeout':timeout}),
                     timeout=timeout + 15)
             except BaseException:
                 process.terminate()
