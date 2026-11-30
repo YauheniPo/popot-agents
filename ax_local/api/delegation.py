@@ -40,12 +40,27 @@ TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
 SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
+def _pr_observation(receipt):
+    if receipt.get('kind') == 'publication':
+        return receipt.get('tool') == 'bash' and receipt.get('exitCode') == 0 and receipt.get('status') == 'observed'
+    if not (isinstance(receipt.get('revision'), str) and isinstance(receipt.get('repository'), str)
+            and re.fullmatch(r'[a-f0-9]{40}', receipt['revision'])
+            and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt['repository'])
+            and type(receipt.get('pullRequest')) is int and receipt['pullRequest'] > 0):
+        return False
+    head = (receipt.get('kind') == 'revision' and receipt.get('revisionSource') == 'pr_head'
+            and receipt.get('status') == 'observed')
+    readiness = (receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
+                 and receipt.get('status') in {'passed', 'failed'})
+    return head or readiness
+
 
 def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
-              'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool'}
+              'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool', 'coverageScope',
+              'minimumCoverage', 'issuesChecked', 'summary'}
     observations = []
     for r in config.get('_work_evidence', []):
         if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
@@ -58,18 +73,14 @@ def _revision_observations(saved):
                             'unknownSkipReasons', 'outcomeUnknown'}
             observations.append({**{key: r[key] for key in check_fields if key in r}, 'sourceSessionId': saved['sessionId']})
             continue
-        push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
-                and r.get('status') == 'observed' and r.get('exitCode') == 0)
-        head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
-                and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')))
         checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
                   and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
-                  and ('revision' not in r or re.fullmatch(r'[a-f0-9]{40}', r['revision'])))
-        scoped = (re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
+                  and ('revision' not in r or isinstance(r['revision'], str) and re.fullmatch(r'[a-f0-9]{40}', r['revision'])))
+        scoped = (isinstance(r.get('repository'), str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
                   and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
-        if not (push or scoped and (head or checks)):
+        if not (_pr_observation(r) or scoped and checks):
             continue
-        selected = fields | {'exitCode', 'summary'} if push or checks else fields
+        selected = fields | {'exitCode'} if r.get('kind') in {'publication', 'ci'} else fields
         observations.append({**{key: r[key] for key in selected if key in r}, 'sourceSessionId': saved['sessionId']})
     return observations[-MAX_RECEIPTS:]
 

@@ -123,6 +123,12 @@ def observed_revision(report, receipts, target=None):
     return observed[-1] if observed else None
 
 
+def _passed_pr_assessment(receipt):
+    return (receipt.get('revisionSource') == 'pr_assessment' and receipt.get('source') == 'tool_result'
+            and receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
+            and receipt.get('status') == 'passed')
+
+
 def published_pr_state(receipts, target):
     """Latest push, subsequent PR head, and check runs observed for that head."""
     if not isinstance(target, dict):
@@ -144,7 +150,10 @@ def published_pr_state(receipts, target):
     checks_by_sha = {}
     for r in later:
         sha = r.get('revision')
-        if r.get('revisionSource') == 'pr_head' and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
+        if _passed_pr_assessment(r) and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
+            head, unpinned_checks = r, None
+            checks_by_sha[sha] = r
+        elif r.get('revisionSource') == 'pr_head' and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
             # Minimal GitHub MCP check runs omit head_sha. Two reads of the
             # same PR head bracket the query, including when a specialist did it.
             if unpinned_checks and head and head['revision'] == sha:
@@ -180,7 +189,8 @@ def acceptance_revision(children, receipts, target=None):
     if publication:
         return publication[1]['revision'] if publication[1] else None
     fresh = (r for r in receipts
-             if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
+             if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', ''))
+             and (r.get('revisionSource') == 'pr_head' or _passed_pr_assessment(r))
              and r.get('status') not in {'failed','unknown'}
              and _fresh(r, reported)
              and (target is None or (str(r.get('repository','')).lower() == target['repository']
@@ -205,3 +215,65 @@ def verified_roles(children, target, *, require_findings=False):
         and not verification_failed(c.get('outcome', {}))
         and (not require_findings or c.get('role') not in {'code_reviewer', 'qa_engineer'}
              or 'findings' in c.get('outcome', {}))}
+
+
+def merge_assessment(messages):
+    return any(re.search(r'(?:(?:can|may|should) (?:I|we)|safe to|read(?:y|iness) (?:for|to)) merge|'
+                         r'merge[- ]ready|prep(?:are)?\b.{0,35}\b(?:PR|pull request)\b.{0,20}for (?:review and )?merge|'
+                         r'(?:готов|подготов|можно|можешь).{0,45}(?:merge|мерж|мердж|слияни)|'
+                         r'(?:merge|мерж|мердж).{0,16}(?:нажимать|нажать)', m['content'], re.I)
+               for m in messages or [] if m.get('role') in {'user', 'assigning_agent'}
+               and isinstance(m.get('content'), str))
+
+
+def _coverage_target(text):
+    pattern = r'(?:покрыти[еяю]|coverage)[^\n%\d]{0,36}(\d{1,3}(?:[.,]\d+)?)\s*%'
+    match = re.search(pattern, text, re.I) or re.search(r'(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:покрыти|coverage)', text, re.I)
+    if match:
+        percent = float(match[1].replace(',', '.'))
+        if percent <= 100:
+            patch = re.search(r'\bpatch\b|new code|changed (?:code|lines)|измен[её]нн|ново(?:го|м) код', text, re.I)
+            return ('patch' if patch else 'project', percent)
+    return None
+
+
+def requested_coverage(messages):
+    """An explicit numeric coverage target on a PR needs a scoped evidence receipt."""
+    for msg in reversed(messages or []):
+        text = msg.get('content') if msg.get('role') in {'user', 'assigning_agent'} else None
+        if not isinstance(text, str):
+            continue
+        target = _coverage_target(text)
+        if target:
+            return target
+    return None
+
+
+def requires_issue_check(messages):
+    pattern = r'(?:no|zero|0|без|ноль|не должно быть)\s+(?:(?:open|unresolved|открытых)\s+)?(?:issues?|замечани[йя])'
+    return any(re.search(pattern, m['content'], re.I) for m in messages
+               if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
+
+
+def readiness_observation(receipts, target, head, requirement, *, issues=False):
+    if not isinstance(target, dict):
+        return None
+    scoped = [r for r in receipts if r.get('kind') == 'pr_readiness' and r.get('source') == 'tool_result'
+              and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']]
+    if not scoped:
+        return None
+    latest = max(scoped, key=lambda r: r.get('observedAt', ''))
+    checked_at = _moment(latest.get('observedAt'))
+    if not checked_at or any(r.get('kind') == 'publication' and r.get('source') == 'tool_result'
+            and (not r.get('repository') or (r.get('repository') == target['repository']
+                                             and r.get('pullRequest') == target['pullRequest']))
+            and _fresh(r, checked_at) for r in receipts):
+        return None
+    if head and latest.get('revision') != head:
+        return None
+    if issues and latest.get('issuesChecked') is not True:
+        return None
+    if requirement and (latest.get('coverageScope') != requirement[0]
+                        or latest.get('minimumCoverage', -1) < requirement[1]):
+        return None
+    return latest

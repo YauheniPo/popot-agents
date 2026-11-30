@@ -70,6 +70,12 @@ def _tool(name, description, properties, required):
 
 
 TOOL_SCHEMAS.update({
+    "pr_readiness": _tool("pr_readiness", "Read GitHub, SonarCloud and coverage evidence for one PR head. "
+        "Use none and an empty sonar_project for a merge check without numerical quality requirements.",
+        {"repository": {"type": "string"}, "number": {"type": "integer", "minimum": 1},
+         "sonar_project": {"type": "string"}, "coverage_scope": {"type": "string", "enum": ["none", "patch", "project"]},
+         "minimum_coverage": {"type": "number", "minimum": 0, "maximum": 100}},
+        ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
         "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
@@ -294,6 +300,24 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         raise ValueError(f"tool is not allowed: {name}")
     if not isinstance(arguments, dict):
         raise ToolInputError("tool arguments must be an object")
+    if name == 'pr_readiness':
+        env = safe_tool_env()
+        token = env.get('GITHUB_PERSONAL_ACCESS_TOKEN')
+        if not token:
+            raise ToolInputError('PR readiness requires role-authorized GitHub read access')
+        try:
+            result = subprocess.run([sys.executable, '-m', 'popot_agents.pr_readiness',
+                arguments['repository'], str(arguments['number']), '--sonar-project', arguments['sonar_project'],
+                '--coverage-scope', arguments['coverage_scope'], '--minimum-coverage', str(arguments['minimum_coverage'])],
+                cwd=Path(__file__).resolve().parents[1], env={'GH_TOKEN': token, **{
+                    k: env[k] for k in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'GITGUARDIAN_API_KEY') if k in env}},
+                capture_output=True, text=True, timeout=timeout_seconds)
+            data = json.loads(result.stdout)
+        except (subprocess.TimeoutExpired, KeyError, ValueError, TypeError, OSError) as exc:
+            raise ToolExecutionError('PR readiness unavailable: ' + type(exc).__name__) from exc
+        if result.returncode not in (0, 1) or not isinstance(data, dict) or 'ready' not in data:
+            raise ToolExecutionError('PR readiness could not read remote evidence')
+        return result.stdout
     if name == 'run_checks':
         if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres'} \
                 or not isinstance(arguments['command'], list) or not arguments['command'] \

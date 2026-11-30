@@ -34,6 +34,8 @@ from .context import compact_tool_results, upsert_context, model_tool_output, re
 from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
+from .pr_publication import create_or_find
+from .verification import merge_assessment, readiness_observation, requested_coverage, requires_issue_check
 from .verification import (observed_revision, acceptance_revision, requested_pull_request, published_pr_state,
                            pr_read_repository_after_not_found, verified_roles, latest_verification,
                            unresolved_findings, verification_failed)
@@ -776,6 +778,16 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                           'Use an authorized read-only specialist if needed.']}
             if report.get('verification_status') == 'passed':
                 report.pop('verification_status')
+        if (status == 'completed' and not pinned_revision and isinstance(pull_request, dict)
+                and merge_assessment(user_context) and (report or {}).get('verification_status') != 'failed'):
+            receipts = [*tool_evidence, *child_results.observations()]
+            requirement = requested_coverage(user_context)
+            evidence = readiness_observation(receipts, pull_request, target, requirement, issues=requires_issue_check(user_context))
+            if not evidence or evidence['status'] != 'passed':
+                status, reason = 'partial', 'publication_checks_unverified'
+                report = {**(report or {}), 'remaining_work': [*(report or {}).get('remaining_work', []),
+                          'Read or delegate pr_readiness for the current head and requested coverage scope. '
+                          + ((evidence or {}).get('summary') or 'Acceptance evidence is missing.')]}
         findings = list((report or {}).get('findings', []))
         if owns_verification:
             for child in latest_verification(children, target):
@@ -1611,9 +1623,16 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                     'Identical MCP call already failed in this batch; not executed again: '
                                     + round_mcp_errors[mcp_request])
                             try:
-                                output = mcp_client.call_tool(
-                                    mcp_servers[selected["server"]], selected["native_name"], arguments,
-                                    timeout_seconds=tool_seconds())
+                                def call_native(native, params):
+                                    return mcp_client.call_tool(mcp_servers[selected['server']], native, params,
+                                                                timeout_seconds=tool_seconds())
+
+                                if name == 'mcp__github__create_pull_request':
+                                    if 'mcp__github__list_pull_requests' not in mcp_tools:
+                                        raise ToolInputError('PR creation needs list_pull_requests to verify its remote result')
+                                    output = create_or_find(arguments, call_native)
+                                else:
+                                    output = call_native(selected['native_name'], arguments)
                                 break
                             except RuntimeError as exc:
                                 if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):

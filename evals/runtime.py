@@ -40,7 +40,7 @@ LIMITATIONS = [
     'completed — заявление агента; качество устанавливают только сохранённые объективные проверки, а не текст ответа.',
     'Приватный snapshot сохраняет исходные payload и структурированные события. Отчёт содержит выводы и ссылки на evidence, без копирования содержимого запросов.',
     'V2 фиксирует параметры запроса, хеш harness и загруженных skills; полный source/role provenance заморожен в controlled eval config, а не во всех рабочих traces.',
-    'Нет подтверждённой стоимости, TTFT, причин fallback и отдельных budget/retry settings.',
+    'Стоимость доступна только для запросов с ценой в ответе провайдера. TTFT и причины fallback могут отсутствовать.',
     'Legacy AGENT хранит последние 64 события; v2 выносит предыдущие блоки в CHAIN Harness events. Окно и потерянные при аварии события всё ещё ограничивают счётчики.',
     'Окно выбирает исходные spans; дополнительно загружается доступная история их root sessions/trace. Активные и потерянные при аварии spans могут отсутствовать.',
     'Отсутствующий parent/root в окне не доказывает потерю: он мог начаться вне окна или ещё выполняться.',
@@ -339,6 +339,17 @@ def render(report):
                      f'{row["lower"]:.2f}–{row["upper"]:.2f} | {row["recommendation"]} | '
                      f'[Phoenix]({row["phoenix_url"]}) |')
         lines += ['', *['- ' + item for item in row['explanation']], '']
+    lines += ['', '## Расход по задачам и ролям', '',
+              '| Workflow | Роль | Запросы | Известные токены | Без токенов | Известно, USD | Без цены |',
+              '|---|---|---:|---:|---:|---:|---:|']
+    for row in report['workflows']:
+        usage = row.get('usage')
+        if usage:
+            for role, counts in [('Всего', usage), *sorted(usage['by_role'].items())]:
+                cost = '—' if counts['unpriced_requests'] == counts['requests'] else f"{counts['cost_usd_known']:.6f}"
+                lines.append(f"| {row['id']} | {role} | {counts['requests']} | {counts['tokens_known']} | "
+                             f"{counts['unknown_token_requests']} | {cost} | "
+                             f"{counts['unpriced_requests']} |")
     lines += ['', '## Полнота данных', '']
     lines += [f'- `{key}`: **{value}**.' for key, value in report['audit'].items()]
     lines += ['', '## Ограничения', '', *['- ' + item for item in report['limitations']], '']

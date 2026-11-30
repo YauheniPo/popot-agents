@@ -80,3 +80,14 @@ def test_passing_ci_checks_are_recorded_as_passed():
     receipt = bash(json.dumps(payload), 'gh pr checks 37')
     assert receipt['kind'] == 'ci'
     assert receipt['status'] == 'passed'
+
+
+def test_neutral_secret_finding_cannot_certify_pr_and_skipped_docs_can():
+    payload = {'check_runs': [{'name': 'docs', 'conclusion': 'skipped'},
+        {'name': 'GitGuardian Security Checks', 'conclusion': 'neutral',
+         'app': {'slug': 'gitguardian'}, 'output': {'title': '1 secret uncovered!'}}]}
+    assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'failed'
+    payload['check_runs'][1]['output'] = {}
+    assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'observed'
+    payload['check_runs'][1].update(conclusion='success', output={'title': 'No secrets detected'})
+    assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'passed'
