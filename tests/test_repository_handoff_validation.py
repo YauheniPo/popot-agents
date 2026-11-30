@@ -101,3 +101,8 @@ def test_invalid_export_metadata_cannot_be_used_for_delegation(metadata, reason)
     (root / 'artifacts' / handoff.REVIEW_REPOSITORY_JSON).write_text(metadata)
     with pytest.raises(ValueError, match=reason):
         handoff.bundle_from_artifacts(collect_artifacts(root), payload['revision'])
+
+
+@pytest.mark.parametrize('artifacts', [[], [{'name': handoff.REVIEW_REPOSITORY_JSON}]])
+def test_incomplete_artifact_pair_cannot_supply_repository(artifacts):
+    assert handoff.bundle_from_artifacts(artifacts, 'a' * 40) is None

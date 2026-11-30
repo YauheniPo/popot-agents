@@ -638,6 +638,19 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(len(self.store.get(first['id'])['messages']), 4)
         self.assertTrue(self.runner.chats[0].closed)
 
+    def test_continuation_rejects_unrecognized_saved_outcome(self):
+        self.runner.callback = lambda *_: {'answer': 'Incomplete', 'outcome': {'status': 'partial'}}
+        with self.service.turn(self.parent, 5):
+            first = self.wait_task(self.send()['id'])
+            saved = self.store.get(first['id'])
+            saved['roleConfig']['_ax_delegation']['outcome']['status'] = 'unknown'
+            self.store.save(first['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
+            params = {'message': {'messageId': 'continue', 'role': 'ROLE_USER',
+                                  'taskId': first['id'], 'parts': [{'text': 'Continue'}]}}
+            with self.assertRaisesRegex(A2AError, 'only unfinished'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', params)
+        self.assertEqual(len(self.runner.chats), 1)
+
     def test_continuation_enforces_parent_role_call_limit_and_missing_checkpoint(self):
         self.runner.callback = lambda *_: {'answer': 'Incomplete', 'outcome': {'status': 'partial'}}
         with self.service.turn(self.parent, 5):

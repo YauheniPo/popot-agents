@@ -405,6 +405,15 @@ class ChildRecoveryTests(unittest.TestCase):
                                        'evidence': ['read-back verified'] if evidence is None else evidence,
                                        'remaining_work': [], 'errors': []}})
 
+    def test_missing_saved_workspace_prevents_child_recovery(self):
+        state = self.checkpoint()
+        state['failed_delegations'][0][1]['resumable'] = False
+        delegate = Mock()
+        _, _, bodies = self.run_sequence([self.continuation(), self.result('partial', remaining=['verify'])],
+                                         delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertIn('saved workspace is unavailable', json.dumps(bodies[-1]['messages']))
+
     def test_budget_blocker_returns_recoverable_partial(self):
         _, state, _ = self.run_sequence([self.result('partial', remaining=['Read back the artifact'])],
                                          state=self.checkpoint())

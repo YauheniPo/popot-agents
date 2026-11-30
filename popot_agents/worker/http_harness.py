@@ -1093,7 +1093,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             else:
                 body['response_format'] = {'type': 'json_object'}
                 fallback_formats = [None]
-        for attempt in range(1 + len(fallback_formats)):
+        while True:
             call = request.Request(f"{base_url}/chat/completions",
                 data=json.dumps(body).encode('utf-8'), headers=headers, method='POST')
             try:
@@ -1102,10 +1102,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     final=final)
                 break
             except _ModelRequestError as exc:
-                if attempt >= len(fallback_formats) or str(exc) not in {
+                if not fallback_formats or str(exc) not in {
                         'model endpoint returned HTTP 400', 'model endpoint returned HTTP 422'}:
                     raise
-                fallback = fallback_formats[attempt]
+                fallback = fallback_formats.pop(0)
                 _trace('model_json_mode_fallback', reason=str(exc),
                        response_format=fallback['type'] if fallback else None)
                 body.pop('response_format')
@@ -1434,7 +1434,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         except RuntimeError as exc:
                             if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):
                                 round_mcp_errors[mcp_request] = str(exc)
-                            elif discovery_cache is not None:
+                            else:
                                 discovery_cache.invalidate(selected['server'])
                             if selected['server'] != 'cognee':
                                 raise
