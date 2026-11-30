@@ -131,6 +131,21 @@ def _order_combo_dependencies(combos):
     combos.update(ordered)
 
 
+def _combo_model_targets(name, combo, combos, providers):
+    if combo.get('name') != name or not combo.get('models'):
+        raise ProvisionError('Each combo must have its configured name and model targets')
+    for target in combo['models']:
+        if target.get('kind') == 'combo-ref':
+            if target.get('comboName') not in combos:
+                raise ProvisionError('Combo references must name a configured combo')
+            continue
+        provider = target.get('providerId')
+        if target.get('kind') != 'model' or provider not in providers \
+                or not target.get('model', '').startswith(provider + '/'):
+            raise ProvisionError('Combo targets must reference configured providers')
+        yield provider, target['model']
+
+
 def configured_models(providers, combos):
     if not combos or not providers:
         raise ProvisionError('At least one provider and combo are required')
@@ -138,19 +153,9 @@ def configured_models(providers, combos):
         raise ProvisionError('Managed provider names must be unique')
     used_providers, models = set(), []
     for name, combo in combos.items():
-        if combo.get('name') != name or not combo.get('models'):
-            raise ProvisionError('Each combo must have its configured name and model targets')
-        for target in combo['models']:
-            if target.get('kind') == 'combo-ref':
-                if target.get('comboName') not in combos:
-                    raise ProvisionError('Combo references must name a configured combo')
-                continue
-            provider = target.get('providerId')
-            if target.get('kind') != 'model' or provider not in providers \
-                    or not target.get('model', '').startswith(provider + '/'):
-                raise ProvisionError('Combo targets must reference configured providers')
+        for provider, model in _combo_model_targets(name, combo, combos, providers):
             used_providers.add(provider)
-            models.append(target['model'])
+            models.append(model)
     if used_providers != set(providers):
         raise ProvisionError('Each configured provider must be used by a combo')
 

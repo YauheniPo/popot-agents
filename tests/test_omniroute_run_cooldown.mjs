@@ -159,4 +159,8 @@ test('cooldown wraps only pinned gateway chunks and keeps requests without run h
   assert.equal((await import(pathToFileURL(join(root, 'other.js')))).other, true);
   const loaded = await import(pathToFileURL(path));
   assert.equal(await loaded.combo(options), 'expected');
+  const scoped = globalThis.__popotRunCooldown({...options, requestHeaders: headers('b'),
+    handleSingleModel: async () => new Response(null, {status: 503})});
+  assert.equal((await scoped.handleSingleModel({}, 'provider/first')).status, 503);
+  assert.equal(scoped.isModelAvailable('provider/first'), false);
 });
