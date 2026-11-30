@@ -89,6 +89,27 @@ def authorized_provider(routes: dict[str, Provider], authorization: str) -> Prov
     return None
 
 
+def _observe_http_error(error_observer, exc):
+    if error_observer:
+        try:
+            captured = exc.read(65537)
+            observe(error_observer, {'status': exc.code, 'body': captured[:65536].decode('utf-8', errors='replace'),
+                                     'truncated': len(captured) > 65536})
+        except OSError as failure:
+            observe(error_observer, {'status': exc.code, 'error_type': type(failure).__name__})
+
+
+def _handle_retry_after(exc, response_headers):
+    """Handle Retry-After header for 429 responses."""
+    hint = exc.headers.get('Retry-After', '') if exc.headers else ''
+    if exc.code == 429 and response_headers is not None and hint and len(hint) <= 128:
+        try:
+            response_headers['Retry-After'] = (str(int(hint)) if hint.isascii() and hint.isdecimal()
+                else format_datetime(parsedate_to_datetime(hint), usegmt=True))
+        except (ValueError, TypeError, OverflowError):
+            pass
+
+
 def dispatch_request(routes: dict[str, Provider], path: str,
                      authorization: str, body: bytes, *, correlation=None, error_observer=None,
                      response_headers=None) -> tuple[int, bytes]:
@@ -115,34 +136,26 @@ def dispatch_request(routes: dict[str, Provider], path: str,
                 return 502, b'{}'
             return response.status, answer
     except error.HTTPError as exc:
-        hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-        if exc.code == 429 and response_headers is not None and hint and len(hint) <= 128:
-            try:
-                response_headers['Retry-After'] = (str(int(hint)) if hint.isascii() and hint.isdecimal()
-                    else format_datetime(parsedate_to_datetime(hint), usegmt=True))
-            except (ValueError, TypeError, OverflowError):
-                pass
-        if error_observer:
-            try:
-                captured = exc.read(65537)
-                observe(error_observer, {'status': exc.code, 'body': captured[:65536].decode('utf-8', errors='replace'),
-                                         'truncated': len(captured) > 65536})
-            except OSError as failure:
-                observe(error_observer, {'status': exc.code, 'error_type': type(failure).__name__})
+        _handle_retry_after(exc, response_headers)
+        _observe_http_error(error_observer, exc)
         exc.close()
         return exc.code, b'{}'
     except (error.URLError, TimeoutError, OSError) as exc:
-        if error_observer:
-            observe(error_observer, {'error_type': type(exc).__name__, 'reason': str(exc)})
-        timed_out = isinstance(exc, TimeoutError) or (
-            isinstance(exc, error.URLError) and isinstance(exc.reason, TimeoutError))
-        print(json.dumps({
-            "event": "model_upstream_timeout" if timed_out else "model_upstream_error",
-            "provider": selected.name, "model": selected.model,
-            "elapsed_seconds": round(time.monotonic() - started_at, 1),
-            "timeout_seconds": timeout,
-        }), file=sys.stderr, flush=True)
-        return (504 if timed_out else 502), b'{}'
+        return _transport_failure(selected, exc, timeout, started_at, error_observer)
+
+
+def _transport_failure(selected, exc, timeout, started_at, error_observer):
+    if error_observer:
+        observe(error_observer, {'error_type': type(exc).__name__, 'reason': str(exc)})
+    timed_out = isinstance(exc, TimeoutError) or (
+        isinstance(exc, error.URLError) and isinstance(exc.reason, TimeoutError))
+    print(json.dumps({
+        "event": "model_upstream_timeout" if timed_out else "model_upstream_error",
+        "provider": selected.name, "model": selected.model,
+        "elapsed_seconds": round(time.monotonic() - started_at, 1),
+        "timeout_seconds": timeout,
+    }), file=sys.stderr, flush=True)
+    return (504 if timed_out else 502), b'{}'
 
 
 def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",

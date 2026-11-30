@@ -90,24 +90,38 @@ class ResourceMonitoringTests(unittest.TestCase):
                 cluster.run.return_value = json.dumps({'items': [{'metadata': {'name': 'test-control-plane'},
                     'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]})
 
-                def restore():
+                def after_rollout():
                     ready = [c.args for c in cluster.run.call_args_list if 'rollout' in c.args]
                     self.assertTrue(any('deployment/grafana' in c for c in ready))
                     if install is monitoring.install:
                         self.assertTrue(any('deployment/opentelemetry-collector' in c for c in ready))
 
+                def fail_rollout(*args, **kwargs):
+                    if 'rollout' in args and 'deployment/grafana' in args:
+                        raise subprocess.CalledProcessError(1, 'kubectl')
+                    return cluster.run.return_value
+
                 with patch.object(monitoring, 'Cluster', return_value=cluster), \
                         patch.object(monitoring, 'configure_grafana'), \
                         patch.object(monitoring, 'configure_collector'), \
                         patch.object(monitoring, 'migrate_prometheus_storage'), \
-                        patch.object(monitoring, 'ensure_forward'), \
+                        patch.object(monitoring, 'ensure_forward', side_effect=after_rollout) as forward, \
                         patch.object(monitoring.subprocess, 'run', return_value=MagicMock(stdout='certificate')), \
-                        patch.object(monitoring, 'restore_evals', side_effect=restore, create=True) as replay:
+                        patch.object(monitoring, 'restore_evals', side_effect=after_rollout) as replay:
                     install()
-                replay.assert_called_once_with()
-                spec = cluster.patch.call_args_list[-1].args[2]['spec']['template']['spec']
-                args = spec['containers'][0]['args']
-                self.assertEqual(args.count('--web.enable-otlp-receiver'), 1)
+                    forward.assert_called_once_with()
+                    replay.assert_called_once_with()
+                    spec = cluster.patch.call_args_list[-1].args[2]['spec']['template']['spec']
+                    args = spec['containers'][0]['args']
+                    self.assertEqual(args.count('--web.enable-otlp-receiver'), 1)
+                    forward.reset_mock()
+                    replay.reset_mock()
+                    cluster.run.side_effect = fail_rollout
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        install()
+                    forward.assert_not_called()
+                    replay.assert_not_called()
+
 
     def test_install_recovers_memory_before_using_promtool_in_a_crashed_container(self):
         from ax_local.resource_config import load_monitoring
@@ -143,6 +157,60 @@ class ResourceMonitoringTests(unittest.TestCase):
                 patch.object(monitoring.subprocess, 'run', return_value=MagicMock(stdout='fixture-certificate')), \
                 self.assertRaisesRegex(RuntimeError, 'stop_after_validation'):
             monitoring.install()
+
+    def test_full_install_provisions_grafana_and_checks_prometheus(self):
+        for manage_collector in (True, False):
+            with self.subTest(manage_collector=manage_collector):
+                self.check_full_install(manage_collector)
+
+    def check_full_install(self, manage_collector):
+        cluster = MagicMock(context='kind-test')
+        node = {'metadata': {'name': 'test-control-plane'}, 'status': {'addresses': [{'type': 'InternalIP', 'address': '10.0.0.2'}]}}
+        cluster.run.side_effect = lambda *args, **kwargs: json.dumps({'items': [node]}) if args[0] == 'get' else 'ok'
+        spec = {'containers': [{'args': [], 'volumeMounts': []}], 'volumes': []}
+        cluster.get.side_effect = lambda kind, name: (
+            {'data': {'prometheus.yml': 'scrape_configs: []'}} if kind == 'configmap' else
+            {'spec': {'template': {'spec': spec}}})
+        settings = monitoring.load_monitoring(monitoring.ROOT)
+        if not manage_collector:
+            settings['opentelemetry-collector'].pop('resources')
+        with patch.object(monitoring, 'load_monitoring', return_value=settings), \
+                patch.object(monitoring, 'Cluster', return_value=cluster), \
+                patch.object(monitoring.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'certificate')), \
+                patch.object(monitoring, 'configure_collector') as collector, patch.object(monitoring, 'restore_evals'), \
+                patch.object(monitoring, 'ensure_forward') as forward:
+            monitoring.install()
+        manifests = [obj for call in cluster.apply.call_args_list for obj in call.args[0]]
+        grafana = next(obj for obj in manifests if obj['metadata']['name'] == 'popot-eval-dashboard')
+        self.assertEqual(json.loads(grafana['data']['evals.json'])['uid'], 'popot-evals')
+        collector.assert_called_once_with(cluster, settings['opentelemetry-collector'].get('resources'))
+        forward.assert_called_once_with()
+        cluster.run.assert_any_call('-n', monitoring.NS, 'exec', 'deployment/prometheus', '--', 'promtool',
+                                    'check', 'config', '/etc/prometheus/prometheus.yml')
+
+    def test_cli_install_evals_returns_failure_if_kubectl_cannot_apply(self):
+        import runpy
+        import sys
+        script = Path(monitoring.__file__)
+        script_name = str(script)
+        failed = subprocess.CalledProcessError(1, 'kubectl', stderr='fixture apply failed')
+        node_name = monitoring.Cluster().context.removeprefix('kind-') + '-control-plane'
+        nodes = {'items': [{'metadata': {'name': node_name},
+                            'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]}
+        responses = [subprocess.CompletedProcess([], 0, json.dumps(nodes)),
+                     subprocess.CompletedProcess([], 0, 'fixture-certificate'), failed]
+        with patch.object(sys, 'argv', [str(script), 'install-evals']), \
+                patch.object(sys, 'path', [str(script.parent), *sys.path]), \
+                patch('subprocess.run', side_effect=responses) as run, self.assertRaises(SystemExit) as caught:
+            runpy.run_path(script_name, run_name='__main__')
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn('apply', run.call_args.args[0])
+
+    def test_prometheus_deploy_has_headroom_above_observed_512_mib_oom(self):
+        from ax_local.resource_config import load_monitoring, memory_mib
+        resources = load_monitoring(monitoring.ROOT)['prometheus']['resources']
+        self.assertGreaterEqual(memory_mib(resources['requests']['memory']), 512)
+        self.assertGreaterEqual(memory_mib(resources['limits']['memory']), 2048)
 
     def test_grafana_provisions_both_dashboards_without_replacing_storage(self):
         from ax_local.resource_config import load_monitoring

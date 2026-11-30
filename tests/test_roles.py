@@ -102,6 +102,9 @@ class RoleDirectoryTests(unittest.TestCase):
                 ('reviewer.json', [], 'must define'),
                 ('reviewer.json', {'reviewer': valid}, 'must define'),
                 ('reviewer.json', {**valid, 'agent': 'missing'}, 'unknown agent'),
+                ('reviewer.json', {**valid, 'tools': ['run_checks']}, 'shell permission'),
+                ('reviewer.json', {**valid, 'tools': ['run_checks'],
+                    'permissions': {'shell': True, 'internet': True}}, 'persistent workspace'),
                 ('reviewer.json', {**valid, 'allowed_roles': ['missing']}, 'allowed_roles')):
             with self.subTest(filename=filename, config=config), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)

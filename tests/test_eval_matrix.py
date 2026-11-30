@@ -161,7 +161,7 @@ class EvalMatrixTests(unittest.TestCase):
         from evals.matrix import run
         config = {**unified_settings(), 'baseline': 'a', 'repetitions': 3, 'variants': [
             {'name': 'a', 'model': 'provider/a', 'parameters': {'max_tokens': 100}},
-            {'name': 'b', 'model': 'provider/b', 'parameters': {'max_tokens': 200}}]}
+            {'name': 'b', 'model': 'provider/a', 'parameters': {'max_tokens': 200}}]}
         commands = []
 
         def launch(command, **kwargs):
@@ -179,7 +179,9 @@ class EvalMatrixTests(unittest.TestCase):
             self.assertTrue((output / 'b/baseline/comparison.md').exists())
         self.assertEqual(len(commands), 2)
         self.assertTrue(commands[0][commands[0].index('--experiment') + 1].startswith('a-default-evals-'))
-        self.assertTrue(commands[1][commands[1].index('--experiment') + 1].startswith('b-default-evals-'))
+        experiment_keys = [cmd[cmd.index('--experiment') + 1] for cmd in commands]
+        self.assertNotEqual(*experiment_keys)
+        self.assertTrue(experiment_keys[1].endswith('-b'))
         self.assertIn('--parameters', commands[1])
         self.assertIn('--case', commands[1])
         self.assertEqual(commands[1][commands[1].index('--repetitions') + 1], '3')
@@ -190,8 +192,9 @@ class EvalMatrixTests(unittest.TestCase):
         for config in ({'baseline': 'missing', 'variants': [{'name': 'a', 'model': 'p/a', 'parameters': {}}]},
                        {'baseline': 'a', 'variants': [{'name': 'a', 'model': 'p/a', 'parameters': {}}] * 2}):
             with tempfile.TemporaryDirectory() as tmp, patch('evals.matrix.subprocess.run') as launch:
+                output, settings = Path(tmp) / 'matrix', {**unified_settings(), **config}
                 with self.assertRaises(ValueError):
-                    run(Path(tmp) / 'matrix', {**unified_settings(), **config})
+                    run(output, settings)
                 launch.assert_not_called()
 
     def test_cli_baseline_selection_and_repetition_override_share_one_configuration(self):

@@ -179,35 +179,7 @@ def dashboard():
         'только ухудшения → ХУЖЕ, оба → КОМПРОМИСС, ни одного → БЕЗ ИЗМЕНЕНИЙ. '
         'Нет сопоставимости или проверенного успеха → НЕДОСТАТОЧНО ДАННЫХ. '
         'Самооценка исключена; judge нужен с той же рубрикой. Это не рейтинг 0–100.')
-    metric_panels = {}
-    for name, (direction, label, unit) in METRICS.items():
-        raw = panel(label + {'MAXIMIZE': ': больше — лучше ↑', 'MINIMIZE': ': меньше — лучше ↓',
-                             'NONE': ' (самоотчёт)'}[direction],
-                    f'last_over_time(popot_eval_value{{{selected},metric="{name}"}}[$__range])', unit)
-        metric_panels[name] = [raw]
-        if name in {'judge_score', 'self_score'}:
-            raw['fieldConfig']['defaults']['noValue'] = 'Нет полной серии оценок'
-        raw['description'] = METRIC_HELP[name] + ' Среднее всех прогонов; пропуск → неизвестно.'
-        if name in {'prompt_tokens', 'completion_tokens'}:
-            raw['description'] += ' Старые серии с неизвестным total_tokens могли учитывать только часть вызовов.'
-        if direction != 'NONE':
-            detail = 'экономия · ' if name == 'completion_tokens' else ''
-            delta = panel('Δ улучшения · ' + label + ': ' + detail + 'больше — лучше',
-                          ('-1 * (' if direction == 'MINIMIZE' else '(') +
-                          difference(f'metric="{name}"', judge=name.startswith('judge_')) + ')',
-                          unit, delta=True)
-            metric_panels[name].append(delta)
-            formula = 'baseline − эксперимент' if direction == 'MINIMIZE' else 'эксперимент − baseline'
-            delta['description'] = ('Изменение к Baseline. Расчёт: ' + formula +
-                ' для средних полных сопоставимых серий. Плюс — улучшение; минус — ухудшение. '
-                'Пропуск → неизвестно. Экономия не доказывает качество.')
-            if unit == 'percentunit':
-                delta['description'] += ' Доли: разница, не относительный рост.'
-            if name == 'total_tokens':
-                delta['description'] += ' Пример: baseline 1000, эксперимент 800 → Δ улучшения +200.'
-            if name == 'completion_tokens':
-                delta['description'] += (' Пример: baseline 1000, эксперимент 800 → экономия +200 токенов на прогон; '
-                                         '1200 → −200, перерасход. «Больше — лучше» относится к экономии, а не к объёму ответа.')
+    metric_panels = _metric_panels(panel, selected, difference)
     panels.append({'id': len(panels) + 1, 'title': 'Параметры экспериментов', 'type': 'table',
         'description': 'Модель, harness, параметры запросов, параллельность матрицы, ревизия и ссылка на Phoenix. '
             'Расчёт: последняя опубликованная конфигурация каждого эксперимента в выбранном периоде; '
@@ -384,6 +356,62 @@ def dashboard():
         'баллы разных reference несопоставимы. Это наблюдения, не статистическая значимость.'}}
     sections.insert(0, ('Итоговый рейтинг · 0–100', [bounds, contributions, [status, provisional, samples],
                                                   [improvement, telemetry], [explanation], [methodology]]))
+    layout = _layout(panels, sections, original_count)
+    experiments = names(scope)
+    baselines = experiments + f' and on(series,experiment) ({captures(scope)} == 1)'
+    suites = ('max by(series,series_display_name) (last_over_time(popot_eval_info{series_display_name!=""}[$__range])) '
+              'or on(series) label_replace(max by(series) (last_over_time(popot_eval_progress[$__range])), '
+              '"series_display_name","popot-harness-local-$1","series","(.{12}).*")')
+    return {'uid': 'popot-evals', 'title': 'Popot Evals — сравнение моделей и параметров',
+            'schemaVersion': 39, 'version': 1, 'refresh': '15s', 'timezone': 'utc',
+            'tags': ['popot', 'evals'], 'time': {'from': 'now-7d', 'to': 'now'},
+            'templating': {'list': [
+                {'name': name, 'label': label, 'type': 'query', 'datasource': datasource,
+                 'query': f'query_result({query})', 'refresh': 2, 'multi': multi, 'includeAll': multi,
+                 'regex': ('/series_display_name="(?<text>[^"]+)|series="(?<value>[^"]+)/g' if name == 'series' else
+                           '/display_name="(?<text>[^"]+)|experiment="(?<value>[^"]+)/g'),
+                 'allValue': '.*' if multi else None}
+                for name, label, query, multi in [
+                    ('series', 'Набор задач', suites, False),
+                    ('experiment', 'Эксперименты', experiments, True),
+                    ('baseline', 'Baseline', baselines, False)]]},
+            'panels': layout}
+
+
+def _metric_panels(panel, selected, difference):
+    metric_panels = {}
+    for name, (direction, label, unit) in METRICS.items():
+        raw = panel(label + {'MAXIMIZE': ': больше — лучше ↑', 'MINIMIZE': ': меньше — лучше ↓',
+                             'NONE': ' (самоотчёт)'}[direction],
+                    f'last_over_time(popot_eval_value{{{selected},metric="{name}"}}[$__range])', unit)
+        metric_panels[name] = [raw]
+        if name in {'judge_score', 'self_score'}:
+            raw['fieldConfig']['defaults']['noValue'] = 'Нет полной серии оценок'
+        raw['description'] = METRIC_HELP[name] + ' Среднее всех прогонов; пропуск → неизвестно.'
+        if name in {'prompt_tokens', 'completion_tokens'}:
+            raw['description'] += ' Старые серии с неизвестным total_tokens могли учитывать только часть вызовов.'
+        if direction != 'NONE':
+            detail = 'экономия · ' if name == 'completion_tokens' else ''
+            delta = panel('Δ улучшения · ' + label + ': ' + detail + 'больше — лучше',
+                          ('-1 * (' if direction == 'MINIMIZE' else '(') +
+                          difference(f'metric="{name}"', judge=name.startswith('judge_')) + ')',
+                          unit, delta=True)
+            metric_panels[name].append(delta)
+            formula = 'baseline − эксперимент' if direction == 'MINIMIZE' else 'эксперимент − baseline'
+            delta['description'] = ('Изменение к Baseline. Расчёт: ' + formula +
+                ' для средних полных сопоставимых серий. Плюс — улучшение; минус — ухудшение. '
+                'Пропуск → неизвестно. Экономия не доказывает качество.')
+            if unit == 'percentunit':
+                delta['description'] += ' Доли: разница, не относительный рост.'
+            if name == 'total_tokens':
+                delta['description'] += ' Пример: baseline 1000, эксперимент 800 → Δ улучшения +200.'
+            if name == 'completion_tokens':
+                delta['description'] += (' Пример: baseline 1000, эксперимент 800 → экономия +200 токенов на прогон; '
+                                         '1200 → −200, перерасход. «Больше — лучше» относится к экономии, а не к объёму ответа.')
+    return metric_panels
+
+
+def _layout(panels, sections, original_count):
     # Keep panel IDs stable for saved links; category rows get new IDs.
     layout, y = [panels[0]], 4
     for index, (title, rows) in enumerate(sections):
@@ -398,22 +426,4 @@ def dashboard():
                 item['gridPos'] = {'x': column * width, 'y': y, 'w': width, 'h': height}
                 layout.append(item)
             y += height
-    experiments = names(scope)
-    baselines = experiments + f' and on(series,experiment) ({captures(scope)} == 1)'
-    suites = ('max by(series,series_display_name) (last_over_time(popot_eval_info{series_display_name!=""}[$__range])) '
-              'or on(series) label_replace(max by(series) (last_over_time(popot_eval_progress[$__range])), '
-              '"series_display_name","popot-harness-local-$1","series","(.{12}).*")')
-    return {'uid': 'popot-evals', 'title': 'Popot Evals — сравнение моделей и параметров',
-            'schemaVersion': 39, 'version': 1, 'refresh': '15s', 'timezone': 'utc',
-            'tags': ['popot', 'evals'], 'time': {'from': 'now-7d', 'to': 'now'},
-            'templating': {'list': [
-                {'name': name, 'label': label, 'type': 'query', 'datasource': datasource,
-                 'query': query, 'refresh': 2, 'multi': multi, 'includeAll': multi,
-                 'regex': ('/series_display_name="(?<text>[^"]+)|series="(?<value>[^"]+)/g' if name == 'series' else
-                           '/display_name="(?<text>[^"]+)|experiment="(?<value>[^"]+)/g'),
-                 'allValue': '.*' if multi else None}
-                for name, label, query, multi in [
-                    ('series', 'Набор задач', 'query_result(' + suites + ')', False),
-                    ('experiment', 'Эксперименты', 'query_result(' + experiments + ')', True),
-                    ('baseline', 'Baseline', 'query_result(' + baselines + ')', False)]]},
-            'panels': layout}
+    return layout

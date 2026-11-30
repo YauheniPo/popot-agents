@@ -15,21 +15,37 @@ def _at_implementation_boundary(remaining):
         RUNTIME['timeouts']['turn_response_margin_seconds'] + RUNTIME['timeouts']['min_turn_seconds'])
 
 
+def _execute_turn(execution):
+    execution.stage = 'begin_turn'
+    terminal = execution.begin()
+    if terminal is not None:
+        return terminal
+    emit_progress('turn_started')
+    execution.stage = 'worker_send'
+    result = execution.send()
+    terminal = execution.record_result(result)
+    if terminal is not None:
+        return terminal
+    return execution.advance(result)
+
+
 def _run_turns(execution):
     while True:
-        execution.stage = 'begin_turn'
-        terminal = execution.begin()
+        terminal = _execute_turn(execution)
         if terminal is not None:
             return terminal
-        emit_progress('turn_started')
-        execution.stage = 'worker_send'
-        result = execution.send()
-        terminal = execution.record_result(result)
-        if terminal is not None:
-            return terminal
-        terminal = execution.advance(result)
-        if terminal is not None:
-            return terminal
+
+
+def _interruption_code(stage, exc, rate_limited):
+    if rate_limited:
+        code = 'model_http_429'
+    elif isinstance(exc, AgentRunError):
+        code = 'agent_run_error'
+    elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        code = 'child_wait_interrupted' if stage == 'waiting_for_children' else 'worker_timeout'
+    else:
+        code = 'os_error'
+    return code
 
 
 class _RootExecution:
@@ -132,14 +148,7 @@ class _RootExecution:
                    if isinstance(value, dict) and value.get('pending')]
         rate_limited = (self.stage == 'worker_send' and isinstance(exc, AgentRunError)
                         and str(exc) == 'model endpoint returned HTTP 429')
-        if rate_limited:
-            code = 'model_http_429'
-        elif isinstance(exc, AgentRunError):
-            code = 'agent_run_error'
-        elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-            code = 'child_wait_interrupted' if self.stage == 'waiting_for_children' else 'worker_timeout'
-        else:
-            code = 'os_error'
+        code = _interruption_code(self.stage, exc, rate_limited)
         failure = {'code': code, 'stage': self.stage, 'error_type': type(exc).__name__,
                    'childSessionIds': list(dict.fromkeys(sid for sid in pending if isinstance(sid, str))),
                    'deadlineExpired': workflow.remaining() <= 0}
@@ -177,51 +186,67 @@ def run_root(server, session_id, record, message, workflow=None, *, role_config=
     scope = ExitStack()
     traced = None
     try:
-        tracer = getattr(server, 'tracer', None)
-        if tracer:
-            traced = scope.enter_context(tracer.session(session_id, record.role, execution.config or {}))
-            previous = progress_observer()
-            def trace_progress(message):
-                traced.event(message)
-                if previous:
-                    previous(message)
-            scope.enter_context(observe_progress(trace_progress))
-        if workflow and delegation:
-            scope.enter_context(delegation.workflow(session_id, workflow.deadline,
-                max_turns=workflow.policy['max_turns'], metadata=workflow.meta))
-            execution.stage = 'waiting_for_children'
-            delegation.await_children(session_id, record.worker, record.messages, workflow.deadline)
-        result = _run_turns(execution)
-        execution.stage = 'after_turn'
-        if hasattr(record.worker, 'after_turn'):
-            record.worker.after_turn()
-    except AgentRunError as exc:
-        if workflow:
-            result = execution.interrupted(exc)
-        execution.save(record.messages)
-        if not record.worker.is_alive():
-            execution.discard_worker()
-        elif execution.stage != 'after_turn' and hasattr(record.worker, 'after_turn'):
-            try:
-                record.worker.after_turn()
-            except (AgentRunError, subprocess.TimeoutExpired, OSError) as cleanup_error:
-                # Keep the saved failure and workspace; never replay the failed turn.
-                trace_event('worker_park_failed', session_id=session_id,
-                            error_type=type(cleanup_error).__name__)
-        if not workflow:
-            raise
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        if workflow:
-            result = execution.interrupted(exc)
-            execution.save(record.messages)
-        execution.discard_worker()
-        if not workflow:
-            raise
+        traced = _enter_trace(scope, server, session_id, record, execution)
+        result = _run_root_turns(scope, execution, workflow, delegation)
+    except (AgentRunError, subprocess.TimeoutExpired, OSError) as exc:
+        result = _root_failure(execution, workflow, record, exc)
     finally:
         # Root cleanup must finish before closing the delegation scope.
         if traced and 'result' in locals():
             traced.result(result)
         scope.close()
+    return result
+
+
+def _enter_trace(scope, server, session_id, record, execution):
+    tracer = getattr(server, 'tracer', None)
+    if not tracer:
+        return None
+    traced = scope.enter_context(tracer.session(session_id, record.role, execution.config or {}))
+    previous = progress_observer()
+
+    def trace_progress(message):
+        traced.event(message)
+        if previous:
+            previous(message)
+
+    scope.enter_context(observe_progress(trace_progress))
+    return traced
+
+
+def _run_root_turns(scope, execution, workflow, delegation):
+    session_id = execution.session_id
+    if workflow and delegation:
+        scope.enter_context(delegation.workflow(session_id, workflow.deadline,
+            max_turns=workflow.policy['max_turns'], metadata=workflow.meta))
+        execution.stage = 'waiting_for_children'
+        delegation.await_children(session_id, execution.record.worker, execution.record.messages,
+                                  workflow.deadline)
+    result = _run_turns(execution)
+    execution.stage = 'after_turn'
+    if hasattr(execution.record.worker, 'after_turn'):
+        execution.record.worker.after_turn()
+    return result
+
+
+def _root_failure(execution, workflow, record, exc):
+    result = None
+    if workflow:
+        result = execution.interrupted(exc)
+    if workflow or isinstance(exc, AgentRunError):
+        execution.save(record.messages)
+    keep_worker = isinstance(exc, AgentRunError) and record.worker.is_alive()
+    if not keep_worker:
+        execution.discard_worker()
+    elif execution.stage != 'after_turn' and hasattr(record.worker, 'after_turn'):
+        try:
+            record.worker.after_turn()
+        except (AgentRunError, subprocess.TimeoutExpired, OSError) as cleanup_error:
+            # Keep the saved failure and workspace; never replay the failed turn.
+            trace_event('worker_park_failed', session_id=execution.session_id,
+                        error_type=type(cleanup_error).__name__)
+    if not workflow:
+        raise exc
     return result
 
 
