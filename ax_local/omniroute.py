@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from urllib import error, request
 from urllib.parse import quote, urlsplit
 import uuid
@@ -72,6 +73,29 @@ def named(items, name):
     return matches[0] if matches else None
 
 
+def _read_config_file(path: Path, label: str, base: Path) -> str:
+    """Read a config file whose CLI-supplied path is confined to a safe tree.
+
+    CLI arguments such as --config/--combos/--evals-config are untrusted input
+    (they can be injected by an LLM). The resolved path is confined to `base`
+    (the repository root) or the system temporary directory (ad-hoc config
+    files passed on the command line). Anything else - path traversal with
+    ``..``, symlinks, or absolute system files such as /etc/passwd - is
+    rejected, which blocks path-traversal reads of arbitrary files.
+    """
+    if ".." in path.parts:
+        raise ProvisionError("%s must not traverse directories" % label)
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        try:
+            resolved.relative_to(Path(tempfile.gettempdir()).resolve())
+        except ValueError:
+            raise ProvisionError("%s must point inside %s" % (label, base))
+    return resolved.read_text()
+
+
 def secret(environ, name):
     if not isinstance(name, str) or not name or not environ.get(name, '').strip():
         raise ProvisionError(f'Missing required secret: {name}')
@@ -94,29 +118,7 @@ def resolve_combo(name, combo, defaults):
     return result
 
 
-def configured_models(providers, combos):
-    if not combos or not providers:
-        raise ProvisionError('At least one provider and combo are required')
-    if len({item['name'] for item in providers.values()}) != len(providers):
-        raise ProvisionError('Managed provider names must be unique')
-    used_providers, models = set(), []
-    for name, combo in combos.items():
-        if combo.get('name') != name or not combo.get('models'):
-            raise ProvisionError('Each combo must have its configured name and model targets')
-        for target in combo['models']:
-            if target.get('kind') == 'combo-ref':
-                if target.get('comboName') not in combos:
-                    raise ProvisionError('Combo references must name a configured combo')
-                continue
-            provider = target.get('providerId')
-            if target.get('kind') != 'model' or provider not in providers \
-                    or not target.get('model', '').startswith(provider + '/'):
-                raise ProvisionError('Combo targets must reference configured providers')
-            used_providers.add(provider)
-            models.append(target['model'])
-    if used_providers != set(providers):
-        raise ProvisionError('Each configured provider must be used by a combo')
-
+def _order_combo_dependencies(combos):
     try:
         order = tuple(TopologicalSorter({name: [target['comboName'] for target in combo['models']
                                               if target.get('kind') == 'combo-ref']
@@ -128,6 +130,36 @@ def configured_models(providers, combos):
     combos.clear()
     combos.update(ordered)
 
+
+def _combo_model_targets(name, combo, combos, providers):
+    if combo.get('name') != name or not combo.get('models'):
+        raise ProvisionError('Each combo must have its configured name and model targets')
+    for target in combo['models']:
+        if target.get('kind') == 'combo-ref':
+            if target.get('comboName') not in combos:
+                raise ProvisionError('Combo references must name a configured combo')
+            continue
+        provider = target.get('providerId')
+        if target.get('kind') != 'model' or provider not in providers \
+                or not target.get('model', '').startswith(provider + '/'):
+            raise ProvisionError('Combo targets must reference configured providers')
+        yield provider, target['model']
+
+
+def configured_models(providers, combos):
+    if not combos or not providers:
+        raise ProvisionError('At least one provider and combo are required')
+    if len({item['name'] for item in providers.values()}) != len(providers):
+        raise ProvisionError('Managed provider names must be unique')
+    used_providers, models = set(), []
+    for name, combo in combos.items():
+        for provider, model in _combo_model_targets(name, combo, combos, providers):
+            used_providers.add(provider)
+            models.append(model)
+    if used_providers != set(providers):
+        raise ProvisionError('Each configured provider must be used by a combo')
+
+    _order_combo_dependencies(combos)
     return models
 
 
@@ -212,24 +244,62 @@ def apply_connections(api, providers, credentials, existing_providers, ids):
     return connections
 
 
+def _combo_update(combo, existing, inherit_compression):
+    previous_config = existing.get('config') or {}
+    body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
+    if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
+        body['config'] = {**previous_config, **combo['config']}
+        if inherit_compression:
+            body['config'].pop('compressionMode', None)
+    return body
+
+
+def _apply_single_combo(api, combo, connections, existing_combos, ids):
+    """Apply a single combo to the API."""
+    for target in combo['models']:
+        if target['kind'] == 'model':
+            target['connectionId'] = connections[target['providerId']]
+            target['providerId'] = ids[target['providerId']]
+    existing = existing_combos[combo['name']]
+    previous_config = (existing or {}).get('config') or {}
+    inherit_compression = 'compressionMode' not in combo['config']
+    if existing is None:
+        api.request('POST', '/api/combos', combo)
+    elif not contains(existing, combo) or inherit_compression and 'compressionMode' in previous_config:
+        body = _combo_update(combo, existing, inherit_compression)
+        api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
+
+
 def apply_combos(api, combos, connections, existing_combos, ids):
     for name, combo in combos.items():
-        for target in combo['models']:
-            if target['kind'] == 'model':
-                target['connectionId'] = connections[target['providerId']]
-                target['providerId'] = ids[target['providerId']]
-        existing = existing_combos[name]
-        previous_config = (existing or {}).get('config') or {}
-        inherit_compression = 'compressionMode' not in combo['config']
-        if existing is None:
-            api.request('POST', '/api/combos', combo)
-        elif not contains(existing, combo) or inherit_compression and 'compressionMode' in previous_config:
-            body = {key: value for key, value in combo.items() if not contains(existing, {key: value})}
-            if 'config' in body or inherit_compression and 'compressionMode' in previous_config:
-                body['config'] = {**previous_config, **combo['config']}
-                if inherit_compression:
-                    body['config'].pop('compressionMode', None)
-            api.request('PUT', '/api/combos/' + quote(existing['id'], safe=''), body)
+        _apply_single_combo(api, combo, connections, existing_combos, ids)
+
+
+def _direct_models(routes, providers, label, accepted_types):
+    if not isinstance(routes, accepted_types) or any(
+            not isinstance(model, str) or '*' in model or any(char.isspace() for char in model)
+            or model.partition('/')[0] not in providers or not model.partition('/')[2]
+            for model in routes):
+        raise ProvisionError(f'{label} must reference explicit models of configured providers')
+    return routes
+
+
+def _validate_gateway_key(key, gateway_key, before):
+    """Validate the gateway key against config and existing keys."""
+    if key is not None and not key_matches(key, gateway_key):
+        raise ProvisionError('OMNIROUTE_API_KEY does not match the managed gateway key')
+    if key and (key.get('isActive') is False or key.get('revokedAt') or key.get('isBanned')):
+        raise ProvisionError('Managed gateway key is inactive, revoked or banned')
+    if key is None and any(key_matches(item, gateway_key) for item in before['apiKeys']):
+        raise ProvisionError('Gateway secret already belongs to another named API key')
+
+
+def _verify_checks(checks):
+    """Verify all expected checks pass."""
+    for label, actual, expected in checks:
+        for field, value in expected.items():
+            if not contains(actual, {field: value}):
+                raise ProvisionError(f'{label} verification failed for field {field}')
 
 
 def provision(api, config, combos, environ, *, eval_models=()):
@@ -245,30 +315,15 @@ def provision(api, config, combos, environ, *, eval_models=()):
     credentials = {provider: 'ollama' if provider == 'ollama-local' else secret(environ, item['apiKeyEnv'])
                    for provider, item in providers.items()}
     models = configured_models(providers, combos)
-    direct_models = key_config['permissions'].get('allowedModels', [])
-    for label, routes in (('Direct allowedModels', direct_models), ('Eval models', eval_models)):
-        error_message = f'{label} must reference explicit models of configured providers'
-        if not isinstance(routes, (list, tuple)):
-            raise ProvisionError(error_message)
-        for model in routes:
-            if not isinstance(model, str) or '*' in model or any(char.isspace() for char in model):
-                raise ProvisionError(error_message)
-            provider, _, model_name = model.partition('/')
-            if provider not in providers or not model_name:
-                raise ProvisionError(error_message)
-        models.extend(routes)
+    models.extend(_direct_models(key_config['permissions'].get('allowedModels', []), providers, 'Direct allowedModels', list))
+    models.extend(_direct_models(eval_models, providers, 'Eval models', (list, tuple)))
 
     api.request('POST', '/api/auth/login', {'password': password})
     # The native export is kept only in memory. It lets us match an existing
     # gateway secret exactly, including legacy keys without a stored hash.
     before = api.request('GET', '/api/settings/export-json')
     key = named(before['apiKeys'], key_config['name'])
-    if key is not None and not key_matches(key, gateway_key):
-        raise ProvisionError('OMNIROUTE_API_KEY does not match the managed gateway key')
-    if key and (key.get('isActive') is False or key.get('revokedAt') or key.get('isBanned')):
-        raise ProvisionError('Managed gateway key is inactive, revoked or banned')
-    if key is None and any(key_matches(item, gateway_key) for item in before['apiKeys']):
-        raise ProvisionError('Gateway secret already belongs to another named API key')
+    _validate_gateway_key(key, gateway_key, before)
     ids = resolve_provider_ids(api, before, providers)
     existing_providers = existing_connections(before, providers, credentials, ids)
     existing_combos = {name: named(before['combos'], name) for name in combos}
@@ -304,10 +359,7 @@ def provision(api, config, combos, environ, *, eval_models=()):
     checks.extend(('provider ' + provider, by_id.get(connections[provider]), {
         'id': connections[provider], 'provider': ids[provider], 'apiKey': credentials[provider]})
         for provider in providers)
-    for label, actual, expected in checks:
-        for field, value in expected.items():
-            if not contains(actual, {field: value}):
-                raise ProvisionError(f'{label} verification failed for field {field}')
+    _verify_checks(checks)
     return {'providers': len(connections), 'combos': len(combos), 'apiKeys': 1}
 
 
@@ -339,6 +391,14 @@ def gateway_eval_models(document, providers):
     return gateway_models
 
 
+def _load_config(args):
+    """Load and validate configuration from command-line arguments."""
+    config = json.loads(_read_config_file(args.config, "--config", ROOT))
+    combos = json.loads(_read_config_file(args.combos, "--combos", ROOT))
+    document = json.loads(_read_config_file(args.evals_config, "--evals-config", ROOT))
+    return config, combos, gateway_eval_models(document, config['providers'])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', default=os.environ.get('OMNIROUTE_URL', 'https://127.0.0.1:20128'))
@@ -347,10 +407,9 @@ def main():
     parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
-        config = json.loads(args.config.read_text())
-        combos = json.loads(args.combos.read_text())
+        config, combos, eval_models = _load_config(args)
         result = provision(Api(args.url), config, combos, os.environ,
-                           eval_models=gateway_eval_models(json.loads(args.evals_config.read_text()), config['providers']))
+                           eval_models=eval_models)
     except ProvisionError as exc:
         print(f'OmniRoute provisioning failed: {exc}', file=sys.stderr)
         return 1

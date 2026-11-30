@@ -36,6 +36,25 @@ MAX_REQUEST_BYTES = RUNTIME["limits"]["request_bytes"]
 MAX_TASK_LENGTH = RUNTIME["limits"]["message_chars"]
 WORKFLOW_RUNNING_ERROR = "workflow is already running; read get_chat instead"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LOG_SECRET_FIELDS = {"api_key", "apikey", "authorization", "cookie", "password",
+                     "secret", "token", "access_token", "refresh_token"}
+
+
+def _is_secret_field(key) -> bool:
+    if not isinstance(key, str):
+        return False
+    name = key.lower()
+    return name in LOG_SECRET_FIELDS or name.endswith(
+        ("_api_key", "_password", "_secret", "_token"))
+
+
+def _log_body(value):
+    if isinstance(value, dict):
+        return {key: "[REDACTED]" if _is_secret_field(key) else _log_body(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_log_body(item) for item in value]
+    return value
 
 
 class AgentResumeError(AgentRunError):
@@ -408,7 +427,7 @@ def create_server(
                 "client_ip": self.client_address[0],
                 "client_port": self.client_address[1],
                 "user_agent": self.headers.get("User-Agent"),
-                "method": self.command, "path": self.path, "body": body,
+                "method": self.command, "path": self.path, "body": _log_body(body),
             }, ensure_ascii=False), file=sys.stderr, flush=True)
 
         def _workspace(self, saved: dict, live: ChatRecord | None = None) -> str | None:
@@ -478,7 +497,7 @@ def create_server(
                 "event": "response", "request_id": self._request_id,
                 "client_ip": self.client_address[0],
                 "method": self.command, "path": self.path,
-                "status": status, "body": payload,
+                "status": status, "body": _log_body(payload),
             }, ensure_ascii=False), file=sys.stderr, flush=True)
 
         def do_GET(self) -> None:
@@ -552,13 +571,17 @@ def create_server(
                     live = None
                 child_state = ((saved.get('roleConfig') or {}).get('_ax_delegation') or {}).get('state')
                 stored_status = 'running' if child_state in {'TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING'} else 'stopped'
+                if live:
+                    status = "running" if busy else getattr(live.worker, "status", "running")
+                else:
+                    status = stored_status
                 self._reply(200, {
                     "sessionId": session_id, "agent": saved["agent"],
                     "role": saved.get("role"),
                     "createdAt": saved.get("createdAt", saved["updatedAt"]),
                     "expiresAt": (expiry.isoformat() if (expiry := self.server.store.expires_at(saved))
                                   else None),
-                    "status": ("running" if busy else getattr(live.worker, "status", "running")) if live else stored_status,
+                    "status": status,
                     "progress": live.progress.snapshot() if live and live.progress else None,
                     "workflow": public_workflow(saved, include_result=True),
                     "runs": (saved.get('roleConfig') or {}).get('_workflow_runs', []) +
@@ -766,7 +789,12 @@ def create_server(
         def _coordinated_message(self, payload, new_session_id=None):
             saved = self.server.store.get(payload['sessionId']) if isinstance(payload.get('sessionId'), str) else None
             role = saved.get('role') if saved else payload.get('role')
-            config = saved.get('roleConfig') if saved else roles.get(role) if isinstance(role, str) else None
+            if saved:
+                config = saved.get('roleConfig')
+            elif isinstance(role, str):
+                config = roles.get(role)
+            else:
+                config = None
             selected_policy = role_policy(config, workflow_policy, stored=bool(saved)) if role is not None else None
             if selected_policy is None:
                 return self._message_locked(payload, new_session_id)

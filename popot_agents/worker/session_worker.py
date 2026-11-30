@@ -15,7 +15,7 @@ from .context import REPOSITORY_HANDOFF_PREFIX
 from .http_harness import run_http
 from .mcp_client import DiscoveryCache
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.progress import trace_event, observe_progress, is_progress_message, worker_model_scope
+from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, worker_model_scope
 from popot_agents.skills import prepare_role_config
 
 
@@ -153,6 +153,9 @@ def serve(*, extra_tools: dict | None = None) -> None:
                             f'Expected HEAD: {bundle["revision"]}; bundle SHA-256: {bundle["sha256"]}. '
                             'Read git rev-parse HEAD there and verify the original commit. Keep probes and logs outside the checkout.')
                     with observe_progress(notify if payload.get('progress') is True else None):
+                        if role_config.get("_loaded_skills"):
+                            emit_progress("skills_loaded", skills=role_config["_loaded_skills"],
+                                          prompt_sha256=role_config.get("_skills_prompt_sha256", ""))
                         result = {"answer": conversation.ask(payload.get("message"),
                                   timeout_seconds=turn_timeout,
                                   run_context=payload.get('run_context') if os.getenv('HARNESS_SESSION_MODE') == 'http' else None)}

@@ -33,13 +33,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
       - name: Analyze and publish security findings
-        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:${{ matrix.language }}
 
@@ -85,7 +85,7 @@ jobs:
             ggshield secret scan path . --recursive --format sarif --output gitguardian.sarif
       - name: Publish GitGuardian findings to Security
         if: ${{ !cancelled() && hashFiles('gitguardian.sarif') != '' }}
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: gitguardian.sarif
           checkout_path: ${{ github.workspace }}
@@ -96,12 +96,12 @@ jobs:
         # pushed commit or by the pull request range fails the job. It runs after
         # the SARIF upload so findings are always published, and it does not write
         # gitguardian.sarif, which stays owned by the path scan.
-        uses: GitGuardian/ggshield/actions/secret@4cccd600fd3890a7aba07fd0a45e483f3099fe70 # v1.56.1
+        uses: GitGuardian/ggshield/actions/secret@aa9a0c3487fd1dc4f883543bddc4da1bc064ac2b # v1.57.0
         with:
           # The pull request range still contains the fixture literal added in
-          # 66d48c9 and removed in 4c40cef (GitGuardian incident 39998695, false
-          # positive). Only secrets already known to the dashboard are skipped;
-          # any new finding in any pushed commit still fails the job.
+          # 66d48c9 (GitGuardian incident 39998695, ignored as a test credential).
+          # Only secrets already known to the dashboard are skipped; any new
+          # finding in any pushed commit still fails the job.
           args: --ignore-known-secrets
         env:
           GITHUB_PUSH_BEFORE_SHA: ${{ github.event.before }}

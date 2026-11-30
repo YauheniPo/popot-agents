@@ -1,6 +1,10 @@
+import fs, {mkdtempSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {RunCooldown, patchComboRunCooldown} from '../ax_local/omniroute_run_cooldown.mjs';
+import {RunCooldown, installRunCooldown, patchComboRunCooldown} from '../ax_local/omniroute_run_cooldown.mjs';
 
 const headers = run => new Headers({'X-Popot-Root-Session-Id': 'a'.repeat(16),
   'X-Popot-Run-Id': run.repeat(32)});
@@ -142,4 +146,34 @@ test('fallback preserves the previous HTTP failure through the response headers'
   traced.finishRoute(winner);
   assert.equal(winner.headers.get('X-Popot-Route-Reasons'), 'initial,http_404');
   assert.equal(winner.headers.get('X-Popot-Model'), 'two/model');
+});
+
+const comboSource = 'async function _(a){let b=a.combo?.traceInvocationId;const d=new Response();' +
+  'd.headers.set("X-OmniRoute-Combo-Trace",b);return b}\nexport const combo = _;\n';
+
+function chunkDirectory(t) {
+  const root = mkdtempSync(join(tmpdir(), 'popot-combo-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  return root;
+}
+
+test('cooldown wraps only pinned gateway chunks and keeps requests without run headers unchanged', async t => {
+  const root = chunkDirectory(t);
+  writeFileSync(join(root, 'other.js'), 'export const other = true;');
+  assert.throws(() => installRunCooldown(3, root), /module not found/);
+  const path = join(root, 'combo.js');
+  writeFileSync(path, comboSource);
+  const hooks = installRunCooldown(3, root);
+  t.after(() => { hooks.deregister(); delete globalThis.__popotRunCooldown; });
+  const options = {combo: {traceInvocationId: 'expected'}};
+  const policy = new RunCooldown(1);
+  assert.equal(policy.wrap(options), options);
+  assert.equal(policy.wrap({...options, requestHeaders: {'x-popot-run-id': 'a'.repeat(32)}}).combo, options.combo);
+  assert.equal((await import(pathToFileURL(join(root, 'other.js')))).other, true);
+  const loaded = await import(pathToFileURL(path));
+  assert.equal(await loaded.combo(options), 'expected');
+  const scoped = globalThis.__popotRunCooldown({...options, requestHeaders: headers('b'),
+    handleSingleModel: async () => new Response(null, {status: 503})});
+  assert.equal((await scoped.handleSingleModel({}, 'provider/first')).status, 503);
+  assert.equal(scoped.isModelAvailable('provider/first'), false);
 });

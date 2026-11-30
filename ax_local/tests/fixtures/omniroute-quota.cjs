@@ -22,7 +22,7 @@ globalThis.fetch = async function (input, init) {
       { data: { limit: null, limit_remaining: 1000, usage: 0, is_free_tier: true }, models: [] }),
     { headers: { 'Content-Type': 'application/json' } });
   }
-  const paid = url.hostname.endsWith('ollama.com');
+  const paid = ['ollama.com', 'api.ollama.com'].includes(url.hostname);
   if (new Headers(init?.headers).has('X-Popot-Route-Ticket')) {
     throw new Error('Internal routing capability reached an external provider');
   }

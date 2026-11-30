@@ -178,3 +178,16 @@ class ContextCompactionTests(unittest.TestCase):
         result = json.loads(messages[0]['content'])
         self.assertEqual(result['exit_code'], 1)
         self.assertTrue(result['isError'])
+
+
+def test_archiving_keeps_plain_output_and_session_without_outcome():
+    from popot_agents.worker.context import compact_tool_results, model_tool_output
+    from unittest.mock import Mock
+    save = Mock(return_value='archived')
+    for value in ('plain output', '[]', '{"artifacts":[{"name":"pending"}]}'):
+        assert model_tool_output(value, save) == value
+    save.assert_not_called()
+    messages = [{'role': 'tool', 'tool_call_id': 'read', 'content': json.dumps(
+        {'sessionId': 'pending', 'detail': 'x' * 3000})}]
+    assert compact_tool_results(messages, save, budget_chars=500, recent_results=0) == 1
+    assert json.loads(messages[0]['content'])['sessionId'] == 'pending'

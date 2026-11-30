@@ -32,13 +32,49 @@ def git_state(directory, env):
     return revision, None if status is None else len(status.splitlines())
 
 
+def _start_postgres(env, output, remaining, temp_dir):
+    """Start a temporary PostgreSQL instance for the check."""
+    initdb = shutil.which('initdb')
+    if not initdb:
+        raise RuntimeError('PostgreSQL binaries unavailable; rebuild the worker image')
+    cluster = str(Path(temp_dir) / 'data')
+    subprocess.run([initdb, '-D', cluster, '-U', 'popot_checks', '-A', 'trust',
+                    '--no-locale', '--encoding=UTF8'],
+                   env=env, stdout=output, stderr=subprocess.STDOUT,
+                   check=True, timeout=remaining())
+    server = subprocess.Popen(['postgres', '-D', cluster, '-k', str(temp_dir), '-h', '',
+                               '-c', 'fsync=off'], env=env, stdout=output,
+                              stderr=subprocess.STDOUT, start_new_session=True)
+    env.update(PGHOST=str(temp_dir), PGPORT='5432', PGUSER='popot_checks',
+               PGDATABASE='postgres', AGENT_TEST_POSTGRES='1')
+    return server
+
+
+def _wait_for_postgres(server, env, remaining):
+    while True:
+        if server.poll() is not None:
+            raise RuntimeError('Temporary PostgreSQL failed to start; inspect the check log')
+        probe = subprocess.run(['pg_isready', '-q'], env=env, timeout=remaining())
+        if probe.returncode == 0:
+            break
+        time.sleep(min(.05, remaining()))
+
+
+def _check_directory(root, directory):
+    directory_arg = Path(directory)
+    if directory_arg.is_absolute() or '..' in directory_arg.parts:
+        raise ValueError('check directory must not escape the workspace')
+    directory = (root / directory_arg).resolve()
+    if not directory.is_relative_to(root) or not directory.is_dir():
+        raise ValueError('check directory must be inside workspace')
+    return directory
+
+
 def run_checks(arguments, root, timeout):
+    root = Path(root).resolve()
     started = time.monotonic()
     deadline = started + timeout
-    directory = (root / arguments['directory']).resolve()
-    # Check again after crossing the process boundary.
-    if not directory.is_relative_to(root.resolve()) or not directory.is_dir():
-        raise ValueError('check directory must be inside workspace')
+    directory = _check_directory(root, arguments['directory'])
     env = {key:value for key,value in os.environ.items() if key in {
         'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
     revision, dirty = git_state(directory, env)
@@ -59,27 +95,9 @@ def run_checks(arguments, root, timeout):
     with output_path.open('x', encoding='utf-8') as output, tempfile.TemporaryDirectory(prefix='pc-') as temp:
         try:
             if arguments.get('postgres', False):
-                initdb = shutil.which('initdb')
-                if not initdb:
-                    raise RuntimeError('PostgreSQL binaries unavailable; rebuild the worker image')
-                cluster = str(Path(temp) / 'data')
-                subprocess.run([initdb, '-D', cluster, '-U', 'popot_checks', '-A', 'trust',
-                                '--no-locale', '--encoding=UTF8'],
-                               env=env, stdout=output, stderr=subprocess.STDOUT,
-                               check=True, timeout=remaining())
-                server = subprocess.Popen(['postgres', '-D', cluster, '-k', temp, '-h', '',
-                                           '-c', 'fsync=off'], env=env, stdout=output,
-                                          stderr=subprocess.STDOUT, start_new_session=True)
-                env.update(PGHOST=temp, PGPORT='5432', PGUSER='popot_checks',
-                           PGDATABASE='postgres', AGENT_TEST_POSTGRES='1')
-                while True:
-                    if server.poll() is not None:
-                        raise RuntimeError('Temporary PostgreSQL failed to start; inspect the check log')
-                    probe = subprocess.run(['pg_isready', '-q'], env=env, timeout=remaining())
-                    if probe.returncode == 0:
-                        break
-                    time.sleep(min(.05, remaining()))
-                output.write('\n--- checks ---\n')
+                server = _start_postgres(env, output, remaining, temp)
+                _wait_for_postgres(server, env, remaining)
+                output.write("\n--- checks ---\n")
                 output.flush()
             process = subprocess.Popen(arguments['command'], cwd=directory, env=env,
                                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
@@ -104,7 +122,8 @@ def run_checks(arguments, root, timeout):
         for chunk in iter(lambda: output.read(8192), ''):
             tail = (tail + chunk)[-12000:]
     result['output_tail'] = tail
-    summaries = re.findall(r'[^\n]*\b\d+ (?:passed|failed|skipped|error)[^\n]*', tail)
+    summary_pattern = r'(?:\b\d+ (?:passed|failed|skipped|errors?)\b|^[#ℹ] pass \d+|^OK(?:\s|$))'
+    summaries = [line for line in tail.splitlines() if re.search(summary_pattern, line)]
     result['summary'] = summaries[-1].strip('= ') if summaries else None
     return result
 
@@ -114,4 +133,4 @@ if __name__ == '__main__':
         raise KeyboardInterrupt('Check runner interrupted')
     signal.signal(signal.SIGTERM, interrupted)
     payload = json.load(sys.stdin)
-    print(json.dumps(run_checks(payload['arguments'], Path(payload['root']), payload['timeout'])))
+    print(json.dumps(run_checks(payload['arguments'], os.environ['TOOL_WORKSPACE_ROOT'], payload['timeout'])))
