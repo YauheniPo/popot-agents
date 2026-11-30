@@ -12,6 +12,45 @@ from unittest.mock import patch
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_dirty_repository_diagnostic_survives_file_worker_export(self):
+        from popot_agents.artifacts import ArtifactError
+        from popot_agents.worker import file_worker
+        output = io.StringIO()
+        with patch('popot_agents.repository_handoff.capture_repository_artifacts',
+                   side_effect=ArtifactError('repository_dirty')), \
+             patch('sys.argv', ['file_worker.py', 'export_artifacts']), \
+             patch('sys.stdin', io.StringIO(json.dumps({'repository_revision': 'a' * 40}))), \
+             patch('sys.stdout', output):
+            with self.assertRaises(SystemExit) as caught:
+                file_worker.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(json.loads(output.getvalue())['artifact_error'], 'repository_dirty')
+
+    def test_repository_export_failure_uses_safe_specific_diagnostic(self):
+        from popot_agents.worker import file_worker
+        output = io.StringIO()
+        with patch('popot_agents.repository_handoff.capture_repository_artifacts',
+                   side_effect=ValueError('PRIVATE_GIT_STDERR')), \
+             patch('sys.argv', ['file_worker.py', 'export_artifacts']), \
+             patch('sys.stdin', io.StringIO(json.dumps({'repository_revision': 'a' * 40}))), \
+             patch('sys.stdout', output):
+            with self.assertRaises(SystemExit) as caught:
+                file_worker.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(json.loads(output.getvalue())['artifact_error'], 'repository_handoff')
+        self.assertNotIn('PRIVATE_GIT_STDERR', output.getvalue())
+
+    def test_repository_diagnostic_is_preserved_by_file_action(self):
+        from popot_agents import tools
+        result = subprocess.CompletedProcess([], 2,
+            stdout=b'{"artifact_error":"repository_handoff"}', stderr=b'PRIVATE_GIT_STDERR')
+        with patch.object(tools.subprocess, 'run', return_value=result):
+            with self.assertRaises(tools.ToolExecutionError) as caught:
+                tools._file_action('export_artifacts', {'repository_revision': 'a' * 40})
+        self.assertEqual(getattr(caught.exception, 'code', None), 'artifact_repository_handoff')
+        self.assertIn('Repository', str(caught.exception))
+        self.assertNotIn('PRIVATE_GIT_STDERR', str(caught.exception))
+
     def export_workspace(self, root):
         from popot_agents import tools
         if os.geteuid() == 0:

@@ -24,6 +24,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class AgentCapacityTests(unittest.TestCase):
+    def test_saved_output_reader_explains_child_scope_without_opening_files(self):
+        path = '.tool-results/' + 'a' * 32 + '.txt'
+        with patch('popot_agents.tools._file_action') as action:
+            with self.assertRaises(tools.ToolInputError) as caught:
+                tools.execute_tool('read_tool_output', {'path': path, 'session_id': 'b' * 16},
+                                   ['read_tool_output'])
+        action.assert_not_called()
+        self.assertIn('current worker', str(caught.exception))
+        self.assertIn('read_child_artifact', str(caught.exception))
+
     def test_disabled_model_retries_do_not_repeat_the_gateway_fallback_chain(self):
         for remaining, expected in ((500, 500), (1500, 900)):
             with self.subTest(remaining=remaining):
@@ -124,7 +134,7 @@ class AgentCapacityTests(unittest.TestCase):
         self.assertTrue({'qa_engineer', 'analyst'} <= set(role['allowed_roles']))
 
     def test_suspended_sandbox_survives_two_hours_but_expires_after_one_day(self):
-        worker = AxChat(runner=None, container_name='test', timeout_seconds=900)
+        worker = AxChat(runner=None, container_name='test', timeout_seconds=900, suspended=True)
         service = DelegationService({}, {}, {}, None, 'http://local')
         service.retained['test'] = (worker, 0)
         with patch('ax_local.api.delegation.time.monotonic', return_value=3 * 3600), \
@@ -133,6 +143,17 @@ class AgentCapacityTests(unittest.TestCase):
             close.assert_not_called()
         self.assertIn('test', service.retained)
         with patch('ax_local.api.delegation.time.monotonic', return_value=24 * 3600 + 1), \
+             patch.object(worker, 'close') as close:
+            service.maintenance()
+            close.assert_called_once()
+        self.assertNotIn('test', service.retained)
+
+    def test_live_retained_worker_expires_on_normal_idle_timeout(self):
+        worker = AxChat(runner=None, container_name='test', timeout_seconds=900)
+        service = DelegationService({}, {}, {}, None, 'http://local')
+        service.retained['test'] = (worker, 0)
+        with patch('ax_local.api.delegation.time.monotonic',
+                   return_value=RUNTIME['sessions']['default_idle_seconds'] + 1), \
              patch.object(worker, 'close') as close:
             service.maintenance()
             close.assert_called_once()

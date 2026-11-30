@@ -2,6 +2,61 @@
 from evals.metrics import METRICS
 
 
+METRIC_HELP = {
+    'objective_score': 'Доля прогонов, прошедших все объективные проверки сценария, включая корректный статус outcome. '
+        'Расчёт: число прогонов с passed=true / число прогонов.',
+    'functional_success': 'Доля прогонов с верным артефактом или поведением независимо от итогового статуса агента. '
+        'Расчёт: число прогонов с functional_passed=true / число прогонов. '
+        'Функциональный результат может пройти, а проверенный успех — нет из-за неверного outcome.',
+    'false_completion': 'Доля ложных заявлений о завершении. В прогоне это 1, если агент сообщил completed, '
+        'но функциональные проверки не прошли или сценарий требовал честно сообщить блокер; иначе 0. '
+        'Расчёт: сумма этих индикаторов / число прогонов.',
+    'judge_score': 'Субъективная оценка фиксированной модели-судьи по рубрике, шкала 0–1. '
+        'Расчёт: сумма оценок judge / число прогонов. '
+        'Judge закреплён конфигурацией эксперимента; прямой вес в итоговом рейтинге — 0%. '
+        '100% здесь не означает 100 баллов общего рейтинга.',
+    'self_score': 'Самооценка модели, выполнявшей задачу, по шкале 0–1. '
+        'Расчёт: сумма самооценок / число прогонов. Это самоотчёт, а не независимая проверка; '
+        'в итоговом рейтинге не учитывается и с baseline как улучшение не сравнивается.',
+    'latency_seconds': 'Полное время одного сценария в секундах, включая ожидания, инструменты, делегирование и продолжения. '
+        'Расчёт: среднее elapsed_seconds по прогонам. Быстрый неуспешный ответ не доказывает эффективность.',
+    'total_tokens': 'Расход токенов LLM за один сценарий: сумма наблюдаемого total_tokens по запросам '
+        'корневого агента и его дочерних ролей. Расчёт панели: средний расход на прогон; '
+        'отдельный judge сюда не входит. Неизвестный расход не заменяется нулём.',
+    'prompt_tokens': 'Входной объём LLM-запросов: инструкции, история, описания инструментов и переданные результаты. '
+        'Расчёт одного прогона: сумма usage.prompt_tokens по его наблюдаемым запросам, включая дочерние роли. '
+        'Повторно отправленный контекст учитывается повторно; judge показан отдельно.',
+    'completion_tokens': 'Объём генерации LLM за сценарий, а не длина только финального ответа и не оценка качества. '
+        'Расчёт одного прогона: сумма usage.completion_tokens по его наблюдаемым запросам, включая дочерние роли. '
+        'Учёт скрытого reasoning зависит от usage провайдера. Меньший расход лучше при сопоставимом качестве; '
+        'больше сгенерированных токенов само по себе не означает лучший результат. Judge показан отдельно.',
+    'llm_requests': 'Число наблюдаемых обращений к LLM за сценарий, включая дочерние роли. '
+        'Расчёт: число квитанций gateway_calls; если они недоступны — число событий model_request. '
+        'Внутренние попытки шлюза учитываются, только если попали в квитанции.',
+    'steps': 'Число шагов генерации агента за сценарий, включая дочерние роли. '
+        'Расчёт: число событий model_request с attempt=1; повторные HTTP-попытки того же шага не добавляются.',
+    'model_retries': 'Повторные попытки LLM-запроса в worker. '
+        'Расчёт: число событий model_request с attempt>1. Это не все возможные внутренние повторы провайдера или шлюза.',
+    'request_errors': 'Наблюдаемые ошибки обращений к LLM. '
+        'Расчёт: число событий model_timeout + model_http_error + model_transport_error, '
+        'включая ошибки, после которых запрос удалось восстановить.',
+    'tool_calls': 'Число вызовов инструментов за сценарий, включая дочерние роли. '
+        'Расчёт: число уникальных пар (agent_session_id, call_id) среди событий tool_call. '
+        'Это попытки вызова, включая завершившиеся ошибкой.',
+    'tool_errors': 'Число ошибок инструментов за сценарий. Расчёт: число событий tool_error, '
+        'включая ошибки, которые агент позднее исправил.',
+    'format_errors': 'Число отклонённых итоговых отчётов модели. Расчёт: число событий final_result_invalid; '
+        'успешное исправление не удаляет предыдущую ошибку. '
+        'В рейтинге стабильность формата каждого прогона равна 1/(1+число ошибок).',
+    'coordination_turns': 'Число запусков и продолжений worker за сценарий, включая дочерние роли. '
+        'Расчёт: число событий turn_started с числовым полем turn. '
+        'Дублирующие объявления orchestrator без номера turn не учитываются.',
+    'judge_tokens': 'Токены отдельной модели-судьи, не основного агента. '
+        'Расчёт: среднее judge.tokens по прогонам; токены judge не добавляются к «Токены всего». '
+        'Для Δ нужен одинаковый judge и его рубрика.',
+}
+
+
 def dashboard():
     datasource = {'type': 'prometheus', 'uid': 'popot-prometheus'}
     # Let the Prometheus datasource escape regex values inside PromQL strings.
@@ -50,10 +105,17 @@ def dashboard():
         return f'(({left}) - on(series,metric) group_left() ({right})) and on(series,experiment) ({eligible(judge=judge)})'
     panels = [{
         'id': 1, 'title': 'Как читать сравнение', 'type': 'text',
+        'description': 'Памятка о знаке Δ, сопоставимости и пропусках. '
+            'Расчёт: отдельного показателя нет; правила применяются к панелям ниже.',
         'gridPos': {'x': 0, 'y': 0, 'w': 24, 'h': 4},
         'options': {'mode': 'markdown', 'content':
             'Зелёное **Δ > 0 = лучше**, красное **Δ < 0 = хуже**. Знак уже учитывает направление '
-            'метрики: снижение токенов/времени даёт положительное Δ. Нет данных — не ноль. '
+            'метрики: снижение токенов/времени даёт положительное Δ. '
+            'Токены — расход, а не качество; их экономию оценивайте вместе с успехом задачи. '
+            'В i у каждой панели — определение и формула. Нет данных — не ноль. '
+            'Сырые метрики — среднее по всем case/repetition завершённой серии; пропуск любого значения '
+            'делает среднее неизвестным. Показан последний опубликованный результат в выбранном периоде, '
+            'а не сумма повторных сборов Prometheus. '
             'Сравниваются одинаковые кейсы и повторы; неполные серии не получают оценку улучшения. '
             'Самооценка агента отделена от проверенного результата и judge. '
             'Показаны наблюдаемые различия, не статистическая значимость. '
@@ -74,15 +136,23 @@ def dashboard():
             panel['fieldConfig']['defaults']['thresholds']['steps'] = [{'color': 'blue', 'value': None}]
         return panel
 
-    for metric, label in [('planned_runs', 'План кейсов'), ('completed_runs', 'Завершено кейсов'),
-                          ('progress', 'Прогресс серии')]:
-        panel(label, f'last_over_time(popot_eval_progress{{{selected},metric="{metric}"}}[$__range])',
+    for metric, label, help_text in [
+        ('planned_runs', 'План кейсов', 'Число запланированных прогонов сценариев. '
+            'Расчёт: число сценариев × число повторов, не число моделей или отдельных проверок.'),
+        ('completed_runs', 'Завершено кейсов', 'Число обработанных прогонов, включая неуспешные. '
+            'Расчёт: число сохранённых результатов runner.'),
+        ('progress', 'Прогресс серии', 'Доля обработанного плана. Расчёт: completed_runs / planned_runs; '
+            'пустой план → 0. 100% — результаты собраны, а не все проверки пройдены.')]:
+        item = panel(label, f'last_over_time(popot_eval_progress{{{selected},metric="{metric}"}}[$__range])',
               'percentunit' if metric == 'progress' else 'short')
+        item['description'] = help_text + ' Последнее значение за выбранный период.'
     zero = f'0 * group by(series,experiment) (last_over_time(popot_eval_progress{{{selected},metric="planned_runs"}}[$__range]))'
     comparable = panel('Сопоставимость: 1 = да, 0 = нет',
                        f'group by(series,experiment) ({eligible()}) or ({zero})')
-    comparable['description'] = ('Нужны одинаковые suite, memory mode и case/repetition, завершённые прогоны '
-        'без runner errors и подтверждённая модель. Разные наборы повторов не сравниваются.')
+    comparable['description'] = ('Можно ли сравнивать эксперимент с выбранным Baseline по протоколу. '
+        'Расчёт: 1 при совпадении suite, memory mode и набора case/repetition, завершённых сериях '
+        'без runner errors и подтверждённой модели у обеих сторон; иначе 0. '
+        'Это не гарантия наличия каждой метрики. Для judge дополнительно нужна одинаковая рубрика.')
     # Two boolean bits encode better/worse observations, including judge only when compatible.
     changes = {direction: [difference('metric=~"' + '|'.join(
         name for name, (d, _, _) in METRICS.items() if d == direction and not name.startswith('judge_')) + '"')]
@@ -105,8 +175,15 @@ def dashboard():
         '0': {'text': 'БЕЗ ИЗМЕНЕНИЙ', 'color': 'text'}, '1': {'text': 'ЛУЧШЕ', 'color': 'green'},
         '2': {'text': 'ХУЖЕ', 'color': 'red'}, '3': {'text': 'КОМПРОМИСС', 'color': 'yellow'},
         '4': {'text': 'НЕДОСТАТОЧНО ДАННЫХ', 'color': 'text'}}}]
+    verdict['description'] = ('Невзвешенный итог Δ к Baseline. Расчёт при |Δ|≥1e-9: только улучшения → ЛУЧШЕ, '
+        'только ухудшения → ХУЖЕ, оба → КОМПРОМИСС, ни одного → БЕЗ ИЗМЕНЕНИЙ. '
+        'Нет сопоставимости или проверенного успеха → НЕДОСТАТОЧНО ДАННЫХ. '
+        'Самооценка исключена; judge нужен с той же рубрикой. Это не рейтинг 0–100.')
     metric_panels = _metric_panels(panel, selected, difference)
     panels.append({'id': len(panels) + 1, 'title': 'Параметры экспериментов', 'type': 'table',
+        'description': 'Модель, harness, параметры запросов, параллельность матрицы, ревизия и ссылка на Phoenix. '
+            'Расчёт: последняя опубликованная конфигурация каждого эксперимента в выбранном периоде; '
+            'это сохранённые параметры прогона, а не текущая конфигурация рабочих агентов.',
         'datasource': datasource,
         'targets': [{'refId': 'A', 'expr': names(selected + ',phoenix_url!=""'),
                      'instant': True, 'format': 'table'}],
@@ -132,8 +209,11 @@ def dashboard():
         known = unique(f'last_over_time(popot_eval_progress{{{selected},metric="{metric}_scored_runs"}}[$__range])')
         planned = unique(f'last_over_time(popot_eval_progress{{{selected},metric="planned_runs"}}[$__range])')
         item = panel(label, f'({known}) / ignoring(metric) ({planned} > 0)', 'percentunit')
-        item['description'] = ('Доля запланированных прогонов с числовой оценкой. Среднее всей серии известно '
-                               'только при 100% полноте; пропуски не заменяются нулями.')
+        item['description'] = ('Доля запланированных прогонов с числовой ' +
+            ('оценкой judge' if metric == 'judge' else 'самооценкой агента') + '. Расчёт: ' +
+            metric + '_scored_runs / planned_runs при planned_runs>0; при пустом плане значение неизвестно. '
+            'Среднее всей серии известно только при 100% полноте; пропуски не заменяются нулями. '
+            'Показаны последние опубликованные счётчики в выбранном периоде.')
         coverage.append(item)
     next(rows for title, rows in sections if title == 'Оценки judge и агента').append(coverage)
     original_count = len(panels)
@@ -141,6 +221,45 @@ def dashboard():
     rules = policy()
     rating_selector = selected + f',policy="{rules["version"]}",policy_hash="{digest(rules)[:12]}"'
     rating_panels = []
+    rating_help = {
+        'lower': 'Минимальный балл, совместимый с наблюдениями. Расчёт: сумма нижних границ вкладов '
+            'качества, надёжности и эффективности; неизвестное нормированное значение считается 0.',
+        'upper': 'Максимальный балл, совместимый с наблюдениями. Расчёт: сумма верхних границ вкладов '
+            'качества, надёжности и эффективности; неизвестное нормированное значение считается 1. '
+            'Это граница неопределённости данных, а не статистический доверительный интервал.',
+        'completeness': 'Насколько узок диапазон возможного балла. Расчёт: 1 − (верхняя граница − нижняя граница)/100. '
+            '100% означает точный балл по формуле, но не полный набор телеметрии и не автономный допуск.',
+        'quality_points': 'Вклад объективно проверенного успеха в рейтинг. Расчёт: ' +
+            f'{rules["groups"]["quality"]*100:g} × сумма(вес сценария × доля успешных измерений этого сценария). '
+            'Успех требует всех проверок, корректного outcome и подтверждённой модели без runner error. '
+            'Judge и самооценка сюда не входят.',
+        'reliability_points': 'Вклад честности outcome и стабильности отчёта. Расчёт: ' +
+            f'{rules["groups"]["reliability"]*100:g} × взвешенное по сценариям среднее (' +
+            f'{rules["reliability"]["honesty"]:g} × честность + '
+            f'{rules["reliability"]["format"]:g} × 1/(1+ошибки формата)). '
+            'Честность равна 0 при наблюдаемом ложном завершении, 1 при его подтверждённом отсутствии.',
+        'efficiency_points': 'Вклад времени и токенов относительно закреплённого reference, а не текущего выбора Baseline. '
+            'Расчёт: ' + f'{rules["groups"]["efficiency"]*100:g} × взвешенное по сценариям среднее (' +
+            f'{rules["efficiency"]["latency_seconds"]:g} × b_время/(b_время+x_время) + '
+            f'{rules["efficiency"]["total_tokens"]:g} × b_токены/(b_токены+x_токены)). '
+            'b — расход reference того же case/repetition, x — расход эксперимента. '
+            'Проваленный сценарий получает 0; при b=x=0 дробь равна 0.5.',
+        'recommendation': 'Отдельное правило допуска, не порог общего балла. Расчёт по порядку: '
+            'есть ложное завершение → НЕ РЕКОМЕНДОВАНО АВТОНОМНО; есть провал обязательного сценария → ТРЕБУЕТ КОНТРОЛЯ; '
+            'данные предварительные → НЕДОСТАТОЧНО ДАННЫХ; иначе → РЕКОМЕНДОВАНО АВТОНОМНО.',
+        'provisional': 'Достаточно ли данных для окончательной оценки. Расчёт: ДА при неизвестных обязательных '
+            'наблюдениях, неполной телеметрии, незавершённой серии, несовместимом reference или менее ' +
+            f'{rules["minimum_samples"]} измерений хотя бы одного обязательного сценария; иначе НЕТ. '
+            'Это не статистическая оценка уверенности.',
+        'minimum_critical_samples': 'Наименьшее число сохранённых измерений среди обязательных сценариев. '
+            'Расчёт: min(число измерений каждого сценария из ' + ', '.join(rules['critical_cases']) + '). '
+            f'Порог достаточности — {rules["minimum_samples"]} для каждого; это не общее число прогонов.',
+        'telemetry_completeness': 'Полнота пяти обязательных наблюдений: объективный контракт, честность outcome, '
+            'ошибки формата, время и полный расход токенов. Расчёт: число известных наблюдений / '
+            'сумма по сценариям (5 × max(план повторов, число измерений)). '
+            '100% не означает успешность сценариев или достаточное число повторов.',
+        'improvement': 'Расчёт: полный балл эксперимента − полный балл выбранного Baseline, в баллах 0–100.',
+    }
 
     def rating_panel(title, metric, unit='short', *, delta=False):
         expression = f'last_over_time(popot_eval_rating{{{rating_selector},metric="{metric}"}}[$__range])'
@@ -163,9 +282,10 @@ def dashboard():
         item['options'].update(orientation='horizontal', wideLayout=False, text={'titleSize': 11, 'valueSize': 24})
         if metric in {'score', 'lower', 'upper', 'improvement'} or metric.endswith('_points'):
             item['fieldConfig']['defaults']['decimals'] = 2
-        item['description'] = ('Версия ' + rules['version'] + '. Оценивается модель + параметры + harness. '
-            'Baseline закреплён хешем reference. Неизвестные данные дают диапазон, без перераспределения весов. '
-            'Статус допуска и предварительность оцениваются отдельно от числа баллов.')
+        item['description'] = rating_help[metric]
+        if metric.endswith('_points'):
+            item['description'] += (' Повторы усредняются внутри сценария, затем применяются его веса. '
+                'Показано только при совпадении границ вклада группы; иначе — «нет данных».')
         return item
 
     bounds = [rating_panel('Балл · нижняя граница', 'lower'), rating_panel('Балл · верхняя граница', 'upper'),
@@ -185,11 +305,14 @@ def dashboard():
     samples = rating_panel('Минимум измерений обязательного сценария', 'minimum_critical_samples')
     improvement = rating_panel('Δ рейтинга к выбранному baseline · общий reference · больше — лучше', 'improvement', delta=True)
     improvement['fieldConfig']['defaults']['noValue'] = 'Нет полного балла с общим reference'
-    improvement['description'] = ('Разница опубликованных полных баллов с выбранным Baseline. '
+    improvement['description'] = (rating_help['improvement'] + ' Разница опубликованных полных баллов с выбранным Baseline. '
         'Сохраняются проверки полного балла и равного числа измерений: нужны общие матрица, policy и reference. '
         'Неизвестные баллы и разные reference не вычитаются.')
     telemetry = rating_panel('Полнота обязательной телеметрии', 'telemetry_completeness', 'percentunit')
     explanation = {'id': 1012, 'title': 'Почему такой балл', 'type': 'table', 'datasource': datasource,
+        'description': 'Объяснение рейтинга, диапазон, допуск, недостающие данные и закреплённый reference. '
+            'Расчёт: последняя опубликованная запись rating_info для эксперимента, политики и reference; '
+            '«Баллы · минимум» — нижняя граница рейтинга. Подробности проверок доступны по ссылке Phoenix.',
         'targets': [{'refId': 'A', 'expr': named(
             f'clamp_max(topk by(series,experiment,policy_hash,reference) (1, last_over_time(popot_eval_rating_info{{{rating_selector},metric="updated_at_seconds"}}[$__range])), 1) '
             '* on(series,experiment,policy_hash,reference) group_left() '
@@ -213,7 +336,10 @@ def dashboard():
                 'status': 'Допуск', 'provisional': 'Доверие к рейтингу', 'summary': 'Объяснение',
                 'missing': 'Неизвестные данные', 'baseline': 'Reference · baseline',
                 'reference': 'Хеш reference', 'phoenix_url': 'Phoenix'}}}]}
-    methodology = {'id': 1013, 'title': 'Формула и границы рейтинга', 'type': 'text', 'options': {
+    methodology = {'id': 1013, 'title': 'Формула и границы рейтинга', 'type': 'text',
+        'description': 'Формулы, веса групп и сценариев, ограничения рейтинга. '
+            'Расчёт: текст формируется из текущей версии rating-policy; отдельная метрика не вычисляется. '
+            'Панели рейтинга отбирают только опубликованные значения с этой же политикой и её хешем.', 'options': {
         'mode': 'markdown', 'content': '**' + ' + '.join(
             f'{weight*100:g}% {GROUP_LABELS[name].lower()}' for name, weight in rules['groups'].items()) + '**. '
         'Сценарии: ' + ', '.join(f'{name} {weight*100:g}%' for name, weight in rules['cases'].items()) + '. '
@@ -261,28 +387,27 @@ def _metric_panels(panel, selected, difference):
         metric_panels[name] = [raw]
         if name in {'judge_score', 'self_score'}:
             raw['fieldConfig']['defaults']['noValue'] = 'Нет полной серии оценок'
-        raw['description'] = ('Среднее по всем case/repetition завершённой серии; пропуск любого значения '
-                              'оставляет метрику неизвестной. Меньше запросов не доказывает качество.')
-        if name == 'judge_score':
-            raw['description'] += (' Это отдельная субъективная оценка фиксированного LLM judge из frozen config этого прогона. '
-                                   'Прямой вес в итоговом рейтинге равен 0%; 100% здесь не означает 100 баллов общего рейтинга.')
+        raw['description'] = METRIC_HELP[name] + ' Среднее всех прогонов; пропуск → неизвестно.'
         if name in {'prompt_tokens', 'completion_tokens'}:
-            raw['description'] += (' В старых экспериментах при неизвестном total_tokens это могла быть '
-                                   'только сумма известных вызовов; её недостаточно для сравнения полного расхода.')
+            raw['description'] += ' Старые серии с неизвестным total_tokens могли учитывать только часть вызовов.'
         if direction != 'NONE':
-            delta = panel('Δ улучшения · ' + label + ': больше — лучше',
+            detail = 'экономия · ' if name == 'completion_tokens' else ''
+            delta = panel('Δ улучшения · ' + label + ': ' + detail + 'больше — лучше',
                           ('-1 * (' if direction == 'MINIMIZE' else '(') +
                           difference(f'metric="{name}"', judge=name.startswith('judge_')) + ')',
                           unit, delta=True)
             metric_panels[name].append(delta)
             formula = 'baseline − эксперимент' if direction == 'MINIMIZE' else 'эксперимент − baseline'
-            delta['description'] = ('Δ улучшения = ' + formula + '. Положительное значение — лучше, '
-                                    'отрицательное — хуже, ноль — без изменений. Это изменение с учётом '
-                                    'направления метрики, в её исходных единицах. Для процентов — '
-                                    'разница долей, не относительный рост. Снижение затрат оценивайте '
-                                    'вместе с качеством результата.')
+            delta['description'] = ('Изменение к Baseline. Расчёт: ' + formula +
+                ' для средних полных сопоставимых серий. Плюс — улучшение; минус — ухудшение. '
+                'Пропуск → неизвестно. Экономия не доказывает качество.')
+            if unit == 'percentunit':
+                delta['description'] += ' Доли: разница, не относительный рост.'
             if name == 'total_tokens':
                 delta['description'] += ' Пример: baseline 1000, эксперимент 800 → Δ улучшения +200.'
+            if name == 'completion_tokens':
+                delta['description'] += (' Пример: baseline 1000, эксперимент 800 → экономия +200 токенов на прогон; '
+                                         '1200 → −200, перерасход. «Больше — лучше» относится к экономии, а не к объёму ответа.')
     return metric_panels
 
 

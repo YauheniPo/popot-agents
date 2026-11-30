@@ -102,6 +102,9 @@ class RoleDirectoryTests(unittest.TestCase):
                 ('reviewer.json', [], 'must define'),
                 ('reviewer.json', {'reviewer': valid}, 'must define'),
                 ('reviewer.json', {**valid, 'agent': 'missing'}, 'unknown agent'),
+                ('reviewer.json', {**valid, 'tools': ['run_checks']}, 'shell permission'),
+                ('reviewer.json', {**valid, 'tools': ['run_checks'],
+                    'permissions': {'shell': True, 'internet': True}}, 'persistent workspace'),
                 ('reviewer.json', {**valid, 'allowed_roles': ['missing']}, 'allowed_roles')):
             with self.subTest(filename=filename, config=config), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)
@@ -337,6 +340,28 @@ class FeatureTeamConfigTests(unittest.TestCase):
         self.assertEqual(demo["tools"], ["utc_time"])
         self.assertEqual(demo["cron"], [{"schedule": "0 9 * * *",
                                         "task": "Use utc_time and report the current UTC date and time."}])
+
+    def test_engineering_roles_can_read_ci_security_and_sonar_and_run_checks(self):
+        config = Path(__file__).resolve().parents[1] / 'config'
+        roles = load_roles(config / 'roles', load_agents(config / 'agents.json'))
+        reads = {'pull_request_read', 'actions_list', 'actions_get', 'get_job_logs',
+                 'list_code_scanning_alerts', 'get_code_scanning_alert',
+                 'list_dependabot_alerts', 'get_dependabot_alert',
+                 'list_secret_scanning_alerts', 'get_secret_scanning_alert'}
+        for name in ('backend_engineer', 'frontend_engineer', 'qa_engineer',
+                     'code_reviewer', 'security_engineer'):
+            with self.subTest(role=name):
+                self.assertLessEqual(reads, set(roles[name]['mcpServers']['github']['tools']))
+                self.assertIn('run_checks', roles[name]['tools'])
+                sonar = roles[name]['mcpServers']['sonarqube']
+                self.assertEqual(sonar['url'], 'http://host.docker.internal:8065/mcp')
+                self.assertEqual(sonar['bearer_token_env'], 'SONAR_TOKEN')
+                self.assertIn('get_project_quality_gate_status', sonar['tools'])
+                expected = 'https://api.githubcopilot.com/mcp/x/all'
+                if name in ('frontend_engineer','qa_engineer','security_engineer'):
+                    expected += '/readonly'
+                self.assertEqual(roles[name]['mcpServers']['github']['url'], expected)
+        self.assertNotIn('run_checks', roles['planner']['tools'])
 
 
 class ToolLoopTests(unittest.TestCase):

@@ -649,7 +649,8 @@ class AxChat:
 
     @property
     def idle_timeout_seconds(self) -> int:
-        return AX_CONFIG["suspend_retention_seconds"]
+        return (AX_CONFIG['suspend_retention_seconds'] if self.status == 'suspended'
+                else RUNTIME['sessions']['default_idle_seconds'])
 
     @property
     def status(self) -> str:

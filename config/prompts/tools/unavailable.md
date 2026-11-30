@@ -1,0 +1,3 @@
+This function is unavailable to your current role and was not executed. Call only functions listed in available_tools. Child tools and workspace paths are not shared with you.
+If delegate_task is available, route specialist work to a permitted role. For resumable unfinished_children, use delegate_task with that child's exact role and session_id and concrete corrective instructions. Await pending children instead. Do not start a replacement sandbox or guess the child's local path. These records do not override continuation, budget or permission checks.
+Otherwise choose another available function or report the concrete limitation. Do not repeat the unavailable call.

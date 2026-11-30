@@ -103,6 +103,9 @@ docker build --platform "linux/$(go env GOARCH)" \
   --build-context "go-base=docker-image://$GO_IMAGE" \
   --build-context "node-worker=docker-image://$WORKER_NODE_IMAGE" \
   -f "$ROOT/ax_local/docker/worker.Dockerfile" -t "$IMAGE" "$ROOT"
+docker run --rm --env-file "$ROOT/.env" \
+  -v "$ROOT/config:/app/config:ro" --entrypoint python "$IMAGE" \
+  -m ax_local.worker.tool_preflight
 docker push "$IMAGE"
 IMAGE_DIGEST="$(docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}')"
 if [[ ! "$IMAGE_DIGEST" =~ ^localhost:5001/popot-agent-ax@sha256:[0-9a-f]{64}$ ]]; then

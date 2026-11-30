@@ -18,8 +18,15 @@ RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
 
 FROM python-base
 LABEL com.popot.project="popot-agents"
-RUN apt-get update && apt-get install -y --no-install-recommends \
+COPY --from=build-versions /build-versions.env /tmp/build-versions.env
+RUN . /tmp/build-versions.env \
+    && mkdir -p /etc/postgresql-common \
+    && echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    "postgresql-$POSTGRES_VERSION" \
     bash build-essential ca-certificates curl git jq pkg-config ripgrep rsync unzip \
+    && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/initdb" /usr/local/bin/initdb \
+    && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/postgres" /usr/local/bin/postgres \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY pyproject.toml ./

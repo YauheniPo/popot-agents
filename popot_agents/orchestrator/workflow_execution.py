@@ -15,21 +15,37 @@ def _at_implementation_boundary(remaining):
         RUNTIME['timeouts']['turn_response_margin_seconds'] + RUNTIME['timeouts']['min_turn_seconds'])
 
 
+def _execute_turn(execution):
+    execution.stage = 'begin_turn'
+    terminal = execution.begin()
+    if terminal is not None:
+        return terminal
+    emit_progress('turn_started')
+    execution.stage = 'worker_send'
+    result = execution.send()
+    terminal = execution.record_result(result)
+    if terminal is not None:
+        return terminal
+    return execution.advance(result)
+
+
 def _run_turns(execution):
     while True:
-        execution.stage = 'begin_turn'
-        terminal = execution.begin()
+        terminal = _execute_turn(execution)
         if terminal is not None:
             return terminal
-        emit_progress('turn_started')
-        execution.stage = 'worker_send'
-        result = execution.send()
-        terminal = execution.record_result(result)
-        if terminal is not None:
-            return terminal
-        terminal = execution.advance(result)
-        if terminal is not None:
-            return terminal
+
+
+def _interruption_code(stage, exc, rate_limited):
+    if rate_limited:
+        code = 'model_http_429'
+    elif isinstance(exc, AgentRunError):
+        code = 'agent_run_error'
+    elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        code = 'child_wait_interrupted' if stage == 'waiting_for_children' else 'worker_timeout'
+    else:
+        code = 'os_error'
+    return code
 
 
 class _RootExecution:
@@ -130,12 +146,9 @@ class _RootExecution:
         checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
         pending = [value.get('session_id') for _, value in checkpoint.get('failed_delegations', [])
                    if isinstance(value, dict) and value.get('pending')]
-        if isinstance(exc, AgentRunError):
-            code = 'agent_run_error'
-        elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-            code = 'child_wait_interrupted' if self.stage == 'waiting_for_children' else 'worker_timeout'
-        else:
-            code = 'os_error'
+        rate_limited = (self.stage == 'worker_send' and isinstance(exc, AgentRunError)
+                        and str(exc) == 'model endpoint returned HTTP 429')
+        code = _interruption_code(self.stage, exc, rate_limited)
         failure = {'code': code, 'stage': self.stage, 'error_type': type(exc).__name__,
                    'childSessionIds': list(dict.fromkeys(sid for sid in pending if isinstance(sid, str))),
                    'deadlineExpired': workflow.remaining() <= 0}
@@ -152,11 +165,15 @@ class _RootExecution:
         prior = prior if isinstance(prior, dict) else {}
         errors = prior.get('errors') if isinstance(prior.get('errors'), list) else []
         remaining = prior.get('remaining_work') if isinstance(prior.get('remaining_work'), list) else []
-        return workflow.stop({'answer': 'Worker execution interrupted; reconcile effects before retrying',
+        answer = ('Model endpoint returned HTTP 429; rate limit or quota exhausted. Saved results are retained.'
+                  if rate_limited else 'Worker execution interrupted; reconcile effects before retrying')
+        next_step = ('Restore model access and resume the existing session; verify existing effects before continuing'
+                     if rate_limited else 'Reconcile interrupted execution and external effects before continuing')
+        return workflow.stop({'answer': answer,
             'outcome': {**prior, 'failure': failure,
                         'errors': [*errors, f'{failure["error_type"]} at {self.stage}'],
-                        'remaining_work': ['Reconcile interrupted execution and external effects before continuing',
-                                           *remaining]}}, 'workflow_execution_uncertain')
+                        'remaining_work': [next_step, *remaining]}},
+            'model_rate_limited' if rate_limited else 'workflow_execution_uncertain')
 
 
 def run_root(server, session_id, record, message, workflow=None, *, role_config=None, delegation=None):
@@ -216,10 +233,18 @@ def _root_failure(execution, workflow, record, exc):
     result = None
     if workflow:
         result = execution.interrupted(exc)
+    if workflow or isinstance(exc, AgentRunError):
         execution.save(record.messages)
     keep_worker = isinstance(exc, AgentRunError) and record.worker.is_alive()
     if not keep_worker:
         execution.discard_worker()
+    elif execution.stage != 'after_turn' and hasattr(record.worker, 'after_turn'):
+        try:
+            record.worker.after_turn()
+        except (AgentRunError, subprocess.TimeoutExpired, OSError) as cleanup_error:
+            # Keep the saved failure and workspace; never replay the failed turn.
+            trace_event('worker_park_failed', session_id=execution.session_id,
+                        error_type=type(cleanup_error).__name__)
     if not workflow:
         raise exc
     return result

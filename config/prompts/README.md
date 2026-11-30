@@ -9,11 +9,11 @@ JSON-экранирования и дополнительных библиоте
 | `delegation/` | Выбор специалиста, передача контекста, продолжение задачи | [instructions.md](delegation/instructions.md), [handoff.md](delegation/handoff.md), [review_routing.md](delegation/review_routing.md) |
 | `workflow/` | Координация и использование общего бюджета реализации и проверок | [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md) |
 | `review/` | Проверка исходников, публикация, checkpoint и продолжение ревью | [source_and_publication.md](review/source_and_publication.md), [verification.md](review/verification.md), [checkpoint_instructions.md](review/checkpoint_instructions.md), [focus.md](review/focus.md) |
-| `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md) |
+| `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md) |
 | `memory/` | Использование исторической памяти и извлечение новых записей | [lifecycle.md](memory/lifecycle.md), [extract.md](memory/extract.md) |
 | `harness2/` | Планирование, улучшение инструкций и выбор результата | [planning.md](harness2/planning.md), [improver.md](harness2/improver.md), [selection.md](harness2/selection.md) |
 | `skills/` | Общие правила использования подключённых skills | [references.md](skills/references.md) |
-| `tools/` | Осмотр исходников, документация и контекст рабочего репозитория | [inspection.md](tools/inspection.md), [documentation.md](tools/documentation.md), [repository_context.md](tools/repository_context.md) |
+| `tools/` | Осмотр исходников, документация, контекст репозитория и восстановление после недоступного инструмента | [inspection.md](tools/inspection.md), [documentation.md](tools/documentation.md), [repository_context.md](tools/repository_context.md), [unavailable.md](tools/unavailable.md) |
 | `holmes/` | Диагностика AX и финальный отчёт Holmes | [diagnosis.md](holmes/diagnosis.md), [final_report.md](holmes/final_report.md) |
 
 Инструкции конкретной роли по-прежнему находятся в `config/roles/<role>.json`.
@@ -23,6 +23,10 @@ JSON-экранирования и дополнительных библиоте
 управляет исполнением. Изменение текста не меняет разрешения инструментов,
 схему JSON-ответа или условие остановки цикла. Технические описания аргументов
 инструментов и диагностические сообщения остаются рядом с кодом их проверки.
+В финальном ответе инструменты уже недоступны: планы продолжения остаются
+в `remaining_work`. Для заблокированного дочернего задания runtime возвращает
+его причины, evidence и остаток работ без добавления обещаний модели начать
+новое действие. Утверждение о продолжении требует результата реального вызова.
 
 ## Подстановки
 
@@ -44,6 +48,7 @@ Available delegation capability:
 | `delegation/instructions` | `role`, `review_routing`, `description` |
 | `delegation/handoff` | `handoff`, `context` |
 | `workflow/budget` | `budget` — JSON серверного остатка времени и состояния проверки |
+| `workflow/scope` | `scope` — JSON исходных пользовательских требований, назначения роли и новых сообщений пользователя |
 | `reporting/result_contract` | `artifact_count_limit`, `artifact_byte_limit` (UTF-8-текст), `artifact_total_byte_limit` (все исходные байты) |
 | `reporting/final` | `result_contract` |
 | `reporting/repair` | `reason`, `result_contract` |
@@ -58,9 +63,15 @@ Available delegation capability:
 
 ## Проверка и применение
 
+Бюджетный переход в `workflow/budget` и `workflow/coordinator` допускает
+предварительную проверку частичного checkpoint с падающими тестами. Текст
+`review/verification` требует отрицательный вердикт для непереданных изменений;
+такая оценка не заменяет финальную проверку исправленного коммита. Пути
+`.tool-results` других работников не разделяются между sandbox.
+
 ```bash
-python3 -m pytest -q tests/test_prompts.py
-bash ax_local/rebuild-worker.sh
+cd "$(git rev-parse --show-toplevel)" && python3 -m pytest -q tests/test_prompts.py
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 Шаблоны включены в образы worker и API. После редактирования пересоберите локальный

@@ -32,6 +32,7 @@ services:
       - ./omniroute_start.mjs:/app/popot-start.mjs:ro
       - ./omniroute_conversation_fallback.mjs:/app/popot-conversation-fallback.mjs:ro
       - ./omniroute_continuation_status.mjs:/app/popot-continuation-status.mjs:ro
+      - ./omniroute_run_cooldown.mjs:/app/popot-run-cooldown.mjs:ro
       - ../config/omniroute/settings.json:/app/popot-omniroute-settings.json:ro
       - ./omniroute_healthcheck.mjs:/app/popot-healthcheck.mjs:ro
       - type: volume
@@ -105,6 +106,23 @@ services:
       timeout: 3s
       retries: 10
 
+  sonarqube-mcp:
+    image: ${SONARQUBE_MCP_IMAGE:?Use bash compose.sh to load pyproject.toml versions}
+    environment:
+      SONARQUBE_TRANSPORT: http
+      SONARQUBE_HTTP_HOST: 0.0.0.0
+      SONARQUBE_ORG: ${SONAR_ORG:-yauhenipo}
+      SONARQUBE_READ_ONLY: "true"
+      SONARQUBE_TOOLSETS: issues,quality-gates,measures,security-hotspots,coverage
+    ports:
+      - "127.0.0.1:8065:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
   api:
     image: popot-ax-api:local
     build:
@@ -119,6 +137,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      sonarqube-mcp:
+        condition: service_healthy
+        required: false
     networks:
       - default
       - kind

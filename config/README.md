@@ -33,6 +33,52 @@
 Он делегирует доступ к репозиторию и выполнение команд специалистам;
 его собственные инструменты и разрешения остаются ограниченными координацией.
 
+## Проверки, GitHub и SonarQube
+
+Инженерные роли `backend_engineer`, `frontend_engineer`, `qa_engineer`,
+`code_reviewer` и `security_engineer` читают CI, логи jobs, Code Scanning,
+Dependabot и Secret Scanning через GitHub MCP. Значения найденных секретов
+скрываются клиентом (`hide_secret=true`). Для этих операций fine-grained PAT
+нужны repository permissions **Actions: read**, **Code scanning alerts: read**,
+**Dependabot alerts: read** и **Secret scanning alerts: read**. Права записи
+в репозиторий и review сохраняются только у прежних ролей.
+Backend и reviewer подключаются к `/mcp/x/all`, роли чтения — к
+`/mcp/x/all/readonly`; стандартный `/mcp/` не предоставляет весь используемый
+каталог CI/security. `bootstrap.sh` и `rebuild-worker.sh` проверяют allowlist каждой роли через
+реальный discovery перед публикацией образа и переключением worker/API.
+Несовпадение каталога останавливает накатку с именами роли и инструментов.
+В workflow ошибка `mcp_catalog_mismatch` блокирует новые запуски той же роли
+с неизменёнными MCP-настройками; исправленная конфигурация или новый workflow
+может повторить запуск. Сетевые таймауты обрабатываются отдельно.
+
+SonarQube MCP запускается Compose на `127.0.0.1:8065` в режиме чтения.
+Он использует существующий `SONAR_TOKEN` из `.env` как Bearer при каждом запросе;
+в конфигурации сервера токена нет. Организация задаётся `SONAR_ORG` (по умолчанию `yauhenipo`).
+Доступны issues, Quality Gate, метрики, hotspots и детали покрытия по PR.
+Версия и digest образа закреплены в `pyproject.toml`.
+Подключение `optional`: недоступность Sonar не блокирует остальные инструменты.
+
+`run_checks` запускает argv-команду в checkout внутри `/workspace` и возвращает
+SHA до/после, количество изменённых файлов, код выхода, таймаут, сводку и путь
+к полному логу (`read_tool_output`). Пример аргументов:
+
+```json
+{"directory":"popot-agents","command":["python","-m","pytest","-q","-rs","tests/test_postgres_store.py"],"postgres":true}
+```
+
+При `postgres=true` создаётся временный PostgreSQL той же major-версии, что в
+build pins (сейчас 17), с отдельным Unix socket и отключённым TCP. В окружение
+проверки добавляются `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` и
+`AGENT_TEST_POSTGRES=1`; кластер удаляется после выполнения, ошибки или таймаута.
+GitHub, Sonar, provider и runtime credentials не передаются. Зависимости проекта
+должны быть установлены в worker или его workspace заранее.
+В инструкциях bash-ролей список `Runtime credential availability` показывает
+наличие выбранных переменных по именам, без значений. Отсутствие `gh` или
+`GH_TOKEN` не означает отсутствия `GITHUB_PERSONAL_ACCESS_TOKEN`.
+
+Применение: `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`, затем новая сессия агента.
+Существующие сессии могут сохранять прежние инструменты и настройки роли.
+
 ## Документация Context7
 
 `tech_lead`, `backend_engineer`, `frontend_engineer`, `qa_engineer` и `code_reviewer`
@@ -60,7 +106,7 @@
 
 ## Применение изменений
 
-Все команды выполняются из корня репозитория; для AX нужен Python 3.11+.
+Команды можно запускать из любого каталога этого репозитория. Для AX нужен Python 3.11+.
 
 **Phoenix** — секреты `PHOENIX_SECRET`, `PHOENIX_ADMIN_SECRET` и
 `PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD` задаются в корневом `.env`.
@@ -68,11 +114,11 @@
 в `pyproject.toml → tool.popot.build.PHOENIX_IMAGE`.
 `x-tracing` в том же JSON управляет постоянным экспортом всех рабочих ролей
 в отдельный проект. После его изменения пересоберите API/worker через
-`bash ax_local/rebuild-worker.sh`; подробности — в [гайде](../evals/README.md#постоянные-трейсы-ax).
+`bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`; подробности — в [гайде](../evals/README.md#постоянные-трейсы-ax).
 Код v2 сохраняет LLM/tool payload после маскирования известных секретов. HTTP/MCP скрывают транспортные ключи. OmniRoute использует `credentialRedactionEnabled=true`. Исторические записи сохраняют прежний формат.
 
 ```bash
-bash evals/up.sh
+bash "$(git rev-parse --show-toplevel)/evals/up.sh"
 ```
 
 `ax_local/up.sh` вызывает этот запуск автоматически. После готовности Phoenix
@@ -88,13 +134,13 @@ API Phoenix в зашифрованном виде. Пустой ключ про
 **Cognee** — после правок `memory/config.json → services`:
 
 ```bash
-bash memory/up.sh
+bash "$(git rev-parse --show-toplevel)/memory/up.sh"
 ```
 
 Оба Compose-файла подключают соседний `config.json` штатным `extends`.
 Пароли остаются в корневом `.env`. Параметры интеграции агентов с Cognee,
 включая таймауты `memory_*`, находятся в `memory/config.json → x-agent`.
-После их изменения пересоберите worker/API/MCP через `bash ax_local/rebuild-worker.sh`
+После их изменения пересоберите worker/API/MCP через `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`
 и начните новую сессию. Для прямых Python-запусков другой файл выбирается
 через `POPOT_MEMORY_CONFIG` до старта процесса.
 Общие `tool_evidence_chars` и `tool_evidence_count` остаются в `runtime.json → limits`:
@@ -103,7 +149,7 @@ bash memory/up.sh
 **Мониторинг** — после правок `monitoring.json`:
 
 ```bash
-python3 -m ax_local.cluster.resource_monitoring install
+cd "$(git rev-parse --show-toplevel)" && python3 -m ax_local.cluster.resource_monitoring install
 ```
 
 Установщик сначала применяет изменённые ресурсы Prometheus и ждёт его готовности,
@@ -129,7 +175,7 @@ Prometheus имеет лимит памяти 2Gi и requests 100m/512Mi: лим
 лучше завершить до обновления общих ConfigMap. Подготовить окружение без LLM:
 
 ```bash
-python3 -m ax_local.cluster.holmes --prepare
+cd "$(git rev-parse --show-toplevel)" && python3 -m ax_local.cluster.holmes --prepare
 ```
 
 `max_steps` ограничивает цикл инструментов; `max_output_tokens` передаётся
@@ -140,11 +186,38 @@ python3 -m ax_local.cluster.holmes --prepare
 или моделей в `../evals/config.json → x-evals.variants`:
 
 ```bash
-bash ax_local/compose.sh run --rm omniroute-init
+bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" run --rm omniroute-init
 ```
 
 Bootstrap использует секреты из `.env` и сверяет результат с JSON. Повторный
 запуск применяет конфигурацию репозитория, включая сохранённые оператором комбо.
+Режим компрессии задаётся только в `omniroute/settings.json → compression.defaultMode`
+(сейчас `lite`). Управляемые маршруты наследуют его без `compressionMode`;
+bootstrap удаляет прежние переопределения из сохранённых комбо. Глобальный
+`compression.enabled` включает механизм, а `apiKey.permissions.compressionEnabled`
+отдельно разрешает его конкретному ключу. Это разные ограничения; режим у них не задаётся.
+Агрессивные режимы и RTK не включены.
+`comboDefaults` в том же файле задаёт общую стратегию `priority` и политику повторов.
+В `combos.json` остаются состав маршрута, его особые таймауты и исключения из общей
+политики. Имя берётся из ключа объекта, `maxGlobalAttempts` — из числа targets,
+если явно не переопределён. При обновлении отправляются только изменённые поля:
+смена режима компрессии не перезаписывает список моделей и не сбрасывает его sticky-историю.
+Оператор использует те же общие значения и сохраняет только изменённый состав моделей;
+если общая политика изменилась после согласования плана, требуется новый план.
+`routing.failedTargetCooldownSeconds` задаёт задержку возврата к ошибочной модели
+в одном workflow run (300 секунд). Дочерние сессии с тем же `run_id` разделяют
+это ограничение; другой запуск имеет отдельное состояние. Комбо немедленно
+переходит к следующей доступной модели по своему порядку. Пропущенные вызовы
+не продлевают задержку, после её истечения модель снова участвует в выборе.
+Штатные ограничения квоты и cooldown шлюза продолжают действовать и могут
+удерживать модель дольше. Состояние run хранится в процессе OmniRoute и
+сбрасывается при его перезапуске. Для применения этой настройки перезапустите
+шлюз: `bash "$(git rev-parse --show-toplevel)/ax_local/compose.sh" up -d --no-deps --force-recreate omniroute`.
+Исходные пользовательские требования runtime отдельно передаёт в системном
+блоке текущей задачи, чтобы они сохранялись при сокращении истории шлюзом.
+`quotaPreflight.enabled=true` позволяет пропускать известную исчерпанную квоту;
+это не восстанавливает баланс провайдера. Бесплатный target получает до 120 секунд,
+всё комбо — до 270 секунд с двумя попытками и сохранением общего deadline worker.
 Модели evals автоматически добавляются в разрешения ключа вместе с targets комбо
 и ручными `apiKey.permissions.allowedModels`. Дублировать варианты evals в этом
 списке не нужно. Провайдер модели должен быть настроен в `omniroute/settings.json`.
@@ -154,13 +227,13 @@ Bootstrap использует секреты из `.env` и сверяет ре
 **Роли, профили, runtime, `.env`** — перезапустите API/MCP со свежим worker:
 
 ```bash
-bash ax_local/rebuild-worker.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 **Версии сервисов или полное окружение**:
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 Топология Docker и хранилища остаются в `ax_local/compose.yaml`,

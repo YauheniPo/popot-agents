@@ -62,6 +62,8 @@ def test_only_completed_same_run_owner_verification_unlocks_corrections(helper, 
     with workflow(helper) as run:
         save_verification(helper, run, **changed)
         assert helper.service.verification_completed(run) is expected
+        budget = helper.service.turn_context(helper.parent)['budget']
+        assert (budget['implementation_seconds_remaining'] is None) is expected
         task = helper.wait_task(helper.send()['id'])
         meta = helper.store.get(task['id'])['roleConfig']['_ax_delegation']
         assert ('implementationDeadlineAt' not in meta) is expected
@@ -95,6 +97,10 @@ def test_nested_work_inherits_implementation_cutoff_even_after_a_review(helper):
     def callback(chat, _task):
         if chat.config['_ax_role'] == 'backend_engineer':
             save_verification(helper, chat.runner.delegation.grants[chat.session_id].run)
+            budget = helper.service.turn_context(chat.session_id)['budget']
+            assert budget['verification_started'] is True
+            assert budget['implementation_limited'] is True
+            assert budget['implementation_seconds_remaining'] > 0
             token = helper.service.worker_environment(chat.session_id, chat.config)['AX_DELEGATION_TOKEN']
             nested = helper.wait_task(helper.send(token=token, role='analyst', message_id='nested')['id'],
                                       token=token, role='analyst')
@@ -106,14 +112,71 @@ def test_nested_work_inherits_implementation_cutoff_even_after_a_review(helper):
         assert observed[0]['implementationDeadlineAt'] == run.metadata['implementationDeadlineAt']
 
 
-def test_budget_context_exposes_reserve_without_limiting_planner(helper):
+def test_budget_context_exposes_delegation_cutoff_without_stopping_planner(helper):
     with workflow(helper):
         context = helper.service.turn_context(helper.parent)['budget']
         assert context['workflow_seconds_remaining'] == pytest.approx(3600, abs=1)
         assert context['implementation_seconds_remaining'] == pytest.approx(2700, abs=1)
         assert context['verification_reserve_seconds'] == 900
-        assert context['implementation_limited'] is False
+        assert context['implementation_limited'] is True
         assert context['verification_started'] is False
+        assert helper.service.implementation_remaining(helper.parent) is None
+
+
+def test_expired_window_routes_an_incomplete_checkpoint_to_qa_then_resumes_fixes(helper):
+    def callback(chat, _task):
+        if chat.config['_ax_role'] == 'qa_engineer':
+            return {'answer': 'Assessment finished; dirty work is not verified', 'outcome': {
+                'status': 'completed', 'verification_status': 'failed',
+                'evidence': ['Supplied checkpoint has 7 failed tests and uncommitted changes'],
+                'findings': [{'description': 'Commit and retest the partial changes',
+                              'scope': 'in_scope', 'status': 'open'}]}}
+        return {'answer': 'Unfinished fix', 'outcome': {
+            'status': 'partial', 'evidence': ['7 failed tests; tracked changes are uncommitted'],
+            'remaining_work': ['Commit the checkpoint and fix the tests']}}
+    helper.runner.callback = callback
+    with workflow(helper) as run:
+        initial = helper.wait_task(helper.send()['id'])
+        sid = initial['id']
+        sandbox = helper.service.retained[sid][0]
+        sandbox.files['partial.py'] = 'uncommitted work'
+        original_deadline = helper.store.get(sid)['roleConfig']['_ax_delegation']['deadlineAt']
+        run.metadata['implementationDeadlineAt'] = run.metadata['deadlineAt'] - 3601
+        with pytest.raises(A2AError) as caught:
+            helper.send(message_id='premature-fix')
+        assert 'partial checkpoint' in str(caught.value)
+        assert 'do not require green tests or publication' in str(caught.value)
+        assert helper.service.turn_context(helper.parent)['budget']['implementation_limited'] is True
+        qa = helper.wait_task(helper.send(role='qa_engineer', message_id='assess-checkpoint',
+            task='Assess the supplied checkpoint and failing tests; do not certify unpublished changes')['id'],
+            role='qa_engineer')
+        assert qa['metadata']['outcome']['verification_status'] == 'failed'
+        assert helper.service.turn_context(helper.parent)['budget']['implementation_seconds_remaining'] is None
+        helper.service.dispatch(helper.token, 'backend_engineer', 'SendMessage', {'message': {
+            'messageId': 'correct-after-qa', 'taskId': sid, 'role': 'ROLE_USER',
+            'parts': [{'text': 'Commit the partial checkpoint, fix the reported failures and retest'}]}})
+        helper.wait_task(sid)
+        current = helper.store.get(sid)['roleConfig']['_ax_delegation']
+        assert 'implementationDeadlineAt' not in current
+        assert current['deadlineAt'] == pytest.approx(original_deadline, abs=.05)
+        assert helper.service.retained[sid][0] is sandbox
+        assert sandbox.files['partial.py'] == 'uncommitted work'
+
+
+def test_released_initial_window_is_null_after_failed_verification(helper):
+    with workflow(helper) as run:
+        run.metadata['implementationDeadlineAt'] = run.metadata['deadlineAt'] - 3601
+        original_deadline = run.deadline
+        before = helper.service.turn_context(helper.parent)['budget']
+        assert before['implementation_seconds_remaining'] == 0
+        assert before['verification_started'] is False
+        save_verification(helper, run)
+        after = helper.service.turn_context(helper.parent)['budget']
+        assert after['verification_started'] is True
+        assert after['implementation_limited'] is False
+        assert after['implementation_seconds_remaining'] is None
+        assert run.deadline == original_deadline
+        assert run.metadata['verificationReserveSeconds'] == 900
 
 
 def test_standalone_implementer_limited_until_own_verification_is_complete(helper):
@@ -124,7 +187,9 @@ def test_standalone_implementer_limited_until_own_verification_is_complete(helpe
         assert helper.service.turn_context(root)['budget']['implementation_limited'] is True
         save_verification(helper, run, parent=root)
         assert helper.service.implementation_remaining(root) is None
-        assert helper.service.turn_context(root)['budget']['verification_started'] is True
+        budget = helper.service.turn_context(root)['budget']
+        assert budget['verification_started'] is True
+        assert budget['implementation_seconds_remaining'] is None
 
 
 def test_final_coordinator_turn_can_delegate_verification(helper):

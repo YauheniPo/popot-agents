@@ -10,6 +10,71 @@ class ChildRecoveryTests(unittest.TestCase):
     run_sequence = reliability.AgentReliabilityTests.run_sequence
     result = staticmethod(reliability.AgentReliabilityTests.result)
 
+    def dependency_continuation(self, dependencies=None):
+        return {'tool_calls': [{'id': 'continue-by-dependency', 'function': {
+            'name': 'delegate_task', 'arguments': json.dumps({'role': 'qa_engineer',
+                'task': 'Read back the existing artifact; preserve earlier writes',
+                'depends_on': ['a' * 16] if dependencies is None else dependencies})}}]}
+
+    def test_dependency_on_budget_exhausted_child_continues_its_existing_session(self):
+        delegate = Mock(return_value=self.completed())
+        _, state, _ = self.run_sequence([self.dependency_continuation(), self.result()],
+            delegate=delegate, state=self.checkpoint())
+        delegate.assert_called_once()
+        arguments = delegate.call_args.args[0]
+        self.assertEqual(arguments['session_id'], 'a' * 16)
+        self.assertNotIn('depends_on', arguments)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
+        self.assertEqual(state['failed_delegations'], [])
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_dependency_continuation_does_not_bypass_recovery_limits_or_real_blockers(self):
+        for reason, used, dependencies in (
+            ('workflow_turn_limit', 2, ['a' * 16]),
+            ('permission_required', 0, ['a' * 16]),
+            ('workflow_no_progress', 0, ['a' * 16]),
+            ('workflow_turn_limit', 0, ['a' * 16, 'b' * 16]),
+            ('workflow_turn_limit', 0, ['b' * 16]),
+        ):
+            with self.subTest(reason=reason, used=used, dependencies=dependencies):
+                state = self.checkpoint(reason)
+                state['child_recoveries'] = {'a' * 16: used}
+                delegate = Mock(side_effect=AssertionError('No new sandbox or unsafe recovery'))
+                _, state, _ = self.run_sequence([self.dependency_continuation(dependencies),
+                    self.result('partial', remaining=['reconcile existing child']),
+                    self.result('partial', remaining=['reconcile existing child'])],
+                    delegate=delegate, state=state)
+                delegate.assert_not_called()
+                self.assertEqual(state['child_recoveries']['a' * 16], used)
+                self.assertEqual(state['failed_delegations'][0][1]['session_id'], 'a' * 16)
+
+    def test_dependency_schema_lists_only_successfully_completed_children(self):
+        delegate = Mock()
+        _, _, bodies = self.run_sequence([self.result('partial', remaining=['reconcile child']),
+            self.result('partial', remaining=['reconcile child'])],
+            delegate=delegate, state=self.checkpoint())
+        properties = next(t for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')\
+            ['function']['parameters']['properties']
+        self.assertNotIn('depends_on', properties)
+        self.assertEqual(properties['session_id']['enum'], ['a' * 16])
+
+    def test_successful_dependency_stays_a_new_task_prerequisite(self):
+        checkpoint = self.checkpoint()
+        checkpoint['failed_delegations'] = []
+        checkpoint['completed_delegations'] = {'a' * 16: json.loads(self.completed())}
+        child = json.loads(self.completed())
+        child['sessionId'] = 'b' * 16
+        delegate = Mock(return_value=json.dumps(child))
+        _, state, bodies = self.run_sequence([self.dependency_continuation(), self.result()],
+            delegate=delegate, state=checkpoint)
+        delegate.assert_called_once()
+        self.assertNotIn('session_id', delegate.call_args.args[0])
+        self.assertEqual(delegate.call_args.args[0]['depends_on'], ['a' * 16])
+        properties = next(t for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')\
+            ['function']['parameters']['properties']
+        self.assertEqual(properties['depends_on']['items']['enum'], ['a' * 16])
+        self.assertFalse(state['child_recoveries'])
+
     def test_partial_report_can_resume_a_recoverable_child_before_yielding(self):
         delegate = Mock(return_value=self.completed())
         _, state, bodies = self.run_sequence([
@@ -37,6 +102,188 @@ class ChildRecoveryTests(unittest.TestCase):
         delegate.assert_not_called()
         self.assertEqual(len(bodies), 1)
         self.assertEqual(state['outcome']['status'], 'blocked')
+
+    def test_final_fallback_after_503_yields_for_recovery_in_the_same_child(self):
+        import io
+        from urllib.error import HTTPError
+        from popot_agents.runtime_config import RUNTIME
+
+        def unavailable():
+            raise HTTPError('http://fake/v1/chat/completions', 503, 'unavailable', {}, io.BytesIO())
+
+        delegate = Mock(return_value=self.completed())
+        with patch.dict(RUNTIME['model'], request_retries=1), \
+                patch('popot_agents.worker.http_harness.time.sleep'):
+            _, state, bodies = self.run_sequence([unavailable, unavailable,
+                self.result('partial', remaining=['Preserve local changes and verify tests'])],
+                delegate=delegate, state=self.outage_checkpoint())
+        delegate.assert_not_called()
+        self.assertTrue(bodies[0]['tools'])
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertEqual(state['outcome']['reason'], 'child_recovery_required')
+        self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
+        self.assertIn('artifact already written', state['outcome']['evidence'])
+
+        _, state, bodies = self.run_sequence([
+            self.result('partial', remaining=['Preserve local changes and verify tests']),
+            self.continuation(), self.result()], delegate=delegate, state=state)
+        self.assertTrue(bodies[1]['tools'])
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
+        self.assertEqual(state['failed_delegations'], [])
+
+    def test_outage_recovery_is_bounded(self):
+        state = self.outage_checkpoint()
+        state['child_recoveries'] = {'a' * 16: 1}
+        delegate = Mock(return_value=self.completed())
+        _, state, _ = self.run_sequence([self.continuation(),
+            self.result('partial', remaining=['Reconcile the child checkpoint'])],
+            delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+
+    def test_second_outage_continuation_requires_new_tool_output(self):
+        from popot_agents.child_results import child_recovery_allowed
+
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                failure = self.outage_checkpoint()['failed_delegations'][0][1]
+                failure['previous_failure'] = {'outcome': {'evidence': [self.tool_receipt('old', 'a')]}}
+                failure['outcome']['evidence'] = [self.tool_receipt('new', 'b' if changed else 'a')]
+                failure['outcome']['errors'].append('model returned an invalid final result: invalid_json')
+                self.assertEqual(child_recovery_allowed(failure, 1, 2), changed)
+                self.assertFalse(child_recovery_allowed(failure, 2, 2))
+
+    def test_repeated_pure_provider_outage_can_use_one_remaining_recovery(self):
+        state = self.outage_checkpoint()
+        state['child_recoveries'] = {'a' * 16: 1}
+        child = state['failed_delegations'][0][1]
+        child['outcome']['errors'] = ['model endpoint returned HTTP 503']
+        child['outcome']['evidence'] = [self.tool_receipt('original', 'a')]
+        child['previous_failure'] = {'role': child['role'], 'session_id': child['session_id'],
+                                     'outcome': {**child['outcome']}}
+        child['previous_recovery_receipts'] = ['mcp__github__get_file_contents:' + 'a' * 64]
+        delegate = Mock(return_value=self.completed())
+
+        _, state, _ = self.run_sequence([self.continuation(), self.result()], delegate=delegate, state=state)
+
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 2})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_pure_provider_outage_extension_is_bounded_by_its_own_attempt_and_role_limit(self):
+        from popot_agents.child_results import child_recovery_allowed
+
+        child = self.outage_checkpoint()['failed_delegations'][0][1]
+        child['outcome']['errors'] = ['model endpoint returned HTTP 503']
+        child['previous_failure'] = {'outcome': {**child['outcome']}}
+        self.assertTrue(child_recovery_allowed(child, 1, 3))
+        self.assertFalse(child_recovery_allowed(child, 2, 3))
+        self.assertFalse(child_recovery_allowed(child, 1, 1))
+        child['previous_failure']['outcome']['errors'] = [*child['outcome']['errors'], 'permission required']
+        self.assertFalse(child_recovery_allowed(child, 1, 3))
+
+    def test_outage_with_invalid_final_json_reopens_the_same_child(self):
+        state = self.outage_checkpoint()
+        state['child_recoveries'] = {'a' * 16: 1}
+        child = state['failed_delegations'][0][1]
+        child['previous_failure'] = {'role': 'qa_engineer', 'session_id': 'a' * 16,
+            'outcome': {'evidence': [self.tool_receipt('prior', 'a')]}}
+        child['outcome']['evidence'] = [self.tool_receipt('latest', 'b')]
+        child['outcome']['errors'].append('model returned an invalid final result: invalid_json')
+        delegate = Mock(return_value=self.completed())
+        _, state, _ = self.run_sequence([self.result('partial', remaining=['Reconcile the child checkpoint']),
+            self.continuation(), self.result()], delegate=delegate, state=state)
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 2})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_outage_progress_survives_the_child_turn_limit(self):
+        state = self.outage_checkpoint()
+        state['child_recoveries'] = {'a' * 16: 1}
+        child = state['failed_delegations'][0][1]
+        child['previous_failure'] = {'role': 'qa_engineer', 'session_id': 'a' * 16,
+            'outcome': {'reason': 'workflow_no_progress', 'evidence': [self.tool_receipt('prior', 'a')]}}
+        child['outcome'].update(reason='workflow_turn_limit', evidence=[self.tool_receipt('latest', 'b')])
+        delegate = Mock(return_value=self.completed())
+        _, state, _ = self.run_sequence([self.continuation(), self.result()], delegate=delegate, state=state)
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 2})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_denied_recovery_and_fresh_assignment_preserve_the_child_report(self):
+        state = self.checkpoint()
+        state['child_recoveries'] = {'a' * 16: 1}
+        delegate = Mock()
+        fresh = reliability.AgentReliabilityTests.delegate_call()
+        answer, state, _ = self.run_sequence([
+            self.continuation(), fresh, self.continuation(),
+        ], delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+        self.assertIn('artifact already written', state['outcome']['evidence'])
+        self.assertIn('Read back the artifact', state['outcome']['remaining_work'])
+        self.assertIn('1 of 2', ' '.join(state['outcome']['errors']))
+        self.assertIn('a' * 16, answer)
+        receipts = [json.loads(message['content']) for message in state['messages'] if message['role'] == 'tool']
+        self.assertEqual([receipt['code'] for receipt in receipts], ['child_recovery_denied'] * 2)
+        self.assertTrue(all(receipt['retryable'] is False for receipt in receipts))
+        self.assertEqual([receipt['recoveries_used'] for receipt in receipts], [1, 1])
+        self.assertEqual([receipt['session_id'] for receipt in receipts], ['a' * 16] * 2)
+
+    def test_repeated_recovery_denial_does_not_stop_an_independent_tool(self):
+        state = self.checkpoint()
+        state['child_recoveries'] = {'a' * 16: 2}
+        delegate = Mock()
+        mixed_batch = self.continuation()
+        mixed_batch['tool_calls'].append({'id': 'independent', 'function': {
+            'name': 'calculate', 'arguments': '{"expression":"2+2"}'}})
+        _, state, bodies = self.run_sequence([self.continuation(), mixed_batch,
+            self.result('partial', remaining=['Review independent evidence'])], delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(bodies[-1]['messages'][-1]['content'], '4')
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+
+    def test_outage_recovery_ignores_replayed_receipts_and_archived_output(self):
+        from popot_agents.child_results import ChildResults, child_recovery_allowed
+
+        state = self.outage_checkpoint()
+        child = state['failed_delegations'][0][1]
+        child['previous_failure'] = {'outcome': {'evidence': [self.tool_receipt('first', 'a')]}}
+        child['outcome']['evidence'] = [self.tool_receipt('second', 'b')]
+        results = ChildResults(state)
+        session_id = child['session_id']
+        pending = {'sessionId': session_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_WORKING', 'pending': True}
+        results.record_response(('qa_engineer', 'Continue inspection'), json.dumps(pending), session_id=session_id)
+        latest = {**child['outcome'], 'evidence': [
+            self.tool_receipt('repeat', 'b'),
+            self.tool_receipt('archive', 'c').replace('read current source', '{"context_compacted": true}'),
+        ]}
+        results.deliver_reports({session_id: {**pending, 'state': 'TASK_STATE_COMPLETED', 'pending': False,
+            'resumable': True, 'answer': 'Provider failed', 'outcome': latest}})
+        current = next(iter(results.failed.values()))
+        self.assertFalse(child_recovery_allowed(current, 2, 3))
+
+    @staticmethod
+    def tool_receipt(call_id, digest):
+        return f'Tool receipt mcp__github__get_file_contents ({call_id}); ' \
+            f'outcome requires interpretation: read current source [sha256={digest * 64}]'
+
+    def test_outage_alone_does_not_override_a_permission_blocker(self):
+        state = self.outage_checkpoint()
+        state['failed_delegations'][0][1]['outcome']['errors'].append('GitHub HTTP 403: permission required')
+        delegate = Mock()
+        _, state, bodies = self.run_sequence([
+            self.result('partial', remaining=['Obtain GitHub access'])], delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
 
     def test_partial_does_not_spend_the_final_reserve_on_child_recovery(self):
         clock = [0]
@@ -133,6 +380,16 @@ class ChildRecoveryTests(unittest.TestCase):
                                 'evidence': ['artifact already written'],
                                 'remaining_work': ['Read back the artifact'], 'errors': []}}]]}
 
+    def outage_checkpoint(self):
+        from popot_agents.artifacts import artifact_error_message
+
+        state = self.checkpoint('workflow_no_progress')
+        state['outcome']['reason'] = 'child_pending'
+        state['failed_delegations'][0][1]['outcome']['errors'] = [
+            'model endpoint returned HTTP 503',
+            'Artifact export failed: ' + artifact_error_message('repository_dirty')]
+        return state
+
     def continuation(self, revision=None):
         arguments = {'role': 'qa_engineer', 'session_id': 'a' * 16,
                      'task': 'Read back the artifact; preserve existing writes'}
@@ -147,6 +404,15 @@ class ChildRecoveryTests(unittest.TestCase):
                            'outcome': {'status': 'completed', 'revision': revision,
                                        'evidence': ['read-back verified'] if evidence is None else evidence,
                                        'remaining_work': [], 'errors': []}})
+
+    def test_missing_saved_workspace_prevents_child_recovery(self):
+        state = self.checkpoint()
+        state['failed_delegations'][0][1]['resumable'] = False
+        delegate = Mock()
+        _, _, bodies = self.run_sequence([self.continuation(), self.result('partial', remaining=['verify'])],
+                                         delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertIn('saved workspace is unavailable', json.dumps(bodies[-1]['messages']))
 
     def test_budget_blocker_returns_recoverable_partial(self):
         _, state, _ = self.run_sequence([self.result('partial', remaining=['Read back the artifact'])],
@@ -240,3 +506,15 @@ class ChildRecoveryTests(unittest.TestCase):
         instructions = ' '.join(m['content'] for m in bodies[0]['messages'] if m['role'] == 'system')
         self.assertIn('verification owner', instructions.lower())
 
+
+
+def test_outage_recovery_handles_legacy_or_malformed_receipts():
+    from popot_agents.child_results import ChildResults, _outage_receipts, child_recovery_allowed
+    assert not _outage_receipts({})
+    read = ChildRecoveryTests.tool_receipt('call', 'a')
+    assert not _outage_receipts({'evidence': [None, read.replace('mcp__github__get_file_contents', 'await_tasks')]})
+    failure = ChildRecoveryTests().outage_checkpoint()['failed_delegations'][0][1]
+    failure['previous_recovery_receipts'] = [None]
+    assert not child_recovery_allowed(failure, 1, 2)
+    children = ChildResults({'completed_delegations': {'old': {'outcome': {'artifacts': None}}}})
+    assert children.artifact_catalog() == []

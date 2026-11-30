@@ -8,6 +8,15 @@ from popot_agents.tools import TOOL_SCHEMAS
 
 
 class WorkEvidenceTests(unittest.TestCase):
+    def test_reading_saved_output_does_not_create_fresh_verification_evidence(self):
+        from popot_agents.work_evidence import observe_tool_result
+        for name in ('read_tool_output', 'read_child_artifact'):
+            for content in ('{"isError":true,"error":"export unavailable"}',
+                            '{"head":{"sha":"' + 'a' * 40 + '"},"number":63}',
+                            'exit_code=0\n12 passed in 0.1s'):
+                with self.subTest(name=name, content=content):
+                    self.assertIsNone(observe_tool_result(name, {}, content, 'read'))
+
     def test_node_skip_names_and_reasons_survive_receipt_transport(self):
         from popot_agents.work_evidence import observe_tool_result, evidence_event
         cases = (

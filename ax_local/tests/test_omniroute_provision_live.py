@@ -44,6 +44,11 @@ class LiveProvisionTests(unittest.TestCase):
         }
         cls.docker('run', '-d', '--name', cls.name, '--network', 'none', '-e', 'INITIAL_PASSWORD',
                    '-e', 'REQUIRE_API_KEY=true',
+                   '-e', 'NODE_OPTIONS=--require=/tmp/omniroute-quota.cjs --import=/app/popot-run-cooldown.mjs',
+                   '-e', 'POPOT_OMNIROUTE_RUN_COOLDOWN=1',
+                   '-v', str(ROOT / 'ax_local/tests/fixtures/omniroute-quota.cjs') + ':/tmp/omniroute-quota.cjs:ro',
+                   '-v', str(ROOT / 'ax_local/omniroute_run_cooldown.mjs') + ':/app/popot-run-cooldown.mjs:ro',
+                   '-v', str(ROOT / 'config/omniroute/settings.json') + ':/app/popot-omniroute-settings.json:ro',
                    'diegosouzapw/omniroute:' + BUILD_VERSIONS['OMNIROUTE_VERSION'],
                    env={**os.environ, 'INITIAL_PASSWORD': cls.env['OMNIROUTE_INITIAL_PASSWORD']})
         cls.addClassCleanup(cls.docker, 'rm', '-f', cls.name)
@@ -90,6 +95,114 @@ class LiveProvisionTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('_AX_OMNIROUTE_INNER') == '1',
                      'executed inside the disposable gateway network namespace')
 class InnerProvisionTests(unittest.TestCase):
+    def test_combo_run_cooldown_keeps_fallback_order_and_isolates_runs(self):
+        def dispatch(run, fail=False):
+            prompt = 'paid-available run-cooldown-probe'
+            if fail:
+                prompt += ' run-cooldown-primary-failure'
+            call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
+                headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
+                         'Content-Type': 'application/json', 'X-Popot-Run-Id': run * 32,
+                         'X-Popot-Root-Session-Id': 'a' * 16},
+                data=json.dumps({'model': 'ax-ollama', 'max_tokens': 32,
+                    'messages': [{'role': 'user', 'content': prompt}]}).encode())
+            with request.urlopen(call, timeout=30) as response:
+                return json.load(response)['choices'][0]['message']['content']
+
+        self.assertEqual(dispatch('b', fail=True), 'glm-5.3-flash')
+        # Let the native 3-second account cooldown expire. This run must still
+        # skip the recovered primary; another run must be able to use it.
+        config = json.loads((ROOT / 'config/omniroute/settings.json').read_text())
+        time.sleep(config['resilience']['connectionCooldown']['apikey']['baseCooldownMs'] / 1000 + 0.2)
+        self.assertEqual(dispatch('b'), 'glm-5.3-flash')
+        self.assertEqual(dispatch('c'), 'deepseek-v4.1-flash:1017')
+
+    def test_global_compression_mode_is_inherited_after_stale_override_cleanup(self):
+        api = Api('http://127.0.0.1:20128')
+        api.request('POST', '/api/auth/login', {'password': os.environ['OMNIROUTE_INITIAL_PASSWORD']})
+        config = json.loads((ROOT / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((ROOT / 'config/omniroute/combos.json').read_text())
+        existing = next(c for c in api.request('GET', '/api/settings/export-json')['combos']
+                        if c['name'] == 'ax-free')
+        api.request('PUT', '/api/combos/' + existing['id'], {'config': {
+            **existing['config'], 'compressionMode': 'ultra', 'stickyRoundRobinLimit': 7}})
+        try:
+            for mode in ('lite', 'off'):
+                config['compression']['defaultMode'] = mode
+                provision(api, config, combos, dict(os.environ))
+                actual = next(c for c in api.request('GET', '/api/settings/export-json')['combos']
+                              if c['name'] == 'ax-free')
+                self.assertNotIn('compressionMode', actual['config'])
+                self.assertEqual(actual['config']['stickyRoundRobinLimit'], 7)
+                call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
+                    headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
+                             'Content-Type': 'application/json'},
+                    data=json.dumps({'model': 'ax-free', 'max_tokens': 32,
+                        'messages': [{'role': 'user', 'content': 'Check inherited compression'}]}).encode())
+                with request.urlopen(call, timeout=30) as response:
+                    self.assertEqual(response.headers['X-OmniRoute-Compression'].split(';')[0], mode)
+        finally:
+            config['compression']['defaultMode'] = 'lite'
+            provision(api, config, combos, dict(os.environ))
+
+    def test_z_monthly_exhaustion_is_not_retried_for_every_request(self):
+        counts = []
+        for _ in range(2):
+            call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
+                headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
+                         'Content-Type': 'application/json'},
+                data=json.dumps({'model': 'ax-ollama', 'max_tokens': 32,
+                    'messages': [{'role': 'user', 'content': 'quota-repeat-probe'}]}).encode())
+            with request.urlopen(call, timeout=30) as response:
+                content = json.load(response)['choices'][0]['message']['content']
+            counts.append(int(content.removeprefix('OLLAMA_CALLS=')))
+        self.assertEqual(counts[1], counts[0], 'Exhausted Ollama account was called again')
+
+    def test_compressed_request_preserves_system_diff_sha_and_tool_protocol(self):
+        api = Api('http://127.0.0.1:20128')
+        api.request('POST', '/api/auth/login', {'password': os.environ['OMNIROUTE_INITIAL_PASSWORD']})
+        revision = 'a' * 40
+        code = '```diff\n-old = 1\n+new = 2\n```'
+        arguments = json.dumps({'path': 'source.py', 'revision': revision})
+        messages = [{'role': 'system', 'content': 'Do not publish or change repository permissions.'},
+                    {'role': 'user', 'content': 'compression-canary\n\n\nReview:\n' + code},
+                    {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'read-1',
+                        'type': 'function', 'function': {'name': 'read_file', 'arguments': arguments}}]},
+                    {'role': 'tool', 'tool_call_id': 'read-1',
+                     'content': json.dumps({'revision': revision, 'exit_code': 0, 'text': 'verified'})}]
+        tools = [{'type': 'function', 'function': {'name': 'read_file', 'description': 'Read source',
+                  'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}}}}]
+        result = api.request('POST', '/v1/chat/completions', {'model': 'ax-free',
+            'messages': messages, 'tools': tools, 'max_tokens': 2048})
+        upstream = json.loads(result['choices'][0]['message']['content'])
+        self.assertEqual(upstream['messages'][0], messages[0])
+        self.assertIn(code, upstream['messages'][1]['content'])
+        actual_call = upstream['messages'][2]['tool_calls'][0]
+        self.assertEqual(actual_call['function'], messages[2]['tool_calls'][0]['function'])
+        self.assertEqual(actual_call['type'], 'function')
+        self.assertEqual(upstream['messages'][3]['tool_call_id'], actual_call['id'])
+        self.assertEqual(upstream['messages'][3]['content'], messages[3]['content'])
+        self.assertEqual(upstream['tools'], tools)
+
+    def test_paid_monthly_quota_falls_through_to_free_combo(self):
+        for prompt, expected in [('paid-available', 'PAID_OK'),
+                                 ('Verify quota fallback', 'FREE_PRIMARY_OK'),
+                                 ('free-primary-unavailable', 'FREE_SECONDARY_OK')]:
+            with self.subTest(prompt=prompt):
+                call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
+                    headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
+                             'Content-Type': 'application/json'},
+                    data=json.dumps({'model': 'ax-ollama', 'stream': False, 'max_tokens': 32,
+                        'messages': [{'role': 'user', 'content': prompt}]}).encode())
+                try:
+                    with request.urlopen(call, timeout=30) as response:
+                        result = json.load(response)
+                except error.HTTPError as exc:
+                    detail = exc.read(2000).decode(errors='replace')
+                    exc.close()
+                    self.fail('Disposable quota fallback failed: ' + detail)
+                self.assertEqual(result['choices'][0]['message']['content'], expected)
+
     def test_credential_redaction_preserves_diff_and_tool_calls(self):
         api = Api('http://127.0.0.1:20128')
         api.request('POST', '/api/auth/login', {'password': os.environ['OMNIROUTE_INITIAL_PASSWORD']})
@@ -132,7 +245,8 @@ class InnerProvisionTests(unittest.TestCase):
         key = after['apiKeys'][0]
         self.assertEqual(key['modelAccessMode'], 'restricted')
         self.assertLessEqual(set(eval_models), set(key['allowedModels']))
-        self.assertFalse(key['compressionEnabled'])
+        self.assertTrue(key['compressionEnabled'])
+        self.assertTrue(api.request('GET', '/api/settings/compression')['enabled'])
         self.assertFalse(key['allowAutoCombos'])
         self.assertEqual(key['cacheDefaultMode'], 'bypass')
         self.assertEqual(set(key['allowedCombos']), set(combos))
@@ -140,10 +254,15 @@ class InnerProvisionTests(unittest.TestCase):
                          {c['id'] for c in after['providerConnections']})
         for combo in after['combos']:
             expected = combos[combo['name']]
-            self.assertEqual([x['model'] for x in combo['models']],
-                             [x['model'] for x in expected['models']])
+            self.assertEqual([x.get('model', x.get('comboName')) for x in combo['models']],
+                             [x.get('model', x.get('comboName')) for x in expected['models']])
             for name, value in expected['config'].items():
                 self.assertEqual(combo['config'][name], value)
+            self.assertEqual(combo['strategy'], config['comboDefaults']['strategy'])
+            self.assertEqual(combo['config']['maxGlobalAttempts'], len(expected['models']))
+            self.assertEqual(combo['config']['maxRetries'], 0)
+            self.assertEqual(combo['config']['maxSetRetries'], 0)
+            self.assertNotIn('compressionMode', combo['config'])
         catalog = request.Request('http://127.0.0.1:20128/v1/models',
                                   headers={'Authorization': 'Bearer ' + env['OMNIROUTE_API_KEY']})
         with request.urlopen(catalog, timeout=10) as response:

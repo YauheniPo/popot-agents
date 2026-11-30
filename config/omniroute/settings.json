@@ -18,9 +18,19 @@
     "customSystemPromptEnabled": false
   },
   "compression": {
-    "enabled": false,
-    "defaultMode": "off",
+    "enabled": true,
+    "defaultMode": "lite",
     "preserveSystemPrompt": true
+  },
+  "routing": {
+    "failedTargetCooldownSeconds": 300
+  },
+  "comboDefaults": {
+    "strategy": "priority",
+    "config": {
+      "maxRetries": 0,
+      "maxSetRetries": 0
+    }
   },
   "resilience": {
     "connectionCooldown": {
@@ -52,7 +62,7 @@
       "enabled": false
     },
     "quotaPreflight": {
-      "enabled": false
+      "enabled": true
     }
   },
   "providers": {
@@ -73,7 +83,7 @@
     "name": "popot-ax-free",
     "keyEnv": "OMNIROUTE_API_KEY",
     "permissions": {
-      "compressionEnabled": false,
+      "compressionEnabled": true,
       "cacheDefaultMode": "bypass",
       "allowAutoCombos": false,
       "allowedModels": ["ollama-cloud/mistral-large-4", "ollama-cloud/minimax-m3.1-flash"],

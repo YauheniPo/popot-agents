@@ -21,6 +21,32 @@ class ReviewProgressTests(unittest.TestCase):
     result = staticmethod(helpers.AgentReliabilityTests.result)
     role = {'name': 'code_reviewer', 'tools': ['calculate']}
 
+    def test_scalar_decision_checkpoint_preserves_pending_work_and_input(self):
+        from popot_agents.worker.review_progress import ReviewProgress
+        args = {'covered_files': ['progress.py'], 'decisions': 'Rejected stale main alert',
+                'remaining_work': ['Verify PR head']}
+        progress = ReviewProgress()
+        progress.record(args, timeout_seconds=10, call_id='checkpoint')
+        self.assertEqual(progress.snapshot['decisions'], ['Rejected stale main alert'])
+        self.assertEqual(progress.snapshot['remaining_work'], ['Verify PR head'])
+        self.assertFalse(progress.finished)
+        self.assertIsInstance(args['decisions'], str)
+
+    def test_scalar_decision_compatibility_preserves_other_checkpoint_validation(self):
+        from popot_agents.tools import ToolInputError
+        from popot_agents.worker.review_progress import ReviewProgress
+        for change in ({'decisions': ''}, {'decisions': ' '}, {'decisions': 'x' * 2001},
+                       {'remaining_work': 'none'}, {'covered_files': 'progress.py'},
+                       {'extra': []}):
+            with self.subTest(change=change):
+                progress = ReviewProgress()
+                args = {'covered_files': ['progress.py'], 'decisions': 'One decision',
+                        'remaining_work': ['Verify PR head'], **change}
+                with self.assertRaises(ToolInputError):
+                    progress.record(args, timeout_seconds=10, call_id='invalid')
+                self.assertIsNone(progress.snapshot)
+                self.assertFalse(progress.finished)
+
     def test_review_requests_include_evidence_and_rerun_policy(self):
         _, _, bodies = self.run_sequence([
             {'tool_calls': [checkpoint(['Compare test_parser failure against base'])]},
@@ -112,6 +138,22 @@ class ReviewProgressTests(unittest.TestCase):
             {'covered_files': [], 'decisions': [], 'remaining_work': 'none'})]}, self.result()], role=self.role)
         self.assertIn('tools', bodies[-1])
         self.assertNotIn('review_progress', state)
+
+    def test_correcting_one_checkpoint_field_does_not_block_repair_of_another(self):
+        def invalid(call_id, **change):
+            tool = call('review_checkpoint', {
+                'covered_files': ['app.py'], 'decisions': [], 'remaining_work': ['Verify CI'], **change})
+            return {'tool_calls': [{**tool, 'id': call_id}]}
+
+        _, state, bodies = self.run_sequence([
+            invalid('paths', covered_files='app.py'),
+            invalid('pending', remaining_work=['']),
+            {'tool_calls': [checkpoint(['Verify CI'])]}, self.result('partial', remaining=['Verify CI']),
+        ], role=self.role)
+        self.assertIn('covered_files', json.loads(bodies[1]['messages'][-1]['content'])['error'])
+        self.assertIn('remaining_work[0]', json.loads(bodies[2]['messages'][-1]['content'])['error'])
+        self.assertEqual(state['review_progress']['remaining_work'], ['Verify CI'])
+        self.assertEqual(state['outcome']['reason'], 'agent_reported')
 
     def test_nonreview_role_has_no_checkpoint_tool(self):
         _, _, bodies = self.run_sequence([self.result()], role={'tools': ['calculate']})

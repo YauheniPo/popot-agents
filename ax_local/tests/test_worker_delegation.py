@@ -17,6 +17,78 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class WorkerDelegationTests(unittest.TestCase):
+    def test_tool_catalog_includes_capabilities_only_for_allowed_roles(self):
+        tools = make_tools({'AX_DELEGATION_URL': 'http://unused', 'AX_DELEGATION_TOKEN': 'fixture',
+            'AX_DELEGATION_ROLES': '["backend_engineer"]',
+            'AX_DELEGATION_CAPABILITIES': json.dumps({
+                'backend_engineer': {'tools': ['bash', 'git_clone'], 'shell': True,
+                    'mcp_tools': {'github': ['pull_request_read']}},
+                'forbidden': {'tools': ['forbidden_tool']}})})
+        description = tools['delegate_task']['schema']['function']['description']
+        for text in ('Configured capabilities', 'git_clone', 'pull_request_read', 'shell'):
+            self.assertIn(text, description)
+        self.assertIn('belong to the selected child role', description)
+        self.assertIn('do not grant you these tools', description)
+        self.assertNotIn('forbidden_tool', description)
+
+    def test_placeholder_child_id_is_rejected_with_precise_correction_before_submission(self):
+        from popot_agents.tools import ToolInputError
+        tools = make_tools({'AX_DELEGATION_URL': 'http://api:8005', 'AX_DELEGATION_TOKEN': 'cap',
+                            'AX_DELEGATION_ROLES': '["backend_engineer"]'})
+        for session_id in ('None', 'null', '', None, 123):
+            with self.subTest(session_id=session_id), \
+                 patch('httpx.AsyncHTTPTransport.handle_async_request') as submit:
+                with self.assertRaises(ToolInputError) as failure:
+                    tools['delegate_task']['call']({'role': 'backend_engineer', 'task': 'Inspect repository',
+                        'session_id': session_id}, timeout_seconds=5, call_id='invalid-session')
+                self.assertIn('Omit session_id', str(failure.exception))
+                submit.assert_not_called()
+
+    def test_repository_path_schema_matches_sender_authority_and_recipients(self):
+        for config, roles, probe, visible in (
+            ({'tools': ['read_file'], 'permissions': {'shell': False}}, ['qa_engineer'], None, False),
+            ({'tools': ['bash'], 'permissions': {'shell': False}}, ['qa_engineer'], None, False),
+            ({'tools': [], 'permissions': {'shell': True}}, ['qa_engineer'], None, False),
+            ({'tools': ['bash'], 'permissions': {'shell': True}}, ['backend_engineer'], None, False),
+            ({'tools': ['bash'], 'permissions': {'shell': True}}, ['qa_engineer'], {}, False),
+            ({'tools': ['bash'], 'permissions': {'shell': True}}, ['qa_engineer'], None, True),
+            ({'tools': ['bash'], 'permissions': {'shell': True}}, ['code_reviewer', 'backend_engineer'], None, True),
+        ):
+            with self.subTest(config=config, roles=roles, probe=probe):
+                tools = make_tools({'AX_DELEGATION_URL': 'http://api:8005', 'AX_DELEGATION_TOKEN': 'cap',
+                    'AX_DELEGATION_ROLES': json.dumps(roles), 'HARNESS_ROLE_JSON': json.dumps(config)}, probe=probe)
+                schema = tools['delegate_task']['schema']['function']
+                self.assertEqual('repository_path' in schema['parameters']['properties'], visible)
+                self.assertEqual(schema['parameters']['properties']['role']['enum'], roles)
+                if not visible:
+                    self.assertIn('repository URL', schema['description'])
+
+    def test_invalid_handoff_can_be_corrected_without_export_or_duplicate_submission(self):
+        config = {'tools': ['read_file'], 'permissions': {'shell': False}}
+        environment = {'AX_DELEGATION_URL': 'http://api:8005', 'AX_DELEGATION_TOKEN': 'cap',
+            'AX_DELEGATION_ROLES': '["project_operator"]', 'HARNESS_ROLE_JSON': json.dumps(config),
+            'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'test'}
+        tools = make_tools(environment)
+        task = {'role': 'project_operator', 'task': 'Inspect https://github.com/example/repo at main'}
+        response = httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1, 'result': {'task': {
+            'id': 'c' * 16, 'status': {'state': 'TASK_STATE_COMPLETED'},
+            'metadata': {'outcome': {'status': 'completed', 'evidence': ['inspection receipt'],
+                'remaining_work': [], 'errors': []}},
+            'artifacts': [{'artifactId': 'answer', 'parts': [{'text': 'Inspected'}]}]}}})
+        with patch.dict(os.environ, environment), \
+             patch('popot_agents.tools._file_action') as capture, \
+             patch('httpx.AsyncHTTPTransport.handle_async_request', return_value=response) as submit:
+            with self.assertRaises(ValueError) as failure:
+                tools['delegate_task']['call']({**task, 'repository_path': '/workspace'},
+                    timeout_seconds=5, call_id='bad')
+            self.assertIn('Omit repository_path', str(failure.exception))
+            capture.assert_not_called()
+            submit.assert_not_called()
+            result = json.loads(tools['delegate_task']['call'](task, timeout_seconds=5, call_id='corrected'))
+        self.assertEqual(result['outcome']['status'], 'completed')
+        capture.assert_not_called()
+        submit.assert_called_once()
+
     def test_repository_handoff_is_native_metadata_and_requires_shell_authority(self):
         payload = {'revision': 'a' * 40, 'sha256': 'b' * 64, 'content': 'native-bytes'}
         tools = make_tools({'AX_DELEGATION_URL': 'http://api:8005', 'AX_DELEGATION_TOKEN': 'cap',

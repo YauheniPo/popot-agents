@@ -227,6 +227,9 @@ def _optional_failure(alias, key, cache):
 async def _call_one(config: dict, native_name: str, arguments: dict) -> str:
     from mcp import Client
 
+    if config.get('url', '').startswith('https://api.githubcopilot.com/mcp/') \
+            and native_name in {'list_secret_scanning_alerts', 'get_secret_scanning_alert'}:
+        arguments = {**arguments, 'hide_secret': True}
     result = None
     try:
         async with Client(_streams(config)) as client:

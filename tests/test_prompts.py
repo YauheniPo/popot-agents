@@ -8,6 +8,76 @@ from unittest.mock import patch
 
 
 class PromptConfigTests(unittest.TestCase):
+    def test_initial_budget_boundary_assesses_partial_work_before_corrections(self):
+        from popot_agents.prompts import render_prompt
+        budget = render_prompt('workflow/budget', budget='{}')
+        coordinator = render_prompt('workflow/coordinator')
+        review = render_prompt('review/verification')
+        for prompt in (budget, coordinator):
+            self.assertIn('partial checkpoint', prompt)
+            self.assertIn('green tests or publication', prompt)
+        self.assertIn('delegation', budget)
+        self.assertIn('does not certify uncommitted changes', review)
+        self.assertIn('read_child_artifact', coordinator)
+
+    def test_inspection_distinguishes_github_identifiers_and_fetches_missing_git_refs(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('tools/inspection')
+        for text in ('check-run ID', 'workflow run_id', 'job_id', 'failed_only=true',
+                     'git_clone(commit_sha=', 'git fetch origin'):
+            self.assertIn(text, prompt)
+
+    def test_inspection_uses_verified_sonar_project_key_instead_of_repository_name(self):
+        from popot_agents.prompts import render_prompt
+
+        prompt = render_prompt('tools/inspection')
+        for text in ('sonar-project.properties', 'sonar.projectKey', 'Use the exact key',
+                     'verify the project key and scope before retrying'):
+            self.assertIn(text, prompt)
+
+    def test_final_report_cannot_announce_a_continuation_without_a_tool_result(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('reporting/final', result_contract='')
+        self.assertIn('This turn has ended', prompt)
+        self.assertIn('Do not announce that you are resuming', prompt)
+
+    def test_coordinator_routes_repository_execution_to_capable_specialists(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('workflow/coordinator')
+        self.assertIn('repository execution directly to backend_engineer', prompt)
+        self.assertIn('Configured capabilities', prompt)
+        self.assertNotIn('they cannot list directories', prompt)
+        self.assertIn('current worker', prompt)
+
+    def test_runtime_exposes_selected_credential_presence_without_values(self):
+        import io
+        import os
+        from popot_agents.worker.http_harness import run_http
+        calls = []
+        def respond(req, **kwargs):
+            calls.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({'choices':[{'message':{'content':'done'}}]}).encode())
+        with patch.dict(os.environ, {'HARNESS_BASE_URL':'http://test/v1','HARNESS_MODEL':'test',
+                'HARNESS_TOOL_ENV_NAMES_JSON':'["GITHUB_PERSONAL_ACCESS_TOKEN","SONAR_TOKEN"]',
+                'GITHUB_PERSONAL_ACCESS_TOKEN':'private-credential-value'},clear=True), \
+             patch('popot_agents.worker.http_harness.request.urlopen',side_effect=respond):
+            run_http('inspect',{'tools':['bash'],'env_names':['GITHUB_PERSONAL_ACCESS_TOKEN','SONAR_TOKEN']})
+        instructions = '\n'.join(m.get('content','') for m in calls[0]['messages'] if m['role']=='system')
+        self.assertIn('Runtime credential availability',instructions)
+        self.assertIn('"GITHUB_PERSONAL_ACCESS_TOKEN": true',instructions)
+        self.assertIn('"SONAR_TOKEN": false',instructions)
+        self.assertNotIn('private-credential-value',instructions)
+
+    def test_coordinator_reuses_qa_and_uses_actual_credential_inventory(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('workflow/coordinator')
+        for text in ('mcp_catalog_mismatch','GITHUB_PERSONAL_ACCESS_TOKEN',
+                     'security_engineer','read-only diagnostic assignment'):
+            self.assertIn(text,prompt)
+        inspection = render_prompt('tools/inspection')
+        self.assertIn('Runtime credential availability',inspection)
+        self.assertIn('GITHUB_PERSONAL_ACCESS_TOKEN',inspection)
+
     def test_local_handoff_preserves_commit_identity_and_recovered_errors_are_evidence(self):
         from popot_agents.prompts import render_prompt
         handoff = render_prompt('delegation/handoff', handoff='source', context='task')
@@ -219,6 +289,8 @@ class PromptConfigTests(unittest.TestCase):
         self.assertIn('original workflow deadline', prompt)
         self.assertIn('not a passing verdict', prompt)
         self.assertIn('Do not start optional implementation', prompt)
+        self.assertIn('null implementation_seconds_remaining with implementation_limited=false', prompt)
+        self.assertIn('do not report the expired initial window as a blocker', prompt)
 
     def test_last_coordinator_turn_can_delegate_remaining_verification(self):
         from popot_agents.prompts import render_prompt

@@ -138,10 +138,10 @@ Markdown-справочники представлены списком абсо
 Каталог копируется в `/app/skills` образов API и worker. Путь к локальному клону
 автора на хосте контейнерам не нужен.
 
-AX (из корня репозитория):
+Пересоберите worker AX:
 
 ```bash
-bash ax_local/rebuild-worker.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
 Работающий worker сохраняет снимок инструкций до остановки. Для изменения
@@ -152,5 +152,5 @@ bash ax_local/rebuild-worker.sh
 Для обновления исходников скопируйте целиком нужные каталоги из выбранного
 коммита upstream, сохраните лицензию и обновите `upstream.json`. Проверяйте
 относительные ссылки и зависимости. Не запускайте входящие скрипты при импорте.
-Целостность импорта и набор planner проверяются командой
-`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_skill_import tests.test_planner_role`.
+Для локальной проверки импортов (включая `code-simplifier`) и набора навыков planner выполните
+`cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests.test_skill_import tests.test_planner_role`.

@@ -59,7 +59,11 @@ class Worker:
         return deepcopy(self.checkpoint)
 
     def after_turn(self):
-        assert self.store.get(SESSION)['messages'][-1]['content'] == self.last_answer
+        saved = self.store.get(SESSION)
+        if hasattr(self, 'last_answer'):
+            assert saved['messages'][-1]['content'] == self.last_answer
+        else:
+            assert saved['roleConfig']['_workflow']['outcome']['status'] == 'blocked'
         self.suspends += 1
 
     def is_alive(self):
@@ -183,12 +187,86 @@ def test_uncertain_send_keeps_prior_evidence_and_consumed_comments_without_repla
     assert 'verify publication' in meta['outcome']['remaining_work']
     assert 'Verify the published revision' in authority
     assert 'Still queued' not in authority
-    assert context.worker.suspends == 0
+    assert context.worker.suspends == (1 if mode == 'root' else 0)
 
 
 def pending_checkpoint():
     return {**CHECKPOINT, 'failed_delegations': [[['qa_engineer', 'verify'],
             {'session_id': CHILD, 'pending': True}]]}
+
+
+def test_known_model_rate_limit_preserves_evidence_without_uncertain_execution_or_replay(tmp_path):
+    context = execution('root', tmp_path, [(report('partial'), CHECKPOINT),
+                        (AgentRunError('model endpoint returned HTTP 429'), None)])
+    result = context.invoke()
+    assert result['outcome']['reason'] == 'model_rate_limited'
+    assert result['outcome']['failure']['code'] == 'model_http_429'
+    assert result['outcome']['evidence'] == ['publication receipt']
+    assert len(context.worker.calls) == 2
+    assert context.worker.suspends == 1
+    assert '429' in result['answer']
+
+
+def test_failed_root_parks_alive_worker_only_after_failure_is_persisted(tmp_path):
+    context = execution('root', tmp_path, [(AgentRunError('model endpoint returned HTTP 403'), None)])
+    def park():
+        saved = context.store.get(SESSION)['roleConfig']['_workflow']
+        assert saved['state'] == 'blocked'
+        assert saved['outcome']['failure']['stage'] == 'worker_send'
+        context.worker.suspends += 1
+    context.worker.after_turn = park
+    result = context.invoke()
+    assert result['outcome']['status'] == 'blocked'
+    assert context.worker.calls == ['publish once']
+    assert context.worker.suspends == 1
+    assert context.worker.closes == 0
+    assert context.workflow.meta['outcome']['reason'] == 'workflow_execution_uncertain'
+
+
+def test_failed_root_keeps_original_failure_when_parking_also_fails(tmp_path):
+    context = execution('root', tmp_path, [(AgentRunError('model endpoint returned HTTP 403'), None)])
+    def park():
+        context.worker.suspends += 1
+        raise AgentRunError('fixture suspension unavailable')
+    context.worker.after_turn = park
+    result = context.invoke()
+    assert result['outcome']['failure']['stage'] == 'worker_send'
+    assert context.worker.suspends == 1
+    assert len(context.worker.calls) == 1
+    assert context.worker.closes == 0
+
+
+def test_failed_root_never_parks_when_blocked_state_cannot_be_saved(tmp_path):
+    context = execution('root', tmp_path, [(AgentRunError('model endpoint returned HTTP 403'), None)])
+    context.store.fail_when = lambda _messages, config: config['_workflow']['state'] == 'blocked'
+    with pytest.raises(OSError, match='fixture storage unavailable'):
+        context.invoke()
+    assert context.worker.calls == ['publish once']
+    assert context.worker.suspends == 0
+
+
+def test_failed_chat_without_workflow_parks_worker_and_keeps_original_error(tmp_path):
+    context = execution('root', tmp_path, [(AgentRunError('fixture model rejected request'), None)])
+    server = SimpleNamespace(store=context.store, live={SESSION: context.record}, live_lock=threading.RLock())
+    def park():
+        assert context.store.get(SESSION) is not None
+        context.worker.suspends += 1
+    context.worker.after_turn = park
+    with pytest.raises(AgentRunError, match='fixture model rejected request'):
+        run_root(server, SESSION, context.record, 'publish once')
+    assert context.worker.calls == ['publish once']
+    assert context.worker.suspends == 1
+
+
+def test_worker_failure_during_parking_is_not_parked_a_second_time(tmp_path):
+    context = execution('root', tmp_path, [(report('completed'), {})])
+    def park():
+        context.worker.suspends += 1
+        raise AgentRunError('fixture park failed')
+    context.worker.after_turn = park
+    result = context.invoke()
+    assert result['outcome']['failure']['stage'] == 'after_turn'
+    assert context.worker.suspends == 1
 
 
 def install_wait(context, wait):

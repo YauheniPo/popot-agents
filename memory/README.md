@@ -1,9 +1,9 @@
 # Cognee project memory and graph UI
 
-Run from the repository root:
+Start Cognee from any directory in this checkout:
 
 ```bash
-bash memory/up.sh
+bash "$(git rev-parse --show-toplevel)/memory/up.sh"
 ```
 
 Open **http://localhost:3001**. Sign in as `default_user@example.com`, using
@@ -35,8 +35,8 @@ Every character is embedded once instead of repeatedly embedding overlapping
 thirds. Stored skill text is unchanged; the pooled vectors of long inputs can
 differ. Small inputs and native batch/error handling retain the upstream path.
 The adapter does not edit installed Cognee files. Recreate the service with
-`bash memory/up.sh` after changing this entry point.
-Repeating `bash memory/up.sh` updates the same skill nodes without duplicating
+`bash "$(git rev-parse --show-toplevel)/memory/up.sh"` after changing this entry point.
+Repeating `bash "$(git rev-parse --show-toplevel)/memory/up.sh"` updates the same skill nodes without duplicating
 them; removed local skills are retained in Cognee. The source folders are mounted
 read-only and bundled scripts are not ingested or executed. Roles continue to
 load their configured local skills; this import makes them visible in Cognee.
@@ -45,11 +45,11 @@ The importer prints the current skill before uploading it. Its per-request timeo
 is `x-agent.timeouts.memory_skill_import_seconds` in `memory/config.json` (600 seconds),
 separate from agent memory request budgets. Healthy containers do not mean skill
 indexing has finished. If an import fails, the services remain running; rerun
-`bash memory/up.sh` to update the same nodes.
+`bash "$(git rev-parse --show-toplevel)/memory/up.sh"` to update the same nodes.
 
 Local Python sources and configuration are mounted as read-only directories so
 atomic editor saves remain visible inside Cognee. After changing these Compose
-mounts, rerun `bash memory/up.sh` to recreate the container; a restart alone keeps
+mounts, rerun `bash "$(git rev-parse --show-toplevel)/memory/up.sh"` to recreate the container; a restart alone keeps
 its old mounts. The named storage volumes retain existing memory.
 
 The API and UI versions are pinned in `[tool.popot.build]` in the root
@@ -58,21 +58,21 @@ Update all three together; the loader checks that the image tag matches the comm
 The UI image is built locally with the small React extension in `memory/ui`;
 the launcher rebuilds it using Docker's cache. The source archive checksum is
 verified, and the overlay fails if the upstream component contract changes.
-nginx and the Node base image also use the shared pins. The launcher and
-`bash compose.sh --env-file .env -f memory/compose.yaml ...` load these values
+nginx and the Node base image also use the shared pins. The launcher and the
+[Compose wrapper](../compose.sh) load these values
 automatically and require Python 3.11+.
 
 Service settings live in [config.json](config.json): Cognee extraction, caches,
 authentication, process settings and healthcheck, plus the gateway port and UI
 backend address. [compose.yaml](compose.yaml) reads these with native Compose
 `extends`; it retains image pins, secrets, mounts and service dependencies.
-Apply service changes with `bash memory/up.sh`. Passwords stay in the root `.env`.
+Apply service changes with `bash "$(git rev-parse --show-toplevel)/memory/up.sh"`. Passwords stay in the root `.env`.
 
 The same file's `x-agent` section configures agent recall/capture, summary token
 budgets, memory text limits, the Cognee tool journal and `memory_*` timeouts.
 These values are validated and read by the Python runtime; Compose ignores the
 extension. Worker/API/MCP images include the file. After changing `x-agent`, run
-`bash ax_local/rebuild-worker.sh` and start a new session. Direct Python runs can
+`bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"` and start a new session. Direct Python runs can
 select another file with `POPOT_MEMORY_CONFIG` before startup. Inside Cognee this
 variable points at `/app/popot-sync/config.json`, the mounted source file.
 The shared `tool_evidence_chars` and `tool_evidence_count` remain in
@@ -93,8 +93,8 @@ linked fragments in that view, not that the entire brain has no knowledge.
 Run its provenance tests with Node 22.18+:
 
 ```bash
-node --test tests/test_graph_knowledge.mjs
-node --test tests/test_knowledge_labels.mjs
+cd "$(git rev-parse --show-toplevel)" && node --test tests/test_graph_knowledge.mjs
+cd "$(git rev-parse --show-toplevel)" && node --test tests/test_knowledge_labels.mjs
 ```
 
 The default runs GLiNER graph extraction and local embeddings without a paid
@@ -105,8 +105,8 @@ Dates and anonymous quantities are not entity types. Actual numbers remain in
 the statements (for example, “PR #70 retries after 60 seconds”).
 This is Cognee's demo extractor; it may miss domain-specific entities or
 relationships. Its model cache, source documents, relational data, vectors and
-graph survive container recreation in named volumes. `docker compose down`
-preserves them; do not add `-v` unless you intend to erase the memory.
+graph survive container recreation in named volumes. Compose preserves these
+volumes on shutdown unless you pass `-v` to remove them.
 
 ## Agents
 
@@ -148,8 +148,8 @@ To migrate old `memory_*` documents, keep agents idle, copy the migration into
 the running Cognee container, and first run it without `--apply`:
 
 ```bash
-bash compose.sh --env-file .env -f memory/compose.yaml cp memory/reindex.py cognee:/app/popot-sync/reindex.py
-bash compose.sh --env-file .env -f memory/compose.yaml exec -T cognee python /app/popot-sync/reindex.py --dataset popot-agents --dataset github-yauhenipo-popot-bot-2-0 --backup /cognee-storage/system/popot-backups/knowledge-v2.json
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f memory/compose.yaml cp memory/reindex.py cognee:/app/popot-sync/reindex.py
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f memory/compose.yaml exec -T cognee python /app/popot-sync/reindex.py --dataset popot-agents --dataset github-yauhenipo-popot-bot-2-0 --backup /cognee-storage/system/popot-backups/knowledge-v2.json
 ```
 
 Append `--apply` to the second command to reindex. The private backup contains
@@ -231,7 +231,7 @@ requires login, and the gateway is published only on host loopback.
 ### AX / kind stack
 
 ```bash
-bash ax_local/up.sh
+bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 ```
 
 The AX launcher also starts memory. When `kind` exists, `memory/up.sh` selects
@@ -243,12 +243,12 @@ of AX Task lifecycle. Start a new session after rebuilding the AX worker.
 ## Operations
 
 ```bash
-bash compose.sh --env-file .env -f memory/compose.yaml ps
-bash compose.sh --env-file .env -f memory/compose.yaml logs --tail=100 cognee
-bash compose.sh --env-file .env -f memory/compose.yaml stop
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f memory/compose.yaml ps
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f memory/compose.yaml logs --tail=100 cognee
+cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f memory/compose.yaml stop
 ```
 
-Use `bash memory/up.sh` to start or update services so the kind overlay is
+Use `bash "$(git rev-parse --show-toplevel)/memory/up.sh"` to start or update services so the kind overlay is
 selected consistently. Port `3001` is reserved for this service.
 
 Upstream: [Cognee](https://github.com/topoteretes/cognee),

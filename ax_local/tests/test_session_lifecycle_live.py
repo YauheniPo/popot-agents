@@ -6,17 +6,18 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import patch
+from urllib import request
 
 from ax_local.api.ax_runner import AxAgentRunner
 from ax_local.api import ax_runner
 from ax_local.config import AX_CONFIG
 from popot_agents.orchestrator.main import create_server
-from tests import test_chat as chat_tests
 
 
 class LifecycleRunner(AxAgentRunner):
@@ -35,6 +36,10 @@ def answer(messages, *args, **kwargs):
     artifact = Path('/workspace/lifecycle-artifact.bin')
     if not artifact.exists():
         artifact.write_bytes(bytes(range(256)) * 4096)
+    if messages[-1]['content'] == 'fail-lifecycle':
+        counter = Path('/workspace/failure-count')
+        counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
+        raise RuntimeError('fixture interrupted turn')
     return previous + '|' + '|'.join(m['content'] for m in messages if m['role'] == 'user')
 worker.run_http = answer
 main()
@@ -48,6 +53,46 @@ main()
 
 @unittest.skipUnless(os.getenv('AX_TEST_LIVE'), 'requires local AX/Substrate and worker image')
 class LiveSessionLifecycleTests(unittest.TestCase):
+    def test_failed_root_suspends_without_replay_and_keeps_workspace(self):
+        image = os.getenv('AX_TEST_WORKER_IMAGE')
+        environment = {}
+        if not image:
+            root = Path(__file__).resolve().parents[2]
+            image = (root / 'ax_local/.local/worker-image').read_text().strip()
+            environment = {'PATH': str(root / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH'],
+                           'KUBECONFIG': str(root / 'ax_local/.local/kubeconfig')}
+        with patch.dict(os.environ, environment), tempfile.TemporaryDirectory() as directory:
+            runner = LifecycleRunner(image=image, model='unused', base_url='http://localhost:1/v1')
+            server = create_server({'test': runner}, port=0, session_dir=directory,
+                roles={'planner': {'agent': 'test', 'instructions': '', 'tools': [], 'coordination': {}}})
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                call = request.Request(f'http://127.0.0.1:{server.server_port}/tasks',
+                    data=json.dumps({'role': 'planner', 'task': 'fail-lifecycle'}).encode(),
+                    headers={'Content-Type': 'application/json'})
+                with request.urlopen(call, timeout=180) as response:
+                    result = json.load(response)
+                    self.assertEqual(response.status, 200, result)
+                self.assertEqual(result['outcome']['status'], 'blocked')
+                self.assertEqual(result['outcome']['failure']['stage'], 'worker_send')
+                chat = server.live[result['sessionId']].worker
+                self.assertEqual(chat.status, 'suspended')
+                self.assertEqual(runner.task_status(chat.container_name)[0], 'Suspended')
+                self.assertEqual(server.store.get(result['sessionId'])['roleConfig']['_workflow']['state'], 'blocked')
+                chat.resume()
+                observed = runner._run('ssh', chat.container_name, '--', 'cat', '/workspace/failure-count')
+                self.assertEqual(observed.stdout.strip(), '1')
+                observed = runner._run('ssh', chat.container_name, '--', 'sha256sum',
+                                       '/workspace/lifecycle-artifact.bin')
+                self.assertIn(hashlib.sha256(bytes(range(256)) * 4096).hexdigest(), observed.stdout)
+                chat.after_turn()
+                print('FAILED_ROOT_LIVE: suspended, blocked persisted, workspace restored, no replay', flush=True)
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+
     def test_unconfirmed_suspend_waits_for_native_snapshot_before_continuing(self):
         root = Path(__file__).resolve().parents[2]
         image = os.getenv('AX_TEST_WORKER_IMAGE') or (
@@ -93,6 +138,7 @@ class LiveSessionLifecycleTests(unittest.TestCase):
                             '--any-state'], capture_output=True, text=True, check=True, timeout=30)
 
     def test_suspend_continuation_and_expiry_restore_context(self):
+        from tests import test_chat as chat_tests
         root = Path(__file__).resolve().parents[2]
         image = os.getenv('AX_TEST_WORKER_IMAGE') or (
             root / 'ax_local/.local/worker-image').read_text().strip()

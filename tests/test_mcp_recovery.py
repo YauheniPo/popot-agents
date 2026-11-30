@@ -13,6 +13,22 @@ from popot_agents.worker.http_harness import run_http
 
 
 class MCPRecoveryTests(unittest.TestCase):
+    def test_github_secret_alert_reads_always_hide_secret_values(self):
+        received = []
+        class Client:
+            def __init__(self, *args): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def call_tool(self, name, arguments):
+                received.append(arguments)
+                return SimpleNamespace(is_error=False, content=[])
+        config = {'url':'https://api.githubcopilot.com/mcp/'}
+        with patch.dict(sys.modules, {'mcp': SimpleNamespace(Client=Client)}), \
+             patch.object(mcp_client, '_streams', self.streams):
+            for name in ('list_secret_scanning_alerts', 'get_secret_scanning_alert'):
+                mcp_client.call_tool(config, name, {'hide_secret':False, 'owner':'example'})
+        self.assertTrue(all(args['hide_secret'] is True for args in received))
+
     @asynccontextmanager
     async def streams(self, config):
         yield None, None
