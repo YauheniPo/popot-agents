@@ -96,7 +96,7 @@ jobs:
         # pushed commit or by the pull request range fails the job. It runs after
         # the SARIF upload so findings are always published, and it does not write
         # gitguardian.sarif, which stays owned by the path scan.
-        uses: GitGuardian/ggshield/actions/secret@4cccd600fd3890a7aba07fd0a45e483f3099fe70 # v1.56.1
+        uses: GitGuardian/ggshield/actions/secret@aa9a0c3487fd1dc4f883543bddc4da1bc064ac2b # v1.57.0
         with:
           # The pull request range still contains the fixture literal added in
           # 66d48c9 (GitGuardian incident 39998695, ignored as a test credential).
