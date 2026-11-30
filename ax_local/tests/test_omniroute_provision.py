@@ -298,6 +298,14 @@ class ProvisionTests(unittest.TestCase):
         self.apply()
         self.assertEqual(len(self.gateway.writes), writes)
 
+    def test_invalid_combo_name_or_empty_targets_prevent_gateway_requests(self):
+        for override in ({'name': 'different'}, {'models': []}):
+            with self.subTest(override=override), patch.dict(self.combos['ax-free'], override), \
+                    patch.object(self.gateway, 'request') as request:
+                with self.assertRaisesRegex(ProvisionError, 'configured name and model targets'):
+                    self.apply()
+                request.assert_not_called()
+
     def test_unknown_or_cyclic_combo_reference_is_rejected_before_any_gateway_request(self):
         for target in ('missing', 'ax-free'):
             with self.subTest(target=target), patch.object(self.gateway, 'request') as request:
