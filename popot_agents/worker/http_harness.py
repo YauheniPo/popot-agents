@@ -1476,7 +1476,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             output = execute_tool(name, arguments, allowed, timeout_seconds=tool_seconds())
                             if name == 'read_tool_output':
                                 # The worker recovered from the earlier invalid read arguments.
-                                for key in list(input_errors):
+                                for key in input_errors.copy():
                                     if key[:2] == (name, 'ToolInputError'):
                                         del input_errors[key]
                                         round_input_errors.discard(key)

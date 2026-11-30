@@ -75,6 +75,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
         tracer = Mock()
         root = AgentSpan(tracer, 'a' * 16, 'qa_engineer', {'skills': [skill]}, None)
         for command, output, requested, read in (
+                (None, 'exit_code=0\nContents', False, False),
                 (f'cat -- "{path}"', 'exit_code=0\nContents', True, True),
                 (f'cat {path}', 'exit_code=1\nPermission denied', True, False),
                 (f'cat {path}', None, True, False),
