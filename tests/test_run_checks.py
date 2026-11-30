@@ -12,7 +12,7 @@ import pytest
 
 from popot_agents import tools
 
-TEST_ROOT = Path(__file__).resolve().parent
+TEST_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
