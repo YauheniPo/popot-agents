@@ -116,7 +116,7 @@ def delegation_instructions(role_config: dict, extra_tools: dict) -> str:
 def handoff_task(task: str, messages: list[dict], role_config: dict) -> str:
     """Carry user authority independently of what the parent model remembered to pass."""
     context = [{'role': m['role'], 'content': scrub(m['content'])}
-               for m in messages if m.get('role') == 'user']
+               for m in messages if m.get('role') in {'user', 'assigning_agent'}]
     previous_answer = next((m['content'] for m in reversed(messages)
                             if m.get('role') == 'assistant'), None)
     latest_user = next((m['content'] for m in reversed(messages) if m.get('role') == 'user'), '')

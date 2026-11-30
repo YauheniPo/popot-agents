@@ -170,7 +170,8 @@ def main() -> None:
             if arguments.get('repository_revision') is not None:
                 from popot_agents.repository_handoff import capture_repository_artifacts
                 try:
-                    capture_repository_artifacts(arguments['repository_revision'])
+                    capture_repository_artifacts(arguments['repository_revision'],
+                                                 published=arguments.get('repository_published') is True)
                 except ArtifactError:
                     raise
                 except (ValueError, OSError, subprocess.TimeoutExpired):

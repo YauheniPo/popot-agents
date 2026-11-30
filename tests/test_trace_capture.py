@@ -50,7 +50,7 @@ class TraceCaptureTests(unittest.TestCase):
         self.assertEqual((attrs['popot.harness.sha256'], attrs['popot.role.sha256']), ('abc', 'def'))
         send('skills_loaded', skills=None)
         send('tool_result', call_id='orphan')
-        send('tool_call', name='read_file', call_id='t', input={'path': '/skills/one/help'},
+        send('tool_call', name='read_file', call_id='t', input={'path': '/skills/one/help.md'},
              input_truncated=True, input_bytes=123, input_sha256='input-digest')
         send('tool_error', name='read_file', call_id='t', error_type='TimeoutError')
         send('tool_result', name='read_file', call_id='t', output='timed out',
@@ -58,13 +58,19 @@ class TraceCaptureTests(unittest.TestCase):
         attrs = root.tracer.submit.call_args.args[0]['attributes']
         self.assertEqual(attrs['popot.input.bytes'], 123)
         self.assertEqual(attrs['popot.output.sha256'], 'output-digest')
+        self.assertEqual(attrs['popot.skill.reference_requested'], 'one')
         self.assertNotIn('popot.skill.reference_read', attrs)
         send('tool_call', name='read_file', call_id='other', input={'path': None})
         send('tool_result', call_id='other')
         self.assertNotIn('popot.skill.reference_requested', root.tracer.submit.call_args.args[0]['attributes'])
+        send('tool_call', name='read_file', call_id='no-output', input={'path': '/skills/one/README.md'})
+        send('tool_result', call_id='no-output')
+        attrs = root.tracer.submit.call_args.args[0]['attributes']
+        self.assertEqual(attrs['popot.skill.reference_requested'], 'one')
+        self.assertNotIn('popot.skill.reference_read', attrs)
         for name, path in [('one', '/skills/one/README.md'), ('other', '/skills/other/README.md')]:
             send('tool_call', name='read_file', call_id=name, arguments={'path': path})
-            send('tool_result', call_id=name)
+            send('tool_result', call_id=name, output='Reference contents')
             attrs = root.tracer.submit.call_args.args[0]['attributes']
             self.assertEqual(attrs.get('popot.skill.reference_read'), 'one' if name == 'one' else None)
 

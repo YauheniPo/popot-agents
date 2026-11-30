@@ -203,7 +203,8 @@ print('data: ' + json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': result}))
                     self.assertEqual(payload['params']['arguments'].get('role'),
                                      'backend_engineer' if role and not session else None)
                     self.assertEqual(payload['params']['arguments']['sessionId'], session)
-                    self.assertEqual(payload['params']['arguments'].get('disableDelegation'),
+                    self.assertNotIn('disableDelegation', payload['params']['arguments'])
+                    self.assertEqual(payload['params']['arguments'].get('disable_delegation'),
                                      None if not disable else disable == 'true')
                     self.assertEqual(payload['params']['_meta'],
                                      {'callId': 'stable-call', 'progressToken': 'progress-token'})

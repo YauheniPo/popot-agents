@@ -232,6 +232,7 @@ class ArtifactTests(unittest.TestCase):
                         with self.assertRaises(tools.ToolExecutionError) as caught:
                             tools.export_artifacts(timeout_seconds=3)
                         self.assertNotIn('PRIVATE_DATA', str(caught.exception))
+                        self.assertEqual('timed out' in str(caught.exception), isinstance(error, subprocess.TimeoutExpired))
 
 
 class ArtifactBudgetTests(unittest.TestCase):

@@ -95,9 +95,11 @@ Session. Это группировка диалога с данным root ID; �
 
 Атрибуты `popot.role` и `popot.agent_profile` различают роли и профили.
 `popot.skills.configured` показывает конфигурацию роли; `popot.skills.loaded` — инструкции, загрузку
-которых подтвердил worker. Успешный `read_file` по пути выбранного skill получает
-`popot.skill.reference_read`. Skills — инструкции: эти метки не доказывают
-выполнение моделью всех требований skill. Новая сессия после rebuild получает
+которых подтвердил worker. Phoenix ставит `popot.skill.reference_requested` при
+запросе Markdown-файла выбранного скилла через `read_file` или при отдельном вызове
+`bash` с `cat -- "/app/skills/…"`. После успешного чтения появляется
+`popot.skill.reference_read`. Составные shell-команды этой метки не получают.
+Применение правил проверяйте по действиям и результату задачи. Новая сессия после rebuild получает
 актуальную загрузку skills; старые worker могут не отправлять эту метку.
 
 В Phoenix откройте Projects → `popot-runtime` → Sessions и выберите root ID,

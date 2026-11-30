@@ -76,7 +76,7 @@ def load_skill_instructions(selected: list[str], *, include_references: bool = T
             append(f"\n### {name}/{path.relative_to(directory).as_posix()}\n{content}\n")
         if references:
             append('\nOn-demand read-only references (not loaded):\n'
-                   'Use bash to read the relevant file before applying its guidance.\n'
+                   'Use bash with cat -- "<listed absolute path>" to read a relevant reference.\n'
                    + '\n'.join(references) + '\n')
     return "".join(sections)
 

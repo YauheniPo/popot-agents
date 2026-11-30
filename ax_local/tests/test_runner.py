@@ -22,7 +22,7 @@ class AxRunnerTests(unittest.TestCase):
         manifest = self.runner.task_manifest('c' * 16, {'_ax_delegation': {'repository_bundle': payload}})
         environment = {e['name']: e['value'] for e in manifest['spec']['env']}
         self.assertNotIn('_ax_delegation', json.loads(environment['HARNESS_ROLE_JSON']))
-        chat = AxChat(self.runner, 'popot-chat-' + 'c' * 16, 30, _repository_bundle=payload)
+        chat = AxChat(self.runner, 'popot-chat-' + 'c' * 16, 30, repository_bundle=payload)
         with patch.object(chat, 'resume'), patch.object(self.runner, 'remote', return_value={'answer': 'verified'}) as remote:
             chat.send('verify source')
         self.assertEqual(remote.call_args.args[1]['repository_bundle'], payload)
@@ -467,9 +467,26 @@ class AxRunnerTests(unittest.TestCase):
     def test_chat_passes_shortened_turn_budget_to_worker(self):
         chat = AxChat(self.runner, "popot-chat-0123456789abcdef", 900)
         with patch.object(self.runner, 'remote', return_value={'answer': 'partial'}) as remote:
-            chat.send('review', timeout_seconds=45)
+            chat.send('review', timeout_seconds=120)
         self.assertEqual(remote.call_args.args[1].get('timeout_seconds'),
-                         45 - RUNTIME['timeouts']['turn_response_margin_seconds'])
+                         120 - RUNTIME['timeouts']['turn_response_margin_seconds'])
+
+    def test_short_turn_leaves_time_for_a_model_call_after_setup(self):
+        from popot_agents.worker.http_harness import run_http
+        manifest = self.runner.task_manifest('0123456789abcdef', {'timeout_seconds': 34})
+        env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 900)
+        reply = {'choices': [{'message': {'content': 'verified'}}]}
+        def remote(_container, payload, **_kwargs):
+            self.assertLess(payload['timeout_seconds'], 34)
+            return {'answer': run_http(payload['message'], {}, timeout_seconds=payload['timeout_seconds'])}
+        with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'test',
+                'HARNESS_TURN_TIMEOUT_SECONDS': env['HARNESS_TURN_TIMEOUT_SECONDS']}, clear=True), \
+             patch.object(self.runner, 'remote', side_effect=remote), \
+             patch('popot_agents.worker.http_harness.request.urlopen',
+                   return_value=io.BytesIO(json.dumps(reply).encode())) as model:
+            self.assertEqual(chat.send('finish', timeout_seconds=34)['answer'], 'verified')
+        self.assertGreater(model.call_args.kwargs['timeout'], RUNTIME['timeouts']['min_turn_seconds'])
 
     def test_probe_reports_safe_ssh_failure_category(self):
         chat = AxChat(self.runner, "popot-chat-0123456789abcdef", 12)

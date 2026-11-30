@@ -261,6 +261,37 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertNotEqual(bodies[-1].get('tool_choice'), 'none')
         self.assertEqual(saved['outcome']['status'], 'completed')
 
+    def test_corrected_output_paths_do_not_accumulate_as_a_read_loop(self):
+        def read(call_id, filename):
+            return {'tool_calls': [{'id': call_id, 'function': {'name': 'read_tool_output',
+                'arguments': json.dumps({'path': f'.tool-results/{filename}.txt'})}}]}
+
+        with patch('popot_agents.tools._file_action', return_value='Saved content') as read_file:
+            batch = {'tool_calls': [read('bad2', 'c' * 33)['tool_calls'][0],
+                                    read('ok2', 'd' * 32)['tool_calls'][0],
+                                    read('bad3', 'e' * 33)['tool_calls'][0]]}
+            _, state, _ = self.run_sequence([read('bad1', 'a' * 64), read('ok1', 'b' * 32),
+                batch, read('ok3', 'f' * 32), self.result()],
+                role={'tools': ['read_tool_output']})
+        self.assertEqual(read_file.call_count, 3)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_successful_read_preserves_missing_output_retry_limit(self):
+        from popot_agents import tools
+
+        available = tools.save_tool_output('Saved content')
+        missing = '.tool-results/' + 'f' * 32 + '.txt'
+        def read(call_id, path):
+            return {'tool_calls': [{'id': call_id, 'function': {'name': 'read_tool_output',
+                'arguments': json.dumps({'path': path})}}]}
+
+        _, saved, bodies = self.run_sequence([
+            read('first', missing), read('available', available), read('again', missing),
+            self.result('partial', remaining=['Recover the unavailable result'])],
+            role={'tools': ['read_tool_output']})
+        self.assertEqual(bodies[2]['messages'][-1]['content'], 'Saved content')
+        self.assertEqual(saved['outcome']['reason'], 'output_read_loop')
+
     def test_repeated_read_of_missing_saved_output_stops_with_a_partial_report(self):
         path = '.tool-results/' + 'f' * 32 + '.txt'
         def read(call_id, offset):
@@ -621,6 +652,9 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'artifact_export_failed')
         self.assertTrue(state['messages'])
         self.assertTrue(state['outcome']['remaining_work'])
+        recovery = ' '.join(state['outcome']['remaining_work'])
+        self.assertNotIn('bytes', recovery)
+        self.assertIn('retry', recovery.lower())
 
     def test_result_contract_supplies_actual_artifact_budget_and_skip_evidence(self):
         from popot_agents.runtime_config import RUNTIME
@@ -637,14 +671,13 @@ class AgentReliabilityTests(unittest.TestCase):
 
     def test_artifact_recovery_reports_budget_and_preserves_specific_error(self):
         from popot_agents.runtime_config import RUNTIME
-        from popot_agents.tools import ToolExecutionError
-        error = 'Text artifacts exceed the handoff byte limit'
+        from popot_agents.tools import _artifact_failure
         with patch.dict(RUNTIME['limits'], tool_output_chars=12345), \
              patch('popot_agents.worker.http_harness.export_artifacts',
-                   side_effect=ToolExecutionError(error)):
+                   side_effect=_artifact_failure('{"artifact_error":"byte_limit","minimum":12346}')) as export:
             _, state, _ = self.run_sequence([self.result()])
         self.assertEqual(state['outcome']['status'], 'partial')
-        self.assertIn(error, state['outcome']['errors'])
+        self.assertIn(str(export.side_effect), state['outcome']['errors'])
         recovery = ' '.join(state['outcome']['remaining_work'])
         self.assertIn('12345 bytes', recovery)
         self.assertIn('/workspace/research', recovery)
@@ -825,6 +858,23 @@ class AgentReliabilityTests(unittest.TestCase):
     def delegate_call():
         return {'tool_calls': [{'id': 'qa', 'function': {'name': 'delegate_task',
             'arguments': json.dumps({'role': 'qa_engineer', 'task': 'Run the required tests'})}}]}
+
+    def test_resuming_refreshes_repository_handoff_in_model_messages(self):
+        prefix = 'Native repository handoff: '
+        state = {'messages': [{'role': 'system', 'content': 'QA instructions\n' + prefix + 'old SHA\nUse git'},
+                              {'role': 'user', 'content': 'Verify the original assignment'}],
+                 'outcome': {'status': 'partial'}}
+        for revision in ('new SHA', None):
+            role = {'instructions': 'QA instructions' + ('\n' + prefix + revision if revision else '')}
+            _, state, bodies = self.run_sequence([self.result('partial', remaining=['inspect source'])],
+                                                  role=role, state=state)
+            messages = bodies[0]['messages']
+            system = '\n'.join(m['content'] for m in messages if m['role'] == 'system')
+            self.assertIn('QA instructions', system)
+            self.assertIn('Use git', system)
+            self.assertNotIn('old SHA', system)
+            self.assertEqual([s for s in system.splitlines() if s.startswith(prefix)],
+                             [prefix + revision] if revision else [])
 
     def test_explicit_child_wait_yields_without_polling_the_model(self):
         from unittest.mock import Mock

@@ -52,6 +52,8 @@ class ResultDetailsProtocolTests(unittest.TestCase):
 
         def model(_messages, config, **_options):
             instructions.append(config['instructions'])
+            if _messages[-1]['content'] == 'review another revision':
+                return 'new assignment'
             path = child / '.handoff' / (payload['sha256'] + '.bundle')
             if not path.is_file():
                 return 'handoff missing'
@@ -62,9 +64,12 @@ class ResultDetailsProtocolTests(unittest.TestCase):
 
         with patch('popot_agents.tools.WORKSPACE_ROOT', child), patch.object(session_worker, 'run_http', side_effect=model):
             result = self._request({'action': 'message', 'message': 'verify', 'repository_bundle': payload})
+            self.assertEqual(self._request({'action': 'message', 'message': 'review another revision'}).get('answer'),
+                             'new assignment')
         self.assertEqual(result.get('answer'), 'verified original revision', result)
         self.assertIn(payload['revision'], instructions[0])
         self.assertIn('Native repository handoff', instructions[0])
+        self.assertEqual(instructions[1], ROLE['instructions'])
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

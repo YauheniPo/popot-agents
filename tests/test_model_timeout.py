@@ -14,6 +14,27 @@ from popot_agents.runtime_config import RUNTIME
 
 
 class ModelTimeoutTests(unittest.TestCase):
+    def test_repository_handoff_has_time_after_the_final_model_request(self):
+        now = [0.0]
+        state = {}
+        def consume_budget(req, timeout):
+            now[0] += timeout
+            raise TimeoutError()
+
+        with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
+                'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
+             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=consume_budget), \
+             patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]) as export, \
+             redirect_stderr(io.StringIO()):
+            run_http('Implement and hand off the changes', {'_ax_role': 'backend_engineer',
+                'tools': ['bash'], 'permissions': {'shell': True}, 'max_tool_rounds': 0}, state=state)
+
+        self.assertEqual(state['outcome']['status'], 'partial')
+        remaining = export.call_args.kwargs['timeout_seconds']
+        self.assertGreater(remaining, 0.1)
+        self.assertLessEqual(now[0] + remaining, 60)
+
     def test_mcp_discovery_leaves_the_final_answer_reserve(self):
         from tests.test_agent_reliability import AgentReliabilityTests
         clock = [0.0]

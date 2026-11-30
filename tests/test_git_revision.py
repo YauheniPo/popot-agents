@@ -50,6 +50,62 @@ class GitRevisionTests(unittest.TestCase):
         self.assertEqual(head, self.sha)
         self.assertIn('verified_commit=' + self.sha, result)
 
+    def test_handoff_from_pinned_clone_transfers_only_unpublished_work(self):
+        from popot_agents.artifacts import collect_artifacts
+        from popot_agents.repository_handoff import bundle_from_artifacts, capture_repository_artifacts
+
+        self.clone(self.sha)
+        self.assertFalse(capture_repository_artifacts(self.sha))
+        checkout = self.root / 'checkout'
+        (checkout / 'version.txt').write_text('local fix')
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+                        'commit', '-qam', 'Local fix'], cwd=checkout, check=True)
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+        self.assertTrue(capture_repository_artifacts(revision))
+        bundle = bundle_from_artifacts(collect_artifacts(self.root), revision)
+        self.assertEqual(bundle['base_revision'], self.sha)
+        self.git('fetch', str(self.root / 'artifacts/review-repository.bundle'), 'HEAD')
+        self.assertEqual(self.git('show', 'FETCH_HEAD:version.txt'), 'local fix')
+
+    def test_pr_head_readback_avoids_repacking_a_published_checkpoint(self):
+        import random
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.clone(self.sha)
+        checkout = self.root / 'checkout'
+        (checkout / 'version.txt').write_bytes(random.Random(9).randbytes(250000))
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+                        'commit', '-qam', 'Publish fix'], cwd=checkout, check=True)
+        subprocess.run(['git', 'push', '-q', 'origin', 'HEAD:review'], cwd=checkout, check=True)
+        revision = self.git('rev-parse', 'review').strip()
+        helper = AgentReliabilityTests()
+        name = 'mcp__github__pull_request_read'
+        arguments = {'method': 'get', 'owner': 'example', 'repo': 'repo', 'pullNumber': 63}
+        read = {'tool_calls': [{'id': 'metadata', 'function': {
+            'name': name, 'arguments': json.dumps(arguments)}}]}
+        schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        role = {'_ax_role': 'backend_engineer', 'tools': ['bash'], 'permissions': {'shell': True},
+                'mcpServers': {'github': {}}}
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool',
+                   return_value=json.dumps({'head': {'sha': revision}})):
+            for requested_pr, dirty in ((64, False), (63, False), (63, True)):
+                if dirty:
+                    (checkout / 'version.txt').write_text('uncommitted follow-up')
+                with self.subTest(requested_pr=requested_pr, dirty=dirty):
+                    _, state, _ = helper.run_sequence([read, helper.result('partial', remaining=['Check CI'])],
+                        role=role, run_context={'authorization': [f'Verify https://github.com/example/repo/pull/{requested_pr}']})
+                    outcome = state['outcome']
+                    self.assertEqual(outcome['revision'], revision)
+                    if requested_pr != 63:
+                        self.assertEqual(outcome['reason'], 'artifact_export_failed')
+                    elif dirty:
+                        self.assertIn('Commit tracked changes', ' '.join(outcome['errors']))
+                    else:
+                        self.assertEqual(outcome['errors'], [])
+                        self.assertFalse(outcome.get('artifacts'))
+
     def test_verified_clone_revision_reaches_coordinator_acceptance_after_report_correction(self):
         from tests.test_agent_reliability import AgentReliabilityTests
         helper = AgentReliabilityTests()

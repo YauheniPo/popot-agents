@@ -43,6 +43,8 @@ class SkillTests(unittest.TestCase):
         self.assertIn('Unique skill instruction.', prepared['instructions'])
         self.assertIn(str(self.skill.resolve() / 'references.md'), prepared['instructions'])
         self.assertNotIn('Unique reference example.', prepared['instructions'])
+        self.assertNotIn('references below are already loaded', prepared['instructions'])
+        self.assertIn('cat --', prepared['instructions'])
         self.assertIn('read-only', prepared['instructions'])
         self.assertEqual(prepared, prepare_role_config(prepared))
 

@@ -17,6 +17,17 @@ TASK = 'Review https://github.com/Owner/Repo/pull/68'
 
 
 class TurnMemoryTests(unittest.TestCase):
+    def test_short_turn_bounds_both_memory_session_events(self):
+        client = Mock()
+        timeouts = []
+        client.session_event.side_effect = lambda _event: timeouts.append(client.timeout)
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client,
+                                session_request_limit=2.5)
+            memory.start_session()
+            memory.finish_session(True)
+        self.assertEqual(timeouts, [2.5, 2.5])
+
     def test_operator_turn_rejects_holmes_memory_without_changing_assessment_status(self):
         from ax_local.worker.project_tools import make_tools
         tools = make_tools({'AX_DELEGATION_OPERATOR': '1', 'AX_DELEGATION_URL': 'http://operator',

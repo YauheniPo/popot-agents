@@ -794,6 +794,16 @@ def _rev_parse_head(command):
     return any(_head_read(tokens) for tokens in executed_commands(command))
 
 
+def latest_checkout_head(receipts):
+    """Read back the last successful local HEAD, including receipts from saved workers."""
+    for receipt in reversed(receipts):
+        if (receipt.get('tool') == 'bash' and receipt.get('source') == 'tool_result'
+                and receipt.get('exitCode') == 0 and not receipt.get('revisionSource')
+                and re.fullmatch(_SHA, receipt.get('revision', '')) and _rev_parse_head(receipt.get('command', ''))):
+            return receipt['revision']
+    return None
+
+
 def _runs_checks(command):
     for words in executed_commands(command):
         name, args = os.path.basename(words[0]), words[1:]
@@ -952,7 +962,7 @@ def observe_tool_result(name, arguments, output, call_id):
         summary = str(data.get('summary') or data.get('error') or 'Check command finished; inspect saved output.')
         if data.get('timed_out'):
             status = 'unknown'
-        elif data.get('error') or exit_code not in (None, 0):
+        elif data.get('error') or exit_code not in (None, 0) or _CHECK_FAILURE.search(summary):
             status = 'failed'
         sha = data.get('revision')
         unchanged = (isinstance(sha, str) and re.fullmatch(_SHA, sha)
@@ -960,7 +970,7 @@ def observe_tool_result(name, arguments, output, call_id):
         if unchanged:
             revision = sha
         argv = arguments.get('command')
-        if exit_code == 0 and unchanged and isinstance(argv, list) \
+        if status == 'observed' and exit_code == 0 and unchanged and isinstance(argv, list) \
                 and all(isinstance(item,str) for item in argv) \
                 and _runs_checks(shlex.join(argv)) and _pass_summary(summary):
             status = 'passed'
@@ -984,13 +994,11 @@ def observe_tool_result(name, arguments, output, call_id):
             revision = clone[1].lower()
             exit_code, kind, summary = 0, 'revision', 'Git clone HEAD verified against the requested commit.'
     if name == 'bash':
-        checks = _check_summary(text)
+        failure = _CHECK_FAILURE.search(text)
+        checks = failure or _check_summary(text)
         if checks and _runs_checks(command):
             kind, summary = 'checks', checks[0].strip()
-            failed_checks = re.search(r'\b[1-9]\d* (?:failed|errors?)\b|FAILED \('
-                r'|(?m:^(?:EXIT_CODE|PYTEST_EXIT|NODE_EXIT|TEST_EXIT)=-?[1-9]\d*\s*$)'
-                r'|(?m:^(?:#|ℹ) (?:fail|cancelled) [1-9]\d*\s*$)', text)
-            if error or failed_checks:
+            if error or failure:
                 status = 'failed'
             elif exit_code == 0 and _pass_summary(text):
                 status = 'passed'
@@ -1037,6 +1045,12 @@ def observe_tool_result(name, arguments, output, call_id):
                    else str(data.get('error') or f'Tool returned exit code {exit_code}')[:320])
     if kind is None:
         return None
+    if kind == 'checks' and status == 'failed':
+        output_tail = data.get('output_tail') if name == 'run_checks' else body
+        if isinstance(output_tail, str):
+            failed_test = re.search(r'(?m)^(?:FAILED|ERROR) (\S{1,240}::[^\n]{1,240})', output_tail)
+            if failed_test:
+                summary = f"{summary} | {failed_test[1].split(' - ', 1)[0]}"
     receipt = {'callId':str(call_id)[:128], 'tool':name[:160], 'kind':kind, 'status':status,
         'source':'tool_result', 'observedAt':datetime.now(timezone.utc).isoformat(),
         'outputSha256':hashlib.sha256(output.encode()).hexdigest(),
@@ -1152,6 +1166,10 @@ def reusable_checks(receipts, revision):
 _RAN_TESTS = re.compile(r'Ran \d+ tests?(?: in [\d.]+s)?')
 _TESTS_PASSED = re.compile(r'\d+ passed(?:, \d+ failed)?')
 _FAILED_SUMMARY = re.compile(r'FAILED \([^\n)]{0,80}\)')
+_CHECK_FAILURE = re.compile(
+    r'\b[1-9]\d* (?:failed|errors?)\b(?:, \d+ passed)?|FAILED \([^\n)]{0,80}\)'
+    r'|^(?:EXIT_CODE|PYTEST_EXIT|NODE_EXIT|TEST_EXIT)=-?[1-9]\d*[ \t]*$'
+    r'|^(?:#|ℹ) (?:fail|cancelled) [1-9]\d*[ \t]*$', re.MULTILINE)
 _NODE_PASS = re.compile(r'[#ℹ] pass \d+')
 _OK_SUMMARY = re.compile(r'(?m)^OK(?:\s|$)')
 

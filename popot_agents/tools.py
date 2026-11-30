@@ -21,6 +21,7 @@ from popot_agents.role_env import validate_role_env_names, selected_role_env
 WORKSPACE_ROOT = Path(os.getenv("TOOL_WORKSPACE_ROOT", "/workspace"))
 MAX_TOOL_OUTPUT = RUNTIME["limits"]["tool_output_chars"]
 CLONE_DIRECTORY_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}"
+CLONE_BASE_REF = "refs/ax/clone-base"
 
 
 class ToolInputError(ValueError):
@@ -90,7 +91,8 @@ TOOL_SCHEMAS.update({
     "write_file": _tool("write_file", "Write a UTF-8 file inside the workspace, creating parent directories.",
                         {"path": {"type": "string"}, "content": {"type": "string"}},
                         ["path", "content"]),
-    "git_clone": _tool("git_clone", "Clone a public HTTPS Git repository into the workspace. "
+    "git_clone": _tool("git_clone", "Clone a public HTTPS Git repository into the workspace at depth 1. "
+                       "Use the GitHub compare API for PR ancestry when history is shallow. "
                        "For a PR or a pinned revision, pass its commit_sha to fetch, check out "
                        "and verify that commit before reading source or running tests.",
                        {"url": {"type": "string"}, "directory": {
@@ -243,13 +245,17 @@ def read_repository_context(timeout_seconds=None):
         return ''
 
 
-def export_artifacts(timeout_seconds=None, *, repository_revision=None):
+def export_artifacts(timeout_seconds=None, *, repository_revision=None, repository_published=False):
     if repository_revision is None and not os.path.lexists(WORKSPACE_ROOT / 'artifacts'):
         return []
     try:
         arguments = {'repository_revision': repository_revision} if repository_revision is not None else {}
+        if repository_published:
+            arguments['repository_published'] = True
         return json.loads(_file_action('export_artifacts', arguments, timeout_seconds))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        raise ToolExecutionError('Artifact export timed out; keep the sandbox for retry') from None
+    except (OSError, ValueError):
         raise ToolExecutionError('Artifact export did not complete; keep the sandbox for retry') from None
 
 
@@ -397,7 +403,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                      "--", url, str(destination)]]
         if commit:
             commands.extend([
-                ['git', '-C', str(destination), 'fetch', '--depth', '1', 'origin', commit],
+                ['git', '-C', str(destination), 'fetch', '--depth', '1', 'origin', f'{commit}:{CLONE_BASE_REF}'],
                 ['git', '-C', str(destination), 'checkout', '--detach', commit],
                 ['git', '-C', str(destination), 'rev-parse', 'HEAD'],
             ])

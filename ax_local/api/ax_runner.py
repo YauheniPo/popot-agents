@@ -29,6 +29,12 @@ from .delegation import SESSION_ID_RE
 from .worker_queue import WorkerQueue
 
 
+def _harness_timeout(timeout):
+    # On a short continuation, leave at least half the remaining time for the worker.
+    margin = min(RUNTIME["timeouts"]["turn_response_margin_seconds"], timeout / 2)
+    return min(timeout, max(RUNTIME["timeouts"]["min_turn_seconds"], timeout - margin))
+
+
 class AxCommandError(AgentRunError):
     def __init__(self, command, result, secrets=()):
         stderr = redact_text(result.stderr or '')
@@ -139,9 +145,8 @@ class AxAgentRunner:
             "HOME": "/workspace",
             "XDG_CACHE_HOME": "/workspace/.cache",
             "XDG_CONFIG_HOME": "/workspace/.config",
-            "HARNESS_TURN_TIMEOUT_SECONDS": str(max(RUNTIME["timeouts"]["min_turn_seconds"], role_config.get(
-                "timeout_seconds", RUNTIME["timeouts"]["turn_seconds"])
-                - RUNTIME["timeouts"]["turn_response_margin_seconds"])),
+            "HARNESS_TURN_TIMEOUT_SECONDS": str(_harness_timeout(
+                role_config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"]))),
         }
         if self.upstream_host:
             env['HARNESS_UPSTREAM_HOST'] = self.upstream_host
@@ -461,7 +466,7 @@ class AxAgentRunner:
                       (role_config or {}).get("timeout_seconds",
                                               RUNTIME["timeouts"]["turn_seconds"]),
                       slot_token=lease,
-                      _repository_bundle=(role_config or {}).get('_ax_delegation', {}).get('repository_bundle'))
+                      repository_bundle=(role_config or {}).get('_ax_delegation', {}).get('repository_bundle'))
         try:
             self._run("apply", "-f", "-", input=json.dumps(self.workspace_manifest()),
                       timeout=remaining(AX_CONFIG["cli_timeout_seconds"]))
@@ -645,7 +650,7 @@ class AxChat:
     _snapshot_issue: str | None = field(default=None, repr=False)
     _suspend_pending: bool = field(default=False, repr=False)
     _checkpoint: dict[str, object] = field(default_factory=dict, repr=False)
-    _repository_bundle: dict | None = field(default=None, repr=False)
+    repository_bundle: dict | None = field(default=None, repr=False)
 
     @property
     def idle_timeout_seconds(self) -> int:
@@ -882,10 +887,9 @@ class AxChat:
               if service else nullcontext()):
             callback = progress_observer()
             payload = {"action": "message", "message": message, 'result_details': True,
-                       "timeout_seconds": min(timeout, max(RUNTIME['timeouts']['min_turn_seconds'],
-                           timeout - RUNTIME['timeouts']['turn_response_margin_seconds']))}
-            if self._repository_bundle is not None:
-                payload['repository_bundle'] = self._repository_bundle
+                       "timeout_seconds": _harness_timeout(timeout)}
+            if self.repository_bundle is not None:
+                payload['repository_bundle'] = self.repository_bundle
             if service:
                 context = service.turn_context(self.container_name.removeprefix('popot-chat-'))
                 if context:

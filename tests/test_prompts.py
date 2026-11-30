@@ -8,6 +8,32 @@ from unittest.mock import patch
 
 
 class PromptConfigTests(unittest.TestCase):
+    def test_coordinator_routes_explicit_thread_resolution_and_verifies_pr_coverage(self):
+        from popot_agents.prompts import render_prompt
+        coordinator = render_prompt('workflow/coordinator')
+        for fact in ('resolve_thread', 'code_reviewer', 'read_child_artifact'):
+            self.assertIn(fact, coordinator)
+        review = render_prompt('review/source_and_publication')
+        for fact in ('resolve_thread', 'threadId', 'get_review_comments', 'get_check_runs'):
+            self.assertIn(fact, review)
+        inspection = render_prompt('tools/inspection')
+        for fact in ('get_component_measures', 'pullRequest', 'new_coverage', 'new_lines_to_cover',
+                     'new_conditions_to_cover', 'not applicable', '/api/measures/component', 'periods'):
+            self.assertIn(fact, inspection)
+
+    def test_pr_workflow_verifies_ancestry_and_checkpoints_before_long_checks(self):
+        from popot_agents.prompts import render_prompt
+        inspection = render_prompt('tools/inspection')
+        for fact in ('mergeable_state', 'behind_by', 'merge-base --is-ancestor',
+                     '--is-shallow-repository', '/compare/{base_sha}...{head_sha}', 'mergeable=true'):
+            self.assertIn(fact, inspection)
+        budget = render_prompt('workflow/budget', budget='{}')
+        self.assertIn('before long checks', budget)
+        self.assertIn('git rev-parse HEAD', budget)
+        coordinator = render_prompt('workflow/coordinator')
+        self.assertIn('delegate_task.repository_path', coordinator)
+        self.assertIn('request the bundle from the implementation owner', coordinator)
+
     def test_initial_budget_boundary_assesses_partial_work_before_corrections(self):
         from popot_agents.prompts import render_prompt
         budget = render_prompt('workflow/budget', budget='{}')
@@ -35,11 +61,25 @@ class PromptConfigTests(unittest.TestCase):
                      'verify the project key and scope before retrying'):
             self.assertIn(text, prompt)
 
+    def test_code_scanning_fallback_checks_the_pr_analysis_and_open_alerts(self):
+        from popot_agents.prompts import render_prompt
+        inspection = render_prompt('tools/inspection')
+        for text in ('code-scanning/analyses?ref=', 'code-scanning/alerts?ref=',
+                     'state=open', 'commits/{analysis_sha}', 'results_count', 'language/category',
+                     'os.environ["GITHUB_PERSONAL_ACCESS_TOKEN"]', 'empty alert list alone'):
+            self.assertIn(text, inspection)
+
     def test_final_report_cannot_announce_a_continuation_without_a_tool_result(self):
         from popot_agents.prompts import render_prompt
         prompt = render_prompt('reporting/final', result_contract='')
         self.assertIn('This turn has ended', prompt)
         self.assertIn('Do not announce that you are resuming', prompt)
+
+    def test_review_checks_the_draft_revision_and_published_body(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('review/source_and_publication')
+        for detail in ('get_reviews', 'commit_id', 'review ID', 'published body', 'CodeQL'):
+            self.assertIn(detail, prompt)
 
     def test_coordinator_routes_repository_execution_to_capable_specialists(self):
         from popot_agents.prompts import render_prompt

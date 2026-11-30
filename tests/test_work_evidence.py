@@ -8,6 +8,27 @@ from popot_agents.tools import TOOL_SCHEMAS
 
 
 class WorkEvidenceTests(unittest.TestCase):
+    def test_masked_pytest_failure_stays_visible_in_check_receipts(self):
+        from popot_agents.work_evidence import observe_tool_result, reusable_checks
+        sha = 'b' * 40
+        summary = '11 failed, 30 passed in 1.25s'
+        failure = 'FAILED tests/test_fix.py::test_retry - AssertionError'
+        for tool, arguments, output in (
+                ('bash', {'command': 'pytest -q | tail'}, 'exit_code=0\n' + failure + '\n' + summary),
+                ('run_checks', {'command': ['pytest', '-q']}, json.dumps({
+                    'exit_code': 0, 'summary': summary, 'output_tail': failure + '\n' + summary,
+                    'dirty': 0, 'dirty_after': 0,
+                    'revision': sha, 'revision_after': sha})),
+                ('bash', {'command': 'pytest -q'}, 'exit_code=1\n1 failed in 0.2s')):
+            with self.subTest(tool=tool, output=output):
+                receipt = observe_tool_result(tool, arguments, output, 'checks')
+                self.assertEqual(receipt['kind'], 'checks')
+                self.assertEqual(receipt['status'], 'failed')
+                self.assertIn('failed', receipt['summary'])
+                if failure in output:
+                    self.assertIn('tests/test_fix.py::test_retry', receipt['summary'])
+                self.assertEqual(reusable_checks([receipt], sha), [])
+
     def test_reading_saved_output_does_not_create_fresh_verification_evidence(self):
         from popot_agents.work_evidence import observe_tool_result
         for name in ('read_tool_output', 'read_child_artifact'):

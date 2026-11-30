@@ -26,10 +26,11 @@ from popot_agents.tools import (
     ToolInputError, execute_tool, save_tool_output, safe_tool_env, export_artifacts, read_repository_context,
 )
 from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, validate_artifacts
-from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks
+from popot_agents.repository_handoff import bundle_from_artifacts
+from popot_agents.work_evidence import observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
 from popot_agents.workflow_config import role_policy
-from .context import compact_tool_results, upsert_context, model_tool_output
+from .context import compact_tool_results, upsert_context, model_tool_output, refresh_repository_handoff
 from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
@@ -52,7 +53,7 @@ _MAX_COORDINATOR_WRITE_ROUNDS = 8
 def _mentions_github_url(messages) -> bool:
     """Report whether a user message links a URL served by github.com itself."""
     for message in messages or ():
-        if not isinstance(message, dict) or message.get('role') != 'user':
+        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
             continue
         for token in str(message.get('content') or '').split():
             start = min((token.find(scheme) for scheme in _URL_SCHEMES if scheme in token), default=-1)
@@ -271,7 +272,8 @@ def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     deadline = None
     if timeout_seconds is not None or role_config.get('harness2', {}).get('enabled'):
         deadline = time.monotonic() + turn_timeout
-    memory = TurnMemory(role_config, memory_context)
+    # Login and session creation can each consume one request before the model runs.
+    memory = TurnMemory(role_config, memory_context, session_request_limit=turn_timeout / 4)
     memory.start_session()
     success = False
     try:
@@ -306,6 +308,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         raise ValueError("HARNESS_TURN_TIMEOUT_SECONDS must be positive")
     if deadline is None:
         deadline = time.monotonic() + turn_timeout
+    allowed = role_config.get("tools", [])
+    export_deadline = deadline
+    repository_handoff = (role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
+                          and 'bash' in allowed
+                          and role_config.get('permissions', {}).get('shell') is True)
+    if repository_handoff:
+        # Leave part of the remaining turn for the file worker even if the final model request times out.
+        deadline -= min(RUNTIME['timeouts']['file_action_seconds'], max(0, deadline - time.monotonic()) / 10)
     _trace('harness_started', telemetry_version=VERSION,
            harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            input_sha256=payload_attributes('input', task)['popot.input.sha256'],
@@ -332,8 +342,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     messages = [{"role": "user", "content": task}] if isinstance(task, str) else list(task)
     user_context = list(messages)
     if run_context is not None:
-        user_context = [{'role':'user','content':text} for text in
-            run_context.get('authorization',[]) + run_context.get('assignments',[])]
+        user_context = [{'role': 'user', 'content': text} for text in run_context.get('authorization', [])]
+        user_context.extend({'role': 'assigning_agent', 'content': text} for text in run_context.get('assignments', []))
         previous_answer = next((m for m in reversed(messages) if m.get('role')=='assistant'),None)
         if previous_answer:
             user_context.append(previous_answer)
@@ -350,6 +360,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             user_context.append({'role': 'user', 'content': text})
     if resuming:
         messages = [*without_format_repairs(state['messages']), messages[-1]]
+        refresh_repository_handoff(messages, role_config.get('instructions', ''))
     extra_tools = dict(extra_tools or {})
     if 'delegate_task' in extra_tools:
         # This scope controls the HTTP parent's lifecycle, not the child's task API.
@@ -368,7 +379,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                          'with your available tools and skills. Continue unfinished work across turns; '
                          'return verified results or a genuine blocker.' if role_config.get('_disable_delegation')
                          else '\n\n' + render_prompt('workflow/coordinator'))
-    allowed = role_config.get("tools", [])
     if 'bash' in allowed:
         instructions += '\n\n' + render_prompt('tools/inspection')
         tool_env = safe_tool_env()
@@ -532,7 +542,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     coordinator_write_rounds = 0
     tool_loop_detected = False
     output_read_loop = None
-    json_format_disabled = False
+    rejected_final_formats = set()
 
     def child_sessions():
         return {**{sid: child.get('role') for sid, child in completed_delegations.items()},
@@ -764,34 +774,50 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if resolved_delegations:
             outcome['resolved_delegations'] = resolved_delegations
         try:
-            repository_export = {}
-            if (role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
-                    and 'bash' in allowed and role_config.get('permissions', {}).get('shell') is True
-                    and reason != 'child_pending' and outcome.get('revision')):
-                repository_export['repository_revision'] = outcome['revision']
-            artifacts = {a['name']: a for a in export_artifacts(
-                timeout_seconds=max(.1, deadline - time.monotonic()), **repository_export)} or dict(saved_artifacts)
+            checkout = export_revision = None
+            if repository_handoff and reason != 'child_pending':
+                if status != 'completed':
+                    # An unfinished implementation can be ahead of the published PR.
+                    checkout = latest_checkout_head(tool_evidence)
+                export_revision = checkout or outcome.get('revision')
+            repository_export = {'repository_revision': export_revision} if export_revision else {}
+            if export_revision and isinstance(pull_request, dict):
+                # A push from a shallow clone may leave no remote-tracking branch for the PR.
+                pr_reads = [r for r in tool_evidence if r.get('tool') == 'mcp__github__pull_request_read']
+                if acceptance_revision([], pr_reads, pull_request) == export_revision:
+                    repository_export['repository_published'] = True
+            exported = export_artifacts(timeout_seconds=max(0, export_deadline - time.monotonic()), **repository_export)
+            if checkout and checkout != outcome.get('revision'):
+                try:
+                    if bundle_from_artifacts(exported, checkout):
+                        outcome['revision'] = checkout
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ArtifactError('repository_handoff') from exc
+            artifacts = {a['name']: a for a in exported} or dict(saved_artifacts)
             validate_artifacts(list(artifacts.values()))
             saved_artifacts.clear()
             saved_artifacts.update(artifacts)
         except (ArtifactError, ToolExecutionError) as exc:
             outcome.update(status='partial', reason='artifact_export_failed')
             outcome['errors'].append(str(exc))
-            code = getattr(exc, 'code', None)
-            if code in {'repository_dirty', 'artifact_repository_dirty'}:
+            code = (getattr(exc, 'code', '') or '').removeprefix('artifact_')
+            if code == 'repository_dirty':
                 recovery = ('Preserve a local commit of the partial checkpoint and its failing tests before '
                     'repository handoff; final acceptance is not required. If the implementation window has '
                     'ended, the verification owner must first assess the available checkpoint and failures, '
                     'mark unavailable changes unverified, then resume this implementation session for corrections.')
-            elif code in {'repository_handoff', 'artifact_repository_handoff'}:
+            elif code == 'repository_handoff':
                 recovery = ('Verify the committed local repository, assigned revision, clean tracked files and bundle size. '
                     'Use an accessible repository/ref if no unpublished local revision needs transfer.')
-            else:
+            elif code in {'count_limit', 'byte_limit', 'total_byte_limit'}:
                 recovery = (f'Fix the artifact export error before completing: keep at most {MAX_ARTIFACTS} regular '
                     f'files, {RUNTIME["limits"]["tool_output_chars"]} bytes of UTF-8 text and '
                     f'{RUNTIME["limits"]["artifact_bytes"]} bytes in total before encoding in /workspace/artifacts. '
                     'Move research inputs, raw logs and duplicate outputs to /workspace/research; '
                     'preserve the complete final deliverables.')
+            else:
+                recovery = ('Use the reported export error to inspect the saved workspace. '
+                            'Preserve the deliverables and retry the handoff in the same session.')
             outcome['remaining_work'].append(recovery)
             status = 'partial'
         if saved_artifacts:
@@ -988,7 +1014,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                            'blocked' if blocked_child or rate_limited or tool_loop_detected or output_read_loop else 'partial', reason, report)
 
     def completion(round_number, final):
-        nonlocal json_format_disabled
         for item in _pending_interventions():
             if item['id'] not in included_intervention_ids:
                 messages.append({'role': 'user', 'content': item['message']})
@@ -1085,8 +1110,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 body.pop('reasoning', None)
                 body.pop('response_format', None)
                 body.update(reasoning_effort='none', temperature=0)
-        if final and state is not None and not direct_ollama and not json_format_disabled:
-            if invalid_results or repairing_checkpoint:
+        if final and state is not None and not direct_ollama and 'json_object' not in rejected_final_formats:
+            if (failed_delegations or invalid_results or repairing_checkpoint) and 'json_schema' not in rejected_final_formats:
                 body['response_format'] = {'type': 'json_schema', 'json_schema': {
                     'name': 'agent_result', 'strict': True, 'schema': RESULT_SCHEMA}}
                 fallback_formats = [{'type': 'json_object'}, None]
@@ -1108,11 +1133,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 fallback = fallback_formats.pop(0)
                 _trace('model_json_mode_fallback', reason=str(exc),
                        response_format=fallback['type'] if fallback else None)
-                body.pop('response_format')
+                rejected_final_formats.add(body.pop('response_format')['type'])
                 if fallback:
                     body['response_format'] = fallback
-                else:
-                    json_format_disabled = True
         delivered_intervention_ids.update(included_intervention_ids)
         return response
 
@@ -1451,6 +1474,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                           'name': exported[1]})
                         else:
                             output = execute_tool(name, arguments, allowed, timeout_seconds=tool_seconds())
+                            if name == 'read_tool_output':
+                                # The worker recovered from the earlier invalid read arguments.
+                                for key in input_errors.copy():
+                                    if key[:2] == (name, 'ToolInputError'):
+                                        del input_errors[key]
+                                        round_input_errors.discard(key)
                 except (ToolInputError, ToolExecutionError, mcp_client.MCPToolError) as exc:
                     missing_output = isinstance(exc, SavedToolOutputUnavailable)
                     recovery_denied = isinstance(exc, _ChildRecoveryDenied)
@@ -1608,7 +1637,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     request_child_reconciliation()
                     continue
                 final_validation_error = 'model returned an invalid final result: ' + reason
-                if invalid_results >= 2 or deadline - time.monotonic() <= 0:
+                time_left = deadline - time.monotonic()
+                round_duration = remaining - time_left
+                # A child already supplies the incomplete outcome and its receipts.
+                # Keep them when a format retry has less time than the reply it must repair.
+                if (invalid_results >= 2 or time_left <= 0
+                        or (forced_final and failed_delegations and time_left < round_duration)):
                     return partial_answer()
                 continue
             if invalid_results or repairing_checkpoint:

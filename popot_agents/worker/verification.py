@@ -73,10 +73,10 @@ def _fresh(receipt, reported):
 
 
 def requested_pull_request(messages):
-    """The single pull request linked by a user request, or None when that is ambiguous."""
+    """Find the PR identified by the user or the delegated assignment."""
     targets = set()
     for message in messages or ():
-        if not isinstance(message, dict) or message.get('role') != 'user':
+        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
             continue
         content = message.get('content')
         if isinstance(content, str):

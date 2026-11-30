@@ -68,7 +68,7 @@ def parse_summary(content) -> dict:
 
 
 class TurnMemory:
-    def __init__(self, role: dict, messages: list[dict], *, client=None):
+    def __init__(self, role: dict, messages: list[dict], *, client=None, session_request_limit=float('inf')):
         env = safe_tool_env()
         self.dataset = project_dataset(messages, default=role.get('memory_project'))
         self.task = scrub(next((m['content'] for m in reversed(messages) if m.get('role') == 'user'), ''))[:MEMORY["task_chars"]]
@@ -89,6 +89,7 @@ class TurnMemory:
         self.cost_reported = False
         self.saved_count = 0
         self.session_started = False
+        self.session_request_limit = session_request_limit
         self.run_complete = True
         self.outcome = None
         self.warnings = []
@@ -103,7 +104,7 @@ class TurnMemory:
         if not self.enabled:
             return
         try:
-            self.client.timeout = MEMORY["timeouts"]["memory_session_start_seconds"]
+            self.client.timeout = min(MEMORY["timeouts"]["memory_session_start_seconds"], self.session_request_limit)
             self.client.session_event({'session_id': self.session_id,
                 'dataset_name': self.dataset, 'role': self.role, 'status': 'running'})
             self.session_started = True
@@ -133,7 +134,7 @@ class TurnMemory:
             errors = [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
             failed = (outcome.get('status') == 'failed' or bool(errors)
                       or not success and not outcome)
-            self.client.timeout = MEMORY["timeouts"]["memory_session_finish_seconds"]
+            self.client.timeout = min(MEMORY["timeouts"]["memory_session_finish_seconds"], self.session_request_limit)
             self.client.session_event({'session_id': self.session_id,
                 'dataset_name': self.dataset, 'role': self.role,
                 'status': 'failed' if failed else 'completed', 'tools': self.tools,

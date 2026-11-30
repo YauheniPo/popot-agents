@@ -78,7 +78,7 @@ def _run_git(directory, *args):
 def _create_bundle(directory, actual, limit):
     """Create a git bundle for changes since the given base revision."""
     bases = []
-    for ref in _run_git(directory, 'for-each-ref', '--format=%(refname)', 'refs/remotes').splitlines()[:16]:
+    for ref in _run_git(directory, 'for-each-ref', '--format=%(refname)', 'refs/remotes', tools.CLONE_BASE_REF).splitlines()[:16]:
         try:
             candidate = _run_git(directory, 'merge-base', 'HEAD', ref)
             if candidate != actual:
@@ -154,7 +154,7 @@ def _write_repository_artifacts(root, payload):
     metadata.write_text(json.dumps({k: v for k, v in payload.items() if k != 'content'}))
 
 
-def capture_repository_artifacts(revision):
+def capture_repository_artifacts(revision, *, published=False):
     """Export a local implementation for sibling verification without publishing it."""
     if not isinstance(revision, str) or not re.fullmatch(REVISION_PATTERN, revision):
         return False
@@ -167,8 +167,8 @@ def capture_repository_artifacts(revision):
             continue
         if actual != revision:
             continue
-        if subprocess.check_output(['git', 'for-each-ref', '--format=%(refname)',
-                '--contains=' + actual, 'refs/remotes'], cwd=directory, timeout=5,
+        if published or subprocess.check_output(['git', 'for-each-ref', '--format=%(refname)',
+                '--contains=' + actual, 'refs/remotes', tools.CLONE_BASE_REF], cwd=directory, timeout=5,
                 stderr=subprocess.DEVNULL, env=tools.safe_tool_env()).strip():
             if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
                     cwd=directory, timeout=5, stderr=subprocess.DEVNULL,

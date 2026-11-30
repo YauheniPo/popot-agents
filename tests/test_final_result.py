@@ -34,6 +34,12 @@ class FinalResultTests(unittest.TestCase):
             parse_result(json.dumps(report))
         self.assertNotIn('untrusted model data', str(exc.exception))
 
+    def test_repair_names_all_omitted_report_lists_in_one_attempt(self):
+        from popot_agents.worker.final_result import parse_result
+        incomplete = {'status': 'partial', 'revision': 'd' * 40, 'answer': 'CI is still failing'}
+        with self.assertRaisesRegex(ValueError, 'missing required fields: evidence, remaining_work, errors'):
+            parse_result(json.dumps(incomplete))
+
     def test_format_repair_constrains_required_fields_without_changing_work_requests(self):
         _, state, bodies = self.run_sequence([{'content': 'not JSON'}, self.result()])
         self.assertNotIn('response_format', bodies[0])
@@ -101,6 +107,46 @@ class FinalResultTests(unittest.TestCase):
         self.assertEqual(bodies[1]['tool_choice'], 'none')
         self.assertNotIn('tools', bodies[1])
         self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_blocked_child_final_preserves_receipts_when_format_repair_would_exceed_budget(self):
+        clock = [0]
+        child_id = 'a' * 16
+        def blocked_child(*_args, **_kwargs):
+            clock[0] = 847
+            return json.dumps({'sessionId': child_id, 'role': 'qa_engineer',
+                'state': 'TASK_STATE_COMPLETED', 'answer': 'CI failed.', 'outcome': {'status': 'blocked',
+                'evidence': ['CI job failed'], 'remaining_work': ['Fix the failing CI job']}})
+        def incomplete_report():
+            clock[0] += 31
+            return {'content': json.dumps({'status': 'partial', 'revision': 'd' * 40,
+                                           'answer': 'Unverified conclusions about CI'})}
+        delegate = Mock(side_effect=blocked_child)
+        answer, state, bodies = self.run_sequence(
+            [self.delegate_call(), incomplete_report, self.result()], delegate=delegate, clock=clock)
+        self.assertEqual(len(bodies), 2)
+        self.assertIn('evidence', bodies[1]['response_format']['json_schema']['schema']['required'])
+        self.assertNotIn('tools', bodies[1])
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+        self.assertIn('CI job failed', state['outcome']['evidence'])
+        self.assertIn('Fix the failing CI job', state['outcome']['remaining_work'])
+        self.assertNotIn('Unverified conclusions', answer)
+        delegate.assert_called_once()
+
+    def test_blocked_child_format_repair_reuses_negotiated_json_mode(self):
+        from urllib.error import HTTPError
+        def unsupported():
+            raise HTTPError('http://fake/v1/chat/completions', 422, 'unsupported schema', {}, None)
+        delegate = Mock(return_value=json.dumps({'sessionId': 'a' * 16, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_COMPLETED', 'answer': 'Tests failed.',
+            'outcome': {'status': 'blocked', 'evidence': ['CI job failed']}}))
+        _, state, bodies = self.run_sequence([self.delegate_call(), unsupported,
+            {'content': 'not JSON'}, self.result('partial', remaining=['Fix CI'])],
+            role={'tools': ['calculate'], 'max_tool_rounds': 1}, delegate=delegate)
+        self.assertEqual([body['response_format']['type'] for body in bodies[1:]],
+                         ['json_schema', 'json_object', 'json_object'])
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+        self.assertIn('Fix CI', state['outcome']['remaining_work'])
+        delegate.assert_called_once()
 
     def test_unsupported_schema_downgrades_only_final_generation(self):
         from urllib.error import HTTPError
