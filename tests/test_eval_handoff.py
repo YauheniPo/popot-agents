@@ -187,3 +187,15 @@ class EvalHandoffTests(unittest.TestCase):
             self.assertEqual(actual, revision)
             self.assertEqual(observed_revision({'revision': revision}, [receipt], revision), revision)
             self.assertIsNone(observed_revision({'revision': 'f' * 40}, [receipt], 'f' * 40))
+
+
+def test_oversize_repository_bundle_rejected_before_decoding(monkeypatch):
+    from unittest.mock import Mock
+    import pytest
+    from popot_agents import repository_handoff as handoff
+    monkeypatch.setattr(handoff, '_bundle_limit', lambda: 3)
+    decode = Mock()
+    monkeypatch.setattr(handoff.base64, 'b64decode', decode)
+    with pytest.raises(ValueError, match='bundle size'):
+        handoff.validate_bundle({'revision': 'a' * 40, 'sha256': 'b' * 64, 'content': 'A' * 8})
+    decode.assert_not_called()

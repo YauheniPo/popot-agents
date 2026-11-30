@@ -139,6 +139,7 @@ services:
         condition: service_healthy
       sonarqube-mcp:
         condition: service_healthy
+        required: false
     networks:
       - default
       - kind

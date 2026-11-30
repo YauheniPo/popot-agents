@@ -52,6 +52,7 @@ class ProjectLayoutTests(unittest.TestCase):
         self.assertEqual(config['name'], 'popot-ax-local')
         services = config['services']
         self.assertEqual(set(services), {'db', 'api', 'mcp-server', 'sonarqube-mcp'})
+        self.assertFalse(services['api']['depends_on']['sonarqube-mcp']['required'])
         sonar = services['sonarqube-mcp']
         self.assertEqual(sonar['environment']['SONARQUBE_READ_ONLY'], 'true')
         self.assertEqual(sonar['environment']['SONARQUBE_TRANSPORT'], 'http')

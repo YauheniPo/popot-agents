@@ -53,7 +53,7 @@ def _is_valid_base_revision(payload):
 
 def validate_bundle(payload):
     limit = _bundle_limit()
-    if not _is_valid_payload(payload):
+    if not _is_valid_payload(payload) or len(payload['content']) > 4 * ((limit + 2) // 3):
         raise ValueError('Invalid repository bundle or bundle size; use an accessible repository/ref for large histories')
     if not _is_valid_base_revision(payload):
         raise ValueError('Invalid repository bundle base revision')

@@ -967,8 +967,11 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             status = 'Partial result: the model returned an invalid final result; inspect the saved evidence.'
         elif model_failure:
             status = 'Partial result: the model request failed; task completeness is unverified.'
-        else:
+        elif incomplete_child:
             status = 'Partial result: a delegated task is incomplete. Inspect its evidence before retrying.'
+        else:
+            status = ('Partial result: work budget exhausted. Task completeness is unverified. '
+                      'External actions may have persisted; inspect their results before retrying.')
         reason = 'work_budget_exhausted'
         for flag, candidate in ((tool_loop_detected, 'tool_loop_detected'),
                                 (blocked_child, 'delegated_task_blocked'),

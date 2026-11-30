@@ -8,7 +8,7 @@ import sys
 from popot_agents.worker.mcp_client import discover_tools
 
 
-def _check_single_role(path, env_names_env):
+def _check_single_role(path):
     """Check a single role config file; return (name, count) or (name, error)."""
     role = json.loads(path.read_text())
     server = role.get('mcpServers', {}).get('github')
@@ -34,7 +34,9 @@ def check_github_roles(directory):
     previous = os.environ.get('HARNESS_TOOL_ENV_NAMES_JSON')
     try:
         for path in sorted(Path(directory).glob('*.json')):
-            name, result = _check_single_role(path, previous)
+            name, result = _check_single_role(path)
+            if result is None:
+                continue
             if isinstance(result, int):
                 results[name] = result
             else:

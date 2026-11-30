@@ -12,22 +12,14 @@ import pytest
 
 from popot_agents import tools
 
-TEST_ROOT = Path(__file__).resolve().parents[1]
-
-
-@pytest.fixture(autouse=True)
-def _checkout_workspace_root():
-    tools.WORKSPACE_ROOT = TEST_ROOT
-
-
 def run(command, **options):
     return json.loads(tools.execute_tool('run_checks', {
         'directory': 'repo', 'command': command, **options}, ['run_checks'], timeout_seconds=15))
 
 
 @pytest.fixture(autouse=True)
-def repo():
-    (tools.WORKSPACE_ROOT / 'repo').mkdir(exist_ok=True)
+def repo(tool_workspace):
+    (tools.WORKSPACE_ROOT / 'repo').mkdir()
 
 
 def test_failed_check_keeps_exit_code_and_log_without_role_credentials(monkeypatch):
@@ -135,5 +127,47 @@ def test_postgres_cluster_is_removed_on_failure_or_timeout(timeout):
     assert result['timed_out'] is timeout, result
     if not timeout:
         assert result['exit_code'] == 4
-    socket = next(line for line in result['output_tail'].splitlines() if line.startswith('/tmp/pc-'))
+    socket = next(line for line in result['output_tail'].splitlines() if Path(line).name.startswith('pc-') and Path(line).is_absolute())
     assert not Path(socket).exists()
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('# pass 3\n# fail 0', '# pass 3'), ('Ran 2 tests in 0.2s\n\nOK', 'OK'),
+    ('2 errors', '2 errors'), ('ordinary output', None),
+])
+def test_runner_preserves_test_framework_summary(text, expected):
+    from popot_agents.worker.checks import run_checks
+    result = run_checks({'directory': 'repo', 'command': [sys.executable, '-c', 'print(' + repr(text) + ')']},
+                        tools.WORKSPACE_ROOT, 5)
+    assert result['summary'] == expected
+
+
+def test_runner_validates_resolved_directory_before_running(monkeypatch, tmp_path):
+    from popot_agents.worker import checks
+    from unittest.mock import Mock
+    resolve = Path.resolve
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    checkout = tools.WORKSPACE_ROOT / 'repo'
+    monkeypatch.setattr(Path, 'resolve', lambda path: outside if path == checkout else resolve(path))
+    process = Mock()
+    monkeypatch.setattr(checks.subprocess, 'Popen', process)
+    with pytest.raises(ValueError, match='inside workspace'):
+        checks.run_checks({'directory': 'repo', 'command': ['true']}, tools.WORKSPACE_ROOT, 5)
+    process.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', [RuntimeError('database unavailable'), subprocess.TimeoutExpired('pg_isready', 1)])
+def test_postgres_startup_failure_closes_owned_process(monkeypatch, failure):
+    from popot_agents.worker import checks
+    from unittest.mock import Mock
+    server = Mock()
+    server.poll.return_value = None
+    monkeypatch.setattr(checks, '_start_postgres', Mock(return_value=server))
+    monkeypatch.setattr(checks, '_wait_for_postgres', Mock(side_effect=failure))
+    result = checks.run_checks({'directory': 'repo', 'command': ['true'], 'postgres': True},
+                               tools.WORKSPACE_ROOT, 5)
+    server.send_signal.assert_called_once_with(checks.signal.SIGINT)
+    server.wait.assert_called_once()
+    assert result['exit_code'] is None
+    assert result['timed_out'] is isinstance(failure, subprocess.TimeoutExpired)

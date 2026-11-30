@@ -23,5 +23,4 @@ htmlcov/
 # Editor and OS files
 .idea/
 .DS_Store
-tests/repo
-tests/.tool-results/
+.tool-results/
