@@ -1041,18 +1041,29 @@ def observe_tool_result(name, arguments, output, call_id):
         required = {'ci', 'mergeable', 'open_review_threads'}
         if scope != 'none':
             required.add('coverage_' + scope)
-        if arguments.get('sonar_project'):
+        if arguments.get('sonar_project') or arguments.get('discover_sonar_project'):
             required.update({'code_scanning_alerts', 'gitguardian', 'sonar_open_issues'})
         states = {k: criteria.get(k, {}).get('state') for k in sorted(required | criteria.keys())}
         details = []
+        ci = criteria.get('ci', {})
+        if ci.get('state') in {'failed', 'unknown'} and isinstance(ci.get('value'), str):
+            details.append(ci['value'][:120])
         for key, item in criteria.items():
             value = item.get('value')
             if key == 'coverage_' + scope and isinstance(value, dict) and type(value.get('percent')) in (int, float):
-                details.append(f"{scope} coverage {value['percent']:.4g}%")
+                details.append(f"{scope} coverage {value['percent']}%")
             elif key in {'open_review_threads', 'code_scanning_alerts', 'sonar_open_issues'} and type(value) is int:
                 details.append(f'{key}={value}')
         passed = data.get('current') is True and data.get('ready') is True and all(
             v == 'passed' or (k == 'ci' and scope == 'none' and v == 'not_configured') for k, v in states.items())
+        blocking = [f'{key}={value or "unknown"}' for key, value in states.items()
+                    if value not in {'passed', 'not_configured'}]
+        passing = [f'{key}={value}' for key, value in states.items() if value in {'passed', 'not_configured'}]
+        summary = ''
+        for item in [*blocking, *details, *passing]:
+            candidate = ', '.join(filter(None, (summary, item)))
+            if len(candidate) <= 320:
+                summary = candidate
         return {'callId': str(call_id)[:128], 'tool': name, 'kind': name, 'source': 'tool_result',
                 'status': 'passed' if passed else 'failed', 'observedAt': datetime.now(timezone.utc).isoformat(),
                 'outputSha256': hashlib.sha256(output.encode()).hexdigest(), 'revision': data['revision'].lower(),
@@ -1060,7 +1071,7 @@ def observe_tool_result(name, arguments, output, call_id):
                 'coverageScope': scope, 'minimumCoverage': data['minimum_coverage'],
                 'issuesChecked': {'sonar_open_issues', 'code_scanning_alerts', 'gitguardian'} <= states.keys(),
                 **({'revisionSource': 'pr_assessment'} if data.get('current') is True else {}),
-                'summary': ', '.join([*details, *(f'{k}={v}' for k, v in states.items())])[:320]}
+                'summary': summary}
     if name == 'bash':
         failure = _CHECK_FAILURE.search(text)
         checks = failure or _check_summary(text)

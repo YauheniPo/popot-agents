@@ -1,5 +1,6 @@
 """Read-only PR acceptance report. Run python -m popot_agents.pr_readiness --help."""
 import argparse
+import base64
 from http.client import HTTPSConnection
 import json
 import os
@@ -197,25 +198,38 @@ def mergeability(current):
                                      'mergeable_state': merge_state}}
 
 
-def readiness(repository, number, project, scope, minimum):
+def sonar_project_at(root, sha):
+    config = github(f'{root}/contents/sonar-project.properties?ref={sha}')
+    if config.get('encoding') != 'base64' or config.get('type') != 'file':
+        return None
+    content = base64.b64decode(config['content']).decode()
+    keys = re.findall(r'(?m)^\s*sonar\.projectKey\s*=\s*([\w.:-]+)[ \t]*\r?$', content)
+    return keys[0] if len(keys) == 1 else None
+
+
+def readiness(repository, number, project, scope, minimum, *, discover_sonar_project=False):
     root = 'repos/' + repository
     pr = f'{root}/pulls/{number}'
     initial = github(pr)
     sha = initial['head']['sha']
+    full_assessment = bool(project) or discover_sonar_project
+    if discover_sonar_project and not project:
+        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
     runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
     if any(run.get('head_sha') != sha for run in runs):
         raise RuntimeError('Check run revision differs from PR head')
     guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
     combined = github(f'{root}/commits/{sha}/status?per_page=100')
-    criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not project)}
-    if guardian or project:
+    criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
+    if guardian or full_assessment:
         criteria['gitguardian'] = criterion(lambda: security_result(guardian), lambda clean: clean is True)
     if scope != 'none':
         criteria['coverage_' + scope] = criterion(lambda: coverage(repository, number, sha, scope, project), lambda v: v['percent'] >= minimum)
-    if project:
-        criteria['sonar_open_issues'] = criterion(lambda: sonar_issues(project, number, sha), lambda n: n == 0)
+    if full_assessment:
+        criteria['sonar_open_issues'] = (criterion(lambda: sonar_issues(project, number, sha), lambda n: n == 0)
+                                         if project else {'state': 'unknown', 'error': 'Sonar project key unavailable'})
     criteria['open_review_threads'] = criterion(lambda: remaining_threads(repository, number), lambda n: n == 0)
-    if project:
+    if full_assessment:
         revisions = {sha, initial.get('merge_commit_sha')} - {None}
         criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions), lambda n: n == 0)
     current = github(pr)
@@ -231,12 +245,14 @@ def main():
     parser.add_argument('repository')
     parser.add_argument('number', type=int)
     parser.add_argument('--sonar-project', default='')
+    parser.add_argument('--discover-sonar-project', action='store_true')
     parser.add_argument('--coverage-scope', required=True, choices=['none', 'patch', 'project'])
     parser.add_argument('--minimum-coverage', type=float, default=100)
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', args.repository) or args.number <= 0 or not 0 <= args.minimum_coverage <= 100:
         parser.error('Invalid repository, PR number or coverage threshold')
-    report = readiness(args.repository, args.number, args.sonar_project, args.coverage_scope, args.minimum_coverage)
+    report = readiness(args.repository, args.number, args.sonar_project, args.coverage_scope, args.minimum_coverage,
+                       discover_sonar_project=args.discover_sonar_project)
     print(json.dumps(report, indent=2))
     return 0 if report['ready'] else 1
 

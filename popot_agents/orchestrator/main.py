@@ -813,7 +813,7 @@ def create_server(
                     authority = list(previous.get('authorization', [previous['original_task']] if previous.get('original_task') else []))
                     if not authority or authority[-1] != payload.get('message',''):
                         authority.append(payload.get('message',''))
-                    self._workflow.meta['authorization'] = authority
+                    self._workflow.set_authorization(authority)
                 if payload.get('requestId'):
                     self._workflow.meta['request_id'] = payload['requestId']
                 if recovering and isinstance(previous.get('checkpoint'), dict):

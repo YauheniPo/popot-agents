@@ -308,7 +308,8 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         try:
             result = subprocess.run([sys.executable, '-m', 'popot_agents.pr_readiness',
                 arguments['repository'], str(arguments['number']), '--sonar-project', arguments['sonar_project'],
-                '--coverage-scope', arguments['coverage_scope'], '--minimum-coverage', str(arguments['minimum_coverage'])],
+                '--coverage-scope', arguments['coverage_scope'], '--minimum-coverage', str(arguments['minimum_coverage']),
+                *(['--discover-sonar-project'] if arguments.get('discover_sonar_project') else [])],
                 cwd=Path(__file__).resolve().parents[1], env={'GH_TOKEN': token, **{
                     k: env[k] for k in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'GITGUARDIAN_API_KEY') if k in env}},
                 capture_output=True, text=True, timeout=timeout_seconds)

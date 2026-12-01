@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timezone
 
 from popot_agents.progress import redact_text
+from popot_agents.worker.verification import pr_requirements
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.workflow_config import POLICY, validate_policy, role_policy
 
@@ -48,12 +49,17 @@ class WorkflowRun:
         }
         self.meta.setdefault('run_id', uuid.uuid4().hex)
         self.meta.setdefault('started_at', datetime.now(timezone.utc).isoformat())
-        self.meta.setdefault('authorization', [self.meta.get('original_task', message)])
+        self.set_authorization(self.meta.get('authorization', [self.meta.get('original_task', message)]))
         if not previous and policy.get('verification_reserve_seconds'):
             reserve = min(policy['verification_reserve_seconds'], policy['total_seconds'] / 4)
             self.meta.update(verificationReserveSeconds=reserve,
                              implementationDeadlineAt=self.meta['deadlineAt'] - reserve)
         self.deadline = time.monotonic() + max(0, self.meta['deadlineAt'] - time.time())
+
+    def set_authorization(self, messages):
+        if messages != self.meta.get('authorization') or 'pr_requirements' not in self.meta:
+            self.meta['pr_requirements'] = pr_requirements([{'role': 'user', 'content': text} for text in messages])
+        self.meta['authorization'] = messages
 
     def remaining(self):
         return max(0, self.deadline - time.monotonic())

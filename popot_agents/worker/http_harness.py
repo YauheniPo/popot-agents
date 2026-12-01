@@ -35,7 +35,7 @@ from . import mcp_client
 from .delegation_policy import (available_roles, delegation_instructions,
                                 handoff_task, publication_policy, check_publication_owner)
 from .pr_publication import create_or_find
-from .verification import merge_assessment, readiness_observation, requested_coverage, requires_issue_check
+from .verification import pr_requirements, readiness_observation
 from .verification import (observed_revision, acceptance_revision, requested_pull_request, published_pr_state,
                            pr_read_repository_after_not_found, verified_roles, latest_verification,
                            unresolved_findings, verification_failed)
@@ -297,7 +297,8 @@ def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     memory.start_session()
     success = False
     try:
-        if role_config.get('harness2', {}).get('enabled') and not _checkpoint_matches_run(state, run_context):
+        if (role_config.get('harness2', {}).get('enabled') and (run_context or {}).get('stage') != 'pr_readiness'
+                and not _checkpoint_matches_run(state, run_context)):
             from .harness2 import refine_role
             role_config = refine_role(messages, role_config, deadline=deadline,
                                       tool_names=list(extra_tools or {}))
@@ -333,7 +334,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         deadline = time.monotonic() + turn_timeout
     allowed = role_config.get("tools", [])
     export_deadline = deadline
-    repository_handoff = (role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
+    assessment_stage = (run_context or {}).get('stage') == 'pr_readiness'
+    repository_handoff = (not assessment_stage and role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
                           and 'bash' in allowed
                           and role_config.get('permissions', {}).get('shell') is True)
     if repository_handoff:
@@ -381,6 +383,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     for text in user_updates.values():
         if not any(m.get('role') == 'user' and m.get('content') == text for m in user_context):
             user_context.append({'role': 'user', 'content': text})
+    if run_context is not None and 'pr_requirements' in run_context and not user_updates:
+        requirements = run_context['pr_requirements']
+    else:
+        requirements = pr_requirements(user_context)
     if resuming:
         messages = [*without_format_repairs(state['messages']), messages[-1]]
         refresh_repository_handoff(messages, role_config.get('instructions', ''))
@@ -395,6 +401,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         delegation['schema']['function']['parameters']['properties']['revision'] = {
             'type':'string', 'pattern':'^[a-fA-F0-9]{40}$',
             'description':'Exact target commit SHA. The runtime shares matching tool-observed check receipts; verify scope, provenance and working-tree changes before reusing them.'}
+        delegation['schema']['function']['parameters']['properties']['stage'] = {
+            'type': 'string', 'enum': ['pr_readiness', 'subtask'],
+            'description': 'Use pr_readiness for the read-only assessment of the requested PR, subtask for other work.'}
+        if requirements:
+            parameters = delegation['schema']['function']['parameters']
+            parameters['required'] = [*parameters.get('required', []), 'stage']
         extra_tools['delegate_task'] = delegation
     instructions = role_config.get("instructions", "")
     if role_config.get('_workflow_coordinator'):
@@ -411,7 +423,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 'git', 'gh', 'node', 'npm', 'go', 'postgres', 'pytest', 'coverage', 'ggshield', 'sonar-scanner')})
         instructions += '\nRuntime credential availability (names only, not permission): ' + json.dumps({
             name:bool(tool_env.get(name)) for name in role_config.get('env_names', [])})
-    mcp_servers = role_config.get("mcpServers", {})
+    mcp_servers = {} if assessment_stage else role_config.get("mcpServers", {})
     if mcp_servers and discovery_cache is None:
         discovery_cache = mcp_client.DiscoveryCache()
     final_reserve = min(RUNTIME['model']['final_answer_reserve_seconds'],
@@ -529,7 +541,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             render_prompt('memory/lifecycle') +
             (memory.dataset if memory.dataset else
              render_prompt('memory/unknown_project'))}, index=0)
-    if repairing_checkpoint:
+    if assessment_stage or repairing_checkpoint:
         recall_budget = 0.0
     else:
         recall_budget_arg = deadline - time.monotonic()
@@ -694,6 +706,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 memory.capture_failed(exc, phase=phase)
                 _trace('memory_capture_failed', dataset=memory.dataset, phase=phase, error_type=type(exc).__name__)
 
+    def scoped_assessment(receipts, target):
+        if not requirements:
+            return None
+        scope = requirements['coverage_scope']
+        coverage = (scope, requirements['minimum_coverage']) if scope != 'none' else None
+        return readiness_observation(receipts, requirements, target, coverage, issues=requirements['issues'])
+
     def current_revision():
         return acceptance_revision(list(completed_delegations.values()),
             [*tool_evidence, *child_results.observations()], requested_pull_request(user_context))
@@ -763,7 +782,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     def save_result(answer, status, reason, report=None):
         claimed_completed = status == 'completed'
         role_name = role_config.get('name', role_config.get('_ax_role'))
-        children = list(completed_delegations.values())
+        children = [child for child in completed_delegations.values() if child.get('stage') != 'pr_readiness']
         implementation = role_name in {'backend_engineer', 'frontend_engineer'} or any(
             child.get('role') in {'backend_engineer', 'frontend_engineer'} for child in children)
         pinned_revision = ((run_context or {}).get('target_revision')
@@ -774,6 +793,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         # The verification owner still requires review and QA of the current head.
         target = pinned_revision or current_revision()
         publication = published_pr_state([*tool_evidence, *child_results.observations()], pull_request)
+        if assessment_stage and status == 'completed':
+            revision = target = report['revision']
         if publication and not pinned_revision and not publication[1]:
             revision = None
         if publication and not pinned_revision and not publication[2] and reason != 'child_pending':
@@ -786,16 +807,29 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                           'Use an authorized read-only specialist if needed.']}
             if report.get('verification_status') == 'passed':
                 report.pop('verification_status')
-        if (status == 'completed' and not pinned_revision and isinstance(pull_request, dict)
-                and merge_assessment(user_context) and (report or {}).get('verification_status') != 'failed'):
+        owner = (run_context or {}).get('root_session_id')
+        root_assessment = not owner or owner == (run_context or {}).get('session_id')
+        if requirements and root_assessment and not assessment_stage and claimed_completed:
             receipts = [*tool_evidence, *child_results.observations()]
-            requirement = requested_coverage(user_context)
-            evidence = readiness_observation(receipts, pull_request, target, requirement, issues=requires_issue_check(user_context))
-            if not evidence or evidence['status'] != 'passed':
+            scope = requirements['coverage_scope']
+            evidence = scoped_assessment(receipts, target)
+            negative_assessment = (not requirements['repair'] and (report or {}).get('verification_status') == 'failed'
+                                   and evidence and evidence.get('revisionSource') == 'pr_assessment'
+                                   and evidence['status'] == 'failed')
+            if not evidence or (evidence['status'] != 'passed' and not negative_assessment):
                 status, reason = 'partial', 'publication_checks_unverified'
-                report = {**(report or {}), 'remaining_work': [*(report or {}).get('remaining_work', []),
-                          'Read or delegate pr_readiness for the current head and requested coverage scope. '
-                          + ((evidence or {}).get('summary') or 'Acceptance evidence is missing.')]}
+                if scope == 'unspecified':
+                    action = 'Clarify the requested percentage and coverage scope before reporting readiness.'
+                elif evidence:
+                    action = 'Inspect the reported criteria on ' + evidence['revision'] + ': ' + evidence['summary']
+                    if requirements['repair']:
+                        action += '. Assign observed failures for repair and reassess the resulting head. Resolve missing evidence at its source.'
+                else:
+                    action = ('Read or delegate pr_readiness for the current head and requested scope: '
+                              + json.dumps(requirements, ensure_ascii=False))
+                report = {**(report or {}), 'remaining_work': [*(report or {}).get('remaining_work', []), action]}
+                if report.get('verification_status') == 'passed':
+                    report.pop('verification_status')
         findings = list((report or {}).get('findings', []))
         if owns_verification:
             for child in latest_verification(children, target):
@@ -815,7 +849,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     remaining_work=report.get('remaining_work', []) + [
                         'Resolve in-scope findings before acceptance: ' + '; '.join(
                             finding['description'] for finding in open_findings)])
-        if (status == 'completed' and run_id and role_name in {'code_reviewer', 'qa_engineer'}
+        if (status == 'completed' and run_id and not assessment_stage and role_name in {'code_reviewer', 'qa_engineer'}
                 and (report or {}).get('verification_status') != 'failed' and 'findings' not in (report or {})):
             status, reason = 'partial', 'verification_findings_missing'
             report = {**(report or {}), 'evidence': (report or {}).get('evidence', []),
@@ -848,7 +882,6 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                       'remaining_work': (report or {}).get('remaining_work', []) +
                           ['Verify requested deliverables and provide matching evidence']}
         if role_config.get('_workflow_coordinator') and status == 'completed' and owns_verification:
-            children = list(completed_delegations.values())
             rejected = sorted(child['role'] for child in latest_verification(children, target)
                               if verification_failed(child.get('outcome', {})))
             if rejected and (report or {}).get('verification_status') != 'failed':
@@ -997,7 +1030,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 raise RuntimeError('Harness checkpoint exceeds the history limit; sandbox must not restart with empty context')
             state.clear()
             state.update(checkpoint)
-        if reason != 'child_pending':
+        if not assessment_stage and reason != 'child_pending':
             capture_memory(answer, status)
         memory.outcome = outcome
         if memory.warnings:
@@ -1160,14 +1193,18 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return save_result(status + ('\n\n' + answer.strip() if answer else ''),
                            'blocked' if blocked_child or rate_limited or tool_loop_detected or output_read_loop else 'partial', reason, report)
 
-    def completion(round_number, final):
+    def include_interventions():
+        nonlocal requirements
         for item in _pending_interventions():
             if item['id'] not in included_intervention_ids:
                 messages.append({'role': 'user', 'content': item['message']})
                 user_context.append({'role': 'user', 'content': item['message']})
                 user_updates[item['id']] = item['message']
+                requirements = pr_requirements(user_context)
                 included_intervention_ids.add(item['id'])
                 _trace('intervention_included', intervention_id=item['id'])
+    def completion(round_number, final):
+        include_interventions()
         tool_names = {c.get('id'): c.get('function', {}).get('name')
                       for m in messages for c in m.get('tool_calls', [])}
         for message in messages:
@@ -1216,6 +1253,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if run_context is not None:
             scope = {key: run_context.get(key, []) for key in ('authorization', 'assignments')}
             scope['user_updates'] = list(user_updates.values())
+            if requirements:
+                scope['pr_requirements'] = requirements
+                assessment = scoped_assessment([*tool_evidence, *child_results.observations()], current_revision())
+                if assessment:
+                    scope['latest_pr_assessment'] = {k: assessment[k] for k in
+                        ('revision', 'status', 'summary', 'sourceSessionId') if k in assessment}
             request_messages = [*request_messages, {'role': 'system', 'content':
                 render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))}]
         checks = child_checks()
@@ -1297,6 +1340,31 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     body['response_format'] = fallback
         delivered_intervention_ids.update(included_intervention_ids)
         return response
+
+    if assessment_stage:
+        include_interventions()
+        delivered_intervention_ids.update(included_intervention_ids)
+        detail = 'PR assessment requires an authorized PR and a known coverage scope.'
+        if requirements and requirements['coverage_scope'] != 'unspecified' and 'pr_readiness' in allowed:
+            args = {'repository': requirements['repository'], 'number': requirements['pullRequest'],
+                    'coverage_scope': requirements['coverage_scope'], 'minimum_coverage': requirements['minimum_coverage'],
+                    'sonar_project': '', 'discover_sonar_project': requirements['issues']}
+            try:
+                output = execute_tool('pr_readiness', args, allowed, timeout_seconds=max(0, deadline - time.monotonic()))
+                receipt = observe_tool_result('pr_readiness', args, output, turn_id)
+                if receipt:
+                    record_receipt(receipt)
+                    evidence = scoped_assessment([receipt], run_context.get('target_revision'))
+                    if evidence and evidence.get('revisionSource') == 'pr_assessment':
+                        summary = evidence['revision'] + ' ' + evidence['status'] + ': ' + evidence['summary']
+                        return save_result(summary, 'completed', 'pr_assessed', {
+                            'evidence': [summary], 'revision': evidence['revision'], 'errors': [], 'remaining_work': [],
+                            'verification_status': evidence['status']})
+                detail = 'PR assessment did not verify the assigned revision. Read the current head and reassess it.'
+            except (ToolInputError, ToolExecutionError) as exc:
+                detail = redact_text(str(exc))
+        return save_result(detail, 'partial', 'pr_assessment_unavailable', {
+            'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
 
     max_tool_rounds = role_config.get('max_tool_rounds', RUNTIME['model']['default_max_tool_rounds'])
     submission_budget = 10 if run_context is not None else 60
@@ -1422,7 +1490,32 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                            call_id=tool_call["id"],
                            arguments=_trace_arguments(name, arguments),
                            **_trace_payload('input', arguments))
-                    if name in extra_tools:
+                    assessment_key = pending_assessment = None
+                    if name == 'delegate_task' and name in extra_tools:
+                        arguments.pop('_pr_assessment', None)
+                        if requirements and 'stage' not in arguments and not arguments.get('session_id'):
+                            raise ToolInputError('Select stage=pr_readiness for PR status, CI, issues and coverage, '
+                                                 'or stage=subtask for implementation and independent review.')
+                        stage = arguments.pop('stage', 'subtask')
+                        if stage not in ('pr_readiness', 'subtask'):
+                            raise ToolInputError('Unknown delegation stage')
+                        if stage == 'pr_readiness':
+                            if not requirements or arguments.get('role') not in available_roles(extra_tools):
+                                raise ToolInputError('PR assessment requires a scoped merge request and an available role')
+                            revision = arguments.get('revision') or current_revision()
+                            if revision and (not isinstance(revision, str) or not re.fullmatch(r'[a-fA-F0-9]{40}', revision)):
+                                raise ToolInputError('PR assessment requires a full commit SHA')
+                            assessment_key = ('pr_readiness', requirements['repository'], requirements['pullRequest'],
+                                              (revision or '').lower(), requirements['coverage_scope'],
+                                              requirements['minimum_coverage'], requirements['issues'])
+                            if not any(arguments.get(k) for k in ('session_id', 'replaces_session_id', 'depends_on', 'repository_path')):
+                                pending_assessment = next((child for key, child in failed_delegations.items()
+                                    if key[1:] == assessment_key and child.get('pending')), None)
+                    if pending_assessment:
+                        output = json.dumps({'sessionId': pending_assessment['session_id'], 'role': pending_assessment['role'],
+                                             'pending': True, 'state': 'TASK_STATE_WORKING', 'executed': False,
+                                             'next_step': 'Use await_tasks with this sessionId.'})
+                    elif name in extra_tools:
                         if name == 'await_tasks':
                             if requested_wait:
                                 raise ToolInputError('Use one await_tasks selection per tool batch')
@@ -1493,9 +1586,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                 raise ToolInputError('Completed child verified a different revision; start fresh verification without session_id')
                             # An explicit continuation owns that child's checkpoint even when
                             # the corrective instructions differ from the original assignment.
-                            delegation_key = continued_key or (arguments['role'], assignment)
+                            delegation_key = continued_key or ((arguments['role'], *assessment_key) if assessment_key
+                                                             else (arguments['role'], assignment))
                             legacy_key = (arguments['role'], arguments['task'].strip())
-                            if delegation_key not in failed_delegations and legacy_key in failed_delegations:
+                            if not assessment_key and delegation_key not in failed_delegations and legacy_key in failed_delegations:
                                 delegation_key = legacy_key
                             running = failed_delegations.get(delegation_key)
                             if running and running.get('pending'):
@@ -1529,7 +1623,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                     if key[0] == arguments['role'] and value.get('continuation_unavailable')
                                     and (session_id is None or value['session_id'] == session_id)]
                             previous = next((value for key, value in failed_delegations.items()
-                                if key[0] == arguments['role'] and value.get('resumable')), {})
+                                if key[0] == arguments['role'] and value.get('resumable')
+                                and (key[1] != 'pr_readiness' or key == delegation_key)), {})
                             if lost and replacement is None and (session_id or not previous):
                                 delegation_key = None
                                 if running and running.get('session_id') in lost:
@@ -1553,6 +1648,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             task_text = arguments['task']
                             if revision is None and arguments.get('role') in {'code_reviewer', 'qa_engineer'}:
                                 revision = current_revision()
+                            if assessment_key:
+                                task_text += ('\nRead the current PR head with pr_readiness using these acceptance criteria: '
+                                              + json.dumps(requirements, ensure_ascii=False)
+                                              + '. For an issues check, use the repository’s configured Sonar project key. '
+                                                'Return failed checks and missing measurements for the implementation owner.')
+                                arguments['_pr_assessment'] = True
+                                if assessment_key[3]:
+                                    revision = assessment_key[3]
                             scope_assignment = task_text + '\n' + publication_policy(role_config)
                             if user_updates:
                                 scope_assignment += '\nAdditional user requirements:\n' + '\n'.join(user_updates.values())

@@ -376,4 +376,113 @@ def test_current_assessment_satisfies_branch_post_push_readback(remote):
     assessed = observe_tool_result('pr_readiness', args, json.dumps(check()), 'read')
     assert acceptance_revision([], [assessed], target) == SHA
     assert published_pr_state([push, assessed], target) == (push, assessed, assessed)
-    assert published_pr_state([push, {**assessed, 'status': 'failed'}], target) == (push, None, None)
+    failed = {**assessed, 'status': 'failed', 'revision': 'b' * 40, 'observedAt': '2099-01-01T00:00:00Z'}
+    assert acceptance_revision([], [assessed, failed], target) == failed['revision']
+    assert published_pr_state([push, assessed, failed], target) == (push, failed, None)
+
+
+INCIDENT = ('https://github.com/team/repo/pull/74 подготовь в merge чтобы не было никаких '
+            'паденияй и issues и covarage 100%')
+
+
+def test_run_preserves_merge_requirements_from_original_request():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    policy = {'total_seconds': 60}
+    run = WorkflowRun(policy, INCIDENT)
+    expected = {'repository': 'team/repo', 'pullRequest': 74, 'coverage_scope': 'project',
+                'minimum_coverage': 100, 'issues': True, 'repair': True}
+    assert run.meta['pr_requirements'] == expected
+    assert WorkflowRun(policy, 'Continue', previous=run.meta).meta['pr_requirements'] == expected
+
+
+def test_read_only_follow_up_revokes_repair_intent():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    run = WorkflowRun({'total_seconds': 60}, INCIDENT)
+    run.set_authorization([INCIDENT, 'Только проверь, ничего не исправляй'])
+    assert not run.meta['pr_requirements']['repair']
+    assert run.meta['pr_requirements']['minimum_coverage'] == 100
+    run.set_authorization(['Can I merge this fix? https://github.com/team/repo/pull/74'])
+    assert not run.meta['pr_requirements']['repair']
+
+
+def test_rephrased_assessment_uses_pending_session_after_checkpoint():
+    from unittest.mock import Mock
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    sid = 'a' * 16
+    delegate = Mock(return_value=json.dumps({'sessionId': sid, 'role': 'qa_engineer',
+        'pending': True, 'state': 'TASK_STATE_WORKING'}))
+    def assess(text):
+        return {'tool_calls': [{'id': 'assess', 'function': {'name': 'delegate_task',
+            'arguments': json.dumps({'role': 'qa_engineer', 'stage': 'pr_readiness', 'task': text})}}]}
+    wait = {'tool_calls': [{'id': 'wait', 'function': {'name': 'await_tasks',
+        'arguments': json.dumps({'session_ids': [sid]})}}]}
+    ctx = {'run_id': 'run', 'authorization': [INCIDENT]}
+    _, state, _ = helper.run_sequence([assess('Check coverage and CI'), wait], delegate=delegate, run_context=ctx)
+    _, state, bodies = helper.run_sequence([assess('Read the PR head and verify all checks'), wait],
+                                            delegate=delegate, state=state, run_context=ctx)
+    assert delegate.call_count == 1
+    assert 'pr_readiness' in delegate.call_args.args[0]['task']
+    assert state['await_tasks']['session_ids'] == [sid]
+    result = next(json.loads(m['content']) for m in reversed(bodies[-1]['messages'])
+                  if m.get('tool_call_id') == 'assess')
+    assert result['pending'] and result['sessionId'] == sid
+
+
+def test_original_request_cannot_finish_with_basic_assessment(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    args = {'repository': 'team/repo', 'number': 74, 'sonar_project': '',
+            'coverage_scope': 'none', 'minimum_coverage': 0}
+    call = {'tool_calls': [{'id': 'read', 'function': {'name': 'pr_readiness', 'arguments': json.dumps(args)}}]}
+    basic = pr.readiness('team/repo', 74, '', 'none', 0)
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(basic)):
+        _, state, _ = helper.run_sequence([call, helper.result()], role={'tools': ['pr_readiness']},
+                                          run_context={'authorization': [INCIDENT]})
+    assert state['outcome']['status'] == 'partial'
+
+
+@pytest.mark.parametrize('measured,expected', [(99.99, 'failed'), (None, 'unknown'), (100, 'passed')])
+def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, measured, expected):
+    from ax_local.api.delegation import _revision_observations
+    from popot_agents.worker.verification import verified_roles
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    ctx = {'run_id': 'run', 'authorization': [INCIDENT], 'session_id': 'child',
+           'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': SHA}
+    measurement = {'percent': measured} if measured is not None else None
+    with patch.object(pr, 'coverage', return_value=measurement):
+        report = check('project')
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(report)):
+        _, child, bodies = helper.run_sequence([], role={'name': 'qa_engineer', 'tools': ['pr_readiness']},
+                                               run_context=ctx)
+    assert not bodies
+    assert child['outcome']['reason'] == 'pr_assessed'
+    receipts = _revision_observations({'sessionId': 'child', 'roleConfig': {
+        '_ax_delegation': {'run_id': 'run'}, '_work_evidence': child['tool_evidence']}})
+    assert len(receipts) == 1 and receipts[0]['sourceSessionId'] == 'child'
+    assert f'coverage_project={expected}' in receipts[0]['summary']
+    completed = {'sessionId': 'child', 'role': 'qa_engineer', 'stage': 'pr_readiness',
+                 'observations': receipts, 'outcome': child['outcome']}
+    assert not verified_roles([completed], SHA)
+    _, parent, _ = helper.run_sequence([helper.result()], state={'run_id': 'run', 'messages': [{'role': 'user', 'content': INCIDENT}],
+                           'outcome': {'status': 'partial'}, 'completed_delegations': {'child': completed}},
+                    run_context={'run_id': 'run', 'authorization': [INCIDENT], 'session_id': 'parent', 'root_session_id': 'parent'})
+    assert parent['outcome']['status'] == ('completed' if expected == 'passed' else 'partial')
+    if expected != 'passed':
+        assert f'coverage_project={expected}' in ' '.join(parent['outcome']['remaining_work'])
+
+
+@pytest.mark.parametrize('content,expected', [('sonar.projectKey=team_repo', 'passed'), ('# unset', 'unknown')])
+def test_discovers_issue_project_at_verified_pr_head(remote, monkeypatch, content, expected):
+    import base64
+    read = pr.github
+    def github(endpoint, body=None):
+        if '/contents/' in endpoint:
+            assert endpoint == f'repos/team/repo/contents/sonar-project.properties?ref={SHA}'
+            return {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(content.encode()).decode()}
+        return read(endpoint, body)
+    monkeypatch.setattr(pr, 'github', github)
+    result = pr.readiness('team/repo', 74, '', 'patch', 100, discover_sonar_project=True)
+    assert result['criteria']['sonar_open_issues']['state'] == expected
+    assert result['ready'] == (expected == 'passed')

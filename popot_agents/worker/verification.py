@@ -123,10 +123,10 @@ def observed_revision(report, receipts, target=None):
     return observed[-1] if observed else None
 
 
-def _passed_pr_assessment(receipt):
+def _current_pr_assessment(receipt):
     return (receipt.get('revisionSource') == 'pr_assessment' and receipt.get('source') == 'tool_result'
             and receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
-            and receipt.get('status') == 'passed')
+            and receipt.get('status') in {'passed', 'failed'})
 
 
 def published_pr_state(receipts, target):
@@ -150,9 +150,12 @@ def published_pr_state(receipts, target):
     checks_by_sha = {}
     for r in later:
         sha = r.get('revision')
-        if _passed_pr_assessment(r) and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
+        if _current_pr_assessment(r) and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
             head, unpinned_checks = r, None
-            checks_by_sha[sha] = r
+            if r['status'] == 'passed':
+                checks_by_sha[sha] = r
+            else:
+                checks_by_sha.pop(sha, None)
         elif r.get('revisionSource') == 'pr_head' and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
             # Minimal GitHub MCP check runs omit head_sha. Two reads of the
             # same PR head bracket the query, including when a specialist did it.
@@ -171,7 +174,7 @@ def published_pr_state(receipts, target):
 
 def acceptance_revision(children, receipts, target=None):
     children = list(children)
-    implementations = [c for c in children if c.get('role') in {'backend_engineer','frontend_engineer'}]
+    implementations = [c for c in children if c.get('stage') != 'pr_readiness' and c.get('role') in {'backend_engineer','frontend_engineer'}]
     # Reversing keeps the last report when timestamps tie, as the stable sort did.
     latest = max(reversed(implementations), key=lambda c:c.get('reportedAt',''), default={})
     revision = latest.get('outcome',{}).get('revision')
@@ -190,8 +193,8 @@ def acceptance_revision(children, receipts, target=None):
         return publication[1]['revision'] if publication[1] else None
     fresh = (r for r in receipts
              if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', ''))
-             and (r.get('revisionSource') == 'pr_head' or _passed_pr_assessment(r))
-             and r.get('status') not in {'failed','unknown'}
+             and (_current_pr_assessment(r) or
+                  r.get('revisionSource') == 'pr_head' and r.get('status') not in {'failed','unknown'})
              and _fresh(r, reported)
              and (target is None or (str(r.get('repository','')).lower() == target['repository']
                                      and r.get('pullRequest') == target['pullRequest'])))
@@ -203,7 +206,7 @@ def latest_verification(children, target):
     """A later verdict supersedes earlier verification of the same revision."""
     latest = {}
     for child in sorted(children, key=lambda c: _moment(c.get('reportedAt')) or _EPOCH):
-        if child.get('role') and (
+        if child.get('stage') != 'pr_readiness' and child.get('role') and (
                 target is None or child.get('outcome', {}).get('revision') == target):
             latest[child['role']] = child
     return list(latest.values())
@@ -227,8 +230,8 @@ def merge_assessment(messages):
 
 
 def _coverage_target(text):
-    pattern = r'(?:покрыти[еяю]|coverage)[^\n%\d]{0,36}(\d{1,3}(?:[.,]\d+)?)\s*%'
-    match = re.search(pattern, text, re.I) or re.search(r'(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:покрыти|coverage)', text, re.I)
+    pattern = r'(?:покрыти[еяю]|cov[ea]rage)[^\n%\d]{0,36}(\d{1,3}(?:[.,]\d+)?)\s*%'
+    match = re.search(pattern, text, re.I) or re.search(r'(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:покрыти|cov[ea]rage)', text, re.I)
     if match:
         percent = float(match[1].replace(',', '.'))
         if percent <= 100:
@@ -250,9 +253,34 @@ def requested_coverage(messages):
 
 
 def requires_issue_check(messages):
-    pattern = r'(?:no|zero|0|без|ноль|не должно быть)\s+(?:(?:open|unresolved|открытых)\s+)?(?:issues?|замечани[йя])'
+    pattern = (r'\b(?:no|zero|0|без|ноль|не должно быть|не было)\s+(?:никаких\s+)?'
+               r'(?:(?:failures?|падени[а-яё]*|ошибок)\s+(?:и|and)\s+)?'
+               r'(?:(?:open|unresolved|открытых)\s+)?(?:issues?\b|замечани[йя])')
     return any(re.search(pattern, m['content'], re.I) for m in messages
                if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
+
+
+def pr_requirements(messages):
+    """Freeze the user's acceptance criteria independently of specialist assignments."""
+    users = [m for m in messages if m.get('role') == 'user' and isinstance(m.get('content'), str)]
+    target = requested_pull_request(users)
+    if not isinstance(target, dict) or not merge_assessment(users):
+        return None
+    coverage = requested_coverage(users)
+    invalid_threshold = any(re.search(r'(?:покрыти|cov[ea]rage).*?\d\s*%|\d\s*%\s*(?:покрыти|cov[ea]rage)',
+                                      m['content'], re.I) for m in users)
+    scope, minimum = coverage or ('unspecified' if invalid_threshold else 'none', 0)
+    repair = False
+    for message in users:
+        text = message['content']
+        if re.search(r"\b(?:do not|don't|never) (?:change|fix|edit)|\bне (?:исправляй|меняй|правь|вноси)", text, re.I):
+            repair = False
+        elif re.search(r'\b(?:prepare|подготовь(?:те)?)\b.{0,75}(?:merge|мердж|мерж|слияни)|'
+                       r'\b(?:исправь(?:те)?|почини(?:те)?)\b|\bfix (?:the |any |all )?(?:failures?|issues?|checks?|tests?|coverage)\b',
+                       text, re.I):
+            repair = True
+    return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
+            'issues': requires_issue_check(users), 'repair': repair}
 
 
 def readiness_observation(receipts, target, head, requirement, *, issues=False):
