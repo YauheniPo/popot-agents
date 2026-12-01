@@ -420,11 +420,10 @@ Runner проверяет запас слотов: `параллельные м�
 кейсами, а не мгновенное прерывание запроса. Частичный capture сохраняется.
 Сбой записи cancel marker явно указан в `cancel_errors`.
 
-В матрице три варианта с лимитом ответа 8192 токена:
+Матрица сравнивает две модели NVIDIA с одинаковым лимитом ответа в 8192 токена.
 
-- `nemotron-3.5-super-vl` — эталон на NVIDIA Nemotron 3.5 Super VL.
-- `nemotron-3.5-lightning` — NVIDIA Nemotron 3.5 Lightning.
-- `ernie-5.5-flash-preview-free` — ERNIE 5.5 Flash Preview у OpenRouter.
+- `nemotron-3.5-lightning` — эталон, первая модель рабочего маршрута `ax-free`.
+- `nemotron-3.5-super-vl` — кандидат для задач планирования и делегирования.
 
 Каждый вариант закреплён за своим маршрутом OmniRoute.
 

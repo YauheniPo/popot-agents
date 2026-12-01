@@ -4,12 +4,11 @@
     "judge": {"enabled": true, "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"}
   },
   "x-evals": {
-    "baseline": "nemotron-3.5-super-vl",
+    "baseline": "nemotron-3.5-lightning",
     "parallel_models": 4,
     "variants": [
-      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 8192}},
       {"name": "nemotron-3.5-lightning", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 8192}},
-      {"name": "ernie-5.5-flash-preview-free", "model": "openrouter/baidu/ernie-5.5-flash-preview:free", "parameters": {"max_tokens": 8192}}
+      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 8192}}
     ],
     "repetitions": 2,
     "workflow": {
