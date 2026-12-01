@@ -20,7 +20,7 @@ from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME, validate_model_parameters
 from popot_agents.progress import trace_event, trace_output, redact_text, select_worker_model, worker_model_response, worker_model_scope
 from popot_agents.skills import prepare_role_config
-from popot_agents.telemetry import payload_attributes, VERSION
+from popot_agents.telemetry import payload_attributes, safe_value, sensitive_values, VERSION
 from popot_agents.tools import (
     TOOL_SCHEMAS, READ_CHILD_ARTIFACT_SCHEMA, SavedToolOutputUnavailable, ToolExecutionError,
     ToolInputError, execute_tool, save_tool_output, safe_tool_env, export_artifacts, read_repository_context,
@@ -75,8 +75,8 @@ def _trace(event: str, **fields) -> None:
     trace_event(event, **fields)
 
 
-def _trace_payload(side, value):
-    attrs = payload_attributes(side, value)
+def _trace_payload(side, value, extra_secrets=()):
+    attrs = payload_attributes(side, value, extra_secrets=extra_secrets)
     return {side: json.loads(attrs[side + '.value']),
             **{key.removeprefix('popot.').replace('.', '_'): value
                for key, value in attrs.items() if key.startswith('popot.' + side + '.')}}
@@ -162,6 +162,9 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
             raise failure
         started_at = time.monotonic()
         request_id = uuid.uuid4().hex
+        # Correlation must survive the same redaction applied to trace events.
+        while redact_text(request_id) != request_id:
+            request_id = uuid.uuid4().hex
         call.add_header('X-Popot-Request-Id', request_id)
         select_worker_model(model)
         _trace("model_request", round=round_number, attempt=attempt, message_count=len(messages),
@@ -340,13 +343,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
            harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            input_sha256=payload_attributes('input', task)['popot.input.sha256'],
            role_sha256=payload_attributes('role', role_config or {})['popot.role.sha256'],
-           config={
+           config=safe_value({
                'role': (role_config or {}).get('_ax_role'),
                'tools': (role_config or {}).get('tools', []),
                'permissions': (role_config or {}).get('permissions', {}),
                'coordination': (role_config or {}).get('coordination', {}),
                'turn_timeout_seconds': turn_timeout, 'runtime': RUNTIME,
-               'resuming': bool(state), 'run_id': (run_context or {}).get('run_id')})
+               'resuming': bool(state), 'run_id': (run_context or {}).get('run_id')}))
 
     def remaining_seconds() -> float:
         remaining = deadline - time.monotonic()
@@ -526,8 +529,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             render_prompt('memory/lifecycle') +
             (memory.dataset if memory.dataset else
              render_prompt('memory/unknown_project'))}, index=0)
-    recall_budget = (max(0.0, deadline - time.monotonic() - (final_reserve if schemas else 0))
-                     if not repairing_checkpoint else 0.0)
+    if repairing_checkpoint:
+        recall_budget = 0.0
+    else:
+        recall_budget_arg = deadline - time.monotonic()
+        if schemas:
+            recall_budget_arg -= final_reserve
+        recall_budget = max(0.0, recall_budget_arg)
     context = (memory.context(min(MEMORY["timeouts"]["memory_recall_seconds"], recall_budget))
                if recall_budget else '')
     if context:
@@ -1119,24 +1127,24 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 ' child with session_id=' + value['session_id'] +
                 ': verify existing effects and finish its concrete remaining deliverables; do not repeat writes. '
                 + recovery_limit_detail)
-        status = ('Partial result: coordinator repeated file writes without inspecting or delegating work. '
-                  'Saved files are retained; writing a script does not execute it.'
-                  if tool_loop_detected else
-                  'Partial result: a delegated task is blocked; resolve its reported precondition.'
-                  if blocked_child else
-                  'Partial result: repeated output-read errors stopped tool use. Collected reports are retained.'
-                  if output_read_loop else
-                  'Partial result: model endpoint returned HTTP 429; rate limit or quota exhausted. Saved work is retained.'
-                  if rate_limited else
-                  'Partial result: the model returned an invalid final result; inspect the saved evidence.'
-                  if final_validation_error else
-                  'Partial result: the model request failed; task completeness is unverified.'
-                  if model_failure else
-                  'Partial result: a delegated task is incomplete. Inspect its evidence before retrying.'
-                  if incomplete_child else
-                  'Partial result: work budget exhausted. '
-                  'Task completeness is unverified. External actions may have persisted; '
-                  'inspect their results before retrying.')
+        if tool_loop_detected:
+            status = ('Partial result: coordinator repeated file writes without inspecting or delegating work. '
+                      'Saved files are retained; writing a script does not execute it.')
+        elif blocked_child:
+            status = 'Partial result: a delegated task is blocked; resolve its reported precondition.'
+        elif output_read_loop:
+            status = 'Partial result: repeated output-read errors stopped tool use. Collected reports are retained.'
+        elif rate_limited:
+            status = 'Partial result: model endpoint returned HTTP 429; rate limit or quota exhausted. Saved work is retained.'
+        elif final_validation_error:
+            status = 'Partial result: the model returned an invalid final result; inspect the saved evidence.'
+        elif model_failure:
+            status = 'Partial result: the model request failed; task completeness is unverified.'
+        elif incomplete_child:
+            status = 'Partial result: a delegated task is incomplete. Inspect its evidence before retrying.'
+        else:
+            status = ('Partial result: work budget exhausted. Task completeness is unverified. '
+                      'External actions may have persisted; inspect their results before retrying.')
         reason = 'work_budget_exhausted'
         for flag, candidate in ((tool_loop_detected, 'tool_loop_detected'),
                                 (blocked_child, 'delegated_task_blocked'),
@@ -1269,7 +1277,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             else:
                 body['response_format'] = {'type': 'json_object'}
                 fallback_formats = [None]
-        for attempt in range(1 + len(fallback_formats)):
+        while True:
             call = request.Request(f"{base_url}/chat/completions",
                 data=json.dumps(body).encode('utf-8'), headers=headers, method='POST')
             try:
@@ -1278,10 +1286,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     final=final, model=body['model'])
                 break
             except _ModelRequestError as exc:
-                if attempt >= len(fallback_formats) or str(exc) not in {
+                if not fallback_formats or str(exc) not in {
                         'model endpoint returned HTTP 400', 'model endpoint returned HTTP 422'}:
                     raise
-                fallback = fallback_formats[attempt]
+                fallback = fallback_formats.pop(0)
                 _trace('model_json_mode_fallback', reason=str(exc),
                        response_format=fallback['type'] if fallback else None)
                 rejected_final_formats.add(body.pop('response_format')['type'])
@@ -1344,7 +1352,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         reasoning_fields = {name: message[name] for name in
                             ('reasoning', 'reasoning_content', 'reasoning_details') if message.get(name)}
         if reasoning_fields:
-            # Preserve provider reasoning in both traces and model history.
+            # Trace a redacted copy; preserve provider blocks unchanged in the
+            # assistant message sent back after tool execution.
             _trace('assistant_reasoning', round=round_number, **reasoning_fields)
         if calls and forced_final:
             _trace('turn_partial', reason='final_model_requested_tools', round=round_number)
@@ -1665,7 +1674,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             output = execute_tool(name, arguments, allowed, timeout_seconds=tool_seconds())
                             if name == 'read_tool_output':
                                 # The worker recovered from the earlier invalid read arguments.
-                                for key in list(input_errors):
+                                for key in input_errors.copy():
                                     if key[:2] == (name, 'ToolInputError'):
                                         del input_errors[key]
                                         round_input_errors.discard(key)
@@ -1684,7 +1693,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                       else {'argument_type': type(arguments).__name__}),
                            error=('bash execution failed; details retained in tool result'
                                   if name == 'bash' and isinstance(exc, ToolExecutionError)
-                                  else str(exc)),
+                                  else safe_value(str(exc), sensitive_values(arguments))),
                            recoverable=not recovery_denied)
                     if unavailable_tool:
                         next_step = render_prompt('tools/unavailable')
@@ -1779,7 +1788,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                 for item in completed_child['outcome']['evidence'])):
                     delegated_work_finished = True
                     _trace('delegated_work_completed', session_id=completed_child['sessionId'])
-                result_fields = {**_trace_payload('output', output),
+                result_fields = {**_trace_payload('output', output, sensitive_values(arguments)),
                                  'output_chars': len(output)}
                 _trace("tool_result", round=round_number, name=name, call_id=call_id,
                        elapsed_seconds=round(time.monotonic() - tool_started_at, 1),

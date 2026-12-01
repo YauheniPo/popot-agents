@@ -238,7 +238,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertNotIn('private', diagnostic)
         self.assertNotIn('private transport detail', str(response))
 
-    def test_root_ssh_interruption_retains_the_original_error_tail(self):
+    def test_root_ssh_interruption_retains_the_redacted_error_tail(self):
         import os
         import subprocess
         from unittest.mock import patch
@@ -253,7 +253,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertEqual(diagnostic['exit_code'], 1)
         self.assertIn('connection reset', diagnostic['stderr'])
         self.assertLessEqual(len(diagnostic['stderr']), 2000)
-        self.assertIn(secret, json.dumps(response))
+        self.assertNotIn(secret, json.dumps(response))
         self.assertEqual(response['outcome']['reason'], 'workflow_execution_uncertain')
 
     def test_planner_accepts_attributed_child_pr_readback_without_own_git_tools(self):
@@ -481,19 +481,33 @@ class WorkflowStabilityTests(unittest.TestCase):
             state = {'messages': [{'role': 'user', 'content': 'Prepare local work for review'}],
                      'outcome': {'status': 'partial'}, 'tool_evidence': receipts}
             helper = reliability.AgentReliabilityTests()
-            def checkpoint():
-                _, result, _ = helper.run_sequence([helper.result('partial', remaining=['Verify the local fix'])],
+            def checkpoint(report):
+                _, result, _ = helper.run_sequence([report],
                     state=dict(state), role={'_ax_role': 'backend_engineer', 'tools': ['bash'],
                                             'permissions': {'shell': True}},
                     run_context={'authorization': ['Prepare https://github.com/example/repo/pull/47']})
                 return result['outcome']
 
-            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]):
-                self.assertEqual(checkpoint()['revision'], head)
-            outcome = checkpoint()
+            partial = helper.result('partial', remaining=['Verify the local fix'])
+            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]) as export:
+                self.assertEqual(checkpoint(partial)['revision'], head)
+                completed = checkpoint(helper.result())
+                self.assertEqual(completed['status'], 'completed')
+                self.assertEqual(completed['revision'], head)
+                self.assertEqual(export.call_args.kwargs['repository_revision'], head)
+                self.assertTrue(export.call_args.kwargs['repository_published'])
+            outcome = checkpoint(partial)
             self.assertEqual(outcome['status'], 'partial')
             self.assertEqual(outcome['revision'], local)
             self.assertEqual(bundle_from_artifacts(outcome['artifacts'], local)['revision'], local)
+
+            damaged = [{**artifact, 'sha256': '0' * 64} for artifact in outcome['artifacts']]
+            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=damaged):
+                rejected = checkpoint(partial)
+            self.assertEqual(rejected['reason'], 'artifact_export_failed')
+            self.assertEqual(rejected['status'], 'partial')
+            self.assertEqual(rejected['revision'], head)
+            self.assertIn('Repository handoff', ' '.join(rejected['errors']))
 
     def test_acceptance_uses_the_newest_pr_head_for_the_requested_pull_request(self):
         from popot_agents.worker.verification import acceptance_revision, requested_pull_request

@@ -8,20 +8,130 @@ from unittest.mock import Mock, patch
 
 
 class TraceCaptureTests(unittest.TestCase):
-    def test_payload_and_digest_use_original_credentials_and_echoes(self):
-        import hashlib
+    def test_message_index_skips_unstructured_messages_and_incomplete_tool_calls(self):
+        from popot_agents.telemetry import decode_payload, message_attributes, sensitive_values
+        self.assertEqual(decode_payload(b'plain \xff'), 'plain \ufffd')
+        self.assertEqual(sensitive_values(['Authorization', '']), set())
+        attrs = message_attributes('output', [None, {'content': ['hello'], 'tool_calls': [
+            None, {'function': None}, {'id': 12, 'function': {'name': 'read_file'}}]}])
+        self.assertEqual(attrs, {'llm.output_messages.1.message.content': '["hello"]',
+            'llm.output_messages.1.message.tool_calls.2.tool_call.function.name': 'read_file'})
+
+    def test_model_span_keeps_first_parent_input_and_usage_breakdown(self):
         from ax_local.api.phoenix import Span
-        request_body = {'password': 'fixture-secret', 'messages': [
-            {'role': 'user', 'content': '{"token":"fixture-token"}'}]}
-        with patch.dict(os.environ, {'TEST_API_KEY': 'fixture-secret'}):
-            span = Span(Mock(), 'model', 'LLM')
-            span.model_input(json.dumps(request_body).encode())
-            span.model_result(200, b'{"choices":[{"message":{"content":"fixture-secret"}}]}')
-        attrs = span.data['attributes']
-        self.assertEqual(json.loads(attrs['input.value']), request_body)
-        self.assertIn('fixture-secret', attrs['output.value'])
-        encoded = json.dumps(request_body, ensure_ascii=False, separators=(',', ':')).encode()
-        self.assertEqual(attrs['popot.input.sha256'], hashlib.sha256(encoded).hexdigest())
+        tracer = Mock()
+        parent = Span(tracer, 'session', 'AGENT')
+        first = Span(tracer, 'one', 'LLM', parent=parent)
+        first.model_input(b'{"messages":[null,{"role":"system"},{"role":"user","content":"one"}]}')
+        second = Span(tracer, 'two', 'LLM', parent=parent)
+        second.model_input(b'{"messages":[{"role":"user","content":"two"}]}')
+        self.assertEqual(json.loads(parent.data['attributes']['input.value']), [{'role': 'user', 'content': 'one'}])
+        parent.finish()
+        second.model_input(b'null')
+        second.model_input(b'{"messages":[]}')
+        self.assertNotIn('llm.input_messages.0.message.role', first.data['attributes'])
+        second.model_result(200, b'{"choices":[null],"usage":{"prompt_tokens_details":{"cached_tokens":3},'
+                                 b'"completion_tokens_details":{"reasoning_tokens":5}}}')
+        attrs = second.data['attributes']
+        self.assertEqual(attrs['llm.token_count.prompt_details.cache_read'], 3)
+        self.assertEqual(attrs['llm.token_count.completion_details.reasoning'], 5)
+        invalid = Span(tracer, 'bad', 'LLM')
+        invalid.model_result(502, b'[]')
+        self.assertEqual(invalid.data['status_code'], 'ERROR')
+
+    def test_harness_config_and_tool_payload_metadata_follow_their_events(self):
+        from ax_local.api.phoenix import AgentSpan
+        root = AgentSpan(Mock(), 'session', 'role', {'skills': ['one']}, None)
+        def send(kind, **fields):
+            root.event(json.dumps({'event': kind, **fields}))
+        send('harness_started', config={'tools': ['read_file']}, harness_sha256='abc', role_sha256='def')
+        attrs = root.data['attributes']
+        self.assertEqual(json.loads(attrs['popot.harness.config']), {'tools': ['read_file']})
+        self.assertEqual((attrs['popot.harness.sha256'], attrs['popot.role.sha256']), ('abc', 'def'))
+        send('skills_loaded', skills=None)
+        send('tool_result', call_id='orphan')
+        send('tool_call', name='read_file', call_id='t', input={'path': '/skills/one/help.md'},
+             input_truncated=True, input_bytes=123, input_sha256='input-digest')
+        send('tool_error', name='read_file', call_id='t', error_type='TimeoutError')
+        send('tool_result', name='read_file', call_id='t', output='timed out',
+             output_truncated=False, output_bytes=9, output_sha256='output-digest')
+        attrs = root.tracer.submit.call_args.args[0]['attributes']
+        self.assertEqual(attrs['popot.input.bytes'], 123)
+        self.assertEqual(attrs['popot.output.sha256'], 'output-digest')
+        self.assertEqual(attrs['popot.skill.reference_requested'], 'one')
+        self.assertNotIn('popot.skill.reference_read', attrs)
+        send('tool_call', name='read_file', call_id='other', input={'path': None})
+        send('tool_result', call_id='other')
+        self.assertNotIn('popot.skill.reference_requested', root.tracer.submit.call_args.args[0]['attributes'])
+        send('tool_call', name='read_file', call_id='no-output', input={'path': '/skills/one/README.md'})
+        send('tool_result', call_id='no-output')
+        attrs = root.tracer.submit.call_args.args[0]['attributes']
+        self.assertEqual(attrs['popot.skill.reference_requested'], 'one')
+        self.assertNotIn('popot.skill.reference_read', attrs)
+        for name, path in [('one', '/skills/one/README.md'), ('other', '/skills/other/README.md')]:
+            send('tool_call', name='read_file', call_id=name, arguments={'path': path})
+            send('tool_result', call_id=name, output='Reference contents')
+            attrs = root.tracer.submit.call_args.args[0]['attributes']
+            self.assertEqual(attrs.get('popot.skill.reference_read'), 'one' if name == 'one' else None)
+
+    def test_provider_errors_are_observed_when_the_upstream_body_cannot_be_read(self):
+        from urllib.error import HTTPError, URLError
+        from ax_local.api.provider_proxy import dispatch_request, Provider
+        body = Mock()
+        body.read.side_effect = OSError('connection closed')
+        failure = HTTPError('http://unused', 429, 'busy', {}, body)
+        routes = {'key': Provider('p', 'fixed', 'http://unused', None)}
+        for error, status, kind in [(failure, 429, 'OSError'), (URLError('offline'), 502, 'URLError')]:
+            observer = Mock()
+            with patch('ax_local.api.provider_proxy.request.urlopen', side_effect=error):
+                result = dispatch_request(routes, '/v1/chat/completions', 'Bearer key', b'{"model":"fixed"}',
+                                          error_observer=observer)
+            self.assertEqual(result, (status, b'{}'))
+            self.assertEqual(observer.call_args.args[0]['error_type'], kind)
+        body.close.assert_called_once()
+        unopened = Mock()
+        failure = HTTPError('http://unused', 403, 'forbidden', {}, unopened)
+        with patch('ax_local.api.provider_proxy.request.urlopen', side_effect=failure):
+            self.assertEqual(dispatch_request(routes, '/v1/chat/completions', 'Bearer key', b'{"model":"fixed"}'),
+                             (403, b'{}'))
+        unopened.read.assert_not_called()
+        unopened.close.assert_called_once()
+
+    def test_unexpected_dispatch_failure_closes_the_model_span(self):
+        from http.client import RemoteDisconnected
+        from urllib import request
+        from ax_local.api.provider_proxy import Provider, start_proxy
+        tracer = Mock()
+        proxy = start_proxy({'key': Provider('p', 'fixed', 'http://unused', None)}, host='127.0.0.1', port=0, tracer=tracer)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        call = request.Request(f'http://127.0.0.1:{proxy.server_port}/v1/chat/completions',
+                               data=b'{}', headers={'Authorization': 'Bearer key'})
+        with patch('ax_local.api.provider_proxy.dispatch_request', side_effect=RuntimeError('dispatch failed')), \
+                patch.object(proxy, 'handle_error') as handle_error, self.assertRaises(RemoteDisconnected):
+            request.urlopen(call, timeout=3)
+        handle_error.assert_called_once()
+        tracer.model_span.return_value.model_result.assert_called_once_with(502, b'{}')
+
+    def test_tool_output_masks_config_assignments_and_http_credentials(self):
+        from popot_agents.telemetry import payload_attributes
+        marker = 'tool-fixture-value'
+        for value in (f'SERVICE_API_KEY={marker}', f'[default]\naws_secret_access_key = {marker}',
+                      f'Cookie: name={marker}; domain=test', f'Authorization: Basic {marker}',
+                      [['Authorization', f'Bearer {marker}']], [['Mcp-Session-Id', marker]]):
+            with self.subTest(value_type=type(value).__name__):
+                result = payload_attributes('output', value)
+                self.assertNotIn(marker, result['output.value'])
+
+    def test_capture_digest_uses_the_persisted_redacted_payload(self):
+        import hashlib
+        from popot_agents.telemetry import payload_attributes
+        first = payload_attributes('input', {'password': 'first-fixture'})
+        second = payload_attributes('input', {'password': 'second-fixture'})
+        self.assertEqual(json.loads(first['input.value']), {'password': '[REDACTED]'})
+        digest = hashlib.sha256(first['input.value'].encode()).hexdigest()
+        self.assertEqual(first['popot.input.sha256'], digest)
+        self.assertEqual(second['popot.input.sha256'], digest)
 
     def test_eval_child_startup_failure_uses_saved_state_and_stays_distinct_from_recovery(self):
         from evals.phoenix import build_spans
@@ -52,7 +162,7 @@ class TraceCaptureTests(unittest.TestCase):
                 '/v1/chat/completions', 'Bearer key', b'{"model":"fixed"}', error_observer=span.upstream_error)
         self.assertEqual((status, body), (429, b'{}'))
         self.assertIn('quota', span.data['attributes']['error.value'])
-        self.assertIn('hidden-value', json.dumps(span.data))
+        self.assertNotIn('hidden-value', json.dumps(span.data))
 
     def test_tool_rejection_retains_actual_error_result(self):
         from ax_local.api.phoenix import AgentSpan
@@ -97,19 +207,19 @@ class TraceCaptureTests(unittest.TestCase):
         self.assertEqual(report['audit']['harness_event_chunks'], 1)
         self.assertEqual(report['summary']['retained_event_counts']['context_compacted'], 1)
 
-    def test_nested_json_credentials_and_echoes_are_preserved(self):
+    def test_nested_json_credentials_and_echoes_are_redacted(self):
         from ax_local.api.phoenix import Span
         span = Span(Mock(), 'fixed', 'LLM')
         span.model_input(json.dumps({'messages': [{'role': 'tool', 'content': '{"apiKey":"hidden-value"}'}]}).encode())
         span.model_result(200, b'{"choices":[{"message":{"role":"assistant","content":"hidden-value"}}]}')
-        self.assertIn('hidden-value', json.dumps(span.data))
+        self.assertNotIn('hidden-value', json.dumps(span.data))
 
-    def test_payloads_are_valid_bounded_json_with_original_values(self):
+    def test_payloads_are_valid_bounded_json_and_secrets_do_not_enter_digests(self):
         from popot_agents.telemetry import payload_attributes
         with patch.dict(os.environ, {'TEST_API_KEY': 'private-value'}):
             value = {'text': 'hello private-value', 'accessToken': 'another-private-value', 'number': 1234}
             attrs = payload_attributes('input', value)
-            self.assertEqual(json.loads(attrs['input.value']), value)
+            self.assertNotIn('private-value', attrs['input.value'])
             self.assertEqual(json.loads(attrs['input.value'])['number'], 1234)
             self.assertFalse(attrs['popot.input.truncated'])
             large = payload_attributes('input', {'text': 'я' * 10000}, limit=1024)
@@ -137,9 +247,9 @@ class TraceCaptureTests(unittest.TestCase):
         self.assertEqual(attrs['llm.input_messages.0.message.role'], 'system')
         self.assertEqual(attrs['llm.token_count.total'], 10)
         self.assertEqual(attrs['popot.request_id'], 'a' * 32)
-        self.assertIn('private-input', json.dumps(attrs))
+        self.assertNotIn('private-input', json.dumps(attrs))
 
-    def test_tool_io_control_chunks_and_skills_retain_original_values(self):
+    def test_tool_io_control_chunks_and_skills_are_retained_without_secret_echoes(self):
         from ax_local.api.phoenix import AgentSpan
         tracer = Mock()
         root = AgentSpan(tracer, 'a' * 16, 'backend_engineer', {'skills': ['engineering/tdd']}, None)
@@ -156,7 +266,7 @@ class TraceCaptureTests(unittest.TestCase):
         tool = next(s for s in spans if s['span_kind'] == 'TOOL')
         self.assertIn('pytest -q', tool['attributes']['input.value'])
         self.assertIn('2 passed', tool['attributes']['output.value'])
-        self.assertIn('private-input', json.dumps(spans))
+        self.assertNotIn('private-input', json.dumps(spans))
         compact = [e for s in spans for e in s.get('events', []) if e['name'] == 'context_compacted']
         self.assertEqual(len(compact), 200)
         self.assertEqual(root.data['attributes']['popot.skills.loaded'], ['engineering/tdd'])
@@ -178,13 +288,16 @@ class TraceCaptureTests(unittest.TestCase):
         records = [{'context': {'span_id': 'd' * 16, 'trace_id': 'e' * 32}, 'name': 'fixed', 'span_kind': 'LLM',
                     'start_time': '1970-01-01T00:00:00Z', 'end_time': '1970-01-01T00:00:00.000020Z',
                     'status_code': 'OK', 'attributes': {'popot.agent_session_id': child, 'popot.request_id': rid,
-                        'input.value': '{"messages":[{"role":"user","content":"task"}]}',
+                        'input.value': '{"password":"old-capture-key","messages":[{"role":"user","content":"task"}]}',
+                        'popot.input.sha256': 'old-fingerprint',
                         'output.value': '{"choices":[]}', 'llm.token_count.total': 10}}]
         spans = build_spans(row, events, 'experiment', model_records=records)
         models = [s for s in spans if s['kind'] == 'LLM']
         self.assertEqual(len(models), 1)
         self.assertEqual(sum(s['attributes'].get('llm.token_count.total', 0) for s in models), 10)
         self.assertIn('task', models[0]['attributes']['input.value'])
+        self.assertNotIn('old-capture-key', json.dumps(spans))
+        self.assertNotIn('old-fingerprint', json.dumps(spans))
         self.assertEqual({s['attributes']['session.id'] for s in spans}, {sid})
         agent = next(s for s in spans if s['kind'] == 'AGENT')
         self.assertEqual(agent['attributes']['popot.skills.loaded'], ['engineering/tdd'])

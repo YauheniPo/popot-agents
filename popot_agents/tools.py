@@ -330,6 +330,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             if timeout_seconds is not None else RUNTIME['timeouts']['tool_command_seconds']
         env = {key:value for key,value in safe_tool_env().items() if key in {
             'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
+        env['TOOL_WORKSPACE_ROOT'] = str(WORKSPACE_ROOT.resolve())
         options = {'env':env, 'stdin':subprocess.PIPE, 'stdout':subprocess.PIPE,
                    'stderr':subprocess.PIPE, 'text':True, 'start_new_session':True}
         if os.geteuid() == 0:
@@ -338,7 +339,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                               **options) as process:
             try:
                 stdout, stderr = process.communicate(
-                    json.dumps({'root':str(WORKSPACE_ROOT), 'arguments':arguments, 'timeout':timeout}),
+                    json.dumps({'arguments':arguments, 'timeout':timeout}),
                     timeout=timeout + 15)
             except BaseException:
                 process.terminate()
@@ -364,7 +365,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         if 'timeout_ms' in arguments:
             requested_timeout = arguments['timeout_ms']
             # Saved calls from some models encode this numeric argument as text.
-            if isinstance(requested_timeout, str) and re.fullmatch(r'[0-9]{1,12}', requested_timeout):
+            if isinstance(requested_timeout, str) and re.fullmatch(r'\d{1,12}', requested_timeout):
                 requested_timeout = int(requested_timeout)
             if type(requested_timeout) is not int or requested_timeout <= 0:
                 raise ToolInputError('bash timeout_ms must be a positive integer in milliseconds; '

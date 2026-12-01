@@ -15,7 +15,7 @@ import uuid
 from ax_local.omniroute import NoRedirect
 from popot_agents.progress import redact_text
 from popot_agents.telemetry import (VERSION, decode_payload, message_attributes,
-                                    payload_attributes)
+                                    payload_attributes, sensitive_values)
 
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / 'evals/config.json'
@@ -101,10 +101,12 @@ class Span:
             'start_time': _now(), 'status_code': 'OK', 'attributes': dict(attributes or {})}
         self.finished = False
         self.parent = parent
+        self.secrets = set()
 
     def payload(self, side, value):
         value = decode_payload(value)
-        self.data['attributes'].update(payload_attributes(side, value))
+        self.secrets.update(sensitive_values(value))
+        self.data['attributes'].update(payload_attributes(side, value, extra_secrets=self.secrets))
 
     def model_input(self, body, *, request_id=None):
         self.payload('input', body)
@@ -148,23 +150,32 @@ class Span:
             self.data['status_code'] = 'ERROR'
         if isinstance(response.get('model'), str):
             self.data['attributes']['llm.model_name'] = redact_text(response['model'])[:256]
-        usage = response.get('usage')
-        if isinstance(usage, dict):
-            cost = usage.get('cost')
-            if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
-                self.data['attributes']['llm.cost.total'] = cost
+        self._record_usage(response)
+        self._index_choices()
+        self.data['attributes']['popot.output.available'] = bool(body and body != b'{}')
+        self.finish()
 
-            for source, target in [('prompt_tokens', 'prompt'), ('completion_tokens', 'completion'),
-                                   ('total_tokens', 'total')]:
-                value = usage.get(source)
-                if type(value) is int and value >= 0:
-                    self.data['attributes']['llm.token_count.' + target] = value
-            for source, field, target in [('prompt_tokens_details', 'cached_tokens', 'prompt_details.cache_read'),
-                                          ('completion_tokens_details', 'reasoning_tokens', 'completion_details.reasoning')]:
-                details = usage.get(source)
-                value = details.get(field) if isinstance(details, dict) else None
-                if type(value) is int and value >= 0:
-                    self.data['attributes']['llm.token_count.' + target] = value
+    def _record_usage(self, response):
+        usage = response.get('usage')
+        if not isinstance(usage, dict):
+            return
+        cost = usage.get('cost')
+        if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+            self.data['attributes']['llm.cost.total'] = cost
+
+        for source, target in [('prompt_tokens', 'prompt'), ('completion_tokens', 'completion'),
+                               ('total_tokens', 'total')]:
+            value = usage.get(source)
+            if type(value) is int and value >= 0:
+                self.data['attributes']['llm.token_count.' + target] = value
+        for source, field, target in [('prompt_tokens_details', 'cached_tokens', 'prompt_details.cache_read'),
+                                      ('completion_tokens_details', 'reasoning_tokens', 'completion_details.reasoning')]:
+            details = usage.get(source)
+            value = details.get(field) if isinstance(details, dict) else None
+            if type(value) is int and value >= 0:
+                self.data['attributes']['llm.token_count.' + target] = value
+
+    def _index_choices(self):
         clean = json.loads(self.data['attributes']['output.value'])
         if isinstance(clean, dict) and not self.data['attributes']['popot.output.truncated']:
             choices = clean.get('choices') if isinstance(clean.get('choices'), list) else []
@@ -172,8 +183,6 @@ class Span:
                 [item['message'] for item in choices if isinstance(item, dict) and isinstance(item.get('message'), dict)]))
             if choices and isinstance(choices[0], dict) and isinstance(choices[0].get('finish_reason'), str):
                 self.data['attributes']['llm.finish_reason'] = choices[0]['finish_reason']
-        self.data['attributes']['popot.output.available'] = bool(body and body != b'{}')
-        self.finish()
 
 
 class AgentSpan(Span):
@@ -272,10 +281,13 @@ class AgentSpan(Span):
             for suffix in ('truncated', 'bytes', 'sha256'):
                 if 'input_' + suffix in event:
                     span.data['attributes']['popot.input.' + suffix] = event['input_' + suffix]
-        skill = _skill_reference(name, arguments, self.data['attributes'][SKILLS_CONFIGURED])
+        self._mark_skill_reference(span, event, arguments)
+        self.pending[key] = span
+
+    def _mark_skill_reference(self, span, event, arguments):
+        skill = _skill_reference(event.get('name'), arguments, self.data['attributes'][SKILLS_CONFIGURED])
         if skill:
             span.data['attributes'][SKILL_REFERENCE_REQUESTED] = skill
-        self.pending[key] = span
 
     def _finish_tool(self, kind, event):
         key = event.get('call_id')
@@ -286,27 +298,32 @@ class AgentSpan(Span):
             self.event(json.dumps({**event, 'event': 'tool_call'}))
             span = self.pending.get(key)
             span.data['attributes']['popot.call_started_missing'] = True
-        if span:
-            if 'output' in event:
-                span.payload('output', event['output'])
-            elif kind == 'tool_error':
-                span.payload('output', {k: event[k] for k in ('error_type', 'message') if k in event})
-            span.data['attributes']['popot.output.available'] = 'output' in event
-            for suffix in ('truncated', 'bytes', 'sha256'):
-                if 'output_' + suffix in event:
-                    span.data['attributes']['popot.output.' + suffix] = event['output_' + suffix]
-            if kind == 'tool_error':
-                span.data['status_code'] = 'ERROR'
-                if isinstance(event.get('error_type'), str):
-                    span.data['attributes']['popot.error_type'] = redact_text(event['error_type'])[:160]
-            elif span.data['status_code'] != 'ERROR' and SKILL_REFERENCE_REQUESTED in span.data['attributes']:
-                output = event.get('output')
-                if (span.data['name'] == 'read_file' and output is not None
-                        or isinstance(output, str) and output.startswith('exit_code=0\n')):
-                    span.data['attributes']['popot.skill.reference_read'] = span.data['attributes'][SKILL_REFERENCE_REQUESTED]
-            if kind == 'tool_result':
-                self.pending.pop(key)
-                span.finish()
+        if span is None:
+            return
+        self._record_tool_output(span, kind, event)
+        if kind == 'tool_error':
+            span.data['status_code'] = 'ERROR'
+            if isinstance(event.get('error_type'), str):
+                span.data['attributes']['popot.error_type'] = redact_text(event['error_type'])[:160]
+        elif span.data['status_code'] != 'ERROR' and SKILL_REFERENCE_REQUESTED in span.data['attributes']:
+            output = event.get('output')
+            if (span.data['name'] == 'read_file' and output is not None
+                    or isinstance(output, str) and output.startswith('exit_code=0\n')):
+                span.data['attributes']['popot.skill.reference_read'] = span.data['attributes'][SKILL_REFERENCE_REQUESTED]
+        if kind == 'tool_result':
+            self.pending.pop(key)
+            span.finish()
+
+    @staticmethod
+    def _record_tool_output(span, kind, event):
+        if 'output' in event:
+            span.payload('output', event['output'])
+        elif kind == 'tool_error':
+            span.payload('output', {k: event[k] for k in ('error_type', 'message') if k in event})
+        span.data['attributes']['popot.output.available'] = 'output' in event
+        for suffix in ('truncated', 'bytes', 'sha256'):
+            if 'output_' + suffix in event:
+                span.data['attributes']['popot.output.' + suffix] = event['output_' + suffix]
 
     def base_attributes(self):
         return {key: value for key, value in self.data['attributes'].items()

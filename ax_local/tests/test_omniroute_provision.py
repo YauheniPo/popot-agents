@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from ax_local.omniroute import Api, ProvisionError, provision
+from ax_local.omniroute import Api, ProvisionError, gateway_eval_models, provision
 from popot_agents.runtime_config import RUNTIME
 
 
@@ -54,10 +54,24 @@ class ManagedConfigTests(unittest.TestCase):
         manual = set(config['apiKey']['permissions'].get('allowedModels', []))
         self.assertFalse(manual & {variant['model'] for variant in variants})
 
-    def test_gateway_provisions_unmasked_credentials(self):
+    def test_gateway_enables_credential_redaction(self):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
-        self.assertIs(config['settings']['credentialRedactionEnabled'], False)
+        self.assertIs(config['settings']['credentialRedactionEnabled'], True)
+
+    def test_restricted_key_covers_each_managed_eval_variant(self):
+        root = Path(__file__).resolve().parents[2]
+        settings = json.loads((root / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        models = gateway_eval_models(json.loads((root / 'evals/config.json').read_text()), settings['providers'])
+        environment = {item['apiKeyEnv']: 'test-' + provider for provider, item in settings['providers'].items()
+                       if item.get('enabled', True) and 'apiKeyEnv' in item}
+        environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
+        gateway = Gateway()
+        provision(gateway, settings, combos, environment, eval_models=models)
+        key = gateway.state['apiKeys'][0]
+        self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertLessEqual(set(models), set(key['allowedModels']))
 
     def test_only_two_distinct_managed_routes_remain(self):
         root = Path(__file__).resolve().parents[2]
@@ -115,7 +129,7 @@ class ManagedConfigTests(unittest.TestCase):
         self.assertTrue(all(t['connectionId'] == ollama['id'] for t in actual['models']
                             if t['kind'] == 'model'))
         self.assertNotIn('connectionId', actual['models'][-1])
-        self.assertTrue({t['model'] for t in paid_targets} <= set(gateway.state['apiKeys'][0]['allowedModels']))
+        self.assertLessEqual({t['model'] for t in paid_targets}, set(gateway.state['apiKeys'][0]['allowedModels']))
         writes = len(gateway.writes)
         provision(gateway, config, combos, environment)
         self.assertEqual(len(gateway.writes), writes)
@@ -296,6 +310,32 @@ class ProvisionTests(unittest.TestCase):
     def apply(self):
         return provision(self.gateway, self.config, self.combos, self.env)
 
+    def test_explicit_compression_can_be_updated(self):
+        self.apply()
+        self.combos['ax-free']['config']['compressionMode'] = 'lite'
+        self.apply()
+        self.assertEqual(self.gateway.state['combos'][0]['config']['compressionMode'], 'lite')
+
+    def test_existing_key_with_another_name_is_not_reassigned(self):
+        self.apply()
+        self.gateway.state['apiKeys'][0]['name'] = 'other'
+        with self.assertRaisesRegex(ProvisionError, 'another named API key'):
+            self.apply()
+
+    def test_refused_compression_reset_is_reported(self):
+        self.apply()
+        self.gateway.state['combos'][0]['config']['compressionMode'] = 'lite'
+        request = self.gateway.request
+
+        def ignore_combo_write(method, path, body=None):
+            if method == 'PUT' and path.startswith('/api/combos/'):
+                return {}
+            return request(method, path, body)
+
+        with patch.object(self.gateway, 'request', side_effect=ignore_combo_write):
+            with self.assertRaisesRegex(ProvisionError, 'inheritance'):
+                self.apply()
+
     def test_nested_combo_is_provisioned_after_its_dependency_without_expanding_permissions(self):
         self.combos = {'paid': {
             'name': 'paid', 'strategy': 'priority',
@@ -310,6 +350,14 @@ class ProvisionTests(unittest.TestCase):
         writes = len(self.gateway.writes)
         self.apply()
         self.assertEqual(len(self.gateway.writes), writes)
+
+    def test_invalid_combo_name_or_empty_targets_prevent_gateway_requests(self):
+        for override in ({'name': 'different'}, {'models': []}):
+            with self.subTest(override=override), patch.dict(self.combos['ax-free'], override), \
+                    patch.object(self.gateway, 'request') as request:
+                with self.assertRaisesRegex(ProvisionError, 'configured name and model targets'):
+                    self.apply()
+                request.assert_not_called()
 
     def test_unknown_or_cyclic_combo_reference_is_rejected_before_any_gateway_request(self):
         for target in ('missing', 'ax-free'):
@@ -600,6 +648,46 @@ class ApiTests(unittest.TestCase):
                 api.request('POST', '/api/providers', {'apiKey': 'private-secret'})
         self.assertNotIn('private-secret', str(result.exception))
         self.assertIn('HTTP 400', str(result.exception))
+
+
+class ConfigPathSafetyTests(unittest.TestCase):
+    """CLI-supplied config paths must not escape the repository (path traversal)."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[2]
+
+    def test_read_config_accepts_in_repo_path(self):
+        from ax_local.omniroute import _read_config_file
+        cfg = self.root / 'config/omniroute/settings.json'
+        self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_accepts_temp_path(self):
+        from ax_local.omniroute import _read_config_file
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'settings.json'
+            cfg.write_text('{"settings": "custom"}')
+            self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_rejects_absolute_system_path(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "must point inside"):
+            _read_config_file(Path("/etc/passwd"), "--evals-config", self.root)
+
+    def test_read_config_rejects_relative_traversal(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "traverse|point inside"):
+            _read_config_file(Path("../README.md"), "--combos", self.root)
+
+    def test_read_config_rejects_symlink_outside_repo(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        link = self.root / "config/omniroute/evil-link.json"
+        try:
+            link.symlink_to("/etc/passwd")
+            with self.assertRaisesRegex(ProvisionError, "must point inside"):
+                _read_config_file(link, "--config", self.root)
+        finally:
+            if link.exists() or link.is_symlink():
+                link.unlink()
 
 
 if __name__ == '__main__':

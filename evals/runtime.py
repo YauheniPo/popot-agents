@@ -53,6 +53,9 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+
 class API:
     def __init__(self, endpoint, api_key, *, timeout_seconds=30):
         url = parse.urlsplit(endpoint)
@@ -70,7 +73,10 @@ class API:
                                        'Content-Type': 'application/json'})
         try:
             with self.opener.open(req, timeout=self.timeout_seconds) as response:
-                return json.load(response)
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise ValueError('Phoenix response exceeds the runtime evaluation size limit')
+                return json.loads(body)
         except error.HTTPError as exc:
             # Error bodies can echo request attributes or credentials.
             status = exc.code
@@ -115,22 +121,22 @@ def project_id(api, project):
 
 
 def fetch_spans(api, project, start, end, *, complete=False):
-    params = {'limit': 100, 'sort': 'id', 'order': 'asc', 'start_time': start, 'end_time': end}
+    params = {'start_time': start, 'end_time': end}
     spans = _span_pages(api, project, params)
     if complete:
         roots = sorted({s['attributes']['popot.root_session_id'] for s in spans
                         if s['attributes'].get('popot.root_session_id')})
         for root in roots:
-            spans.extend(_span_pages(api, project, {'limit': 100, 'sort': 'id', 'order': 'asc',
-                'attribute': 'popot.root_session_id:' + json.dumps(root)}))
+            spans.extend(_span_pages(api, project, {'attribute': 'popot.root_session_id:' + json.dumps(root)}))
         traces = sorted({s['context']['trace_id'] for s in spans if not s['attributes'].get('popot.root_session_id')})
         for offset in range(0, len(traces), 100):
-            spans.extend(_span_pages(api, project, {'limit': 100, 'sort': 'id', 'order': 'asc',
-                                                   'trace_id': traces[offset:offset + 100]}))
+            spans.extend(_span_pages(api, project, {'trace_id': traces[offset:offset + 100]}))
     return list({s['context']['span_id']: s for s in spans}.values())
 
 
 def _span_pages(api, project, params):
+    # Large payloads keep pages small even when completing a session or trace.
+    params = {**params, 'limit': 8, 'sort': 'id', 'order': 'asc'}
     spans, cursors = {}, set()
     while True:
         page = api.call('/v1/projects/' + parse.quote(project, safe='') + '/spans', params=dict(params))

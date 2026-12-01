@@ -27,6 +27,26 @@ class AxRunnerTests(unittest.TestCase):
             chat.send('verify source')
         self.assertEqual(remote.call_args.args[1]['repository_bundle'], payload)
 
+    def test_missing_capacity_condition_does_not_retry(self):
+        for status, stdout in [(1, ''), (0, 'Conditions:\n  Status Unknown'), (0, 'Phase: Failed')]:
+            with self.subTest(status=status, stdout=stdout), patch.object(
+                    self.runner, '_run', return_value=subprocess.CompletedProcess([], status, stdout)):
+                self.assertFalse(self.runner._capacity_unavailable('fixture-task', 1))
+
+    def test_capacity_probe_consuming_the_deadline_never_resumes(self):
+        chat = AxChat(self.runner, 'fixture-task', 30)
+        now = [0]
+        def delayed_probe(*args):
+            now[0] = 5
+            return True
+        with patch.object(chat, 'is_alive', return_value=False), patch.object(chat, 'close'), \
+                patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorResumeFailed')), \
+                patch.object(self.runner, '_capacity_unavailable', side_effect=delayed_probe), \
+                patch.object(self.runner, '_run') as command, patch('time.monotonic', side_effect=lambda: now[0]), \
+                self.assertRaises(AgentRunError):
+            self.runner._wait_for_chat(chat, lambda limit: limit, 5)
+        command.assert_not_called()
+
     def test_capacity_race_retries_same_task_before_any_message_is_sent(self):
         chat = AxChat(self.runner, 'fixture-task', 30)
         description = subprocess.CompletedProcess([], 0,
@@ -41,6 +61,15 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual([c.args[:3] for c in command.call_args_list],
                          [('describe', 'task', 'fixture-task'), ('resume', 'task', 'fixture-task')])
         close.assert_not_called()
+
+    def test_capacity_polling_waits_before_retrying_again(self):
+        chat = AxChat(self.runner, 'fixture-task', 30)
+        with patch.object(chat, 'is_alive', side_effect=[False, False, True]), \
+                patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorResumeFailed')), \
+                patch.object(self.runner, '_capacity_unavailable', return_value=True), patch.object(self.runner, '_run') as command, \
+                patch('time.monotonic', return_value=1), patch('time.sleep'):
+            self.assertIs(self.runner._wait_for_chat(chat, lambda limit: limit, 5), chat)
+        self.assertEqual([call.args[:2] for call in command.call_args_list], [('resume', 'task')])
 
     def test_capacity_retry_keeps_original_startup_deadline(self):
         chat = AxChat(self.runner, 'fixture-task', 30)
@@ -151,7 +180,7 @@ class AxRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(AgentRunError, 'worker response is too large'):
                     self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None)
 
-    def test_stream_failure_keeps_bounded_original_stderr_and_does_not_retry(self):
+    def test_stream_failure_keeps_bounded_redacted_stderr_and_does_not_retry(self):
         from ax_local.api.delegation import _worker_failure
         secret = 'fixture-stream-capability'
         self.runner.proxy_token = secret
@@ -167,10 +196,10 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual(failure['diagnostic']['exit_code'], 7)
         self.assertIn('connection refused', failure['diagnostic']['stderr'])
         self.assertLessEqual(len(failure['diagnostic']['stderr']), 2000)
-        self.assertIn(secret, json.dumps(failure))
+        self.assertNotIn(secret, json.dumps(failure))
         self.assertEqual(popen.call_count, 1)
 
-    def test_failed_command_retains_bounded_original_diagnostics(self):
+    def test_failed_command_retains_bounded_redacted_diagnostics(self):
         from ax_local.api.delegation import _worker_failure
         secret = 'fixture-secret-value'
         self.runner.proxy_token = 'ephemeral-capability-value'
@@ -189,10 +218,10 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual(failure['diagnostic']['command'], 'apply')
         self.assertIn('connection refused', failure['diagnostic']['stderr'])
         self.assertLessEqual(len(failure['diagnostic']['stderr']), 2000)
-        self.assertIn(secret, json.dumps(failure))
-        self.assertIn(self.runner.proxy_token, json.dumps(failure))
-        self.assertIn('child-capability-value', json.dumps(failure))
-        self.assertIn('probe-capability-value', json.dumps(failure))
+        self.assertNotIn(secret, json.dumps(failure))
+        self.assertNotIn(self.runner.proxy_token, json.dumps(failure))
+        self.assertNotIn('child-capability-value', json.dumps(failure))
+        self.assertNotIn('probe-capability-value', json.dumps(failure))
         self.assertNotIn('private task environment', json.dumps(failure))
 
     def test_git_identity_enters_only_pr_publisher_task_environment(self):

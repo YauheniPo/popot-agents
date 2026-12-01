@@ -99,6 +99,14 @@ class DelegationTests(unittest.TestCase):
                     self.assertEqual(saved.get('repository_bundle') is not None, expected)
                     if expected:
                         self.assertEqual(saved['repository_bundle']['revision'], revision)
+                        meta['outcome']['artifacts'][0] = {**artifacts[0], 'sha256': '0' * 64}
+                        self.store.save(owner, 'test', [], 'backend_engineer', {
+                            'tools': ['bash'], 'permissions': {'shell': True}, '_ax_delegation': meta})
+                        with self.service.turn(self.parent, 5), self.assertRaisesRegex(A2AError, 'handoff is invalid'):
+                            self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', {
+                                'message': {'messageId': 'invalid-bundle', 'role': 'ROLE_USER',
+                                            'parts': [{'text': 'Verify'}], 'metadata': {'revision': revision}}})
+
 
     def test_catalog_exposes_configured_capabilities_without_credentials(self):
         self.roles['backend_engineer'].update(tools=['bash', 'git_clone'],
@@ -669,6 +677,19 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(len(self.store.get(first['id'])['messages']), 4)
         self.assertTrue(self.runner.chats[0].closed)
 
+    def test_continuation_rejects_unrecognized_saved_outcome(self):
+        self.runner.callback = lambda *_: {'answer': 'Incomplete', 'outcome': {'status': 'partial'}}
+        with self.service.turn(self.parent, 5):
+            first = self.wait_task(self.send()['id'])
+            saved = self.store.get(first['id'])
+            saved['roleConfig']['_ax_delegation']['outcome']['status'] = 'unknown'
+            self.store.save(first['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
+            params = {'message': {'messageId': 'continue', 'role': 'ROLE_USER',
+                                  'taskId': first['id'], 'parts': [{'text': 'Continue'}]}}
+            with self.assertRaisesRegex(A2AError, 'only unfinished'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', params)
+        self.assertEqual(len(self.runner.chats), 1)
+
     def test_continuation_enforces_parent_role_call_limit_and_missing_checkpoint(self):
         self.runner.callback = lambda *_: {'answer': 'Incomplete', 'outcome': {'status': 'partial'}}
         with self.service.turn(self.parent, 5):
@@ -1005,7 +1026,7 @@ class DelegationTests(unittest.TestCase):
                 self.assertEqual(event['model'], event['agent_role'] + '-model')
             self.assertEqual(event['parent_session_id'],
                              parent_id if event['agent_session_id'] == child_id else self.parent)
-        self.assertIn('PRIVATE', json.dumps(received))
+        self.assertNotIn('PRIVATE', json.dumps(received))
         wait_for(lambda: not self.service.jobs)
         self.assertTrue(all(chat.closed for chat in self.runner.chats))
 
@@ -1036,7 +1057,7 @@ class DelegationTests(unittest.TestCase):
             task = self.wait_task(task_id)
             self.assertEqual(task['status']['state'], 'TASK_STATE_COMPLETED')
             self.assertIn('activity', task['metadata'])
-            self.assertIn('PRIVATE', json.dumps(task))
+            self.assertNotIn('PRIVATE', json.dumps(task))
 
     def test_large_progress_does_not_hide_completed_child_result_over_a2a(self):
         from ax_local.worker.delegation import make_tools

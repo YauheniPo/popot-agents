@@ -76,6 +76,8 @@ def _error_text(config: dict, exc: Exception) -> str:
         return f"{type(error).__name__}: {error}"
 
     text = details(exc)
+    token = _bearer_token(config)
+    text = text.replace(token, "[REDACTED]") if token else text
     return text[:MAX_TOOL_OUTPUT]
 
 

@@ -75,6 +75,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
         tracer = Mock()
         root = AgentSpan(tracer, 'a' * 16, 'qa_engineer', {'skills': [skill]}, None)
         for command, output, requested, read in (
+                (None, 'exit_code=0\nContents', False, False),
                 (f'cat -- "{path}"', 'exit_code=0\nContents', True, True),
                 (f'cat {path}', 'exit_code=1\nPermission denied', True, False),
                 (f'cat {path}', None, True, False),
@@ -166,7 +167,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
                 self.assertEqual(model['attributes']['llm.model_name'], 'actual-model')
                 self.assertEqual(parent['attributes']['popot.skills.loaded'], ['engineering/code-review'])
                 self.assertTrue(any(e['name'] == 'mcp_discovery_failed' for e in parent['events']))
-                self.assertIn('private-value', json.dumps(spans))
+                self.assertNotIn('private-value', json.dumps(spans))
                 self.assertNotIn('test-secret', ''.join(p.read_text() for p in Path(tmp).glob('*.json')))
             finally:
                 tracer.close()

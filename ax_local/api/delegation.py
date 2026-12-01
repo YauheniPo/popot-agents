@@ -36,6 +36,8 @@ from popot_agents.progress import emit_progress, observe_progress, scoped_progre
 ACTIVE = {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}
 TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
                           'AX ssh connection failed', 'AX ssh OS error'}
+SESSION_ID_RE = r'[0-9a-f]{16}'
+DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
 SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
@@ -194,7 +196,7 @@ def _run_error_detail(detail):
     if catalog:
         return 'mcp_catalog_mismatch', (f'MCP server {catalog[1]} does not expose configured tools: '
             + catalog[2] + '; fix its endpoint or allowlist before retrying')
-    model_http = re.fullmatch(r"model endpoint returned HTTP ([0-9]{3})", detail)
+    model_http = re.fullmatch(r"model endpoint returned HTTP (\d{3})", detail)
     if model_http:
         return "model_http_error", model_http[0]
     if re.fullmatch(r"(?:\[Errno (?:54|104)\] )?Connection reset by peer", detail):
