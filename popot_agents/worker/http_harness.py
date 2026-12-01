@@ -22,7 +22,7 @@ from popot_agents.progress import trace_event, trace_output, redact_text, select
 from popot_agents.skills import prepare_role_config
 from popot_agents.telemetry import payload_attributes, safe_value, sensitive_values, VERSION
 from popot_agents.tools import (
-    TOOL_SCHEMAS, READ_CHILD_ARTIFACT_SCHEMA, SavedToolOutputUnavailable, ToolExecutionError,
+    TOOL_SCHEMAS, READ_CHILD_ARTIFACT_SCHEMA, COPY_CHILD_ARTIFACT_SCHEMA, SavedToolOutputUnavailable, ToolExecutionError,
     ToolInputError, execute_tool, save_tool_output, safe_tool_env, export_artifacts, read_repository_context,
 )
 from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, artifact_error_message, validate_artifacts
@@ -468,6 +468,22 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             'next_offset': offset + limit if offset + limit < len(content) else None,
             'content': content[offset:offset + limit]}, ensure_ascii=False)
 
+    def copy_child_artifact(arguments, *, timeout_seconds, **_options):
+        if 'name' not in arguments or set(arguments) - {'name', 'session_id'}:
+            raise ToolInputError('Use an exported artifact name and optional source session_id.')
+        try:
+            source, artifact = child_results.artifact(arguments['name'], session_id=arguments.get('session_id'))
+        except ValueError as exc:
+            raise ToolInputError(str(exc)) from None
+        name = artifact['name']
+        execute_tool('write_file', {'path': f'artifacts/{name}', 'content': artifact['content']},
+                     allowed, timeout_seconds=timeout_seconds)
+        receipt = {'sha256': artifact['sha256'], 'session_id': source}
+        child_results.copied_artifacts[name] = receipt
+        return json.dumps({'name': name, 'sourceSessionId': source, 'sha256': artifact['sha256']})
+
+    if 'write_file' in allowed:
+        extra_tools['copy_child_artifact'] = {'schema': COPY_CHILD_ARTIFACT_SCHEMA, 'call': copy_child_artifact}
     if 'read_tool_output' in allowed:
         extra_tools['read_child_artifact'] = {'schema': READ_CHILD_ARTIFACT_SCHEMA, 'call': read_child_artifact}
     failed_delegations = child_results.failed
@@ -971,8 +987,20 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         outcome['revision'] = checkout
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ArtifactError('repository_handoff') from exc
-            artifacts = {a['name']: a for a in exported} or dict(saved_artifacts)
-            validate_artifacts(list(artifacts.values()))
+            current = {a['name']: a for a in validate_artifacts(exported)}
+            artifacts = current or {a['name']: a for a in validate_artifacts(list(saved_artifacts.values()))}
+            if status == 'completed':
+                context = user_context if root_assessment else [
+                    item for item in user_context if item.get('role') == 'assigning_agent'][-1:]
+                for name, detail in child_results.handoff_errors(context, current):
+                    status = 'partial'
+                    outcome.update(status=status, reason='child_artifact_handoff_unverified')
+                    outcome['remaining_work'].append(detail)
+                    if outcome.get('verification_status') == 'passed':
+                        outcome.pop('verification_status')
+                    if name not in current:
+                        artifacts.pop(name, None)
+                    memory.run_complete = False
             saved_artifacts.clear()
             saved_artifacts.update(artifacts)
         except (ArtifactError, ToolExecutionError) as exc:
@@ -1273,10 +1301,11 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                             and body['reasoning_effort'] == 'high'):
                 body['reasoning_effort'] = 'low'
         catalog = child_results.artifact_catalog()
+        child_artifact_tools = {'read_child_artifact', 'copy_child_artifact'}
         selected_schemas = [] if final else [deepcopy(schema) for schema in schemas
-            if schema['function']['name'] != 'read_child_artifact' or catalog]
+            if schema['function']['name'] not in child_artifact_tools or catalog]
         for schema in selected_schemas:
-            if schema['function']['name'] == 'read_child_artifact':
+            if schema['function']['name'] in child_artifact_tools:
                 properties = schema['function']['parameters']['properties']
                 properties['name']['enum'] = sorted({item['name'] for item in catalog})
                 properties['session_id']['enum'] = sorted({item['session_id'] for item in catalog})

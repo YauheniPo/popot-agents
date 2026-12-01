@@ -95,7 +95,9 @@ TOOL_SCHEMAS.update({
                         "offset": {"type": "integer", "minimum": 0},
                         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TOOL_OUTPUT}}, ["path"]),
     "write_file": _tool("write_file", "Write a UTF-8 file inside the workspace, creating parent directories.",
-                        {"path": {"type": "string"}, "content": {"type": "string"}},
+                        {"path": {"type": "string"}, "content": {"type": "string",
+                            "description": "Exact text to write. Include the final newline in this JSON string "
+                                           "when requested; the tool writes only the supplied bytes."}},
                         ["path", "content"]),
     "git_clone": _tool("git_clone", "Clone a public HTTPS Git repository into the workspace at depth 1. "
                        "Use the GitHub compare API for PR ancestry when history is shallow. "
@@ -132,6 +134,13 @@ READ_CHILD_ARTIFACT_SCHEMA = _tool(
      'session_id': {'type': 'string', 'pattern': '^[a-f0-9]{16}$'},
      'offset': {'type': 'integer', 'minimum': 0},
      'limit': {'type': 'integer', 'minimum': 1, 'maximum': MAX_TOOL_OUTPUT}}, ['name'])
+
+COPY_CHILD_ARTIFACT_SCHEMA = _tool(
+    'copy_child_artifact', 'Deliver a text file exported by a direct child unchanged in your own '
+    '/workspace/artifacts directory under its original name. Copies the verified bytes, including '
+    'final newlines. Use instead of transcribing content with write_file for an exact handoff.',
+    {key: value for key, value in READ_CHILD_ARTIFACT_SCHEMA['function']['parameters']['properties'].items()
+     if key in {'name', 'session_id'}}, ['name'])
 
 
 _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub,

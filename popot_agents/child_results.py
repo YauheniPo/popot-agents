@@ -24,6 +24,33 @@ _TOOL_RECEIPT = re.compile(
     r' \[sha256=([a-f0-9]{64})\](?: Full output: \S+)?')
 
 
+# Compatibility for same-name transfers made with ordinary filesystem tools.
+# Infer a destination only when an instruction names one path and explicitly
+# asks for an unchanged copy from a child. Native copies carry their own receipt.
+_ARTIFACT_PATH = re.compile(r'(?<![\w/.-])(?:/workspace/)?artifacts/([a-zA-Z0-9][a-zA-Z0-9._-]{0,199})(?![\w./-])')
+_COPY_ACTION = re.compile(
+    r"\b(?P<negated>not |never |don't |не )?(?:save|copy|forward|preserve|сохран(?:и|ите|ить)|"
+    r"скопир(?:уй|уйте|овать))\b", re.I)
+_CHILD_SOURCE = re.compile(r'\b(?:child|returned|полученн\w*|дочерн\w*)\b', re.I)
+_EXACT_COPY = re.compile(r'\b(?:exact|unchanged|byte[- ]for[- ]byte|verbatim|точн\w* копи\w*|без изменений|побайтно)\b', re.I)
+
+
+def _requested_copies(messages, exported_names):
+    for message in messages:
+        text = message.get('content')
+        if message.get('role') not in {'user', 'assigning_agent'} or not isinstance(text, str):
+            continue
+        for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
+            action = _COPY_ACTION.search(clause)
+            if action and not action['negated'] and _CHILD_SOURCE.search(clause) and _EXACT_COPY.search(clause):
+                paths = {m[1] for m in _ARTIFACT_PATH.finditer(clause)}
+                if len(paths) == 1:
+                    path = paths.pop()
+                    name = path if path in exported_names else path.removesuffix('.')
+                    if name in exported_names:
+                        yield name
+
+
 def _outage_receipt(item):
     """Identify a successful tool observation that can justify another attempt."""
     if not isinstance(item, str):
@@ -161,12 +188,14 @@ class ChildResults:
                        for key, value in checkpoint.get('failed_delegations', [])}
         self.completed = deepcopy(checkpoint.get('completed_delegations', {}))
         self.resolved = deepcopy(checkpoint.get('resolved_delegations', []))
+        self.copied_artifacts = dict(checkpoint.get('copied_child_artifacts', {}))
 
     def snapshot(self):
         return deepcopy({
             'failed_delegations': [[list(key), value] for key, value in self.failed.items()],
             'completed_delegations': self.completed,
             'resolved_delegations': self.resolved,
+            **({'copied_child_artifacts': self.copied_artifacts} if self.copied_artifacts else {}),
         })
 
     def _reports(self):
@@ -195,8 +224,8 @@ class ChildResults:
                     yield check
         yield from observed
 
-    def artifact(self, name, *, session_id=None):
-        """Resolve an exported text body, never a path in another sandbox."""
+    def artifact(self, name, *, session_id=None, text_only=True):
+        """Resolve a verified export, never a path in another sandbox."""
         matches = [(source, item) for source, item in self._exports()
                    if item.get('name') == name and (session_id is None or source == session_id)]
         if not matches:
@@ -206,9 +235,31 @@ class ChildResults:
             raise ValueError('Artifact name is ambiguous; select its source using session_id.')
         source, artifact = matches[0]
         validate_artifacts([artifact])
-        if 'encoding' in artifact:
+        if text_only and 'encoding' in artifact:
             raise ValueError('The artifact reader supports exported text artifacts only.')
         return source, deepcopy(artifact)
+
+    def handoff_errors(self, messages, exported):
+        """Compare exact handoffs with this turn's verified parent export."""
+        expected = dict(self.copied_artifacts)
+        exported_names = {a['name'] for _, a in self._exports() if isinstance(a.get('name'), str)}
+        if exported_names:
+            for name in _requested_copies(messages, exported_names):
+                expected.setdefault(name, None)
+        for name, receipt in expected.items():
+            if receipt is None:
+                try:
+                    source, artifact = self.artifact(name, text_only=False)
+                except ValueError as exc:
+                    yield name, f'Obtain the exact child export for {name}. {exc}'
+                    continue
+                receipt = {'session_id': source, 'sha256': artifact['sha256']}
+                if 'encoding' in artifact:
+                    receipt['encoding'] = artifact['encoding']
+            if exported.get(name, {}).get('sha256') != receipt['sha256']:
+                method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
+                yield name, (f"Restore artifacts/{name} from child {receipt['session_id']} "
+                             f"using {method}. Expected SHA-256 {receipt['sha256']}.")
 
     def artifact_catalog(self):
         """Text manifests available to the model-facing artifact reader."""

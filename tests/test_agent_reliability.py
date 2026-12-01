@@ -303,6 +303,7 @@ class AgentReliabilityTests(unittest.TestCase):
                                         role={'tools': ['read_tool_output']})
         functions = {s['function']['name']: s['function'] for s in bodies[0]['tools']}
         self.assertIn('read_child_artifact', functions)
+        self.assertNotIn('copy_child_artifact', functions)
         self.assertNotIn('session_id', functions['read_tool_output']['parameters']['properties'])
         properties = functions['read_child_artifact']['parameters']['properties']
         self.assertEqual(properties['name']['enum'], ['report.md'])
@@ -310,6 +311,40 @@ class AgentReliabilityTests(unittest.TestCase):
         output = json.loads(bodies[1]['messages'][-1]['content'])
         self.assertEqual(output['content'], artifact['content'])
         self.assertEqual(output['sourceSessionId'], 'a' * 16)
+
+    def test_exact_child_handoff_checks_parent_bytes_and_recovers_in_same_session(self):
+        import hashlib
+        from popot_agents.tools import WORKSPACE_ROOT
+        source = 'a' * 16
+        content = 'résumé \r\n'
+        artifact = {'name': 'result.txt', 'content': content,
+                    'sha256': hashlib.sha256(content.encode()).hexdigest()}
+        state = {'messages': [{'role': 'user', 'content': 'Forward the child artifact'}],
+                 'outcome': {'status': 'partial', 'artifacts': [artifact]},
+                 'completed_delegations': {source: {'sessionId': source, 'role': 'qa_engineer',
+                     'outcome': {'status': 'completed', 'artifacts': [artifact]}}}}
+        ctx = {'authorization': ['Obtain the child artifact and save the exact returned content '
+                                 'as /workspace/artifacts/result.txt in your own workspace.']}
+        options = dict(state=state, role={'tools': ['write_file']}, run_context=ctx)
+        parent_file = WORKSPACE_ROOT / 'artifacts' / 'result.txt'
+        parent_file.parent.mkdir()
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    parent_file.write_bytes(content.rstrip().encode())
+                self.run_sequence([self.result()], **options)
+                self.assertEqual(state['outcome']['status'], 'partial')
+                self.assertEqual(state['outcome']['reason'], 'child_artifact_handoff_unverified')
+                self.assertIn('result.txt', state['outcome']['remaining_work'][0])
+                if not present:
+                    self.assertNotIn('artifacts', state['outcome'])
+        copy = {'tool_calls': [{'id': 'copy', 'function': {'name': 'copy_child_artifact',
+            'arguments': json.dumps({'name': 'result.txt', 'session_id': source})}}]}
+        _, _, bodies = self.run_sequence([copy, self.result()], **options)
+        self.assertIn('copy_child_artifact', [s['function']['name'] for s in bodies[0]['tools']])
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertEqual(parent_file.read_bytes(), content.encode())
+        self.assertEqual(state['outcome']['artifacts'], [artifact])
 
     def test_output_read_loop_skips_later_writes_in_same_batch_and_rejects_completion(self):
         read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
