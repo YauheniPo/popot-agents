@@ -39,6 +39,28 @@ class AgentReliabilityTests(unittest.TestCase):
         receipt = next(item for item in state['tool_evidence'] if item.get('revision') == head)
         self.assertEqual(receipt['repository'], 'yauhenipo/popot-agents')
 
+    def test_pr_investigation_retries_read_only_github_tools_with_canonical_repository(self):
+        for native, fields in (
+            ('get_commit', {'sha': '7' * 40}),
+            ('actions_list', {'method': 'list_workflow_runs', 'workflow_runs_filter': {'branch': 'fix/issue'}}),
+            ('list_branches', {'page': 1}),
+            ('get_code_scanning_alert', {'alertNumber': 18}),
+            ('list_code_scanning_alerts', {'state': 'open'}),
+        ):
+            with self.subTest(native=native):
+                name = 'mcp__github__' + native
+                schema = {'server': 'github', 'native_name': native, 'schema': {
+                    'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+                typo = {'owner': 'YauheniPo', 'repo': 'potot-agents', **fields}
+                call = {'tool_calls': [{'id': 'read', 'function': {'name': name, 'arguments': json.dumps(typo)}}]}
+                with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+                     patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=[
+                         mcp_client.MCPToolError('404 Not Found'), '{}']) as github:
+                    self.run_sequence([call, self.result()], role={'mcpServers': {'github': {}}},
+                        run_context={'authorization': ['Review https://github.com/YauheniPo/popot-agents/pull/84']})
+                self.assertEqual([attempt.args[2] for attempt in github.call_args_list],
+                                 [typo, {**typo, 'repo': 'popot-agents'}])
+
     def test_github_pr_retry_requires_read_method_not_found_and_unambiguous_scope(self):
         url = 'https://github.com/YauheniPo/popot-agents/pull/63'
         target = {'owner': 'YauheniPo', 'repo': 'potot-agents', 'pullNumber': 63, 'method': 'get'}
@@ -48,6 +70,8 @@ class AgentReliabilityTests(unittest.TestCase):
             (read, target, [url], mcp_client.MCPToolError('403 Forbidden')),
             (read, target, [url], mcp_client.MCPTransportError('upstream returned 404 Not Found')),
             ('pull_request_review_write', target, [url], not_found),
+            ('actions_run_trigger', target, [url], not_found),
+            ('get_commit', target, [url, 'Compare with https://github.com/YauheniPo/potot-agents'], not_found),
             (read, {**target, 'owner': 'other'}, [url], not_found),
             (read, {**target, 'pullNumber': 64}, [url], not_found),
             (read, {**target, 'repo': 'other-repository'}, [url], not_found),

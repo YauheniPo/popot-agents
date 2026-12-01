@@ -1750,12 +1750,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                 if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):
                                     round_mcp_errors[mcp_request] = str(exc)
                                     if (selected['server'] == 'github'
-                                            and selected['native_name'] == 'pull_request_read'
                                             and re.search(r'\b404\s+not found\b', str(exc), re.IGNORECASE)
                                             and tool_seconds() > 0
-                                            and (repo := pr_read_repository_after_not_found(arguments, user_context))):
+                                            and (repo := pr_read_repository_after_not_found(
+                                                selected['native_name'], arguments, user_context))):
                                         _trace('github_pr_read_retry', call_id=call_id,
-                                               owner=arguments['owner'], repo=repo, pullNumber=arguments['pullNumber'])
+                                               owner=arguments['owner'], repo=repo, tool=name)
                                         arguments = {**arguments, 'repo': repo}
                                         continue
                                 elif discovery_cache is not None:
