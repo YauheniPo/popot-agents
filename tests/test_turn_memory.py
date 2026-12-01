@@ -297,7 +297,8 @@ class TurnMemoryTests(unittest.TestCase):
     def test_capture_keeps_model_parameters_and_waits_within_the_turn_deadline(self):
         parameters = {'reasoning': {'enabled': False}, 'chat_template_kwargs': {'enable_thinking': False},
                       'max_tokens': 8192}
-        for turn_seconds, expected_timeout in ((600, 300), (180, 175), (60, 55)):
+        # ax-free summary responses in the three timed-out turns took 123–178s.
+        for turn_seconds, provider_seconds in ((600, 178), (240, 156), (180, 123), (60, 40)):
             with self.subTest(turn_seconds=turn_seconds):
                 client = Mock()
                 client.recall.return_value = []
@@ -308,13 +309,12 @@ class TurnMemoryTests(unittest.TestCase):
                     if len(bodies) == 1:
                         content = 'Review remains incomplete'
                     else:
-                        if timeout < 40:
-                            raise TimeoutError('provider needs 40 seconds')
+                        if timeout < provider_seconds:
+                            raise TimeoutError('summary response arrived after the worker timeout')
                         content = json.dumps({'memories': [
                             {'kind': 'constraint', 'text': 'Review requested', 'source': 'user', 'quote': 'Review'}]})
                     return io.BytesIO(json.dumps({'choices': [{'message': {'content': content}}]}).encode())
-                with patch.dict(MEMORY['timeouts'], {'memory_summary_seconds': 300}), \
-                     patch.dict(os.environ, {**ENV, 'HARNESS_TURN_TIMEOUT_SECONDS': str(turn_seconds),
+                with patch.dict(os.environ, {**ENV, 'HARNESS_TURN_TIMEOUT_SECONDS': str(turn_seconds),
                      'HARNESS_MODEL_PARAMETERS_JSON': json.dumps(parameters)}, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
                      patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
@@ -326,8 +326,9 @@ class TurnMemoryTests(unittest.TestCase):
                 self.assertEqual(bodies[1].get('tool_choice'), 'none')
                 self.assertEqual(bodies[1].get('response_format'), {'type': 'json_object'})
                 self.assertEqual(bodies[1]['max_tokens'], 2000)
-                self.assertEqual(timeouts[1], expected_timeout)
                 client.remember.assert_called_once()
+                self.assertEqual(timeouts[1], min(MEMORY['timeouts']['memory_summary_seconds'],
+                                                  turn_seconds - MEMORY['timeouts']['memory_capture_margin_seconds']))
 
     def test_ollama_cloud_capture_disables_thinking_only_for_summary(self):
         client = Mock()
@@ -601,6 +602,19 @@ class TurnMemoryTests(unittest.TestCase):
             with self.subTest(content=type(content).__name__):
                 self.assertEqual(parse_summary(content), {'memories': [item]})
         for content in (None, 'null', '123', '{}', '{"memories":"bad"}'):
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                parse_summary(content)
+
+    def test_summary_recovers_only_a_complete_memories_array_with_a_wrong_outer_brace(self):
+        item = {'kind': 'constraint', 'text': 'Keep the literal ]} in the output',
+                'source': 'user', 'quote': 'Review'}
+        summary = {'memories': [item]}
+        encoded = json.dumps(summary)
+        for content in (encoded[:-1], encoded + '}'):
+            with self.subTest(content=content):
+                self.assertEqual(parse_summary(content), summary)
+        for content in (encoded[:-2], encoded + '}}', encoded + encoded, encoded + ' extra',
+                        '{"memories": [{"text": "unfinished ]', '{"memories": [1,]'):
             with self.subTest(content=content), self.assertRaises(ValueError):
                 parse_summary(content)
 

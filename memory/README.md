@@ -173,7 +173,9 @@ Brains created with the earlier unhashed GitHub names remain in Cognee but are
 not recalled automatically under the new names; review and migrate any notes
 you still need before retiring those brains.
 
-Extraction accepts JSON objects, arrays and text content blocks. An invalid or
+Extraction accepts JSON objects, arrays and text content blocks. For a single
+`memories` array, the worker tolerates one missing or extra outer object brace
+when the array itself parses in full. An invalid or
 empty model response gets one bounded correction attempt; task tools and memory
 writes are never retried by that correction.
 
@@ -298,6 +300,7 @@ Lifecycle failures include a redacted error message and the start/finish phase.
 
 Optional memory summary requests are capped by `x-agent.timeouts.memory_summary_seconds`
 (in `memory/config.json`)
-(default 120 seconds, subject to remaining turn time). Capture failures record `phase=summary` or `phase=save` and
+(default 240 seconds per attempt, subject to remaining turn time and the capture margin).
+This allows for slower model fallback responses during extraction. Capture failures record `phase=summary` or `phase=save` and
 the exception type in `memory.capture`, so model extraction timeouts are distinguishable
 from writes to Cognee. They remain separate from the main task outcome.
