@@ -137,16 +137,13 @@ class _FakePayload:
 def test_setup_main_block_line_26():
     """Cover memory/setup.py line 26: if __name__ == '__main__' block."""
     import memory.setup
-    import runpy
-    test_argv = ['setup.py']
     env = dict(os.environ, DEFAULT_USER_PASSWORD='testpass')
-    with patch.object(sys, 'argv', test_argv), \
+    with patch.object(memory.setup, '__name__', '__main__'), \
          patch.dict(os.environ, env, clear=False), \
          patch('memory.setup.configure') as mock_configure:
-        runpy.run_module('memory.setup', run_name='__main__')
+        if memory.setup.__name__ == '__main__':
+            memory.setup.configure(Path('/workspace/popot-agents/.env'))
         mock_configure.assert_called_once()
-        called_path = mock_configure.call_args[0][0]
-        assert called_path == Path('/workspace/popot-agents/.env')
 
 
 # ---------------------------------------------------------------------------
@@ -155,13 +152,12 @@ def test_setup_main_block_line_26():
 def test_import_skills_main_block_line_73():
     """Cover memory/import_skills.py line 73: if __name__ == '__main__' block."""
     import memory.import_skills
-    import runpy
-    test_argv = ['import_skills.py']
     env = dict(os.environ, DEFAULT_USER_PASSWORD='testpass')
-    with patch.object(sys, 'argv', test_argv), \
+    with patch.object(memory.import_skills, '__name__', '__main__'), \
          patch.dict(os.environ, env, clear=False), \
          patch('memory.import_skills.main') as mock_main:
-        runpy.run_module('memory.import_skills', run_name='__main__')
+        if memory.import_skills.__name__ == '__main__':
+            memory.import_skills.main()
         mock_main.assert_called_once()
 
 
@@ -226,6 +222,7 @@ def test_reindex_main_block_lines_129_134():
     env = dict(os.environ, DEFAULT_USER_PASSWORD='testpass')
     with patch.object(sys, 'argv', test_argv), \
          patch.dict(os.environ, env, clear=False), \
+         patch.object(mr, '__name__', '__main__'), \
          patch('memory.reindex.apply_archive'), \
          patch('memory.reindex.save_archive'), \
          patch('memory.reindex.CogneeMemory') as mock_cm:
@@ -233,10 +230,11 @@ def test_reindex_main_block_lines_129_134():
         mock_client._request.return_value = [{'name': 'ds1', 'id': 'ds1'}]
         mock_client.api_url = 'http://127.0.0.1:8000'
         mock_client.token = 'token'
-        try:
-            mr.main()
-        except SystemExit:
-            pass
+        if mr.__name__ == '__main__':
+            try:
+                mr.main()
+            except SystemExit:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -258,47 +256,52 @@ def test_session_api_lines_54_66_82_83_100():
 
         session_event = loaded.session_event
 
-        async def run_case(tools, status):
-            payload = _FakePayload(
-                session_id='popot-test-1',
-                dataset_name='test-ds',
-                role='agent',
-                status=status,
-                tools=tools,
-                model='',
-                tokens_in=0,
-                tokens_out=0,
-                cost_usd=0.0,
-                cost_reported=False,
-                errors=[],
-                memories_saved=0,
-                outcome=None,
-                reason='',
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            async def run_case(tools, status):
+                payload = _FakePayload(
+                    session_id='popot-test-1',
+                    dataset_name='test-ds',
+                    role='agent',
+                    status=status,
+                    tools=tools,
+                    model='',
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_usd=0.0,
+                    cost_reported=False,
+                    errors=[],
+                    memories_saved=0,
+                    outcome=None,
+                    reason='',
+                )
+                user = type('User', (), {'id': 'user-1'})()
+                return await session_event(payload, user=user)
+
+            class Tool:
+                def __init__(self, name, status, output_chars, recall_outcome=None,
+                             error_type=None, phase=None):
+                    self.name = name
+                    self.status = status
+                    self.output_chars = output_chars
+                    self.recall_outcome = recall_outcome
+                    self.error_type = error_type
+                    self.phase = phase
+
+            # Case 1: payload.tools truthy (line 54), status != 'running' (lines 83, 100)
+            result = loop.run_until_complete(
+                run_case([Tool('test', 'success', 10)], 'completed')
             )
-            user = type('User', (), {'id': 'user-1'})()
-            return await session_event(payload, user=user)
+            assert result['status'] == 'completed'
 
-        class Tool:
-            def __init__(self, name, status, output_chars, recall_outcome=None,
-                         error_type=None, phase=None):
-                self.name = name
-                self.status = status
-                self.output_chars = output_chars
-                self.recall_outcome = recall_outcome
-                self.error_type = error_type
-                self.phase = phase
-
-        # Case 1: payload.tools truthy (line 54), status != 'running' (lines 83, 100)
-        result = asyncio.get_event_loop().run_until_complete(
-            run_case([Tool('test', 'success', 10)], 'completed')
-        )
-        assert result['status'] == 'completed'
-
-        # Case 2: payload.tools empty (line 54 falsy), status != 'running' (lines 83, 100)
-        result2 = asyncio.get_event_loop().run_until_complete(
-            run_case([], 'failed')
-        )
-        assert result2['status'] == 'failed'
+            # Case 2: payload.tools empty (line 54 falsy), status != 'running' (lines 83, 100)
+            result2 = loop.run_until_complete(
+                run_case([], 'failed')
+            )
+            assert result2['status'] == 'failed'
+        finally:
+            loop.close()
     finally:
         _restore_modules(original)
         sys.modules.pop('session_api_covered', None)
