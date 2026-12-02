@@ -10,7 +10,10 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
-import fastapi
+try:
+    import fastapi
+except ImportError:
+    fastapi = None
 import pytest
 
 
@@ -96,7 +99,7 @@ def _stub_cognee_modules():
 
     # cognee.api.client (FastAPI app)
     api_client = ModuleType('cognee.api.client')
-    api_client.app = fastapi.FastAPI()
+    api_client.app = fastapi.FastAPI() if fastapi else None
     stubs['cognee.api.client'] = api_client
 
     # Package parents
