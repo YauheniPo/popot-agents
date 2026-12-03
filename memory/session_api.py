@@ -5,7 +5,10 @@ model usage only through Python. Extend its app without changing vendor files.
 """
 from typing import Literal
 
-from fastapi import Depends
+try:
+    from fastapi import Depends
+except ImportError:  # pragma: no cover - fastapi is optional in test environments
+    Depends = None
 from pydantic import BaseModel, ConfigDict, Field
 
 from cognee.api.client import app
@@ -17,7 +20,6 @@ from cognee.modules.session_lifecycle.metrics import (
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
 
-
 class ToolStep(BaseModel):
     model_config = ConfigDict(extra='forbid')
     name: str = Field(min_length=1, max_length=200, pattern=r'^[a-zA-Z0-9_.:-]+$')
@@ -27,7 +29,6 @@ class ToolStep(BaseModel):
     chunks: int | None = Field(default=None, ge=0, le=20)
     error_type: str | None = Field(default=None, max_length=200, pattern=r'^[a-zA-Z0-9_.]+$')
     phase: Literal['summary', 'save'] | None = None
-
 
 class SessionEvent(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
@@ -46,9 +47,7 @@ class SessionEvent(BaseModel):
     reason: str = Field(default='', max_length=200)
     errors: list[str] = Field(default_factory=list, max_length=8)
 
-
-@app.post('/api/v1/popot/session')
-async def session_event(payload: SessionEvent, user: User = Depends(get_authenticated_user)):
+async def _handle_session_event(payload: SessionEvent, user: User):
     row = await get_session_row(session_id=payload.session_id, user_id=user.id)
     if row is not None and row.status in ('completed', 'failed'):
         return {'status': row.status, 'session_id': payload.session_id}
@@ -100,3 +99,11 @@ async def session_event(payload: SessionEvent, user: User = Depends(get_authenti
         await mark_ended(session_id=payload.session_id, user_id=user.id,
                          status=SessionStatus(payload.status))
     return {'status': payload.status, 'session_id': payload.session_id}
+
+async def session_event(payload: SessionEvent, user: User):
+    return await _handle_session_event(payload, user)
+
+if app is not None and Depends is not None:
+    @app.post('/api/v1/popot/session')
+    async def _session_event_fastapi(payload: SessionEvent, user: User = Depends(get_authenticated_user)):
+        return await _handle_session_event(payload, user)
