@@ -5,6 +5,7 @@ import asyncio
 from collections import deque
 from dataclasses import replace
 import os
+import re
 import sys
 import uuid
 from urllib import error, parse, request
@@ -13,6 +14,7 @@ from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import is_progress_message, redact_text
 
 MAX_LOG_BODY_BYTES = RUNTIME["logging"]["mcp_body_max_bytes"]
+_PR_LINK = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/[0-9]+(?=$|[\s/#?)\]>,.!:])', re.I | re.ASCII)
 SECRET_NAMES = {"authorization", "proxy-authorization", "cookie", "set-cookie",
                 "mcp-session-id", "x-api-key", "api_key", "apikey", "password",
                 "secret", "token", "access_token", "refresh_token"}
@@ -238,6 +240,32 @@ class OrchestratorClient:
     def get_chat(self, session_id: str) -> dict:
         return self._request("GET", "/chats/" + parse.quote(session_id, safe=""))
 
+    def previous_sessions(self, task, role, agent):
+        targets = {url.lower() for url in _PR_LINK.findall(task)}
+        if len(targets) != 1:
+            return []
+        if role is None and agent is None:
+            role = RUNTIME['mcp']['default_role']
+        matches = []
+        for row in self.list_chats()['chats']:
+            if (row.get('parentSessionId') or row.get('status') != 'suspended'
+                    or (row.get('workflow') or {}).get('state') not in {'blocked', 'failed', 'partial'}
+                    or row.get('role') != role or (agent and row.get('agent') != agent)):
+                continue
+            chat = self.get_chat(row['sessionId'])
+            if chat.get('status') != 'suspended':
+                continue
+            report = next((item for item in chat['work']['tasks']
+                           if item['sessionId'] == row['sessionId']), {})
+            references = {url.lower() for ref in report.get('references', [])
+                          for url in _PR_LINK.findall(ref['url'])}
+            if references == targets:
+                outcome = ((chat.get('workflow') or {}).get('result') or {}).get('outcome') or {}
+                matches.append({'sessionId': row['sessionId'], 'updatedAt': row.get('updatedAt'),
+                                'revision': outcome.get('revision'),
+                                'remaining_work': (report.get('outcome') or {}).get('remaining_work', [])})
+        return sorted(matches, key=lambda row: row['updatedAt'] or '', reverse=True)
+
 
 async def stream_call(client, path, payload, context):
     """Stream short actions using HTTPX2, already supplied by the MCP SDK.
@@ -342,6 +370,7 @@ def main() -> None:
     async def run_task(task: str, role: str | None = None, agent: str | None = None,
                        sessionId: str | None = None, session_id: str | None = None,
                        disable_delegation: bool | None = None,
+                       new_session: bool = False,
                        ctx: Context = None) -> dict:
         """Start a task with a configured role or agent; omit both to use the configured default role.
         By default, roles coordinate tasks, select permitted specialists and continue checkpoints,
@@ -351,6 +380,9 @@ def main() -> None:
         or start a new implementation workflow. If the user requested MCP execution,
         report an MCP publication blocker instead of silently implementing locally.
         For a follow-up, pass the returned sessionId or session_id instead.
+        For a PR with retained sessions, ask the user to select a returned sessionId
+        or explicitly start fresh with new_session=true. A callId uses request replay
+        semantics; clients supplying one can first discover matches with list_chats(task=...).
         Set disable_delegation=true for a new session when the selected agent must
         work on its own; the setting is immutable for that session.
         For clients that hide progress notifications, monitor the running call with
@@ -362,14 +394,22 @@ def main() -> None:
         if sessionId is not None and session_id is not None and sessionId != session_id:
             raise ValueError("sessionId and session_id must match")
         selected = sessionId if sessionId is not None else session_id
+        if selected and new_session:
+            raise ValueError("new_session cannot be combined with a session ID")
         if selected is None and role is None and agent is None:
             role = RUNTIME['mcp']['default_role']
+        request_id = _call_request_id(ctx)
+        if selected is None and not new_session and not request_id:
+            matches = await _tool_call(asyncio.to_thread(client.previous_sessions, task, role, agent))
+            if matches:
+                return {'status': 'session_choice_required', 'sessions': matches,
+                        'message': 'Select a sessionId to continue or set new_session=true to start fresh.'}
         if ctx is None:
             return await _tool_call(asyncio.to_thread(client.run_task, task, role=role, agent=agent,
                                                        session_id=selected, disable_delegation=disable_delegation))
         _require_target(role, agent, selected)
         payload = {'message' if selected else 'task': task}
-        if request_id := _call_request_id(ctx):
+        if request_id:
             payload['requestId'] = request_id
         if selected:
             payload['sessionId'] = selected
@@ -412,11 +452,15 @@ def main() -> None:
         return await _tool_call(asyncio.wait_for(stream_call(client, '/messages', payload, ctx), timeout=client.timeout_seconds))
 
     @server.tool()
-    def list_chats() -> dict:
+    def list_chats(task: str | None = None, role: str | None = None, agent: str | None = None) -> dict:
         """List chats with IDs, roles, status, expiry and compact worker progress.
         Use during a running task to find its session and read its last action/error.
+        Supply task text with one GitHub PR URL to list matching suspended, unfinished
+        root sessions for the role. The returned revision is from the saved run.
         """
-        return client.list_chats()
+        if task is None:
+            return client.list_chats()
+        return {'sessions': client.previous_sessions(task, role, agent)}
 
     @server.tool()
     def get_chat(session_id: str) -> dict:

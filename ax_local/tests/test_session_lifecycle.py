@@ -380,6 +380,22 @@ class AxLifecycleTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], 'resume')
         self.assertEqual(self.chat.status, 'running')
 
+    def test_maintenance_parks_a_retained_worker_without_another_user_turn(self):
+        self.runner.worker_pool = SimpleNamespace(release=lambda name: released.append(name))
+        released = []
+        with patch.object(self.runner, '_run', side_effect=subprocess.TimeoutExpired('ax', 1)):
+            self.chat.after_turn()
+        with patch.object(self.runner, 'task_status', return_value=('Running', None)), \
+             patch.object(self.runner, '_run') as run:
+            self.runner.maintenance()
+            self.assertEqual(run.call_args.args, ('suspend', 'task', self.chat.container_name))
+        self.assertFalse(released)
+        with patch.object(self.runner, 'task_status', return_value=('Suspended', None)), \
+             patch('ax_local.api.ax_runner.time.monotonic', return_value=self.runner._next_suspend_check):
+            self.runner.maintenance()
+        self.assertEqual(released, [self.chat.container_name])
+        self.assertEqual(self.chat.status, 'suspended')
+
     def test_unconfirmed_suspend_waits_before_issuing_resume(self):
         self.chat.suspended = True
         self.chat._snapshot_issue = 'snapshot_unconfirmed'

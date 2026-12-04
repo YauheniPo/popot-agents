@@ -10,9 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 from popot_agents.prompts import render_prompt
-from popot_agents.progress import redact_text, trace_event
+from popot_agents.progress import ProgressModel, redact_text, trace_event
 
 
 STATE_FILE = 'state.json'
@@ -51,7 +52,9 @@ def refine_role(messages, role, *, deadline, tool_names):
         return role
     name = role.get('name', role.get('_ax_role', ''))
     started = time.monotonic()
-    trace_event('harness2_started', role=name)
+    progress_model = ProgressModel(os.getenv('HARNESS2_IMPROVER_MODEL'), provider=os.getenv('HARNESS2_IMPROVER_PROFILE'))
+    cycle_id = uuid.uuid4().hex
+    trace_event('harness2_started', role=name, request_id=cycle_id, **progress_model.fields())
     try:
         if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
             raise ValueError('Harness2 requires a named role')
@@ -74,6 +77,8 @@ def refine_role(messages, role, *, deadline, tool_names):
             'experience': previous.get('experience', {}) if previous.get('fingerprint') == fingerprint else {},
             'base_url': os.environ['HARNESS_BASE_URL'], 'model': os.environ['HARNESS_MODEL'],
             'key': os.environ.get(os.getenv('HARNESS_API_KEY_ENV', '')),
+            'model_provider': os.getenv('HARNESS_MODEL_PROVIDER'),
+            'improver_provider': os.getenv('HARNESS2_IMPROVER_PROFILE'), 'cycle_id': cycle_id,
             'improver_model': model, 'improver_key': os.environ['HARNESS2_PROXY_TOKEN'],
             'parameters': json.loads(os.getenv('HARNESS_MODEL_PARAMETERS_JSON', '{}')),
             'improver_parameters': json.loads(os.getenv('HARNESS2_MODEL_PARAMETERS_JSON', '{}')),
@@ -99,8 +104,10 @@ def refine_role(messages, role, *, deadline, tool_names):
             result = subprocess.run([sys.executable, '-m', __name__], input=json.dumps(payload),
                 text=True, capture_output=True, check=True, timeout=budget, env=child_env)
             candidate = json.loads(result.stdout)
+        progress_model.requested = candidate.get('requested_model') or progress_model.requested
+        progress_model.name = candidate.get('model') or progress_model.name
         prompt, report = save_refinement(state, fingerprint, candidate, model, mode)
-        trace_event('harness2_completed', role=name, applied=bool(prompt),
+        trace_event('harness2_completed', role=name, **progress_model.fields(), applied=bool(prompt),
                     mode=mode, probes=len(report.get('probes', [])), requests=candidate.get('requests'),
                     elapsed_seconds=round(time.monotonic() - started, 2))
         if not prompt:
@@ -112,7 +119,8 @@ def refine_role(messages, role, *, deadline, tool_names):
         # Report the failure, without upstream bodies or credential values.
         reason = (exc.stderr.strip().splitlines()[-1] if isinstance(exc, subprocess.CalledProcessError)
                   and exc.stderr and exc.stderr.strip() else str(exc))
-        trace_event('harness2_fallback', role=name, error_type=type(exc).__name__, reason=redact_text(reason)[:200],
+        trace_event('harness2_fallback', role=name, **progress_model.fields(),
+                    error_type=type(exc).__name__, reason=redact_text(reason)[:200],
                     elapsed_seconds=round(time.monotonic() - started, 2))
         return role
 
@@ -122,6 +130,7 @@ class PlanningClient:
         self.payload = payload
         self.deadline = time.monotonic() + payload['budget_seconds']
         self.count = 0
+        self.model = ProgressModel()
 
     def __call__(self, messages, *, improver=False, proposal=False):
         from urllib import request
@@ -139,7 +148,9 @@ class PlanningClient:
                 'parameters': {'type': 'object', 'properties': {'prompt': {'type': 'string'},
                     'notes': {'type': 'string'}}, 'required': ['prompt', 'notes'], 'additionalProperties': False}}}]
             body['tool_choice'] = {'type': 'function', 'function': {'name': 'propose_prompt'}}
-        headers = {'Content-Type': 'application/json'}
+        headers = {'Content-Type': 'application/json', 'X-Popot-Request-Id': uuid.uuid4().hex}
+        if payload.get('cycle_id'):
+            headers['X-Popot-Harness2-Id'] = payload['cycle_id']
         if re.fullmatch(r'[a-f0-9]{16}', payload.get('session_id', '')):
             headers['X-Popot-Session-Id'] = payload['session_id']
         key = payload['improver_key' if improver else 'key']
@@ -148,10 +159,14 @@ class PlanningClient:
         call = request.Request(payload['base_url'] + '/chat/completions',
                                data=json.dumps(body).encode(), headers=headers, method='POST')
         with request.urlopen(call, timeout=min(60, self.deadline - time.monotonic())) as response:
+            response_headers = getattr(response, 'headers', None)
             data = response.read(262145)
         if len(data) > 262144:
             raise ValueError('Harness2 response is too large')
-        choice = json.loads(data)['choices'][0]
+        response = json.loads(data)
+        self.model = ProgressModel(body['model'], provider=payload.get('improver_provider' if improver else 'model_provider'))
+        self.model.response(response_headers, response.get('model'))
+        choice = response['choices'][0]
         if choice.get('finish_reason') == 'length':
             raise ValueError('Harness2 response was truncated')
         return choice['message']
@@ -325,7 +340,7 @@ def optimize(payload):
     prompt = '' if chosen.chosen_is_base else result.trees[chosen.chosen_label][PROMPT_FILE]
     experience = selection.reflect_adoption('task', chosen, result.rollouts,
         adapter=adapter, prop=proposer, work_dir=root / 'cycle')
-    return {'prompt': prompt, 'experience': experience, 'requests': chat.count,
+    return {'prompt': prompt, 'experience': experience, 'requests': chat.count, **chat.model.fields(),
             'report': {'mode': 'execution' if payload.get('probe') else 'planning', 'probes': probes,
                        'chosen': chosen.chosen_label}}
 

@@ -151,6 +151,10 @@ class WorkerHealthTests(unittest.TestCase):
             self.run_health([([], [])])
         self.assertEqual(self.tick, 10)
 
+    def test_zero_replica_pool_waits_only_for_stale_registration_to_clear(self):
+        self.run_health([([], [worker(pod())]), ([], [])], replicas=0)
+        self.assertEqual(self.index, 2)
+
     def test_refuses_nonlocal_context_before_any_command(self):
         with self.assertRaises(ValueError):
             self.run_health([], context="production")

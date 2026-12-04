@@ -6,6 +6,15 @@ import hashlib
 
 REPOSITORY_HANDOFF_PREFIX = 'Native repository handoff: '
 _HANDOFF_LINE = re.compile(r'^' + re.escape(REPOSITORY_HANDOFF_PREFIX) + r'[^\n]*(?:\n|$)', re.MULTILINE)
+_WORKER_OUTPUT_PATH = re.compile(r'(?:/workspace/)?\.tool-results/[a-f0-9]{32}\.txt')
+
+
+def without_past_reasoning(messages):
+    """Keep completed turns' calls and results, and the entire current tool exchange."""
+    boundary = next((i for i in reversed(range(len(messages))) if messages[i].get('role') == 'user'), 0)
+    return [{k: v for k, v in m.items() if k not in ('reasoning', 'reasoning_content')}
+            if i < boundary and m.get('role') == 'assistant' else m
+            for i, m in enumerate(messages)]
 
 
 def refresh_repository_handoff(messages, instructions):
@@ -58,7 +67,7 @@ def _artifact_entries(value):
 
 
 def model_tool_output(output, save_output):
-    """Keep native artifact bytes in durable storage rather than the model prompt."""
+    """Keep artifact bytes out of prompts and distinguish child-local output."""
     try:
         data = json.loads(output)
     except (ValueError, TypeError):
@@ -69,10 +78,24 @@ def model_tool_output(output, save_output):
     for artifact in _artifact_entries(data):
         artifact.pop('content')
         changed = True
-    if not changed:
+    def strip(value):
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        if isinstance(value, dict):
+            return {key: strip(item) for key, item in value.items()}
+        if isinstance(value, str):
+            return _WORKER_OUTPUT_PATH.sub(
+                '[child workspace output. Use read_child_artifact for exported files or verify at the source.]',
+                value)
+        return value
+
+    # A top-level outputArtifact is the parent copy created here or by compaction.
+    model_data = {key: value if key == 'outputArtifact' else strip(value) for key, value in data.items()}
+    if changed:
+        model_data['outputArtifact'] = save_output(output)
+    elif model_data == data:
         return output
-    data['outputArtifact'] = save_output(output)
-    return json.dumps(data, ensure_ascii=False)
+    return json.dumps(model_data, ensure_ascii=False)
 
 
 def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=()):

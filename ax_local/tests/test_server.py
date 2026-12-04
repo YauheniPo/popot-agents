@@ -14,17 +14,66 @@ from ax_local.api.server import kind_control_plane_host, make_server
 
 
 class AxServerTests(unittest.TestCase):
-    def test_api_reuses_one_ax_tunnel_for_all_cli_calls(self):
+    def test_sophea_primary_profile_for_new_roles_and_saved_sessions(self):
+        environment = {
+            'AX_LOCAL_WORKER_IMAGE': 'worker@sha256:' + 'a' * 64, 'AX_LOCAL_BASE_URL': 'http://proxy.test/v1',
+            'AX_LOCAL_SESSION_BACKEND': 'file', 'AX_PRIMARY_PROFILE': 'sophea',
+            'SOPHEA_API_KEY': 'private-sophea-key',
+            'HARNESS2_IMPROVER_PROFILE': 'sophea',
+            'OMNIROUTE_CLOUD_MODEL': 'ax-ollama', 'OMNIROUTE_API_KEY': 'saved-session-key',
+            'OLLAMA_LOCAL_MODEL': 'inkling-2-mini:latest',
+        }
+        with patch.dict(os.environ, environment, clear=True), \
+             patch('ax_local.api.server.create_server') as create:
+            server = make_server()
+        roles = create.call_args.kwargs['roles']
+        runners = create.call_args.args[0]
+        self.addCleanup(runners['sophea'].shutdown_worker_queue)
+        self.assertEqual({role['agent'] for role in roles.values()}, {'sophea'})
+        self.assertIs(server.delegation.runners['sophea'], runners['sophea'])
+        self.assertEqual(server.cron.roles['cron_demo']['agent'], 'sophea')
+        self.assertEqual(runners['omniroute_cloud'].model, 'ax-ollama')
+        local = runners['ollama_local']
+        self.assertEqual(local.model, 'inkling-2-mini:latest')
+        local_route = server.provider_routes[local.proxy_token]
+        self.assertEqual((local_route.base_url, local_route.api_key), ('http://host.docker.internal:11434/v1', None))
+        self.assertNotIn('omniroute_free', runners)  # No model configured for this old profile.
+        runner = runners['sophea']
+        for token in (runner.proxy_token, runner.harness2_environment['HARNESS2_PROXY_TOKEN']):
+            route = server.provider_routes[token]
+            self.assertEqual((route.base_url, route.model, route.api_key),
+                             ('https://platform.sophea.ai/api/v1', 'qwen4-max:free', 'private-sophea-key'))
+        with patch.dict(os.environ, {**environment, 'COGNEE_API_URL': 'http://memory.test',
+                                     'COGNEE_PASSWORD': 'memory-test-key'}, clear=True):
+            manifest = runner.task_manifest('0123456789abcdef', roles['analyst'])
+        self.assertNotIn('private-sophea-key', json.dumps(manifest))
+
+        del environment['SOPHEA_API_KEY']
+        with patch.dict(os.environ, environment, clear=True), self.assertRaisesRegex(ValueError, 'SOPHEA_API_KEY'):
+            make_server()
+
+    def test_default_free_combo_for_new_roles_and_direct_runner_for_saved_sophea(self):
+        from popot_agents.orchestrator.main import load_dotenv
+        environment = dict(AX_LOCAL_WORKER_IMAGE='worker@sha256:' + 'a' * 64, AX_LOCAL_BASE_URL='http://proxy.test/v1',
+                           AX_LOCAL_SESSION_BACKEND='file', SOPHEA_API_KEY='old', OMNIROUTE_API_KEY='new')
+        with patch.dict(os.environ, environment, clear=True), patch('ax_local.api.server.create_server') as create:
+            load_dotenv(Path(__file__).resolve().parents[2] / '.env.example')
+            server = make_server()
+        runners = create.call_args.args[0]
+        self.addCleanup(runners['omniroute_free'].shutdown_worker_queue)
+        self.assertEqual({r['agent'] for r in create.call_args.kwargs['roles'].values()}, {'omniroute_free'})
+        self.assertEqual(server.cron.roles['cron_demo']['agent'], 'omniroute_free')
+        self.assertEqual(server.delegation.runners['omniroute_free'].model, 'ax-free')
+        self.assertEqual(runners['sophea'].model, 'qwen4-max:free')
+
+    def test_api_leaves_discovered_tunnel_under_cli_management(self):
         from ax_local.api.server import configure_ax_server_tunnel
-        listing = ('CONTEXT LOCAL PORT REMOTE SERVICE PID STATUS CREATED\n'
-                   'kind-popot-ax 34967 ax-system/ax-server 123 Active now\n')
         with patch.dict(os.environ, {'AX_SERVER': ''}), \
-             patch('ax_local.api.server.subprocess.run', side_effect=[
-                 subprocess.CompletedProcess([], 0, ''),
-                 subprocess.CompletedProcess([], 0, listing)]) as run:
+             patch('ax_local.api.server.subprocess.run') as run:
             configure_ax_server_tunnel('kind-popot-ax', 'ate-demo-counter')
-            self.assertEqual(os.environ['AX_SERVER'], 'http://127.0.0.1:34967')
-        self.assertEqual(run.call_count, 2)
+            self.assertFalse(os.environ.get('AX_SERVER'))
+        self.assertEqual(run.call_args.args[0][-2:], ['get', 'tasks'])
+        self.assertEqual(run.call_count, 1)
 
     def test_api_keeps_an_already_configured_ax_tunnel(self):
         from ax_local.api.server import configure_ax_server_tunnel
@@ -34,15 +83,13 @@ class AxServerTests(unittest.TestCase):
             self.assertEqual(os.environ['AX_SERVER'], 'http://127.0.0.1:1')
         run.assert_not_called()
 
-    def test_api_fails_when_ax_has_no_active_server_tunnel(self):
+    def test_api_reports_failed_ax_warmup(self):
         from ax_local.api.server import configure_ax_server_tunnel
-        listing = 'CONTEXT LOCAL PORT REMOTE SERVICE PID STATUS CREATED\n'
+        failure = subprocess.CalledProcessError(1, ['ax', 'get', 'tasks'])
         with patch.dict(os.environ, {'AX_SERVER': ''}), \
-             patch('ax_local.api.server.subprocess.run', side_effect=[
-                 subprocess.CompletedProcess([], 0, ''),
-                 subprocess.CompletedProcess([], 0, listing)]):
-            with self.assertRaisesRegex(RuntimeError, 'active ax-server tunnel'):
-                configure_ax_server_tunnel('kind-popot-ax', 'ate-demo-counter')
+             patch('ax_local.api.server.subprocess.run', side_effect=failure), \
+             self.assertRaises(subprocess.CalledProcessError):
+            configure_ax_server_tunnel('kind-popot-ax', 'ate-demo-counter')
 
     def test_workflow_capacity_reserves_room_for_nested_specialists(self):
         from ax_local.api.server import AX_CONFIG
@@ -51,12 +98,47 @@ class AxServerTests(unittest.TestCase):
              self.assertRaisesRegex(ValueError, 'workflow.*worker capacity'):
             make_server()
 
+    def test_harness2_inherits_its_profile_model_unless_explicitly_overridden(self):
+        profiles = json.loads((Path(__file__).resolve().parents[2] / 'config/agents.json').read_text())
+        role = {'harness2': {'enabled': True}}
+        for profile, model, expected in [
+            (None, None, 'openrouter/example:free'),
+            (' ', ' ', 'openrouter/example:free'),
+            ('omniroute_free', 'ax-free', 'ax-free'),
+            ('sophea', None, 'qwen4-max:free'),
+        ]:
+            env = {'OMNIROUTE_FREE_MODEL': 'openrouter/example:free', 'OMNIROUTE_API_KEY': 'gateway',
+                   'SOPHEA_API_KEY': 'direct', 'AX_PRIMARY_PROFILE': 'omniroute_cloud'}
+            if profile is not None:
+                env['HARNESS2_IMPROVER_PROFILE'] = profile
+            if model is not None:
+                env['HARNESS2_IMPROVER_MODEL'] = model
+            with self.subTest(profile=profile, model=model), patch.dict(os.environ, env, clear=True):
+                runner, routes = SimpleNamespace(), {}
+                server_module.configure_harness2({'reviewer': role}, profiles, {'runner': runner}, routes)
+                settings = runner.harness2_environment
+                selected = routes[settings['HARNESS2_PROXY_TOKEN']]
+                self.assertEqual(settings['HARNESS2_IMPROVER_MODEL'], expected)
+                self.assertEqual((selected.name, selected.model), ((profile or '').strip() or 'omniroute_free', expected))
+
+    def test_harness2_rejects_invalid_routes_before_launch(self):
+        profiles = json.loads((Path(__file__).resolve().parents[2] / 'config/agents.json').read_text())
+        for settings, diagnostic in [
+            ({'HARNESS2_IMPROVER_PROFILE': 'ax-free'}, 'HARNESS2_IMPROVER_PROFILE'),
+            ({'OMNIROUTE_FREE_MODEL': 'ax-ollama'}, 'free model'),
+            ({'OMNIROUTE_FREE_MODEL': 'ax-free', 'HARNESS2_IMPROVER_MODEL': 'ax-ollama'}, 'free model'),
+        ]:
+            routes = {}
+            with self.subTest(settings=settings), patch.dict(os.environ, {'OMNIROUTE_API_KEY': 'gateway',
+                    **settings}, clear=True), self.assertRaisesRegex(ValueError, diagnostic):
+                server_module.configure_harness2({'reviewer': {'harness2': {'enabled': True}}}, profiles, {}, routes)
+            self.assertEqual(routes, {})
+
     def test_harness2_model_is_required_only_when_a_role_enables_it(self):
         environment = {
             'AX_LOCAL_WORKER_IMAGE': 'worker@sha256:' + 'a' * 64,
             'AX_LOCAL_BASE_URL': 'http://proxy.test/v1',
             'AX_LOCAL_SESSION_BACKEND': 'file',
-            'OMNIROUTE_FREE_MODEL': 'ax-free',
             'OMNIROUTE_CLOUD_MODEL': 'ax-ollama', 'OMNIROUTE_API_KEY': 'test-gateway-key',
         }
         role = {'agent': 'omniroute_cloud', 'instructions': '', 'tools': [], 'harness2': {'enabled': True}}
@@ -67,7 +149,7 @@ class AxServerTests(unittest.TestCase):
             with self.subTest(value=value), patch.dict(os.environ, selected_env, clear=True), \
                  patch('ax_local.api.server.load_roles', return_value={'reviewer': role, 'planner': dict(role)}), \
                  patch('ax_local.api.server.create_server') as create:
-                with self.assertRaisesRegex(ValueError, 'HARNESS2_IMPROVER_MODEL.*\\.env'):
+                with self.assertRaisesRegex(ValueError, 'OMNIROUTE_FREE_MODEL'):
                     make_server()
                 create.assert_not_called()
         disabled = {**role, 'harness2': {'enabled': False}}
@@ -86,7 +168,6 @@ class AxServerTests(unittest.TestCase):
             'AX_LOCAL_SESSION_BACKEND': 'file',
             'OMNIROUTE_FREE_MODEL': 'ax-free', 'OMNIROUTE_CLOUD_MODEL': 'ax-ollama',
             'OMNIROUTE_API_KEY': 'private-gateway-key',
-            'HARNESS2_IMPROVER_MODEL': 'ax-free',
         }
         roles = {'reviewer': {'agent': 'omniroute_cloud', 'instructions': '', 'tools': [],
                               'harness2': {'enabled': True}},
@@ -195,7 +276,7 @@ class AxServerTests(unittest.TestCase):
             "AX_LOCAL_BASE_URL": "http://172.18.0.5:8004/v1",
             "AX_LOCAL_SESSION_BACKEND": "file",
         }
-        with patch.dict(os.environ, environment), patch("ax_local.api.server.create_server") as create:
+        with patch.dict(os.environ, environment, clear=True), patch("ax_local.api.server.create_server") as create:
             server = make_server()
         roles = create.call_args.kwargs["roles"]
         self.assertEqual(roles["backend_engineer"]["agent"], "omniroute_cloud")
@@ -310,6 +391,7 @@ class FakeProxy:
 class FakeServer:
     def __init__(self, delegation=None):
         self.provider_routes = {'a2a': SimpleNamespace(name='a2a')}
+        self.model_routes = server_module.LiveModelRoutes()
         self.worker_managers = [SimpleNamespace(recover_workers=lambda: None,
                                                 worker_pool=None)]
         self.delegation = delegation

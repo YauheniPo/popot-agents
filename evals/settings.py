@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 
+from ax_local.omniroute import gateway_eval_providers
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters, validate_workflow_policy
 
 
@@ -11,6 +12,19 @@ def positive_count(value):
     if value < 1:
         raise ValueError('Count must be a positive integer')
     return value
+
+
+def gateway_providers(root):
+    providers = json.loads((root / 'config/omniroute/settings.json').read_text())['providers']
+    profiles = json.loads((root / 'config/agents.json').read_text())
+    return gateway_eval_providers(providers, profiles)
+
+
+def direct_profile(model, providers):
+    route, separator, _ = model.partition('/')
+    if separator and route not in providers:
+        return route.replace('-', '_')
+    return None
 
 
 def validate_config(settings):
@@ -33,8 +47,8 @@ def validate_config(settings):
                 or name in names):
             raise ValueError('x-evals variant names must be unique safe directory names')
         names.add(name)
-        if not isinstance(variant['model'], str) or not variant['model'].strip():
-            raise ValueError('x-evals variant model must be nonempty')
+        if not isinstance(variant['model'], str) or not re.fullmatch(r'[^/\s*]+/[^\s*]+', variant['model']):
+            raise ValueError('x-evals variant model must name an explicit provider/model')
         validate_model_parameters(variant['parameters'])
     if not isinstance(settings['baseline'], str) or settings['baseline'] not in names:
         raise ValueError('x-evals.baseline must name one of the variants')

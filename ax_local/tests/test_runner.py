@@ -163,6 +163,23 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual(command.call_args_list[0].args[2:], command.call_args_list[1].args[2:])
         self.assertEqual(result['answer'], 'done')
 
+    def test_stream_enforces_the_configured_response_line_limit(self):
+        from ax_local.worker.remote_client import RESPONSE_PREFIX
+        real_popen = subprocess.Popen
+        payload = {'answer': 'x' * 100}
+        response = RESPONSE_PREFIX + json.dumps(payload)
+
+        def spawn(*args, **kwargs):
+            return real_popen([sys.executable, '-c', 'import sys; print(sys.argv[1])', response], **kwargs)
+
+        with patch('ax_local.api.ax_runner.subprocess.Popen', side_effect=spawn):
+            with patch.dict(RUNTIME['limits'], socket_message_bytes=len(response) + 1):
+                result = self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None)
+                self.assertEqual(json.loads(result.stdout.removeprefix(RESPONSE_PREFIX)), payload)
+            with patch.dict(RUNTIME['limits'], socket_message_bytes=len(response)):
+                with self.assertRaisesRegex(AgentRunError, 'worker response is too large'):
+                    self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None)
+
     def test_stream_failure_keeps_bounded_redacted_stderr_and_does_not_retry(self):
         from ax_local.api.delegation import _worker_failure
         secret = 'fixture-stream-capability'
@@ -294,9 +311,12 @@ class AxRunnerTests(unittest.TestCase):
         self.assertFalse(any('--consume' in c.args for c in command.call_args_list))
 
     def test_oversized_request_is_rejected_before_any_remote_side_effect(self):
-        with patch.object(self.runner, '_remote_command') as command:
+        payload = {'messages': ['я' * 128]}
+        limit = len(json.dumps(payload, ensure_ascii=False).encode())
+        with patch.dict(RUNTIME['limits'], socket_message_bytes=limit), \
+             patch.object(self.runner, '_remote_command') as command:
             with self.assertRaisesRegex(AgentRunError, 'too large'):
-                self.runner.remote('task', {'messages': ['я' * RUNTIME['limits']['socket_message_bytes']]})
+                self.runner.remote('task', payload)
         command.assert_not_called()
 
     def test_metrics_role_is_task_identity_and_defaults_to_unassigned(self):

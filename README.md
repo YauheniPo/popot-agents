@@ -21,9 +21,8 @@ You can run the shell examples from any directory in this Git checkout.
 cd "$(git rev-parse --show-toplevel)" && (test -f .env || cp .env.example .env)
 ```
 
-Set `POPOT_DB_PASSWORD` and the credentials and models for your roles in the root
-`.env`. OmniRoute roles also need its dashboard password, gateway key and upstream
-keys. Then start AX:
+Set `POPOT_DB_PASSWORD`, the OmniRoute dashboard password, gateway key and
+upstream keys in the root `.env`. The default combo uses `SOPHEA_API_KEY` for its first model. Then start AX:
 
 ```bash
 bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
@@ -85,7 +84,7 @@ runtime-evals описаны в [руководстве evals](evals/README.md).
 Сравнение моделей и параметров на одинаковых сценариях:
 
 ```bash
-cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness4
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness
 ```
 
 После сбоя: та же команда с `--resume` продолжает публикацию сохранённых
@@ -229,7 +228,7 @@ The optional `nous` profile retains its provider-default reasoning setting,
 but Solar Mini 4 is excluded from AX combos after malformed tool arguments in
 the 2026-10-20 experiment.
 Ollama's configured `qwen2.5-coder:14b` does not advertise a separate thinking
-mode. Planner, tech lead, backend, frontend, code review and QA use `omniroute_cloud` with
+mode. When `AX_PRIMARY_PROFILE` is empty, planner, tech lead, backend, frontend, code review and QA use `omniroute_cloud` with
 `OMNIROUTE_CLOUD_MODEL=ax-ollama`. The AX provider proxy forwards requests to
 OmniRoute, which selects the configured Ollama Cloud targets. Direct profiles
 remain available for explicit assignments.
@@ -256,10 +255,9 @@ budgets and multi-turn behavior for that exact model.
 Changing `NVIDIA_MODEL` configures the `nvidia_nim` profile. To use it in AX,
 set the relevant role's `agent` to `nvidia_nim` in `config/roles/` and rebuild.
 
-AX uses the role's profile from `config/agents.json`: its
-`model_env` names the model variable in `.env`, and `model_parameters` reaches
-the worker via `HARNESS_MODEL_PARAMETERS_JSON`. Delegated and scheduled tasks
-use their own role's profile. These are deployment settings, not additional
+AX loads the effective profile from `config/agents.json`. A profile can pin
+`HARNESS_MODEL` or read a model name from `model_env`. Its `model_parameters`
+reach the worker via `HARNESS_MODEL_PARAMETERS_JSON`. These are deployment settings, not additional
 `run_task` arguments. Rebuild after editing the profile (`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`
 for AX); new workers receive the settings.
 
@@ -291,23 +289,22 @@ checkpoint for retry and returns HTTP 503. After Task deletion, only the saved
 transcript is restored in a new worker. See
 [AX session lifecycle](ax_local/README.md#suspend-и-продолжение-сессии).
 AX limits each API process to 10 created workers, including suspended sessions.
-New worker starts wait in FIFO order for up to 3600 seconds; continuation of an
+New worker starts wait in FIFO order for up to 5400 seconds. Continuation of an
 existing worker does not acquire another slot. The shared MCP upstream budget
-is 7200 seconds to cover queueing, startup and the model turn. See
+is 28800 seconds to cover queueing, startup and the workflow. See
 [AX worker queue](ax_local/README.md#лимит-worker-и-очередь-запуска).
-Model requests keep a 120-second socket timeout to cover OmniRoute's 105-second
-fallback budget. Harness retries default to zero: the gateway already switches
-providers, so a failed chain is not repeated in full. The remaining turn budget
-still caps every request; partial-result finalization remains available. Direct
-provider deployments can configure `model.request_retries` if needed.
-Successful MCP output longer than 24,000 characters is saved in full under
+Model requests have a socket timeout of up to 1800 seconds, bounded by the
+remaining turn time. OmniRoute applies the fallback budgets from
+`config/omniroute/combos.json`. Harness retries transient errors within
+`model.request_retry_window_seconds`.
+Successful MCP output longer than 48,000 characters is saved in full under
 `.tool-results/` in the sandbox. The model receives a preview and path, and can use
 `read_tool_output` (available whenever MCP tools are present) to read later pages.
-`read_file` also accepts zero-based character `offset` and `limit` (up to 24,000).
+`read_file` also accepts zero-based character `offset` and `limit` (up to 48,000).
 These artifacts survive DATA snapshots with the workspace. Shell output still uses
 its preview limit; redirect large command logs to a workspace file and page it.
-History/checkpoints allow 2,000,000 UTF-8 bytes, with a 16 MiB socket envelope and an
-8 MiB AX model-proxy request limit. These are finite limits, not automatic history
+History/checkpoints allow 8,000,000 UTF-8 bytes, with a 32 MiB socket envelope and a
+16 MiB AX model-proxy request limit. These are finite limits, not automatic history
 summarization; the selected model's context window remains an independent limit.
 Longer snapshot retention also keeps worker slots occupied longer. API restarts
 still do not recover in-flight delegated calls automatically.
@@ -344,7 +341,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/63 порешай проблемы и комменты и порезолвь их и подготовь к merge и sonarqube все порешай и подтяни main, порезолвь конфликты и https://github.com/YauheniPo/popot-agents/security/code-scanning
+https://github.com/YauheniPo/popot-agents/pull/63 порезолвь все комменты и исправь по актуальным комментам и sonarqube test covearge 100% должен быть
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
@@ -387,8 +384,15 @@ before sending, without dropping or replacing characters. The API's configured
 message length limit still applies (`limits.message_chars`, currently 30000).
 
 `TASK` is the request. Empty `ROLE` uses `config/runtime.json → mcp.default_role`;
-set a role such as `backend_engineer` to select it explicitly. Empty `SESSION_ID`
-starts a new session; set it to a returned ID to continue an existing session.
+set a role such as `backend_engineer` to select it explicitly.
+With one full GitHub PR URL and an empty `SESSION_ID`, the launcher looks for
+suspended, unfinished root sessions for that role whose saved report references
+the same PR. In a terminal, choose a session by number or enter `0` to start
+fresh. In batch mode, available choices are printed and the launcher exits
+with status 2 before starting work. Set `SESSION_ID=<id>` to continue or
+`NEW_SESSION=true` to start fresh. Requests with no matches start normally.
+An explicit `CALL_ID` skips discovery so a retry reaches the original request.
+MCP clients can use `list_chats(task=...)` for read-only discovery.
 Set `DISABLE_DELEGATION=true` to make the selected agent work alone with its own
 tools. This is fixed for the session; omit it when continuing that session.
 For example:
@@ -477,13 +481,13 @@ Waiting for durable children (`child_pending`) does not trigger memory extractio
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
 
-[config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults: eight turns,
-900 seconds per turn, 7200 seconds including startup, two unchanged partial
+[config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults of sixteen turns,
+1800 seconds per turn, 14400 seconds including startup, two unchanged partial
 outcomes without new tool receipts before stopping, and four concurrent workflows.
 Roles may override `max_turns`, `total_seconds`, `turn_seconds`, `max_no_progress`,
 `verification_reserve_seconds` and `max_child_recoveries`. The default verification
-reserve is 1800 seconds; a child can recover twice from its turn limit, with new
-check receipts required for the second recovery.
+reserve is 3600 seconds. A child can recover up to four times from its turn
+limit. Each recovery after the first requires new check receipts.
 `max_concurrent` is always server-wide. `partial` resumes internally from the
 checkpoint; blockers and failures return immediately. Completion requires reported
 evidence; delegated implementation also requires completed reviewer and QA receipts.
@@ -590,7 +594,7 @@ The worker emits a `skills_loaded` event containing names and prompt size.
 Scripts are bundled but never executed by the loader; skills do not grant tools
 or change permissions. Unknown paths, duplicates, symlinks and oversized content
 fail validation. The total skill prompt budget is
-`limits.skill_prompt_bytes` in `config/runtime.json` (currently 262144 bytes).
+`limits.skill_prompt_bytes` in [config/runtime.json](config/runtime.json).
 
 The selected files are baked into the images. After changing skills, rebuild:
 
@@ -632,9 +636,9 @@ The feature team roles are:
 | `qa_engineer` | Test scenarios, executable checks and regression risks | Workspace, bash/file tools, Fetch/Git and read-only GitHub MCP; Node.js/npm and Python Playwright/Chromium |
 | `project_operator` | Analyze local services, model routing, metrics, memory and pods; prepare and apply reviewed local changes | Real Holmes jobs, project inspection/change tools, PromQL and Cognee memory; no shell or worker admin credentials |
 
-The `chat` and `analyst` roles also remain available. `analyst` uses the
-`omniroute_free` profile; planner, tech lead, backend, frontend, code review, security and QA use `omniroute_cloud`. Change a role's `agent` field to another configured
-profile if needed, and set that profile's model and credentials in `.env`.
+The `chat` and `analyst` roles also remain available. All roles use the primary
+profile selected in `.env`. Clear `AX_PRIMARY_PROFILE` to use each role’s
+configured `agent` profile.
 
 Select any configured role explicitly; its coordination settings determine whether it owns an autonomous workflow.
 
@@ -1040,13 +1044,14 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 ## Select a model and provider
 
-Set model names and credentials in `.env`, then assign the profile to a role's
-`agent` field in `config/roles/`. AX creates provider routes for profiles used
-by roles. Missing settings for a selected provider fail API startup. Delegated and
-scheduled work uses the receiving role's own profile.
+The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
+`OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
+OmniRoute tries Sophea Qwen4 Max Free first, then local Ollama Inkling 2 Mini, NVIDIA Nemotron and OpenRouter North Mini Code. Existing sessions
+use their saved profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
 | --- | --- | --- |
+| `sophea` | Sophea chat API, `qwen4-max:free` | `SOPHEA_API_KEY` |
 | `openrouter` | OpenRouter chat API | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` |
 | `omniroute_free` | Local OmniRoute gateway | `OMNIROUTE_API_KEY`, `OMNIROUTE_FREE_MODEL` |
 | `omniroute_cloud` | OmniRoute combo for code | `OMNIROUTE_API_KEY`, `OMNIROUTE_CLOUD_MODEL` |
@@ -1063,13 +1068,12 @@ profile's `HARNESS_BASE_URL` if your host uses another endpoint. AX uses the HTT
 harness and does not deploy custom Claude/Hermes CLI images. The old standalone
 Docker profiles `ollama_claude` and `ollama_claude_local` have been removed.
 
-For routing across free provider models, follow the optional
+For routing across free provider models, follow the
 [OmniRoute setup for AX](ax_local/README.md#omniroute-для-ax). It uses named
 combos of explicitly selected models, recorded in `config/omniroute/combos.json`.
-Planner, tech lead, engineers, QA and the reviewer use `ax-ollama`; other configured roles use
-`ax-free`. The launcher provisions the gateway from the repository configuration
-and `.env` secrets before starting AX. Assign those roles to another configured
-profile to run without OmniRoute.
+With per-role routing, engineers use `ax-ollama` and chat uses `ax-free`.
+The launcher provisions the gateway from the repository configuration and
+`.env` secrets before starting AX.
 
 ## Local checks
 

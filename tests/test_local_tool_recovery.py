@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from popot_agents import tools
+from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker.http_harness import run_http
 
 
@@ -60,11 +61,12 @@ class LocalToolRecoveryTests(unittest.TestCase):
         for value in ('../repo', '/workspace/repo', 'nested/repo', '', 'x' * 81):
             self.assertIsNone(re.fullmatch(pattern, value))
 
-    def test_repeated_invalid_arguments_stop_without_a_third_model_request(self):
-        answer = self.run_turn(['../repo', '../repo'], rounds=2)
+    def test_repeated_invalid_arguments_stop_at_the_configured_limit(self):
+        limit = RUNTIME['workflow']['max_no_progress']
+        answer = self.run_turn(['../repo'] * limit, rounds=limit)
         self.assertIn('Tool input requires reconciliation', answer)
         self.command.assert_not_called()
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.requests), limit)
 
     def test_disallowed_tool_never_executes_and_model_receives_the_rejection(self):
         self.assertEqual(self.run_turn(['repo'], allowed=[]), 'done')

@@ -31,7 +31,8 @@ class ComposeProvisioningTests(unittest.TestCase):
                 '--profile', 'omniroute', 'config', '--format', 'json'],
                 cwd=temporary,
                 env={key: value for key, value in os.environ.items()
-                     if not key.startswith('COMPOSE_')} | {'POPOT_OMNIROUTE_CONFIG_SHA256': 'fixture-config-hash'},
+                     if not key.startswith('COMPOSE_')} | {'POPOT_OMNIROUTE_CONFIG_SHA256': 'fixture-config-hash',
+                                                          'POPOT_OMNIROUTE_ROUTE_SHA256': 'fixture-route-hash'},
                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         services = json.loads(result.stdout)['services']
@@ -44,6 +45,7 @@ class ComposeProvisioningTests(unittest.TestCase):
         self.assertEqual(services['omniroute']['depends_on']['omniroute-tls-init']['condition'],
                          'service_completed_successfully')
         self.assertEqual(services['omniroute-init']['environment']['OMNIROUTE_URL'], 'https://omniroute:20128')
+        self.assertEqual(services['omniroute']['labels']['popot.route.sha256'], 'fixture-route-hash')
         bootstrap = services['omniroute-init']
         self.assertEqual(bootstrap['environment']['POPOT_OMNIROUTE_CONFIG_SHA256'], 'fixture-config-hash')
         self.assertIn('--evals-config', bootstrap['command'])
@@ -85,8 +87,10 @@ class UpScriptTests(unittest.TestCase):
         shutil.copyfile(SOURCE, self.ax / "up.sh")
         shutil.copyfile(SOURCE.parent / 'compose.sh', self.ax / 'compose.sh')
         shutil.copyfile(SOURCE.parent / 'omniroute.py', self.ax / 'omniroute.py')
+        shutil.copyfile(SOURCE.parent / 'omniroute_run_cooldown.mjs', self.ax / 'omniroute_run_cooldown.mjs')
         config = self.root / 'config'
         config.mkdir()
+        (config / 'agents.json').write_text('{}')
         (config / 'roles').mkdir()
         (config / 'roles/analyst.json').write_text(json.dumps({'agent': 'omniroute_free'}))
         (config / 'omniroute').mkdir()
@@ -143,6 +147,10 @@ class UpScriptTests(unittest.TestCase):
         docker = fake_bin / "docker"
         docker.write_text(
             "#!/usr/bin/env bash\n"
+            "if [[ \" $* \" == *' config --format json api '* ]]; then\n"
+            "  printf '{\"services\":{\"api\":{\"environment\":%s}}}\\n' \"$TEST_API_ENV\"\n"
+            "  exit 0\n"
+            "fi\n"
             "printf 'docker %s\\n' \"$*\" >> \"$CALLS\"\n"
             "if [[ -n ${OMNIROUTE_HASH_FILE:-} ]]; then printf '%s' \"${POPOT_OMNIROUTE_CONFIG_SHA256:-}\" > \"$OMNIROUTE_HASH_FILE\"; fi\n"
             "if [[ $1 == inspect ]]; then\n"
@@ -166,7 +174,7 @@ class UpScriptTests(unittest.TestCase):
         )
         kubectl.chmod(0o755)
         self.env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}",
-                    "CALLS": str(self.calls)}
+                    "CALLS": str(self.calls), "TEST_API_ENV": "{}"}
 
     def run_up(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(self.ax / "up.sh")], env=self.env,
@@ -236,6 +244,22 @@ class UpScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('compose.omniroute.yaml', self.calls.read_text())
 
+    def test_direct_roles_can_use_the_gateway_for_the_primary_or_improver_profile(self):
+        for settings, enabled, gateway in [
+            ({'AX_PRIMARY_PROFILE': 'omniroute_free'}, False, True),
+            ({}, True, True),
+            ({'HARNESS2_IMPROVER_PROFILE': 'sophea'}, True, False),
+            ({'HARNESS2_IMPROVER_PROFILE': 'omniroute_free'}, False, False),
+        ]:
+            with self.subTest(settings=settings, enabled=enabled):
+                (self.root / 'config/roles/analyst.json').write_text(
+                    json.dumps({'agent': 'openrouter', 'harness2': {'enabled': enabled}}))
+                self.calls.write_text('')
+                result = subprocess.run(['bash', str(self.ax / 'compose.sh'), 'config'],
+                    env={**self.env, 'TEST_API_ENV': json.dumps(settings)}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual('compose.omniroute.yaml' in self.calls.read_text(), gateway)
+
     def test_compose_wrapper_selects_omniroute_provisioning(self):
         self.prepare_local()
         result = subprocess.run(['bash', str(self.ax / 'compose.sh'), 'config'],
@@ -251,7 +275,7 @@ class UpScriptTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         original = fingerprint.read_text()
         self.assertEqual(len(original), 64)
-        for relative in ('config/omniroute/settings.json', 'config/omniroute/combos.json',
+        for relative in ('config/agents.json', 'config/omniroute/settings.json', 'config/omniroute/combos.json',
                          'evals/config.json', 'ax_local/omniroute.py'):
             with self.subTest(path=relative):
                 path = self.root / relative

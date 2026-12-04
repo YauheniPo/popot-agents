@@ -14,7 +14,7 @@ class BashToolTests(unittest.TestCase):
     def test_requested_timeout_cannot_extend_runtime_or_caller_deadline(self):
         hard_limit = RUNTIME['timeouts']['tool_command_seconds']
         for requested, caller, expected in ((50, 20, .05), ('120000', 900, min(120, hard_limit)),
-                ('300000', 900, hard_limit), (10**9, 500, hard_limit),
+                ('300000', 900, min(300, hard_limit)), (10**9, 500, min(500, hard_limit)),
                 (50, .01, .01), (250, None, min(.25, hard_limit)), (None, 20, min(20, hard_limit))):
             with self.subTest(requested=requested, caller=caller), \
                     patch.object(tools, '_run_command', return_value='exit_code=0\nverified') as run:

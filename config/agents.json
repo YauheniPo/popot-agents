@@ -1,4 +1,16 @@
 {
+  "sophea": {
+    "session_mode": "http",
+    "environment": {
+      "HARNESS_BASE_URL": "https://platform.sophea.ai/api/v1",
+      "HARNESS_API_KEY_ENV": "SOPHEA_API_KEY",
+      "HARNESS_MODEL": "qwen4-max:free"
+    },
+    "model_parameters": {
+      "max_tokens": 8192,
+      "reasoning_effort": "high"
+    }
+  },
   "openrouter": {
     "session_mode": "http",
     "environment": {
@@ -28,12 +40,7 @@
     "model_env": "OMNIROUTE_FREE_MODEL",
     "model_parameters": {
       "max_tokens": 8192,
-      "reasoning": {
-        "enabled": false
-      },
-      "chat_template_kwargs": {
-        "enable_thinking": false
-      }
+      "reasoning_effort": "high"
     }
   },
   "omniroute_cloud": {

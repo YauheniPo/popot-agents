@@ -8,9 +8,14 @@ from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker import mcp_client
 from popot_agents.worker.http_harness import run_http
 from popot_agents.worker.delegation_policy import delegation_instructions
+
+
+TEST_TURN_SECONDS = 900
+TEST_FINAL_RESERVE_SECONDS = 120
 
 
 class AgentReliabilityTests(unittest.TestCase):
@@ -657,6 +662,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertIn('retry', recovery.lower())
 
     def test_result_contract_supplies_actual_artifact_budget_and_skip_evidence(self):
+        from popot_agents.artifacts import MAX_ARTIFACTS
         from popot_agents.runtime_config import RUNTIME
         for budget in (12345, 23456):
             with self.subTest(budget=budget), patch.dict(RUNTIME['limits'], tool_output_chars=budget):
@@ -664,7 +670,7 @@ class AgentReliabilityTests(unittest.TestCase):
             contract = next(message['content'] for message in bodies[0]['messages']
                             if message['role'] == 'system' and 'remaining_work' in message['content'])
             self.assertIn(f'{budget} bytes', contract)
-            self.assertIn('16 files', contract)
+            self.assertIn(f'{MAX_ARTIFACTS} files', contract)
             self.assertIn('/workspace/research', contract)
             self.assertIn('skip reasons', contract)
             self.assertIn('count differences', contract)
@@ -691,7 +697,7 @@ class AgentReliabilityTests(unittest.TestCase):
         remaining = ' '.join(state['outcome']['remaining_work'])
         self.assertIn('repository', remaining)
         self.assertIn('revision', remaining)
-        self.assertNotIn('24000 bytes', remaining)
+        self.assertNotIn(f"{RUNTIME['limits']['tool_output_chars']} bytes", remaining)
 
     def test_dirty_repository_recovery_allows_a_failing_partial_checkpoint(self):
         from popot_agents.tools import ToolExecutionError
@@ -702,7 +708,7 @@ class AgentReliabilityTests(unittest.TestCase):
         remaining = ' '.join(state['outcome']['remaining_work'])
         self.assertIn('partial checkpoint', remaining)
         self.assertIn('failing tests', remaining)
-        self.assertNotIn('24000 bytes', remaining)
+        self.assertNotIn(f"{RUNTIME['limits']['tool_output_chars']} bytes", remaining)
 
     def test_fileless_coordinator_delegates_artifact_handling(self):
         _, _, bodies = self.run_sequence([self.result()],
@@ -826,7 +832,7 @@ class AgentReliabilityTests(unittest.TestCase):
             role={'name': 'code_reviewer', '_workflow_coordinator': True, 'tools': []})
         self.assertEqual(json.dumps(state['outcome']).count('Missing regression test'), 1)
 
-    def run_sequence(self, replies, *, delegate=None, clock=None, timeout=900, role=None, state=None, env=None, run_context=None):
+    def run_sequence(self, replies, *, delegate=None, clock=None, timeout=TEST_TURN_SECONDS, role=None, state=None, env=None, run_context=None):
         from ax_local.worker.delegation import make_tools
         bodies = []
         tools = make_tools({'AX_DELEGATION_URL': 'http://fake', 'AX_DELEGATION_TOKEN': 'test',
@@ -839,9 +845,15 @@ class AgentReliabilityTests(unittest.TestCase):
             message = replies.pop(0)
             if callable(message):
                 message = message()
-            return io.BytesIO(json.dumps({'choices': [{'message': message}]}).encode())
+            choice = {'message': message}
+            if isinstance(message, tuple):
+                choice['message'], choice['finish_reason'] = message
+            return io.BytesIO(json.dumps({'choices': [choice]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake',
                                     'HARNESS_TURN_TIMEOUT_SECONDS': str(timeout), **(env or {})}, clear=True), \
+             patch.dict(RUNTIME['workflow'], max_no_progress=2), \
+             patch.dict(RUNTIME['model'], final_answer_reserve_seconds=TEST_FINAL_RESERVE_SECONDS,
+                        final_answer_reserve_divisor=3), \
              patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: clock[0] if clock else 0), \
              patch('popot_agents.worker.http_harness.request.urlopen', side_effect=response), \
              redirect_stderr(io.StringIO()):
@@ -1125,7 +1137,7 @@ class AgentReliabilityTests(unittest.TestCase):
         from unittest.mock import Mock
         clock = [0]
         def first():
-            clock[0] = 740  # 40s work remain, plus the parent's 120s final reserve.
+            clock[0] = TEST_TURN_SECONDS - TEST_FINAL_RESERVE_SECONDS - 40
             return self.delegate_call()
         delegate = Mock(return_value=json.dumps({'sessionId': 'a'*16, 'role': 'qa_engineer',
                          'state': 'TASK_STATE_COMPLETED', 'answer': 'done'}))
@@ -1141,7 +1153,7 @@ class AgentReliabilityTests(unittest.TestCase):
         from unittest.mock import Mock
         clock = [0]
         def first():
-            clock[0] = 740
+            clock[0] = TEST_TURN_SECONDS - TEST_FINAL_RESERVE_SECONDS - 40
             return self.delegate_call()
         delegate = Mock(return_value='{}')
         answer, state, _ = self.run_sequence([first, self.result(answer='All tests passed')],
@@ -1523,6 +1535,8 @@ class AgentReliabilityTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': message}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake',
                                     'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
+             patch.dict(RUNTIME['model'], final_answer_reserve_seconds=20, final_answer_reserve_divisor=3), \
+             patch.dict(RUNTIME['timeouts'], min_turn_seconds=2), \
              patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: clock[0]), \
              patch('popot_agents.worker.http_harness.request.urlopen', side_effect=response), \
              redirect_stderr(io.StringIO()):

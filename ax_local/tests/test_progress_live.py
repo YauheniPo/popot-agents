@@ -79,7 +79,7 @@ import popot_agents.worker.http_harness as harness
 def respond(call, timeout):
     body = json.loads(call.data)
     assert body['reasoning'] == {'effort': 'high', 'exclude': False}, 'reasoning was not forwarded'
-    return io.BytesIO(json.dumps({'choices': [{'message': {
+    return io.BytesIO(json.dumps({'model': 'provider-model', 'choices': [{'message': {
         'role': 'assistant', 'content': 'reasoning-live-result',
         'reasoning': 'Provider reasoning fixture.',
         'reasoning_details': [{'type': 'reasoning.summary', 'summary': 'Provider summary fixture.'}]
@@ -106,7 +106,7 @@ class LiveAXProgressTests(unittest.TestCase):
                 result = chat.send('deterministic reasoning check', timeout_seconds=30)
             self.assertEqual(result['answer'], 'reasoning-live-result')
             events = [json.loads(message) for message in messages]
-            expected = {'event': 'assistant_reasoning', 'round': 1,
+            expected = {'event': 'assistant_reasoning', 'round': 1, 'model': 'provider-model',
                         'reasoning': 'Provider reasoning fixture.',
                         'reasoning_details': [{'type': 'reasoning.summary', 'summary': 'Provider summary fixture.'}]}
             self.assertIn(expected, events)
@@ -141,12 +141,15 @@ class LiveAXProgressTests(unittest.TestCase):
                 events = [json.loads(m) for m in messages]
                 self.assertTrue(any(e.get('agent_role') == 'code_reviewer' and e.get('name') == 'mcp__github__pull_request_read' for e in events))
                 self.assertTrue(any(e.get('agent_role') == 'code_reviewer' and e.get('name') == 'read_file' for e in events))
+                child_events = [{key: value for key, value in event.items()
+                                 if key not in {'agent_session_id', 'parent_session_id', 'root_session_id'}}
+                                for event in events if event.get('agent_role') == 'code_reviewer']
                 self.assertIn({'event': 'assistant_message', 'content': 'Reviewing the diff now.',
-                               'agent_role': 'code_reviewer'}, events)
+                               'agent_role': 'code_reviewer', 'model': 'unused'}, child_events)
                 self.assertIn({'event': 'assistant_reasoning', 'reasoning': 'Provider reasoning fixture.',
-                               'agent_role': 'code_reviewer'}, events)
+                               'agent_role': 'code_reviewer', 'model': 'unused'}, child_events)
                 self.assertIn({'event': 'future_harness_event', 'detail': {'file': 'app.py', 'stage': 'review'},
-                               'agent_role': 'code_reviewer'}, events)
+                               'agent_role': 'code_reviewer', 'model': 'unused'}, child_events)
                 self.assertEqual(sum(e.get('agent_role') == 'code_reviewer' and e.get('name') == 'mcp__github__pull_request_read' for e in events), 1)
                 self.assertNotIn('PRIVATE', json.dumps(messages))
                 print('AX live delegated activity:', ' → '.join(messages))

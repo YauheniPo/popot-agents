@@ -763,10 +763,10 @@ def _shell_scripts(tokens):
     return []
 
 
-def _head_read(tokens):
+def _git_arguments(tokens):
     # executed_commands has already resolved wrappers and assignment prefixes.
     if not tokens or os.path.basename(tokens[0]) != 'git':
-        return False
+        return []
     rest = tokens[1:]
     while rest:
         head, separator, _ = rest[0].partition('=')
@@ -778,6 +778,11 @@ def _head_read(tokens):
             rest = rest[1:]
         else:
             break
+    return rest
+
+
+def _head_read(tokens):
+    rest = _git_arguments(tokens)
     if not rest or rest[0] != 'rev-parse':
         return False
     arguments = rest[1:]
@@ -794,6 +799,23 @@ def _rev_parse_head(command):
     return any(_head_read(tokens) for tokens in executed_commands(command))
 
 
+def _push_updated_ref(command, output):
+    if 'push' not in command:
+        return False
+    # Git's default and --porcelain formats use different ref-update flags;
+    # "=" is up to date and "!" is rejected.
+    updated = re.search(r'(?m)^[ \t]*(?:[+*-][ \t]+)?(?:\S+\.{2,3}\S+|\[new [^\]\n]+\])'
+                        r'[ \t]+\S+[ \t]+->[ \t]+\S+|^[ *+-]\t[^\t\n]*:[^\t\n]+\t'
+                        r'|^[ \t]*-[ \t]+\[deleted\][ \t]+\S+', output)
+    if not updated:
+        return False
+    for tokens in executed_commands(command):
+        args = _git_arguments(tokens)
+        if args[:1] == ['push'] and not {'--dry-run', '-n'}.intersection(args):
+            return True
+    return False
+
+
 def latest_checkout_head(receipts):
     """Read back the last successful local HEAD, including receipts from saved workers."""
     for receipt in reversed(receipts):
@@ -801,6 +823,21 @@ def latest_checkout_head(receipts):
                 and receipt.get('exitCode') == 0 and not receipt.get('revisionSource')
                 and re.fullmatch(_SHA, receipt.get('revision', '')) and _rev_parse_head(receipt.get('command', ''))):
             return receipt['revision']
+    return None
+
+
+def last_clean_checkout(messages, receipts):
+    """A cached checkout may replace a failed export only until another workspace write."""
+    writes = {'bash', 'run_checks', 'write_file', 'git_clone', 'download_file'}
+    local_calls = {c.get('id'): c['function']['name'] for m in messages for c in m.get('tool_calls', [])
+                   if c.get('function', {}).get('name') in writes}
+    call_id = next((m['tool_call_id'] for m in reversed(messages)
+                    if m.get('role') == 'tool' and m.get('tool_call_id') in local_calls), None)
+    receipt = next((r for r in reversed(receipts) if r.get('callId') == call_id), {})
+    if receipt.get('workingTreeClean') is True:
+        if receipt.get('tool') == 'run_checks' and receipt.get('source') == 'tool_result':
+            return receipt.get('revision')
+        return latest_checkout_head([receipt])
     return None
 
 
@@ -1002,10 +1039,10 @@ def observe_tool_result(name, arguments, output, call_id):
                 status = 'failed'
             elif exit_code == 0 and _pass_summary(text):
                 status = 'passed'
+        elif exit_code == 0 and _push_updated_ref(command, text):
+            kind, summary = 'publication', 'Git push returned a remote-ref update; verify the remote head and CI.'
         elif exit_code == 0 and re.search(r'\bgit\b[^\n;|&]*\bcommit\b', command) and re.search(r'(?m)^\[[^\]\n]+ [a-f0-9]{7,40}\]', text):
             kind, summary = 'commit', 'Git commit returned successfully; publication is separate.'
-        elif exit_code == 0 and re.search(r'\bgit\b[^\n;|&]*\bpush\b', command) and re.search(r'(?m)^\s+\S+\s+\S+\s+->\s+\S+', text):
-            kind, summary = 'publication', 'Git push returned a remote-ref update; verify the remote head and CI.'
         if _rev_parse_head(command):
             observed = {sha.lower() for sha in re.findall(
                 r'(?m)^(?:(?:HEAD|REV|REVISION|HEAD_SHA)=)?('+_SHA+r')\s*$', text)}
@@ -1021,7 +1058,9 @@ def observe_tool_result(name, arguments, output, call_id):
         if isinstance(sha, str) and re.fullmatch(_SHA, sha):
             revision = sha.lower()
             kind, summary = kind or 'revision', summary or 'Revision read-back observed in tool result.'
-        if re.search(r'"conclusion"\s*:', text):
+        pr_checks = (name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get_check_runs'
+                     and isinstance(data.get('check_runs'), list))
+        if pr_checks or re.search(r'"conclusion"\s*:', text):
             kind, summary = 'ci', 'GitHub check-run results observed; inspect individual conclusions.'
             records = data.get('check_runs', data.get('statusCheckRollup', []))
             records = [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
@@ -1034,6 +1073,14 @@ def observe_tool_result(name, arguments, output, call_id):
             elif records:
                 summary = 'CI pending: ' + ', '.join(str(r.get('name','check'))[:80] for r in records
                     if not r.get('conclusion'))[:250]
+            if pr_checks and not error:
+                if not records:
+                    summary = 'No check runs returned for this PR head.'
+                elif isinstance(data.get('total_count'), int) and data['total_count'] > len(records) and status == 'passed':
+                    status, summary = 'observed', 'Additional check runs were not returned on this page.'
+                sha = records[0].get('head_sha') if records else None
+                if isinstance(sha, str) and re.fullmatch(_SHA, sha) and all(r.get('head_sha') == sha for r in records):
+                    revision = sha.lower()
     if error:
         kind = kind or 'blocker'
         timed_out = name == 'bash' and str(data.get('error', '')).startswith('command timed out')
@@ -1055,6 +1102,11 @@ def observe_tool_result(name, arguments, output, call_id):
         'source':'tool_result', 'observedAt':datetime.now(timezone.utc).isoformat(),
         'outputSha256':hashlib.sha256(output.encode()).hexdigest(),
         'summary':summary[:320]}
+    if kind == 'ci' and name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get_check_runs' and not error:
+        records = data.get('check_runs')
+        if isinstance(records, list) and (revision or all(isinstance(r, dict) and not r.get('head_sha') for r in records)):
+            if pull := _pull_reference(data, arguments):
+                receipt.update(revisionSource='pr_checks', repository=pull[0], pullRequest=pull[1])
     if revision:
         receipt['revision'] = revision
         if content_reference:
@@ -1067,7 +1119,12 @@ def observe_tool_result(name, arguments, output, call_id):
                 receipt['repository'], receipt['pullRequest'] = pull
     if exit_code is not None:
         receipt['exitCode'] = exit_code
-    dirty = re.findall(r'(?m)^DIRTY=(\d+)\s*$', text)
+    dirty = re.findall(r'(?m)^DIRTY(?:_COUNT)?=(\d+)\s*$', text)
+    if (not dirty and name == 'bash' and revision
+            and re.search(r'\bgit\s+status\s+--porcelain\s*\|\s*wc\s+-l\s*$', command)):
+        count = re.fullmatch(re.escape(revision) + r'\s*\n[ \t]*(\d+)\s*', body.strip())
+        if count:
+            dirty = [count[1]]
     if dirty:
         receipt['workingTreeClean'] = all(int(value) == 0 for value in dirty)
     if name == 'run_checks':
@@ -1084,6 +1141,8 @@ def observe_tool_result(name, arguments, output, call_id):
         receipt['commandSha256'] = hashlib.sha256(command.encode()).hexdigest()
     if kind == 'checks':
         receipt.update(_node_skips(text))
+        if name == 'bash' and exit_code == 0 and _push_updated_ref(command, text):
+            receipt['updatedRemoteRef'] = True
     if status == 'unknown':
         receipt['outcomeUnknown'] = True
     artifact = re.search(r'Full output: (\.tool-results/[a-f0-9]{32}\.txt)', text)
@@ -1098,7 +1157,14 @@ def observe_tool_result(name, arguments, output, call_id):
 def retain_evidence(existing, receipt):
     # The call ID deduplicates progress forwarded through several coordinators.
     key = (receipt['callId'], receipt['observedAt'])
-    return [r for r in existing if (r.get('callId'), r.get('observedAt')) != key][-MAX_RECEIPTS+1:] + [receipt]
+    retained = [r for r in existing if (r.get('callId'), r.get('observedAt')) != key] + [receipt]
+    recent = retained[-MAX_RECEIPTS:]
+    if len(retained) > MAX_RECEIPTS and not any(r.get('kind') == 'publication' for r in recent):
+        push = next((r for r in reversed(retained[:-MAX_RECEIPTS]) if r.get('kind') == 'publication'
+                     and r.get('runId') == receipt.get('runId')), None)
+        if push:
+            recent[0] = push
+    return recent
 
 
 def evidence_event(message):
@@ -1121,8 +1187,9 @@ def evidence_event(message):
         return None
     if isinstance(value.get('revision'), str) and re.fullmatch(_SHA, value['revision']):
         result['revision'] = value['revision'].lower()
-    if value.get('revisionSource') in {'pr_head', 'repository_content'}:
+    if value.get('revisionSource') in {'pr_head', 'repository_content', 'pr_checks'}:
         result['revisionSource'] = value['revisionSource']
+    if 'revisionSource' in result or value.get('kind') == 'publication':
         if isinstance(value.get('repository'), str) and re.fullmatch(_NAME + '/' + _NAME, value['repository']):
             result['repository'] = value['repository'].lower()
         if type(value.get('pullRequest')) is int and value['pullRequest'] > 0:

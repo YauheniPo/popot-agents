@@ -99,6 +99,43 @@ def observed_revision(report, receipts, target=None):
     return observed[-1] if observed else None
 
 
+def published_pr_state(receipts, target):
+    """Latest push, subsequent PR head, and check runs observed for that head."""
+    if not isinstance(target, dict):
+        return None
+    def matches(r):
+        return r.get('repository', '').lower() == target['repository'] and r.get('pullRequest') == target['pullRequest']
+
+    # An unscoped push from an older checkpoint can invalidate a cached head,
+    # but only a read of the requested PR can establish the new revision.
+    push = max((r for r in receipts if r.get('kind') == 'publication' and r.get('source') == 'tool_result'
+                and r.get('tool') == 'bash' and r.get('exitCode') == 0 and r.get('status') == 'observed'
+                and (not r.get('repository') or matches(r)) and _moment(r.get('observedAt'))),
+               key=lambda r: _moment(r['observedAt']), default=None)
+    if not push:
+        return None
+    later = sorted((r for r in receipts if matches(r) and _fresh(r, _moment(push['observedAt']))),
+                   key=lambda r: _moment(r['observedAt']))
+    head = unpinned_checks = None
+    checks_by_sha = {}
+    for r in later:
+        sha = r.get('revision')
+        if r.get('revisionSource') == 'pr_head' and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
+            # Minimal GitHub MCP check runs omit head_sha. Two reads of the
+            # same PR head bracket the query, including when a specialist did it.
+            if unpinned_checks and head and head['revision'] == sha:
+                checks_by_sha[sha] = {**unpinned_checks, 'revision': sha}
+            head, unpinned_checks = r, None
+        elif r.get('revisionSource') == 'pr_checks' and r.get('kind') == 'ci':
+            if sha:
+                checks_by_sha[sha] = r
+                unpinned_checks = None
+            else:
+                unpinned_checks = r
+    checks = checks_by_sha.get(head['revision']) if head and not unpinned_checks else None
+    return push, head, checks
+
+
 def acceptance_revision(children, receipts, target=None):
     children = list(children)
     implementations = [c for c in children if c.get('role') in {'backend_engineer','frontend_engineer'}]
@@ -114,7 +151,11 @@ def acceptance_revision(children, receipts, target=None):
                       if (child.get('outcome') or {}).get('status') == 'completed'
                       for r in child.get('observations', [])
                       if child.get('sessionId') and r.get('sourceSessionId') == child['sessionId'])
-    fresh = (r for r in chain(receipts, child_receipts)
+    receipts = list(chain(receipts, child_receipts))
+    publication = published_pr_state(receipts, target)
+    if publication:
+        return publication[1]['revision'] if publication[1] else None
+    fresh = (r for r in receipts
              if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
              and r.get('status') not in {'failed','unknown'}
              and _fresh(r, reported)

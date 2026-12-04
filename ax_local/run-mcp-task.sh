@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPLAY_ID="${CALL_ID:-}"
+NEW_SESSION="${NEW_SESSION:-false}"
 ROLE="${ROLE:-}"
 SESSION_ID="${SESSION_ID:-}"
 DISABLE_DELEGATION="${DISABLE_DELEGATION:-}"
 CALL_ID="${CALL_ID:-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')}"
 PROGRESS_TOKEN="${PROGRESS_TOKEN:-$CALL_ID}"
+
+case "$NEW_SESSION" in
+  true) [[ -z "$SESSION_ID" ]] || { echo 'Choose SESSION_ID or NEW_SESSION=true' >&2; exit 2; } ;;
+  false) ;;
+  *) echo 'NEW_SESSION must be true or false' >&2; exit 2 ;;
+esac
 
 PAYLOAD="$(python3 - "$ROLE" "$SESSION_ID" "$CALL_ID" "$PROGRESS_TOKEN" "$DISABLE_DELEGATION" 3<&0 <<'PY'
 import json
@@ -52,6 +61,11 @@ CURL_ARGS=(
   -H 'MCP-Protocol-Version: 2025-11-25'
   --data-binary @-
 )
+if [[ -z "$SESSION_ID" && -z "$REPLAY_ID" && "$NEW_SESSION" == false ]]; then
+  terminal=batch
+  if [[ -t 0 && -t 2 ]]; then terminal=interactive; fi
+  PAYLOAD="$(python3 "$SCRIPT_DIR/mcp_session_choice.py" "$terminal" curl "${CURL_ARGS[@]}" 3<&0 <<<"$PAYLOAD")"
+fi
 python3 - curl "${CURL_ARGS[@]}" 3<<<"$PAYLOAD" <<'PY'
 import json
 import os
@@ -76,29 +90,19 @@ else
   exit "$status"
 fi
 
-python3 - "$RESPONSE_FILE" <<'PY'
+python3 - "$RESPONSE_FILE" "$SCRIPT_DIR" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-result = None
+sys.path.insert(0, sys.argv[2])
+from mcp_session_choice import tool_result
+
 # SSE lines use LF; Unicode separators inside JSON belong to the message.
-for line in Path(sys.argv[1]).read_text(encoding='utf-8').split('\n'):
-    if not line.startswith('data: '):
-        continue
-    try:
-        message = json.loads(line[6:])
-    except ValueError:
-        continue
-    if message.get('id') == 1:
-        result = message
-if result is None:
-    sys.exit('MCP returned no final result')
-if result.get('error') or result.get('result', {}).get('isError'):
-    sys.exit('MCP tool returned an error; see the response above')
+result = tool_result(Path(sys.argv[1]).read_text(encoding='utf-8').split('\n'))
 task_result = None
 queued = None
-for item in result.get('result', {}).get('content', []):
+for item in result.get('content', []):
     if item.get('type') != 'text':
         continue
     try:

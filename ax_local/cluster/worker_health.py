@@ -88,7 +88,7 @@ def ensure_workers(kubeconfig: Path, cli: Path, context: str, namespace: str,
         # A partial deployment must not pass merely because its first pod registered.
         counts = {name: sum(p["metadata"].get("labels", {}).get(WORKER_LABEL) == name
                             for p in pods) for name in desired}
-        healthy = bool(pods) and counts == desired
+        healthy = bool(desired) and counts == desired
         if resources is not None:
             healthy = healthy and all(
                 container.get('resources') == resources

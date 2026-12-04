@@ -1,16 +1,14 @@
 {
   "x-scoring": {
     "self_assessment": true,
-    "judge": {"enabled": true, "model": "ollama-cloud/deepseek-v4.1-flash:1017"}
+    "judge": {"enabled": true, "model": "sophea/qwen4-max:free"}
   },
   "x-evals": {
-    "baseline": "deepseek-flash-max",
+    "baseline": "qwen4-max-xhigh",
     "parallel_models": 4,
     "variants": [
-      {"name": "deepseek-flash-max", "model": "ollama-cloud/deepseek-v4.1-flash:1017", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "kimi-code-max", "model": "ollama-cloud/kimi-k2.7-code", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "mimo-pro-max", "model": "ollama-cloud/mimo-v2.6-pro", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}},
-      {"name": "inkling-max", "model": "ollama-cloud/inkling-2-small", "parameters": {"max_tokens": 65536, "reasoning_effort": "max"}}
+      {"name": "qwen4-max-xhigh", "model": "sophea/qwen4-max:free", "parameters": {"max_tokens": 8192, "reasoning_effort": "xhigh"}},
+      {"name": "inkling-mini-local-high", "model": "ollama-local/inkling-2-mini:latest", "parameters": {"max_tokens": 8192, "reasoning_effort": "high"}}
     ],
     "repetitions": 4,
     "workflow": {
@@ -40,9 +38,14 @@
   },
   "x-providers": [
     {
+      "name": "Sophea", "provider": "sophea",
+      "base_url": "https://platform.sophea.ai/api/v1", "api_key_env": "SOPHEA_API_KEY",
+      "models": ["qwen4-max:free"]
+    },
+    {
       "name": "OpenRouter", "provider": "openrouter",
       "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY",
-      "models": ["cohere/north-mini-code:free"]
+      "models": ["baidu/ernie-5.5-flash-preview:free"]
     },
     {
       "name": "NVIDIA NIM", "provider": "nvidia",

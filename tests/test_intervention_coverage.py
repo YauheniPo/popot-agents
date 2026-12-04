@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from popot_agents.orchestrator.session_store import SessionStore
+from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker import http_harness
 
 
@@ -22,8 +23,9 @@ class StoreInterventionEdgeTests(unittest.TestCase):
             store = SessionStore(directory)
             sid = 'e' * 16
             store.save(sid, 'agent', [], 'planner', {})
+            limit = RUNTIME['limits']['history_bytes'] // 4
             with self.assertRaisesRegex(OverflowError, 'context budget'):
-                store.enqueue_intervention(sid, 'x' * 500001)
+                store.enqueue_intervention(sid, 'x' * (limit + 1))
 
     def test_oldest_delivered_comment_is_pruned_at_the_cap(self):
         with tempfile.TemporaryDirectory() as directory:

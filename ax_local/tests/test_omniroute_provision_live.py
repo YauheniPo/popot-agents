@@ -10,7 +10,7 @@ import unittest
 from urllib import error, request
 import uuid
 
-from ax_local.omniroute import Api, ProvisionError, provision
+from ax_local.omniroute import Api, ProvisionError, gateway_eval_models, provision
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +39,7 @@ class LiveProvisionTests(unittest.TestCase):
             'OMNIROUTE_INITIAL_PASSWORD': secrets.token_hex(24),
             'OMNIROUTE_API_KEY': 'sk-' + secrets.token_hex(24),
             'OPENROUTER_API_KEY': 'sk-test-' + secrets.token_hex(16),
+            'SOPHEA_API_KEY': 'sophea-test-' + secrets.token_hex(16),
             'NVIDIA_API_KEY': 'nvapi-test-' + secrets.token_hex(16),
             'OLLAMA_API_KEY': 'ollama-test-' + secrets.token_hex(16),
         }
@@ -107,7 +108,12 @@ class InnerProvisionTests(unittest.TestCase):
                 data=json.dumps({'model': 'ax-ollama', 'max_tokens': 32,
                     'messages': [{'role': 'user', 'content': prompt}]}).encode())
             with request.urlopen(call, timeout=30) as response:
-                return json.load(response)['choices'][0]['message']['content']
+                model = json.load(response)['choices'][0]['message']['content']
+                self.assertEqual(response.headers.get('X-OmniRoute-Model'), model)
+                self.assertEqual(response.headers.get('X-Popot-Model'), 'ollama-cloud/' + model)
+                expected = ['ollama-cloud/deepseek-v4.1-flash:1017'] if fail else []
+                self.assertEqual(response.headers.get('X-Popot-Route'), ','.join([*expected, 'ollama-cloud/' + model]))
+                return model
 
         self.assertEqual(dispatch('b', fail=True), 'glm-5.3-flash')
         # Let the native 3-second account cooldown expire. This run must still
@@ -186,22 +192,37 @@ class InnerProvisionTests(unittest.TestCase):
 
     def test_paid_monthly_quota_falls_through_to_free_combo(self):
         for prompt, expected in [('paid-available', 'PAID_OK'),
-                                 ('Verify quota fallback', 'FREE_PRIMARY_OK'),
+                                 ('Verify quota fallback', 'SOPHEA_OK'),
+                                 ('sophea-unavailable live-route-probe', 'LOCAL_OK'),
+                                 ('sophea-unavailable', 'LOCAL_OK'),
+                                 ('local-unavailable', 'FREE_PRIMARY_OK'),
                                  ('free-primary-unavailable', 'FREE_SECONDARY_OK')]:
             with self.subTest(prompt=prompt):
                 call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
                     headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
-                             'Content-Type': 'application/json'},
-                    data=json.dumps({'model': 'ax-ollama', 'stream': False, 'max_tokens': 32,
+                             'Content-Type': 'application/json', 'X-Popot-Session-Id': 'f' * 16,
+                             **({'X-Popot-Route-Ticket': 't' * 32} if 'live-route-probe' in prompt else {})},
+                    data=json.dumps({'model': 'ax-free' if 'live-route-probe' in prompt else 'ax-ollama',
+                                     'stream': False, 'max_tokens': 32,
                         'messages': [{'role': 'user', 'content': prompt}]}).encode())
                 try:
                     with request.urlopen(call, timeout=30) as response:
                         result = json.load(response)
+                        target = {'PAID_OK': 'ollama-cloud/', 'SOPHEA_OK': 'sophea/', 'LOCAL_OK': 'ollama-local/',
+                                  'FREE_PRIMARY_OK': 'nvidia/', 'FREE_SECONDARY_OK': 'openrouter/'}[expected]
+                        self.assertTrue((response.headers.get('X-Popot-Model') or '').startswith(target),
+                                        response.headers.get('X-Popot-Model'))
+                        self.assertTrue(response.headers['X-Popot-Route'].split(',')[-1].startswith(target))
                 except error.HTTPError as exc:
                     detail = exc.read(2000).decode(errors='replace')
                     exc.close()
                     self.fail('Disposable quota fallback failed: ' + detail)
-                self.assertEqual(result['choices'][0]['message']['content'], expected)
+                content = result['choices'][0]['message']['content']
+                if 'live-route-probe' in prompt:
+                    self.assertEqual(json.loads(content), [['1', 'sophea/qwen4-max:free', 'initial'],
+                        ['2', 'ollama-local/inkling-2-mini:latest', 'http_429']])
+                else:
+                    self.assertEqual(content, expected)
 
     def test_credential_redaction_preserves_diff_and_tool_calls(self):
         api = Api('http://127.0.0.1:20128')
@@ -231,8 +252,7 @@ class InnerProvisionTests(unittest.TestCase):
         api = Api('http://127.0.0.1:20128')
         config = json.loads((ROOT / 'config/omniroute/settings.json').read_text())
         combos = json.loads((ROOT / 'config/omniroute/combos.json').read_text())
-        variants = json.loads((ROOT / 'evals/config.json').read_text())['x-evals']['variants']
-        eval_models = [variant['model'] for variant in variants]
+        eval_models = gateway_eval_models(json.loads((ROOT / 'evals/config.json').read_text()), config['providers'])
         provision(api, config, combos, env, eval_models=eval_models)
         before = api.request('GET', '/api/settings/export-json')
         provision(api, config, combos, env, eval_models=eval_models)

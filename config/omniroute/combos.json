@@ -1,7 +1,17 @@
 {
   "ax-free": {
-    "description": "Shared free route for general roles, operations, Holmes and Harness2: NVIDIA Nemotron 3.5 Super VL first, North Mini Code fallback.",
+    "description": "Shared free route: Sophea Qwen4 Max Free, local Ollama Inkling 2 Mini, NVIDIA Nemotron 3.5 Super VL, then OpenRouter North Mini Code.",
     "models": [
+      {
+        "kind": "model",
+        "providerId": "sophea",
+        "model": "sophea/qwen4-max:free"
+      },
+      {
+        "kind": "model",
+        "providerId": "ollama-local",
+        "model": "ollama-local/inkling-2-mini:latest"
+      },
       {
         "kind": "model",
         "providerId": "nvidia",
@@ -14,8 +24,8 @@
       }
     ],
     "config": {
-      "targetTimeoutMs": 120000,
-      "comboTimeoutMs": 270000
+      "targetTimeoutMs": 180000,
+      "comboTimeoutMs": 480000
     }
   },
   "ax-ollama": {
@@ -42,8 +52,8 @@
       }
     ],
     "config": {
-      "targetTimeoutMs": 600000,
-      "comboTimeoutMs": 870000,
+      "targetTimeoutMs": 750000,
+      "comboTimeoutMs": 1230000,
       "nestedComboMode": "execute"
     }
   }

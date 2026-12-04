@@ -13,6 +13,104 @@ import time
 _REDACTED = '[REDACTED]'
 
 _observer = ContextVar('agent_progress', default=None)
+_worker_model = ContextVar('worker_progress_model', default=None)
+
+
+class ProgressModel:
+    """Latest requested or reported model for one event source."""
+
+    def __init__(self, name=None, *, provider=None):
+        self.provider = provider
+        self.routed = bool(provider and provider.startswith('omniroute_'))
+        self.requested = None
+        self.name = None
+        self.request(name)
+
+    def request(self, name):
+        if isinstance(name, str) and name.strip():
+            self.requested = name.strip()
+            self.name = None if self.routed else self.qualify(self.requested)
+
+    def qualify(self, name):
+        if self.provider and not self.routed and not name.startswith(self.provider + '/'):
+            return self.provider + '/' + name
+        return name
+
+    def select(self, name):
+        if isinstance(name, str) and name.strip():
+            self.name = self.qualify(name.strip())
+
+    def response(self, headers, reported=None):
+        target = (headers or {}).get('X-Popot-Model')
+        if self.routed and valid_target(target):
+            self.name = target
+        elif not self.routed:
+            self.select(reported)
+
+    def fields(self):
+        return {'model': self.name, **({'requested_model': self.requested} if self.provider else {})}
+
+
+def valid_target(name):
+    return isinstance(name, str) and len(name) <= 300 and re.fullmatch(
+        r'[a-zA-Z0-9_.:-]+/[a-zA-Z0-9_./:-]+', name) is not None
+
+
+def fallback_fields(index, reason):
+    if index <= 1:
+        return {}
+    known = isinstance(reason, str) and re.fullmatch(r'http_[45][0-9]{2}|timeout|aborted|upstream_error', reason)
+    return {'fallback_reason': reason if known else 'unknown'}
+
+
+def _route_fields(event):
+    """Present the gateway target without losing the provider's original model ID."""
+    target = event['model']
+    response = event['event'] in {'model_response', 'memory_summary_response'}
+    if valid_target(target):
+        provider, model_id = target.split('/', 1)
+        return {'provider': provider, 'model_id': model_id,
+                'model': model_id if model_id.startswith(provider + '/') else target,
+                'route_state': 'responded' if response else 'selected'}
+    if target is None:
+        terminal = response or event['event'] in {'model_http_error', 'model_transport_error', 'model_timeout'}
+        return {'route_state': 'unknown' if terminal else 'pending'}
+    return {}
+
+
+@contextmanager
+def worker_model_scope():
+    # A socket turn encloses run_http; standalone harness calls own their scope.
+    token = _worker_model.set(_worker_model.get() or ProgressModel(os.getenv('HARNESS_MODEL'),
+        provider=os.getenv('HARNESS_MODEL_PROVIDER')))
+    try:
+        yield
+    finally:
+        _worker_model.reset(token)
+
+
+def select_worker_model(name):
+    if (model := _worker_model.get()) is not None:
+        model.request(name)
+
+
+def worker_model_response(headers, reported=None, **correlation):
+    model = _worker_model.get()
+    if model is None:
+        return
+    attempts = (headers or {}).get('X-Popot-Route', '')
+    if model.routed and isinstance(attempts, str) and len(attempts) <= 3612:
+        offset = (headers or {}).get('X-Popot-Route-Index', '1')
+        first = int(offset) if isinstance(offset, str) and re.fullmatch(r'[1-9][0-9]{0,6}', offset) else 1
+        targets = attempts.split(',')
+        reasons = (headers or {}).get('X-Popot-Route-Reasons', '').split(',')
+        for index, target in enumerate(targets, start=first):
+            if valid_target(target):
+                model.select(target)
+                reason = reasons[index-first] if len(reasons) == len(targets) else None
+                trace_event('model_route', model=target, route_index=index, **fallback_fields(index, reason), **correlation)
+        model.name = None  # Only the response header can confirm which target answered.
+    model.response(headers, reported)
 
 
 class TurnProgress:
@@ -35,9 +133,10 @@ class TurnProgress:
         event = value['event']
         if event in {'output', 'assistant_reasoning', 'assistant_message', 'assistant_answer'}:
             return
-        action = {'event': redact_text(event)[:160]}
-        for key in ('name', 'model', 'server', 'agent_role', 'agent_session_id',
-                    'root_session_id', 'parent_session_id', 'error_type',
+        action = {'event': redact_text(event)[:160], 'model': None}
+        for key in ('name', 'model', 'requested_model', 'provider', 'model_id', 'route_state', 'fallback_reason',
+                    'server', 'agent_role', 'agent_session_id',
+                    'root_session_id', 'parent_session_id', 'request_id', 'error_type',
                     'code', 'stage', 'phase', 'reason'):
             if isinstance(value.get(key), str):
                 action[key] = redact_text(value[key])[:160]
@@ -47,7 +146,7 @@ class TurnProgress:
                 and value.get('error_type') in {'ToolInputError', 'MCPToolError'}
                 and isinstance(value.get('error'), str)):
             action['message'] = redact_text(value['error'])[:400]
-        for key in ('round', 'attempt'):
+        for key in ('round', 'attempt', 'route_index'):
             if type(value.get(key)) is int and 0 <= value[key] <= 1000000:
                 action[key] = value[key]
         with self._lock:
@@ -127,6 +226,11 @@ def _safe_fields(value):
 
 
 def format_progress(event, **fields):
+    model = _worker_model.get()
+    if model is not None:
+        for key, value in model.fields().items():
+            fields.setdefault(key, value)
+    fields.setdefault('model', None)
     return json.dumps(_safe_fields({'event': event, **fields}), ensure_ascii=False)
 
 
@@ -140,7 +244,7 @@ def is_progress_message(message):
     return isinstance(value, dict) and isinstance(value.get('event'), str) and bool(value['event'])
 
 
-def scoped_progress(role, message, *, session_id=None, root_session_id=None, parent_session_id=None):
+def scoped_progress(role, message, *, session_id=None, root_session_id=None, parent_session_id=None, model=None):
     if not is_progress_message(message):
         return None
     value = json.loads(message)
@@ -152,6 +256,23 @@ def scoped_progress(role, message, *, session_id=None, root_session_id=None, par
     if not value.get('agent_session_id') or value['agent_session_id'] == session_id:
         value['agent_session_id'] = session_id
         value['parent_session_id'] = parent_session_id
+        if model is not None:
+            if 'requested_model' in value:
+                # A fresh gateway request can have no confirmed target yet.
+                model.requested = value['requested_model']
+                model.name = value.get('model')
+                if value.get('provider') and value.get('model_id') and value.get('route_state'):
+                    model.name = f"{value['provider']}/{value['model_id']}"
+            elif model.routed and value['event'] == 'model_request':
+                # Retained workers from earlier releases only sent the requested alias.
+                model.request(model.requested)
+            elif value.get('model') and (not model.routed or valid_target(value['model'])):
+                model.select(value['model'])
+            if 'route_state' not in value:
+                value.update(model.fields())
+    value.setdefault('model', None)
+    if value.get('requested_model') and 'route_state' not in value:
+        value.update(_route_fields(value))
     value.setdefault('parent_session_id', None)
     value['root_session_id'] = root_session_id or value.get('root_session_id') or session_id
     return json.dumps(value, ensure_ascii=False)

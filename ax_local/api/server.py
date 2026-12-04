@@ -14,6 +14,7 @@ from popot_agents.orchestrator.main import AgentProfile, create_server, load_dot
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.workflow_config import POLICY as WORKFLOW_POLICY, role_policy
+from .model_routes import LiveModelRoutes
 from .provider_proxy import network_address_toward, resolve_provider, start_proxy
 from .ax_runner import AxAgentRunner
 from .cron import CronScheduler
@@ -32,40 +33,39 @@ def kind_control_plane_host(context: str) -> str:
 
 
 def configure_ax_server_tunnel(context: str, atespace: str) -> None:
-    """Reuse one AX tunnel instead of starting one for every CLI process."""
+    """Warm the managed tunnel. The CLI checks and reconnects it on each invocation."""
     if os.environ.get('AX_SERVER'):
         return
     subprocess.run(['ax', f'--context={context}', f'--atespace={atespace}',
                     'get', 'tasks'], check=True, capture_output=True, text=True,
                    timeout=AX_CONFIG['cli_timeout_seconds'])
-    result = subprocess.run(['ax', 'tunnel', 'list'], check=True,
-                            capture_output=True, text=True,
-                            timeout=AX_CONFIG['cli_timeout_seconds'])
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if len(fields) >= 5 and fields[0] == context and fields[2] == 'ax-system/ax-server' \
-                and fields[4] == 'Active' and fields[1].isdecimal() \
-                and 0 < int(fields[1]) <= 65535:
-            os.environ['AX_SERVER'] = f'http://127.0.0.1:{fields[1]}'
-            return
-    raise RuntimeError('AX CLI did not report an active ax-server tunnel')
+
+
+def profile_model(profile):
+    variable = profile.get('model_env')
+    if variable:
+        return os.getenv(variable, '').strip()
+    return profile.get('environment', {}).get('HARNESS_MODEL', '').strip()
 
 
 def configure_harness2(roles, profiles, runners, routes):
     if not any(config.get('harness2', {}).get('enabled') for config in roles.values()):
         return
-    model = os.getenv('HARNESS2_IMPROVER_MODEL', '').strip()
-    if not model:
-        raise ValueError('Set HARNESS2_IMPROVER_MODEL in .env for roles using Harness2')
+    profile = os.getenv('HARNESS2_IMPROVER_PROFILE', '').strip() or 'omniroute_free'
+    if profile not in profiles:
+        raise ValueError('HARNESS2_IMPROVER_PROFILE must name a profile from config/agents.json; '
+                         'use HARNESS2_IMPROVER_MODEL for a model or combo')
+    model = os.getenv('HARNESS2_IMPROVER_MODEL', '').strip() or profile_model(profiles[profile])
+    selected = resolve_provider(profile, model, profiles, os.environ)
     if model != 'ax-free' and not model.endswith(':free'):
-        raise ValueError('HARNESS2_IMPROVER_MODEL requires a free model')
-    selected = resolve_provider('omniroute_free', model, profiles, os.environ)
+        raise ValueError('Harness2 requires a free model (ax-free or a model ending in :free); '
+                         'set HARNESS2_IMPROVER_MODEL to override the profile model')
     token = secrets.token_urlsafe(32)
     routes[token] = selected
     for runner in runners.values():
         runner.harness2_environment = {
-            'HARNESS2_IMPROVER_MODEL': model, 'HARNESS2_PROXY_TOKEN': token,
-            'HARNESS2_MODEL_PARAMETERS_JSON': json.dumps(profiles['omniroute_free'].get('model_parameters', {})),
+            'HARNESS2_IMPROVER_MODEL': model, 'HARNESS2_IMPROVER_PROFILE': profile, 'HARNESS2_PROXY_TOKEN': token,
+            'HARNESS2_MODEL_PARAMETERS_JSON': json.dumps(profiles[profile].get('model_parameters', {})),
         }
 
 
@@ -96,11 +96,27 @@ def make_server():
         raise ValueError('workflow concurrency/delegation depth exceeds worker capacity')
     queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
     runners, routes = {}, {}
-    for name in sorted({config['agent'] for config in roles.values()}):
+    configured_profiles = {config['agent'] for config in roles.values()}
+    local_model_env = profiles.get('ollama_local', {}).get('model_env')
+    if local_model_env and os.getenv(local_model_env, '').strip():
+        configured_profiles.add('ollama_local')
+    if os.getenv('SOPHEA_API_KEY') and 'sophea' in profiles:
+        configured_profiles.add('sophea')  # Saved sessions created before switching to ax-free.
+    primary = os.getenv('AX_PRIMARY_PROFILE', '').strip()
+    if primary:
+        if primary not in profiles:
+            raise ValueError(f'Unknown AX_PRIMARY_PROFILE: {primary}')
+        configured_profiles.add(primary)
+        for config in roles.values():
+            config['agent'] = primary
+    for name in sorted(configured_profiles):
         profile = profiles[name]
-        model_env = profile.get('model_env')
-        model = (os.getenv(model_env, '') if model_env else
-                 profile.get('environment', {}).get('HARNESS_MODEL', ''))
+        model = profile_model(profile)
+        if primary and name != primary:
+            # Saved sessions retain their original profile when its connection is configured.
+            key = profile.get('environment', {}).get('HARNESS_API_KEY_ENV')
+            if not model or (key and not os.getenv(key)):
+                continue
         selected = resolve_provider(name, model, profiles, os.environ)
         token = secrets.token_urlsafe(32)
         routes[token] = selected
@@ -108,7 +124,7 @@ def make_server():
             image=image, model=selected.model, base_url=os.environ['AX_LOCAL_BASE_URL'],
             context=AX_CONFIG['context'], proxy_token=token,
             model_parameters=profile.get('model_parameters'), worker_queue=queue,
-            upstream_host=urlsplit(selected.base_url).hostname)
+            upstream_host=urlsplit(selected.base_url).hostname, model_provider=selected.name)
     configure_harness2(roles, profiles, runners, routes)
     policy = AX_CONFIG["delegation"]
     for name, config in roles.items():
@@ -141,6 +157,9 @@ def make_server():
         idle_seconds=RUNTIME["sessions"]["default_idle_seconds"],
         roles=roles, store=store,
     )
+    server.model_routes = LiveModelRoutes()
+    for runner in runners.values():
+        runner.model_routes = server.model_routes
     server.provider_routes = routes
     configure_delegation(server, roles, policy, runners)
     server.cron = CronScheduler(roles, runners, server.store)
@@ -188,9 +207,7 @@ def _run_server(context, kind_ip, kubeconfig):
             if server.delegation:
                 server.delegation.tracer = tracer
         configure_ax_server_tunnel(context, AX_CONFIG['atespace'])
-        proxy = start_proxy(server.provider_routes, host=kind_ip, tracer=tracer)
-        # All profiles use the same AX namespace; recover its Tasks once.
-        server.worker_managers[0].recover_workers()
+        proxy = start_proxy(server.provider_routes, host=kind_ip, tracer=tracer, model_routes=server.model_routes)
         worker_pool = WorkerPoolController(
             KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],

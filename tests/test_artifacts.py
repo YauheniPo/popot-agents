@@ -51,6 +51,26 @@ class ArtifactTests(unittest.TestCase):
         self.assertIn('Repository', str(caught.exception))
         self.assertNotIn('PRIVATE_GIT_STDERR', str(caught.exception))
 
+    def test_repository_export_reports_git_timeout_and_filesystem_errors_on_both_paths(self):
+        from popot_agents import tools
+        from popot_agents.worker import file_worker
+        for action, operation, args in (
+                ('export_artifacts', 'capture_repository_artifacts', {'repository_revision': 'a' * 40}),
+                ('export_repository', 'export_repository', {'path': 'repo'})):
+            for error, code in ((subprocess.TimeoutExpired('PRIVATE', 10), 'repository_git_timeout'),
+                                (OSError('PRIVATE'), 'repository_io')):
+                output = io.StringIO()
+                with self.subTest(action=action, code=code), \
+                     patch('popot_agents.repository_handoff.' + operation, side_effect=error), \
+                     patch('sys.argv', ['file_worker.py', action]), patch('sys.stdout', output), \
+                     patch('sys.stdin', io.StringIO(json.dumps(args))), self.assertRaises(SystemExit) as caught:
+                    file_worker.main()
+                result = subprocess.CompletedProcess([], caught.exception.code,
+                    stdout=output.getvalue().encode(), stderr=b'PRIVATE')
+                failure = tools._action_failure(action, result)
+                self.assertEqual(failure.code, 'artifact_' + code)
+                self.assertNotIn('PRIVATE', str(failure))
+
     def export_workspace(self, root):
         from popot_agents import tools
         if os.geteuid() == 0:
@@ -81,16 +101,19 @@ class ArtifactTests(unittest.TestCase):
 
     def test_subprocess_export_explains_file_count_limit(self):
         from popot_agents import tools
+        from popot_agents.artifacts import MAX_ARTIFACTS
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             target = root / 'artifacts'
             target.mkdir()
-            for index in range(17):
+            for index in range(MAX_ARTIFACTS):
                 (target / f'{index}.log').write_text('check')
+            self.assertEqual(len(self.export_workspace(root)), MAX_ARTIFACTS)
+            (target / 'extra.log').write_text('over the limit')
             with self.assertRaises(tools.ToolExecutionError) as caught:
                 self.export_workspace(root)
-            self.assertIn('16', str(caught.exception))
-            self.assertIn('at least 17 files', str(caught.exception))
+            self.assertIn(f'At most {MAX_ARTIFACTS} artifacts', str(caught.exception))
+            self.assertIn(f'at least {MAX_ARTIFACTS + 1} files', str(caught.exception))
 
     def test_subprocess_export_preserves_binary_bytes_and_checksum(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -165,7 +188,7 @@ class ArtifactTests(unittest.TestCase):
                 'sha256': hashlib.sha256(data).hexdigest()}])
 
     def test_unsafe_or_incomplete_exports_fail_without_a_truncated_success(self):
-        from popot_agents.artifacts import ArtifactError, collect_artifacts
+        from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, collect_artifacts
         from popot_agents.runtime_config import RUNTIME
         for kind in ('directory_link', 'file_link', 'directory', 'large', 'many', 'hidden', 'fifo'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
@@ -181,7 +204,8 @@ class ArtifactTests(unittest.TestCase):
                     elif kind == 'directory': path.mkdir()
                     elif kind == 'large': path.write_bytes(b'x' * (RUNTIME['limits']['tool_output_chars'] + 1))
                     elif kind == 'many':
-                        for index in range(17): (target / f'{index}.patch').write_text('x')
+                        for index in range(MAX_ARTIFACTS + 1):
+                            (target / f'{index}.patch').write_text('x')
                     elif kind == 'hidden': (target / '.env').write_text('PRIVATE_DATA')
                     elif kind == 'fifo': os.mkfifo(path)
                 with self.assertRaises(ArtifactError) as caught:
@@ -189,14 +213,15 @@ class ArtifactTests(unittest.TestCase):
                 self.assertNotIn('PRIVATE_DATA', str(caught.exception))
 
     def test_validator_rejects_corrupted_content_and_duplicate_names(self):
-        from popot_agents.artifacts import ArtifactError, validate_artifacts
+        from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, validate_artifacts
         from popot_agents.runtime_config import RUNTIME
         artifact = {'name': 'fix.patch', 'content': 'patch',
                     'sha256': hashlib.sha256(b'patch').hexdigest()}
         self.assertEqual(validate_artifacts([artifact]), [artifact])
         large = 'x' * (RUNTIME['limits']['tool_output_chars'] + 1)
+        too_many = [{**artifact, 'name': f'fix-{index}.patch'} for index in range(MAX_ARTIFACTS + 1)]
         for invalid in ([{**artifact, 'content': 'changed'}], [artifact, artifact],
-                        [{**artifact, 'name': '../private'}], [artifact] * 17,
+                        [{**artifact, 'name': '../private'}], too_many,
                         [{**artifact, 'content': large, 'sha256': hashlib.sha256(large.encode()).hexdigest()}]):
             with self.subTest(invalid=invalid), self.assertRaises(ArtifactError):
                 validate_artifacts(invalid)

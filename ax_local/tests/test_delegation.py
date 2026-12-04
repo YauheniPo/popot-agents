@@ -19,6 +19,7 @@ from ax_local.tests.test_worker_queue import wait_for
 from popot_agents.orchestrator.main import create_server
 from popot_agents.orchestrator.session_store import SessionStore
 from popot_agents.progress import emit_progress, observe_progress
+from popot_agents.runtime_config import RUNTIME
 
 
 class FakeChat:
@@ -356,6 +357,7 @@ class DelegationTests(unittest.TestCase):
         reopened = SessionStore(self.temporary.name)
         self.assertEqual(reopened.get(task['id'])['roleConfig']['_ax_delegation']['outcome']['artifacts'], [artifact])
 
+    @patch.dict(RUNTIME['limits'], artifact_bytes=300 * 1024)
     def test_binary_artifact_is_durable_before_cleanup_and_readable_after_api_reopen(self):
         import base64
         import hashlib
@@ -414,11 +416,19 @@ class DelegationTests(unittest.TestCase):
                 'revision': 'a' * 40, 'revisionSource': 'pr_head', 'repository': 'example/repo',
                 'pullRequest': 46, 'observedAt': '2026-11-05T22:19:00Z', 'runId': 'current-run',
                 'callId': 'head-read', 'outputSha256': 'b' * 64, 'tool': 'mcp__github__pull_request_read'}
+            push = {k: receipt[k] for k in ('runId', 'source', 'status', 'repository', 'pullRequest')}
+            push.update(kind='publication', tool='bash', exitCode=0, callId='push', observedAt='2026-11-05T22:20:00Z')
+            checks = {**receipt, 'kind': 'ci', 'revisionSource': 'pr_checks', 'status': 'failed',
+                      'summary': 'CI failures: suite', 'callId': 'checks', 'observedAt': '2026-11-05T22:21:00Z'}
+            suite = {k: v for k, v in receipt.items() if k not in {'revisionSource', 'repository', 'pullRequest'}}
+            suite.update(kind='checks', status='passed', tool='run_checks', exitCode=0,
+                         summary='1641 passed, 32 skipped', skipCount=32, workingTreeClean=True)
             saved['roleConfig']['_work_evidence'] = [{**receipt, 'command': 'private command', 'raw_output': 'private'},
+                {**push, 'command': 'private command'}, {**push, 'exitCode': 1}, checks, suite,
                 {**receipt, 'runId': 'old-run'}, {**receipt, 'revisionSource': 'git_head'},
                 {**receipt, 'status': 'failed'}, {**receipt, 'revision': 'not-a-sha'}]
             self.store.save(task['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
-            expected = [{**receipt, 'sourceSessionId': task['id']}]
+            expected = [{**r, 'sourceSessionId': task['id']} for r in (receipt, push, checks, suite)]
             self.assertEqual(self.service._task(self.store.get(task['id']))['metadata'].get('observations'), expected)
             class Parent:
                 def get_checkpoint(inner):
@@ -987,7 +997,7 @@ class DelegationTests(unittest.TestCase):
                 completed.set()
 
         def callback(chat, _):
-            emit_progress('model_request')
+            emit_progress('model_request', model=chat.config['_ax_role'] + '-model')
             if chat.config['_ax_role'] == 'backend_engineer':
                 result = delegate(chat.session_id, chat.config, 'qa_engineer')
                 self.assertEqual(result.get('state'), 'TASK_STATE_COMPLETED', result)
@@ -1012,6 +1022,8 @@ class DelegationTests(unittest.TestCase):
         parent_id, child_id = (chat.session_id for chat in self.runner.chats)
         for event in events:
             self.assertEqual(event['root_session_id'], self.parent)
+            if event['event'] in {'model_request', 'tool_call', 'completed'}:
+                self.assertEqual(event['model'], event['agent_role'] + '-model')
             self.assertEqual(event['parent_session_id'],
                              parent_id if event['agent_session_id'] == child_id else self.parent)
         self.assertNotIn('PRIVATE', json.dumps(received))
@@ -1114,6 +1126,7 @@ class DelegationTests(unittest.TestCase):
             for index in range(10):
                 self.service._record_progress(job, json.dumps({
                     'event': 'assistant_reasoning', 'agent_role': 'qa_engineer', 'agent_session_id': 'd'*16,
+                    'model': 'child-model',
                     'root_session_id': 'a' * 16, 'parent_session_id': 'b' * 16,
                     'reasoning_details': [{'text': '🧪\\"\n' * 5000}], 'index': index}, ensure_ascii=False))
         self.assertTrue(job.activity)
@@ -1125,6 +1138,7 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(event['root_session_id'], 'a' * 16)
         self.assertEqual(event['parent_session_id'], 'b' * 16)
         self.assertTrue(event['truncated'])
+        self.assertEqual(event['model'], 'child-model')
 
 
     def test_denies_unavailable_role_even_if_request_claims_other_parent(self):

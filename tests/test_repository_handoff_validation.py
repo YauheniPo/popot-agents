@@ -74,19 +74,20 @@ def test_export_requires_bounded_directory_name(path):
 
 
 def test_unrelated_or_published_remote_refs_do_not_become_bundle_prerequisites(tmp_path):
-    def git(directory, *args):
+    def git(directory, *args, timeout=None):
         if 'for-each-ref' in args:
             return 'bad\npublished'
         if 'bad' in args:
             raise ValueError('unrelated histories')
         if 'published' in args:
             return 'a' * 40
+        assert timeout == handoff.RUNTIME['timeouts']['file_action_seconds']
         assert args[0:2] == ('bundle', 'create')
         assert args[-1] == 'HEAD'
         Path(args[2]).write_bytes(b'bundle')
     with patch.object(handoff, '_run_git', side_effect=git):
         assert handoff._create_bundle(tmp_path, 'a' * 40, 99) == (b'bundle', None)
-    with pytest.raises(ValueError, match='git operation failed'):
+    with pytest.raises(handoff.ArtifactError, match='Git failed during repository export'):
         handoff._run_git(tmp_path, 'rev-parse', 'HEAD')
 
 

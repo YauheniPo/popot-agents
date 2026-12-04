@@ -45,6 +45,7 @@ services:
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       NOUS_API_KEY: ${NOUS_API_KEY:-}
+      SOPHEA_API_KEY: ${SOPHEA_API_KEY:-}
     volumes:
       - .:/opt/popot/evals:ro
 

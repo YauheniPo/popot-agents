@@ -77,6 +77,25 @@
     "ollama-cloud": {
       "name": "popot-ax-ollama-cloud",
       "apiKeyEnv": "OLLAMA_API_KEY"
+    },
+    "sophea": {
+      "name": "popot-ax-sophea",
+      "apiKeyEnv": "SOPHEA_API_KEY",
+      "node": {
+        "name": "Sophea",
+        "type": "openai-compatible",
+        "apiType": "chat",
+        "baseUrl": "https://platform.sophea.ai/api/v1"
+      }
+    },
+    "ollama-local": {
+      "name": "popot-ax-ollama-local",
+      "node": {
+        "name": "Local Ollama",
+        "type": "openai-compatible",
+        "apiType": "chat",
+        "baseUrl": "http://host.docker.internal:11434/v1"
+      }
     }
   },
   "apiKey": {

@@ -8,7 +8,9 @@ from popot_agents.tools import ToolInputError
 
 NAME = 'review_checkpoint'
 INTERVAL = 6
-FIELDS = ('covered_files', 'decisions', 'remaining_work')
+FIELD_EXAMPLES = {'covered_files': 'tests/test_api.py', 'decisions': 'Keep the existing API',
+                 'remaining_work': 'Verify CI'}
+FIELDS = tuple(FIELD_EXAMPLES)
 MAX_ITEMS = 100
 MAX_ITEM_LENGTH = 2000
 SCHEMA = {'type': 'function', 'function': {
@@ -36,9 +38,14 @@ class ReviewProgress:
         if isinstance(arguments.get('decisions'), str):
             arguments = {**arguments, 'decisions': [arguments['decisions']]}
         for key in FIELDS:
-            items = arguments.get(key)
-            if not isinstance(items, list) or len(items) > MAX_ITEMS:
-                raise ToolInputError(f'Checkpoint {key} must be an array of at most {MAX_ITEMS} strings.')
+            example = f'Example: {json.dumps({key: [FIELD_EXAMPLES[key]]})}.'
+            if key not in arguments:
+                raise ToolInputError(f'Checkpoint {key} is missing. {example}')
+            items = arguments[key]
+            if not isinstance(items, list):
+                raise ToolInputError(f'Checkpoint {key} must be an array of strings. {example}')
+            if len(items) > MAX_ITEMS:
+                raise ToolInputError(f'Checkpoint {key} has too many items. Supply at most {MAX_ITEMS}. {example}')
             for index, item in enumerate(items):
                 if not isinstance(item, str) or not item.strip() or len(item) > MAX_ITEM_LENGTH:
                     raise ToolInputError(f'Checkpoint {key}[{index}] must be a nonempty string of '

@@ -35,7 +35,8 @@ class AgentCapacityTests(unittest.TestCase):
         self.assertIn('read_child_artifact', str(caught.exception))
 
     def test_disabled_model_retries_do_not_repeat_the_gateway_fallback_chain(self):
-        for remaining, expected in ((500, 500), (1500, 900)):
+        cap = RUNTIME['timeouts']['model_request_seconds']
+        for remaining, expected in ((500, 500), (cap + 100, cap)):
             with self.subTest(remaining=remaining):
                 timeouts = []
                 def respond(call, timeout):
@@ -51,7 +52,8 @@ class AgentCapacityTests(unittest.TestCase):
                 self.assertEqual(timeouts, [expected])
 
     def test_large_mcp_output_is_preserved_and_can_be_read_past_preview(self):
-        content = 'начало\n' + 'x' * 30000 + '\nimportant finding at the end; continue with read_file '
+        prefix = 'начало\n' + 'x' * tools.MAX_TOOL_OUTPUT
+        content = prefix + '\nimportant finding at the end; continue with read_file '
         class Client:
             def __init__(self, *_): pass
             async def __aenter__(self): return self
@@ -66,20 +68,21 @@ class AgentCapacityTests(unittest.TestCase):
             self.assertIsNotNone(match, preview[-200:])
             path = match.group(1)
             self.assertEqual((Path(directory) / path).read_text(), content)
-            page = tools.execute_tool('read_tool_output', {'path': path, 'offset': 30007, 'limit': 100}, ['read_tool_output'])
-            self.assertEqual(page, content[30007:])
+            page = tools.execute_tool('read_tool_output',
+                                      {'path': path, 'offset': len(prefix), 'limit': 100}, ['read_tool_output'])
+            self.assertEqual(page, content[len(prefix):])
             self.assertLess(len(preview), tools.MAX_TOOL_OUTPUT + 500)
 
     def test_saved_output_paths_are_checked_as_workspace_user(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(tools, 'WORKSPACE_ROOT', Path(directory)):
-            preview = tools.preserve_tool_output('x' * 30000 + 'TAIL')
+            preview = tools.preserve_tool_output('x' * tools.MAX_TOOL_OUTPUT + 'TAIL')
             path = re.search(r'Full output: (.+)', preview).group(1)
             # AX root cannot inspect UID 10001's private artifact directory.
             # Validation must run inside the file worker under that same UID.
             with patch.object(tools, 'workspace_path', side_effect=PermissionError()), \
                  patch.object(Path, 'is_symlink', side_effect=PermissionError()):
                 self.assertEqual(tools.execute_tool('read_tool_output',
-                    {'path': path, 'offset': 30000}, ['read_tool_output']), 'TAIL')
+                    {'path': path, 'offset': tools.MAX_TOOL_OUTPUT}, ['read_tool_output']), 'TAIL')
 
     def test_missing_saved_output_explains_workspace_scope(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(tools, 'WORKSPACE_ROOT', Path(directory)):
@@ -118,14 +121,18 @@ class AgentCapacityTests(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaises(tools.ToolInputError):
                     tools.execute_tool('read_file', {'path': 'text.txt', **args}, ['read_file'])
 
-    def test_history_over_old_limit_survives_restore_and_next_turn(self):
+    def test_history_within_configured_budgets_survives_restore_and_next_turn(self):
         conversation = Conversation(lambda messages: 'done')
-        history = [{'role': 'user', 'content': 'review'}, {'role': 'assistant', 'content': 'x' * 600000}]
+        limits = RUNTIME['limits']
+        proxy_limit = AX_CONFIG['proxy']['max_request_bytes']
+        text_size = min(limits['history_bytes'], limits['socket_message_bytes'], proxy_limit, 1_800_000) // 3
+        history = [{'role': 'user', 'content': 'review'}, {'role': 'assistant', 'content': 'x' * text_size}]
         conversation.restore(history)
         self.assertEqual(conversation.ask('continue'), 'done')
         payload = json.dumps({'messages': conversation.messages, 'checkpoint': {'messages': history}}).encode()
-        self.assertLess(len(payload), RUNTIME['limits']['socket_message_bytes'])
-        self.assertGreaterEqual(AX_CONFIG['proxy']['max_request_bytes'], 2 * RUNTIME['limits']['history_bytes'])
+        self.assertLess(len(payload), limits['socket_message_bytes'])
+        model_request = json.dumps({'messages': conversation.messages}).encode()
+        self.assertLess(len(model_request), proxy_limit)
 
     def test_reviewer_can_run_checks_and_delegate_qa(self):
         role = load_roles(ROOT / 'config/roles', load_agents(ROOT / 'config/agents.json'))['code_reviewer']

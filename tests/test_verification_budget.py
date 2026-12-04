@@ -8,7 +8,7 @@ import pytest
 
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.workflow_config import validate_policy
+from popot_agents.workflow_config import role_policy, validate_policy
 from tests import test_workflow_execution as execution
 from tests import test_agent_reliability as reliability
 
@@ -17,13 +17,15 @@ POLICY = {**execution.POLICY, 'total_seconds': 3600, 'turn_seconds': 900,
           'verification_reserve_seconds': 900}
 
 
-def test_runtime_allocates_thirty_minutes_within_two_hours_and_eight_turns():
-    assert RUNTIME['workflow']['total_seconds'] == 7200
-    assert RUNTIME['workflow']['max_turns'] == 8
-    assert RUNTIME['workflow']['verification_reserve_seconds'] == 1800
-    assert RUNTIME['workflow']['max_child_recoveries'] == 2
-    assert RUNTIME['model']['final_answer_reserve_seconds'] == 120
-    assert validate_policy(POLICY) == POLICY
+def test_workflow_reserves_verification_time_from_configured_budget():
+    policy = role_policy({})
+    with patch('time.time', return_value=1000):
+        run = WorkflowRun(policy, 'prepare PR')
+    total = RUNTIME['workflow']['total_seconds']
+    reserve = min(RUNTIME['workflow']['verification_reserve_seconds'], total / 4)
+    assert run.meta['deadlineAt'] == 1000 + total
+    assert run.meta['verificationReserveSeconds'] == reserve
+    assert run.meta['implementationDeadlineAt'] == 1000 + total - reserve
 
 
 @pytest.mark.parametrize('reserve', [0, -1, True, 1.5])

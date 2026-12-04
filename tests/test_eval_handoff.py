@@ -73,16 +73,18 @@ class EvalHandoffTests(unittest.TestCase):
         from unittest.mock import patch
         from popot_agents.artifacts import collect_artifacts
         from popot_agents.repository_handoff import capture_repository_artifacts, bundle_from_artifacts, receive_repository
+        from popot_agents.runtime_config import RUNTIME
 
         def git(directory, *args):
             return subprocess.check_output(['git', *args], cwd=directory, text=True, stderr=subprocess.DEVNULL).strip()
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(RUNTIME['limits'],
+                request_bytes=128 * 1024, message_chars=4096, artifact_bytes=32 * 1024):
             root = Path(tmp)
             origin, sender, receiver = root / 'origin', root / 'sender', root / 'receiver'
             origin.mkdir(); sender.mkdir(); receiver.mkdir()
             git(origin, 'init', '-q')
-            (origin / 'large.bin').write_bytes(random.Random(4).randbytes(250000))
+            (origin / 'large.bin').write_bytes(random.Random(4).randbytes(64 * 1024))
             git(origin, 'add', '.')
             git(origin, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm',
                 'Base\n\nAssisted-by: Codex <noreply@openai.com>')
@@ -90,6 +92,8 @@ class EvalHandoffTests(unittest.TestCase):
             git(sender, 'clone', '-q', str(origin), 'repo')
             repo = sender / 'repo'
             (repo / 'fix.py').write_text('value = 42\n')
+            local_data = random.Random(5).randbytes(4 * 1024)
+            (repo / 'local.bin').write_bytes(local_data)
             git(repo, 'add', '.')
             git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm',
                 'Fix\n\nAssisted-by: Codex <noreply@openai.com>')
@@ -111,6 +115,7 @@ class EvalHandoffTests(unittest.TestCase):
             git(receiver / 'review', 'checkout', '-q', revision)
             self.assertEqual(git(receiver / 'review', 'rev-parse', 'HEAD'), revision)
             self.assertEqual((receiver / 'review' / 'fix.py').read_text(), 'value = 42\n')
+            self.assertEqual((receiver / 'review' / 'local.bin').read_bytes(), local_data)
             meta = next(a for a in artifacts if a['name'] == 'review-repository.json')
             self.assertNotIn('content', json.loads(meta['content']))
 

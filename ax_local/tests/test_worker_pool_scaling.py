@@ -19,7 +19,7 @@ class Backend:
             raise OSError('inspection unavailable')
         return {'desired': self.desired, 'ready': self.ready, 'busy': set(self.busy)}
 
-    def scale(self, count, snapshot):
+    def scale(self, count, snapshot, *, idle_seconds=0):
         self.scaled.append(count)
         self.desired = count
 
@@ -36,6 +36,25 @@ class WorkerPoolScalingTests(unittest.TestCase):
 
     def acquire(self, name, **kwargs):
         return self.pool.acquire(name, deadline=self.now[0]+300, **kwargs)
+
+    def test_cold_request_waits_for_registration_then_scales_back_to_zero(self):
+        backend = Backend()
+        backend.ready = backend.desired = 0
+        pool = WorkerPoolController(backend, warm_workers=0, max_workers=16,
+                                    idle_seconds=60, poll_seconds=.01, clock=lambda: self.now[0])
+        pool.start()
+        self.addCleanup(pool.close)
+        thread = threading.Thread(target=lambda: pool.acquire('first', deadline=120))
+        thread.start()
+        wait_for(lambda: backend.desired == 1)
+        self.assertEqual(pool.status()['active'], 0)
+        backend.ready = 1
+        thread.join(2)
+        self.assertEqual(pool.status()['active'], 1)
+        pool.release('first')
+        self.now[0] = 60
+        wait_for(lambda: backend.desired == 0)
+        self.assertEqual(backend.scaled, [1, 0])
 
     def test_fourth_waits_for_registration_and_idle_pool_returns_to_three(self):
         for name in ('a', 'b', 'c'):

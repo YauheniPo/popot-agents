@@ -376,6 +376,7 @@ class HttpHarnessTests(unittest.TestCase):
 
     @patch("popot_agents.worker.http_harness.request.urlopen")
     def test_tool_trace_omits_unexpected_secret_argument(self, urlopen):
+        from popot_agents.runtime_config import RUNTIME
         from popot_agents.worker.http_harness import run_http
 
         message = {"choices": [{"message": {"content": None, "tool_calls": [{
@@ -384,9 +385,10 @@ class HttpHarnessTests(unittest.TestCase):
                 "arguments": '{"expression":"2+3","token":"private-token"}'}}]}}]}
         urlopen.side_effect = lambda *args, **kwargs: io.BytesIO(json.dumps(message).encode())
         output = io.StringIO()
+        rounds = RUNTIME['workflow']['max_no_progress']
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://example.test/v1",
                                   "HARNESS_MODEL": "example-model"}), redirect_stderr(output):
-            answer = run_http("calculate", {"tools": ["calculate"], "max_tool_rounds": 2})
+            answer = run_http("calculate", {"tools": ["calculate"], "max_tool_rounds": rounds})
             self.assertIn('Tool input requires reconciliation', answer)
         self.assertNotIn("private-token", output.getvalue())
 
@@ -423,7 +425,8 @@ class HttpHarnessTests(unittest.TestCase):
         self.assertIn("LLM request started", logs)
         self.assertIn("round=1", logs)
         self.assertIn("LLM response received", logs)
-        self.assertNotIn("openrouter/free", logs)
+        events = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
+        self.assertEqual({event['model'] for event in events}, {'openrouter/free'})
         self.assertNotIn("private-value", logs)
         self.assertNotIn("private prompt", logs)
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from popot_agents import tools
+from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker import file_worker
 from popot_agents.worker.http_harness import run_http
 
@@ -239,7 +240,9 @@ class RepositoryContextTests(unittest.TestCase):
         self.repository(**{'AGENTS.md': 'SLOW_GUIDANCE_MARKER'})
         self.guidance_timeouts = []
         started = time.monotonic()
-        with patch.object(tools, '_file_action', side_effect=self.slow_guidance):
+        with patch.dict(RUNTIME['model'], final_answer_reserve_seconds=2, final_answer_reserve_divisor=3), \
+             patch.dict(RUNTIME['timeouts'], min_turn_seconds=2, file_action_seconds=10), \
+             patch.object(tools, '_file_action', side_effect=self.slow_guidance):
             answer = self.run_turn(timeout_seconds=6)
         elapsed = time.monotonic() - started
         self.assertEqual(answer, 'done')
@@ -260,7 +263,9 @@ class RepositoryContextTests(unittest.TestCase):
             self.guidance_timeouts.append(timeout_seconds)
             raise AssertionError('guidance must not spend the model request reserve')
 
-        with patch.object(tools, '_file_action', side_effect=unexpected):
+        with patch.dict(RUNTIME['model'], final_answer_reserve_seconds=1, final_answer_reserve_divisor=3), \
+             patch.dict(RUNTIME['timeouts'], min_turn_seconds=2), \
+             patch.object(tools, '_file_action', side_effect=unexpected):
             answer = self.run_turn(timeout_seconds=3)
         self.assertEqual(self.guidance_timeouts, [])
         self.assertEqual(len(self.requests), 1)
