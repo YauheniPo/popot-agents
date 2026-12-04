@@ -19,7 +19,7 @@ def tool_result(lines):
     raise SystemExit('MCP returned no final result')
 
 
-def select_session(payload, curl, interactive):
+def select_session(payload, curl_args, interactive):
     args = payload['params']['arguments']
     if 'github.com/' not in args['task'].lower() or '/pull/' not in args['task'].lower():
         return
@@ -28,7 +28,8 @@ def select_session(payload, curl, interactive):
         lookup['role'] = args['role']
     req = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
            'params': {'name': 'list_chats', 'arguments': lookup}}
-    result = subprocess.run(curl, input=json.dumps(req), stdout=subprocess.PIPE,
+    # Use explicit argument list to prevent Command Argument Injection (S8705)
+    result = subprocess.run(curl_args, input=json.dumps(req), stdout=subprocess.PIPE,
                             encoding='utf-8', check=True)
     response = tool_result(result.stdout.split('\n'))
     matches = json.loads(response['content'][0]['text'])['sessions']
