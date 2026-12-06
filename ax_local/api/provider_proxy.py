@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from functools import partial
 import hmac
 import json
+import math
 import re
 import socket
 import sys
@@ -16,6 +19,7 @@ from urllib import error, request
 
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
+from popot_agents.progress import valid_target
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,13 @@ def make_upstream_request(selected: Provider, body: bytes, *, correlation=None) 
         raise ValueError("model request must contain JSON") from exc
     if not isinstance(payload, dict) or payload.get("model") != selected.model:
         raise ValueError("model request does not match the selected model")
+    if selected.name == 'sophea' or (selected.name.startswith('omniroute_') and selected.model == 'ax-free'):
+        # The worker validates its JSON report locally.
+        payload.pop('response_format', None)
+        if selected.model in {'qwen4-max:free', 'ax-free'} and payload.get('reasoning_effort') == 'max':
+            # Sessions saved before the profile correction still send "max".
+            payload['reasoning_effort'] = 'xhigh'
+        body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
     for name, size in CORRELATION_HEADERS.items():
         value = (correlation or {}).get(name)
@@ -89,6 +100,59 @@ def authorized_provider(routes: dict[str, Provider], authorization: str) -> Prov
     return None
 
 
+class ProviderCooldown:
+    """Coordinate workers sharing an upstream credential within this proxy."""
+
+    def __init__(self):
+        self.deadlines = {}
+        self.lock = threading.Lock()
+
+    def remaining(self, provider):
+        with self.lock:
+            deadline = self.deadlines.get((provider.base_url, provider.api_key), 0)
+            return max(0, math.ceil(deadline - time.monotonic()))
+
+    def record(self, provider, hint):
+        # Without a provider hint, use the worker's first retry interval.
+        delay = 2
+        if hint:
+            delay = int(hint) if hint.isdecimal() else max(0, parsedate_to_datetime(hint).timestamp() - time.time())
+        key = (provider.base_url, provider.api_key)
+        with self.lock:
+            self.deadlines[key] = max(self.deadlines.get(key, 0), time.monotonic() + delay)
+
+
+def copy_route_headers(selected, source, output):
+    if output is None or not source or not selected.name.startswith('omniroute_'):
+        return
+    target = source.get('X-Popot-Model')
+    if not valid_target(target):
+        provider, model = source.get('X-OmniRoute-Provider'), source.get('X-OmniRoute-Model')
+        target = f'{provider}/{model}' if provider and model and model != selected.model else None
+        # Models pinned by full ID can be returned verbatim by the gateway.
+        if provider and model == selected.model and valid_target(model):
+            target = model
+    if valid_target(target):
+        output['X-Popot-Model'] = target
+    _copy_route_history(source, output)
+
+
+def _copy_route_history(source, output):
+    route = source.get('X-Popot-Route', '')
+    if not (isinstance(route, str) and 0 < len(route) <= 3612
+            and all(valid_target(name) for name in route.split(','))):
+        return
+    output['X-Popot-Route'] = route
+    reasons = source.get('X-Popot-Route-Reasons', '')
+    if (isinstance(reasons, str) and len(reasons) <= 192 and reasons.count(',') == route.count(',')
+            and re.fullmatch(r'(?:initial|unknown|http_[45]\d{2}|timeout|aborted|upstream_error)'
+                             r'(?:,(?:unknown|http_[45]\d{2}|timeout|aborted|upstream_error))*', reasons, re.ASCII)):
+        output['X-Popot-Route-Reasons'] = reasons
+    index = source.get('X-Popot-Route-Index', '1')
+    if isinstance(index, str) and re.fullmatch(r'[1-9]\d{0,6}', index, re.ASCII):
+        output['X-Popot-Route-Index'] = index
+
+
 def _observe_http_error(error_observer, exc):
     if error_observer:
         try:
@@ -99,20 +163,9 @@ def _observe_http_error(error_observer, exc):
             observe(error_observer, {'status': exc.code, 'error_type': type(failure).__name__})
 
 
-def _handle_retry_after(exc, response_headers):
-    """Handle Retry-After header for 429 responses."""
-    hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-    if exc.code == 429 and response_headers is not None and hint and len(hint) <= 128:
-        try:
-            response_headers['Retry-After'] = (str(int(hint)) if hint.isascii() and hint.isdecimal()
-                else format_datetime(parsedate_to_datetime(hint), usegmt=True))
-        except (ValueError, TypeError, OverflowError):
-            pass
-
-
 def dispatch_request(routes: dict[str, Provider], path: str,
                      authorization: str, body: bytes, *, correlation=None, error_observer=None,
-                     response_headers=None) -> tuple[int, bytes]:
+                     response_headers=None, cooldown=None, route_ticket=None) -> tuple[int, bytes]:
     if path != "/v1/chat/completions":
         return 404, b'{}'
     selected = authorized_provider(routes, authorization)
@@ -124,6 +177,17 @@ def dispatch_request(routes: dict[str, Provider], path: str,
         upstream = make_upstream_request(selected, body, correlation=correlation)
     except ValueError:
         return 400, b'{}'
+    if route_ticket and selected.name.startswith('omniroute_'):
+        upstream.add_header('X-Popot-Route-Ticket', route_ticket)
+    remaining = cooldown.remaining(selected) if cooldown is not None and selected.name == 'sophea' else 0
+    if remaining:
+        if response_headers is not None:
+            response_headers['Retry-After'] = str(remaining)
+        return 429, b'{}'
+    return _dispatch_upstream(selected, upstream, response_headers, error_observer, cooldown)
+
+
+def _dispatch_upstream(selected, upstream, response_headers, error_observer, cooldown):
     # Leave time to deliver an upstream timeout before the worker's socket expires.
     # A shorter remaining turn budget can still disconnect; _reply handles that.
     model_timeout = RUNTIME["timeouts"]["model_request_seconds"]
@@ -134,14 +198,37 @@ def dispatch_request(routes: dict[str, Provider], path: str,
             answer = response.read(AX_CONFIG["proxy"]["max_response_bytes"] + 1)
             if len(answer) > AX_CONFIG["proxy"]["max_response_bytes"]:
                 return 502, b'{}'
+            copy_route_headers(selected, getattr(response, 'headers', None), response_headers)
             return response.status, answer
     except error.HTTPError as exc:
-        _handle_retry_after(exc, response_headers)
+        copy_route_headers(selected, exc.headers, response_headers)
+        _apply_retry_after(exc, selected, response_headers, cooldown)
         _observe_http_error(error_observer, exc)
         exc.close()
         return exc.code, b'{}'
     except (error.URLError, TimeoutError, OSError) as exc:
         return _transport_failure(selected, exc, timeout, started_at, error_observer)
+
+
+def _apply_retry_after(exc, selected, response_headers, cooldown):
+    if exc.code not in {429, 503}:
+        return
+    safe_hint = _normalized_retry_after(exc.headers.get('Retry-After', '') if exc.headers else '')
+    if safe_hint and response_headers is not None:
+        response_headers['Retry-After'] = safe_hint
+    if exc.code == 429 and cooldown is not None and selected.name == 'sophea':
+        cooldown.record(selected, safe_hint)
+
+
+def _normalized_retry_after(hint):
+    if not hint or len(hint) > 128:
+        return None
+    try:
+        if hint.isascii() and hint.isdecimal():
+            return str(int(hint))
+        return format_datetime(parsedate_to_datetime(hint), usegmt=True)
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def _transport_failure(selected, exc, timeout, started_at, error_observer):
@@ -158,8 +245,35 @@ def _transport_failure(selected, exc, timeout, started_at, error_observer):
     return (504 if timed_out else 502), b'{}'
 
 
+def _dispatch_observed(dispatch, provider, body, headers, tracer, model_routes):
+    span = (observe(tracer.model_span, headers.get('X-Popot-Session-Id'),
+            provider.model) if tracer else None)
+    if span:
+        observe(span.model_input, body, request_id=headers.get('X-Popot-Request-Id'))
+    response_headers = {}
+    try:
+        subscription = (model_routes.request(headers.get('X-Popot-Session-Id'),
+                            headers.get('X-Popot-Request-Id'), cycle=headers.get('X-Popot-Harness2-Id'),
+                            requested=provider.model)
+                        if model_routes and provider.name.startswith('omniroute_') else nullcontext())
+        with subscription as ticket:
+            status, answer = dispatch(
+                correlation={name: headers.get(name) for name in CORRELATION_HEADERS},
+                error_observer=(lambda value: observe(span.upstream_error, value)) if span else None,
+                response_headers=response_headers, route_ticket=ticket)
+    except BaseException:
+        if span:
+            observe(span.model_result, 502, b'{}')
+        raise
+    if span:
+        observe(span.model_result, status, answer)
+    return status, answer, response_headers
+
+
 def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
-                port: int = AX_CONFIG["proxy"]["port"], *, tracer=None) -> ThreadingHTTPServer:
+                port: int = AX_CONFIG["proxy"]["port"], *, tracer=None, model_routes=None) -> ThreadingHTTPServer:
+    cooldown = ProviderCooldown()
+
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status: int, body: bytes, headers=None) -> None:
             try:
@@ -175,7 +289,8 @@ def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
 
         def do_POST(self) -> None:
             authorization = self.headers.get("Authorization", "")
-            if self.path != "/v1/chat/completions" or authorized_provider(routes, authorization) is None:
+            provider = authorized_provider(routes, authorization)
+            if self.path != "/v1/chat/completions" or provider is None:
                 status, body = dispatch_request(routes, self.path,
                                                 authorization, b"")
                 self._reply(status, body)
@@ -189,23 +304,9 @@ def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
                 self._reply(413, b'{}')
                 return
             body = self.rfile.read(size)
-            span = (observe(tracer.model_span, self.headers.get('X-Popot-Session-Id'),
-                    authorized_provider(routes, authorization).model) if tracer else None)
-            if span:
-                observe(span.model_input, body, request_id=self.headers.get('X-Popot-Request-Id'))
-            response_headers = {}
-            try:
-                status, answer = dispatch_request(routes, self.path,
-                                                  authorization, body, correlation={
-                                                      name:self.headers.get(name) for name in CORRELATION_HEADERS},
-                                                  error_observer=(lambda value: observe(span.upstream_error, value)) if span else None,
-                                                  response_headers=response_headers)
-            except BaseException:
-                if span:
-                    observe(span.model_result, 502, b'{}')
-                raise
-            if span:
-                observe(span.model_result, status, answer)
+            dispatch = partial(dispatch_request, routes, self.path, authorization, body, cooldown=cooldown)
+            status, answer, response_headers = _dispatch_observed(
+                dispatch, provider, body, self.headers, tracer, model_routes)
             self._reply(status, answer, response_headers)
 
         def log_message(self, _format: str, *_args) -> None:

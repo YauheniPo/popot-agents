@@ -11,8 +11,9 @@ evaluator runs inside your worker and connects directly to Phoenix with your
 own `PHOENIX_API_KEY`. It uses the configured endpoint and project, fixes the
 time window before pagination, and returns a run_id and report artifacts.
 Use `end` as a timezone-aware ISO timestamp for an exact historical cutoff.
-The capture limit is 20000 spans, the window limit is 168 hours and the overall
-request budget is 90 seconds. Narrow the window if these limits are exceeded.
+The evaluator allows a window of up to 168 hours, with capture limits of 20,000
+spans and 128 MiB of read payloads. Phoenix API calls share a 90-second budget.
+Narrow the window if a capture limit or deadline is exceeded.
 Use publish=false for a read-only request. An explicit end reuses the same
 saved snapshot for the same window and evaluator version; confirmed publication
 is reused as well. A publication failure returns the saved run_id with
@@ -128,9 +129,11 @@ The collapsible sections are Обзор запуска, Качество рез�
    `last_over_time(popot_eval_progress{metric="completed_runs"}[7d])`, then scope
    subsequent queries to one exact series. Query `popot_eval_info` for the
    experiment names, model, parameters, revision and Phoenix links.
-   Its `display_name` matches Phoenix: model, reasoning, evals/judge-v2 and
-   Phoenix experiment number. Use the corresponding `experiment` key in
-   PromQL selectors and baseline filters; historical keys retain the old name.
+   Its `display_name` matches Phoenix and includes the model, reasoning, run ID
+   and Phoenix experiment number. Standard runs use `-evals-` and regraded
+   copies use `-judge-v2-`. Use the corresponding `experiment` key in PromQL selectors
+   and baseline filters. Historical keys retain the old name. Use the latest
+   `display_name_updated_at_seconds` when multiple display names exist for a key.
    Before Phoenix import, a running capture has a provisional execution ID.
 2. Read `last_over_time(popot_eval_progress{series="<id>"}[7d])` and
    `last_over_time(popot_eval_comparison{series="<id>",baseline="<name>"}[7d])`.

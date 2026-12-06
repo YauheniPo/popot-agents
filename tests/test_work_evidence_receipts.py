@@ -17,9 +17,32 @@ def test_git_commit_is_observed_as_publication_pending_not_published():
 
 
 def test_git_push_is_observed_as_publication():
-    receipt = bash(' \t882eea2..15d3e77 HEAD -> feat/async\n', 'git push origin HEAD:feat/async')
-    assert receipt['kind'] == 'publication'
-    assert receipt['status'] == 'observed'
+    for output in (' \t882eea2..15d3e77 HEAD -> feat/async\n',
+                   ' * [new branch] HEAD -> feat/async\n',
+                   ' + 882eea2...15d3e77 HEAD -> feat/async (forced update)\n',
+                   ' - [deleted]         feat/async\n',
+                   '*\tHEAD:refs/heads/feat/async\t[new branch]\n'):
+        receipt = bash(output, 'git push origin HEAD:feat/async')
+        assert receipt['kind'] == 'publication'
+        assert receipt['status'] == 'observed'
+
+
+def test_push_during_checks_keeps_both_effects_and_dry_run_is_not_a_publication():
+    output = '1 passed\n   882eea2..15d3e77 HEAD -> topic\n'
+    receipt = bash(output, 'python -m pytest -q && git push origin HEAD:topic')
+    assert receipt['kind'] == 'checks'
+    assert receipt['updatedRemoteRef'] is True
+    assert bash(output, 'git push --dry-run origin HEAD:topic') is None
+
+
+def test_push_survives_the_receipt_window_until_another_push():
+    from popot_agents.work_evidence import MAX_RECEIPTS, retain_evidence
+    push = bash('   882eea2..15d3e77 HEAD -> topic', 'git push origin HEAD:topic')
+    receipts = [push]
+    for i in range(MAX_RECEIPTS + 3):
+        receipts = retain_evidence(receipts, {**push, 'callId': str(i), 'kind': 'checks'})
+    assert len(receipts) == MAX_RECEIPTS
+    assert push in receipts
 
 
 def test_revision_read_back_is_recorded_for_git_rev_parse():
@@ -57,3 +80,53 @@ def test_passing_ci_checks_are_recorded_as_passed():
     receipt = bash(json.dumps(payload), 'gh pr checks 37')
     assert receipt['kind'] == 'ci'
     assert receipt['status'] == 'passed'
+
+
+def test_noop_push_does_not_claim_remote_publication():
+    assert bash('Everything up-to-date', 'git push origin HEAD:topic') is None
+
+
+def test_clean_checkout_uses_run_checks_revision_bound_to_latest_workspace_call():
+    from popot_agents.work_evidence import last_clean_checkout
+
+    messages = [
+        {'role': 'assistant', 'tool_calls': [{'id': 'check', 'function': {'name': 'run_checks'}}]},
+        {'role': 'tool', 'tool_call_id': 'check', 'content': 'verified'},
+    ]
+    receipt = {'callId': 'check', 'tool': 'run_checks', 'source': 'tool_result',
+               'revision': SHA, 'workingTreeClean': True}
+    assert last_clean_checkout(messages, [receipt]) == SHA
+
+
+def test_pr_readback_reports_empty_and_paginated_results():
+    arguments = {'owner': 'example', 'repo': 'project', 'pullNumber': 42, 'method': 'get_check_runs'}
+    for body, summary in (
+        ({'total_count': 0, 'check_runs': []}, 'No check runs returned for this PR head.'),
+        ({'total_count': 2, 'check_runs': [{'head_sha': SHA, 'name': 'CI', 'conclusion': 'success'}]},
+         'Additional check runs were not returned on this page.'),
+    ):
+        result = observe_tool_result('mcp__github__pull_request_read', arguments, json.dumps(body), 'list')
+        assert result['status'] == 'observed'
+        assert result['summary'] == summary
+        assert result['revisionSource'] == 'pr_checks'
+    unpinned = observe_tool_result('mcp__github__pull_request_read',
+        {'method': 'get_check_runs'}, '{"check_runs":[]}', 'missing-scope')
+    assert 'revisionSource' not in unpinned
+    mixed = observe_tool_result('mcp__github__pull_request_read', arguments, json.dumps({'check_runs': [
+        {'head_sha': SHA, 'conclusion': 'success'}, {'head_sha': 'f' * 40, 'conclusion': 'success'}]}), 'mixed')
+    assert 'revisionSource' not in mixed
+
+
+def test_git_checkout_rejects_mixed_stdout_as_a_clean_tree_receipt():
+    result = bash(f'{SHA}\n0\nextra diagnostic', 'git rev-parse HEAD && git status --porcelain | wc -l')
+    assert result['revision'] == SHA
+    assert 'workingTreeClean' not in result
+
+
+def test_evidence_without_publication_keeps_latest_receipts_at_capacity():
+    from popot_agents.work_evidence import MAX_RECEIPTS, retain_evidence
+
+    scope = {'runId': 'one', 'kind': 'ci', 'observedAt': '2026-12-01T10:00:00Z'}
+    old = [{**scope, 'callId': str(i)} for i in range(MAX_RECEIPTS)]
+    new = {**scope, 'callId': 'latest'}
+    assert retain_evidence(old, new) == old[1:] + [new]

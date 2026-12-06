@@ -14,9 +14,10 @@ import secrets
 import threading
 import time
 from urllib import request
+from urllib.parse import urlsplit
 
 from evals import save
-from evals.settings import load_config, positive_count
+from evals.settings import direct_profile, gateway_providers, load_config, positive_count
 from popot_agents.artifacts import validate_artifacts
 from ax_local.api.phoenix import Span
 from popot_agents.telemetry import VERSION, PAYLOAD_LIMIT
@@ -28,12 +29,15 @@ ROOT = Path(os.environ.get('POPOT_EVAL_SOURCE_ROOT', Path(__file__).resolve().pa
 class ModelCapture:
     """Record the proxy's redacted spans without network I/O on model calls."""
 
-    def __init__(self, path):
+    def __init__(self, path, direct_route=None):
         self.path = Path(path)
+        self.direct_route = direct_route
         self.lock = threading.Lock()
         self.errors = 0
 
     def model_span(self, session_id, model):
+        if self.direct_route:
+            model = f'{self.direct_route}/{model}'
         return Span(self, model, 'LLM', attributes={
             'popot.agent_session_id': session_id or 'unknown',
             'llm.model_name': model, 'popot.requested_model': model})
@@ -176,6 +180,10 @@ def start_server(directory, model, *, parameters=None):
     configure_ax_server_tunnel(AX_CONFIG['context'], AX_CONFIG['atespace'])
     host = network_address_toward(kind_control_plane_host(AX_CONFIG['context']), 6443)
     profiles = json.loads((ROOT / 'config/agents.json').read_text())
+    route, _, upstream_model = model.partition('/')
+    profile = direct_profile(model, gateway_providers(ROOT))
+    selected = resolve_provider(profile or 'omniroute_cloud', upstream_model if profile else model, profiles, os.environ)
+    upstream_host = urlsplit(selected.base_url).hostname if profile else 'ollama.com'
     if parameters is not None:
         from popot_agents.runtime_config import validate_model_parameters
         checked = validate_model_parameters(parameters)
@@ -190,14 +198,14 @@ def start_server(directory, model, *, parameters=None):
     pool.start()
     # Keep model parameters from each role's profile; freeze the routed model.
     for name in {r['agent'] for r in roles.values()}:
-        selected = resolve_provider('omniroute_cloud', model, profiles, os.environ)
         token = secrets.token_urlsafe(32)
         routes[token] = selected
-        runners[name] = AxAgentRunner(image=image, model=model, base_url='http://' + host,
+        runners[name] = AxAgentRunner(image=image, model=selected.model, base_url='http://' + host,
             context=AX_CONFIG['context'], proxy_token=token, model_parameters=profiles[name].get('model_parameters'),
-            upstream_host='ollama.com', worker_queue=queue)
+            upstream_host=upstream_host, worker_queue=queue, model_provider=selected.name)
         runners[name].worker_pool = pool
-    proxy = start_proxy(routes, host=host, port=0, tracer=ModelCapture(directory / 'model-spans.jsonl'))
+    proxy = start_proxy(routes, host=host, port=0,
+                        tracer=ModelCapture(directory / 'model-spans.jsonl', route if profile else None))
     for runner in runners.values():
         runner.base_url = f'http://{host}:{proxy.server_port}/v1'
     for name, role in roles.items():

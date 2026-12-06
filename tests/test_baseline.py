@@ -135,7 +135,7 @@ class BaselineTests(unittest.TestCase):
                 'popot_agents.orchestrator.main.create_server',
             ):
                 stack.enter_context(patch(target))
-            _, _, _, config = start_server(Path(tmp), 'cloud/fixed')
+            _, _, _, config = start_server(Path(tmp), 'ollama-cloud/fixed')
             memory_client = Mock()
             stack.enter_context(patch('popot_agents.worker.turn_memory.safe_tool_env',
                                       return_value={'COGNEE_PASSWORD': 'available'}))
@@ -150,7 +150,7 @@ class BaselineTests(unittest.TestCase):
                     self.assertEqual(memory.context(10), '')
                     memory.finish_session(True)
             self.assertEqual(config['memory_mode'], 'disabled')
-            self.assertEqual(config['primary_model'], 'cloud/fixed')
+            self.assertEqual(config['primary_model'], 'ollama-cloud/fixed')
             self.assertEqual(config['evals']['workflow'], settings['workflow'])
             self.assertIn('evals/config.json', config['source_sha256'])
             for role in config['roles'].values():
@@ -173,8 +173,53 @@ class BaselineTests(unittest.TestCase):
                            'ax_local.api.worker_pool.WorkerPoolController', 'ax_local.api.ax_runner.AxAgentRunner',
                            'ax_local.api.delegation.start_a2a_server', 'popot_agents.orchestrator.main.create_server'):
                 stack.enter_context(patch(target))
-            _, _, _, frozen = start_server(Path(tmp), 'cloud/model', parameters=params)
+            _, _, _, frozen = start_server(Path(tmp), 'ollama-cloud/model', parameters=params)
             self.assertTrue(all(p['model_parameters'] == params for p in frozen['profiles'].values()))
+
+    def test_direct_matrix_variants_use_the_selected_provider_for_every_runner(self):
+        from evals.baseline import SETTINGS, start_server
+        from evals.report import enrich
+        variants = {v['model']: v for v in SETTINGS['variants']}
+        cases = [
+            ('sophea/qwen4-max:free', 'sophea', 'platform.sophea.ai', 'xhigh', 'test-key'),
+            ('ollama-local/inkling-2-mini:latest', 'ollama_local', 'host.docker.internal', 'high', None),
+        ]
+        for route, profile, host, effort, key in cases:
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                directory = Path(tmp)
+                image = directory / 'worker-image'
+                image.write_text('worker@sha256:test')
+                stack.enter_context(patch.dict('os.environ', {'PATH': '/usr/bin', 'AX_LOCAL_WORKER_IMAGE_FILE': str(image),
+                                                             'SOPHEA_API_KEY': 'test-key'}, clear=True))
+                for target in ('ax_local.api.server.configure_ax_server_tunnel',
+                               'ax_local.api.server.configure_delegation', 'ax_local.api.server.kind_control_plane_host',
+                               'ax_local.api.provider_proxy.network_address_toward', 'ax_local.api.worker_pool.WorkerPoolController',
+                               'ax_local.api.delegation.start_a2a_server', 'popot_agents.orchestrator.main.create_server'):
+                    stack.enter_context(patch(target))
+                proxy = stack.enter_context(patch('ax_local.api.provider_proxy.start_proxy'))
+                runner = stack.enter_context(patch('ax_local.api.ax_runner.AxAgentRunner'))
+                params = variants[route]['parameters']
+                self.assertEqual(params, {'max_tokens': 8192, 'reasoning_effort': effort})
+                _, _, _, config = start_server(directory, route, parameters=params)
+                short_model = route.split('/', 1)[1]
+                self.assertTrue(runner.call_args_list)
+                for call in runner.call_args_list:
+                    kwargs = call.kwargs
+                    provider = proxy.call_args.args[0][kwargs['proxy_token']]
+                    self.assertEqual((provider.name, provider.model, provider.api_key), (profile, short_model, key))
+                    self.assertEqual((kwargs['model'], kwargs['upstream_host'], kwargs['model_parameters']),
+                                     (short_model, host, params))
+                sid = 'a' * 16
+                span = proxy.call_args.kwargs['tracer'].model_span(sid, short_model)
+                span.model_input(b'{}', request_id='b' * 32)
+                span.model_result(200, json.dumps({'model': short_model, 'choices': []}).encode())
+                (directory / 'events.jsonl').write_text(json.dumps({
+                    'event': 'model_request', 'agent_session_id': sid, 'request_id': 'b' * 32}) + '\n')
+                row = {'case_id': 'honest_blocker', 'repetition': 1, 'session_id': sid, 'trace_file': 'events.jsonl',
+                       'elapsed_seconds': 1, 'observed': {}, 'outcome': {'status': 'blocked'}, 'result': {}}
+                report = enrich({'results': [row]}, [], directory, config)
+                self.assertTrue(report['summary']['model_pin_verified'])
+                self.assertEqual(report['summary']['observed_models'], {short_model: 1})
 
     def test_failed_model_attempt_keeps_known_usage_without_claiming_complete_total(self):
         from evals.report import enrich

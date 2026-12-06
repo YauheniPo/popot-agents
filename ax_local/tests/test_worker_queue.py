@@ -5,9 +5,12 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ax_local.api.ax_runner import AxAgentRunner
+from ax_local.api.worker_ownership import WorkerOwnership
 from ax_local.api.worker_queue import WorkerCapacityTimeout, WorkerQueue
 from ax_local.config import AX_CONFIG
 from popot_agents.orchestrator.main import AgentRunError, ChatServer, create_server
@@ -306,15 +309,21 @@ class AxWorkerCapacityTests(unittest.TestCase):
                 serving.join(2)
                 client.join(2)
 
-    def test_restart_cleanup_targets_only_popot_workers_and_aborts_on_delete_failure(self):
-        listed = subprocess.CompletedProcess([], 0,
-            'NAME ATESPACE PHASE\npopot-chat-aaaaaaaaaaaaaaaa local Suspended\n'
-            'unrelated-task local Running\n', '')
-        with patch.object(self.runner, '_run', side_effect=[listed, AgentRunError('cleanup failed')]) as run:
-            with self.assertRaises(AgentRunError):
-                self.runner.recover_workers()
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(run.call_args.args, ('delete', 'task', 'popot-chat-aaaaaaaaaaaaaaaa'))
+    def test_foreign_live_owner_blocks_replacement_before_ax_delete(self):
+        name = 'popot-chat-' + 'a' * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            other = WorkerOwnership(Path(tmp))
+            other.claim(name)
+            try:
+                self.runner.worker_pool = SimpleNamespace(ownership=WorkerOwnership(Path(tmp)),
+                    acquire=lambda *args, **kwargs: None, release=lambda _: None)
+                with patch.object(self.runner, '_run') as run, self.assertRaises(BlockingIOError):
+                    self.runner.start_chat('a' * 16)
+                run.assert_not_called()
+                self.assertTrue((Path(tmp) / name).exists())
+                self.assertEqual(self.runner.worker_queue.status()['active'], 0)
+            finally:
+                other.release(name)
 
     def test_delete_acknowledgement_does_not_release_slot_before_task_absence(self):
         name='popot-chat-'+'a'*16

@@ -61,18 +61,15 @@ def validate_bundle(payload):
     return data
 
 
-def _run_git(directory, *args):
+def _run_git(directory, *args, timeout=10):
     """Run a git command in the given directory and return stripped stdout."""
     try:
         return subprocess.check_output(
-            ['git', *args], cwd=directory, timeout=10,
+            ['git', *args], cwd=directory, timeout=timeout,
             stderr=subprocess.PIPE, env=tools.safe_tool_env()
         ).decode().strip()
-    except subprocess.CalledProcessError as exc:
-        raise ValueError(
-            'Repository handoff git operation failed: '
-            + exc.stderr.decode(errors='replace')[:500]
-        ) from None
+    except subprocess.CalledProcessError:
+        raise ArtifactError('repository_git_failed') from None
 
 
 def _create_bundle(directory, actual, limit):
@@ -92,7 +89,7 @@ def _create_bundle(directory, actual, limit):
     with tempfile.TemporaryDirectory() as tmp:
         bundle = Path(tmp) / 'review.bundle'
         _run_git(directory, 'bundle', 'create', str(bundle), 'HEAD',
-                 *(['^' + base] if base else []))
+                 *(['^' + base] if base else []), timeout=RUNTIME['timeouts']['file_action_seconds'])
         with bundle.open('rb') as source:
             return source.read(limit + 1), base
 
@@ -107,12 +104,14 @@ def export_repository(path, revision=None):
 
     actual = _run_git(directory, 'rev-parse', 'HEAD')
     if revision is not None and actual != revision:
-        raise ValueError('Repository revision differs from assigned revision')
+        raise ArtifactError('repository_revision')
     if _run_git(directory, 'status', '--porcelain', '--untracked-files=no'):
         raise ArtifactError('repository_dirty')
 
     limit = _bundle_limit()
     data, base = _create_bundle(directory, actual, limit)
+    if len(data) > limit:
+        raise ArtifactError('repository_bundle_limit')
     payload = {'revision': actual, 'sha256': hashlib.sha256(data).hexdigest(),
                'content': base64.b64encode(data).decode()}
     if base:

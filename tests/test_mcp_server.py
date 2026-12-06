@@ -177,6 +177,33 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.calls, [("GET", "/chats", None),
                                       ("GET", "/chats/abc123", None)])
 
+    def test_previous_sessions_match_one_pr_and_only_retained_roots(self):
+        from popot_agents.mcp_server import OrchestratorClient
+
+        client = OrchestratorClient(self.base_url)
+        url = 'https://github.com/Org/Repo/pull/63'
+        root = {'sessionId': 'first', 'role': 'planner', 'status': 'suspended',
+                'updatedAt': '2026-10-01', 'workflow': {'state': 'blocked'}}
+        rows = [root, dict(root, sessionId='other'), dict(root, sessionId='active'), dict(root, parentSessionId='first'),
+                dict(root, status='stopped'), dict(root, role='qa_engineer'),
+                dict(root, workflow={'state': 'completed'})]
+        def details(sid):
+            ref = url if sid == 'first' else url.replace('/Org/', '/Another/')
+            return {'sessionId': sid, 'status': 'running' if sid == 'active' else 'suspended',
+                    'workflow': {'result': {'outcome': {'revision': 'a' * 40}}},
+                    'work': {'tasks': [{'sessionId': sid, 'references': [{'url': ref}],
+                                       'outcome': {'remaining_work': ['finish tests']}}]}}
+        with patch.object(client, 'list_chats', return_value={'chats': rows}) as listing, \
+                patch.object(client, 'get_chat', side_effect=details) as detail:
+            for task in ('PR #63', url + ' ' + url + '4', url.replace('github.com', 'evilgithub.com')):
+                self.assertEqual(client.previous_sessions(task, 'planner', None), [])
+            listing.assert_not_called()
+            for role in (None, 'planner'):
+                found = client.previous_sessions('review ' + url.lower() + '#discussion_r123', role, None)
+                self.assertEqual([(r['sessionId'], r['revision'], r['remaining_work']) for r in found],
+                                 [('first', 'a' * 40, ['finish tests'])])
+            self.assertEqual(detail.call_count, 6)
+
     def test_server_registers_expected_tools_over_streamable_http(self):
         from popot_agents.mcp_server import main
 
@@ -226,6 +253,35 @@ class GatewayTests(unittest.TestCase):
                 {"answer": "task done", "sessionId": "task123",
                  "container": "popot-chat-task123"})
             context = types.SimpleNamespace(request_context=types.SimpleNamespace(meta={'callId': 'solo-call'}))
+            run = FakeMCPServer.instance.tools['run_task']
+            pr = 'https://github.com/org/repo/pull/63'
+            matches = [{'sessionId': 'retained'}]
+            with patch('popot_agents.mcp_server.OrchestratorClient.previous_sessions', return_value=matches) as lookup:
+                calls_before = list(self.calls)
+                choice = run(pr)
+                self.assertEqual(choice['status'], 'session_choice_required')
+                self.assertEqual(choice['sessions'], matches)
+                self.assertEqual(self.calls, calls_before)
+                self.assertEqual(run(pr, new_session=True)['sessionId'], 'task123')
+                self.assertEqual(run(pr, sessionId='retained')['sessionId'], 'retained')
+                with self.assertRaisesRegex(ValueError, 'cannot be combined'):
+                    run(pr, sessionId='retained', new_session=True)
+                with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as replay:
+                    replay.return_value = {'sessionId': 'replayed'}
+                    self.assertEqual(run(pr, ctx=context)['sessionId'], 'replayed')
+                    self.assertEqual(replay.call_args.args[2]['requestId'], 'solo-call')
+                lookup.assert_called_once_with(pr, 'planner', None)
+            list_chats = FakeMCPServer.instance.tools['list_chats']
+            with patch('popot_agents.mcp_server.OrchestratorClient.list_chats', return_value={'chats': []}):
+                self.assertEqual(list_chats(), {'chats': []})
+            with patch('popot_agents.mcp_server.OrchestratorClient.previous_sessions', return_value=matches) as lookup:
+                self.assertEqual(list_chats(task=pr, role='planner'), {'sessions': matches})
+                lookup.assert_called_once_with(pr, 'planner', None)
+            no_id = types.SimpleNamespace(request_context=types.SimpleNamespace(meta={}))
+            with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as fresh:
+                fresh.return_value = {'sessionId': 'fresh'}
+                self.assertEqual(run(pr, new_session=True, ctx=no_id)['sessionId'], 'fresh')
+                self.assertNotIn('requestId', fresh.call_args.args[2])
             with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as streamed:
                 streamed.return_value = {'sessionId': 'solo123', 'answer': 'done'}
                 solo = FakeMCPServer.instance.tools["run_task"](

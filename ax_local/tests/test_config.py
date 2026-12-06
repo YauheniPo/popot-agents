@@ -43,6 +43,13 @@ class AxConfigTests(unittest.TestCase):
         settings['warm_workers'] = settings['max_workers'] + 1
         self.assert_invalid(settings, 'warm_workers')
 
+    def test_default_idle_pool_is_empty_and_warm_count_is_nonnegative(self):
+        settings = load_ax_config()
+        self.assertEqual(settings['warm_workers'], 0)
+        for value in (-1, True, '0', None):
+            with self.subTest(value=value):
+                self.assert_invalid({**settings, 'warm_workers': value}, 'warm_workers')
+
     def test_proxy_response_margin_validation(self):
         for value in (0, -1, True, '5', None):
             settings = load_ax_config()

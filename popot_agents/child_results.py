@@ -181,6 +181,20 @@ class ChildResults:
                 yield from (receipt for receipt in receipts if isinstance(receipt, dict)
                             and receipt.get('sourceSessionId') == session_id)
 
+    def handoff_checks(self):
+        """Prefer a worker's attributed observation when its report repeats the same check."""
+        observed = [r for r in self.observations() if r.get('kind') == 'checks']
+        for session_id, child in self.completed.items():
+            for check in child.get('outcome', {}).get('checks', []):
+                if isinstance(check, dict) and not any(
+                    r['sourceSessionId'] == check.get('sourceSessionId', session_id)
+                    and r.get('callId') and r['callId'] == check.get('callId')
+                    and r.get('outputSha256') and r['outputSha256'] == check.get('outputSha256')
+                    for r in observed
+                ):
+                    yield check
+        yield from observed
+
     def artifact(self, name, *, session_id=None):
         """Resolve an exported text body, never a path in another sandbox."""
         matches = [(source, item) for source, item in self._exports()

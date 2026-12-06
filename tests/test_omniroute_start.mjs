@@ -7,8 +7,8 @@ import {pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {test} from 'node:test';
 
-const comboEntry = 'async function _(a){let b=a.combo?.traceInvocationId;return b}';
-const comboSource = comboEntry + '\nexport const combo = _; // X-OmniRoute-Combo-Trace\n';
+const comboSource = 'async function _(a){let b=a.combo?.traceInvocationId;const d=new Response();' +
+  'd.headers.set("X-OmniRoute-Combo-Trace",b);return b}\nexport const combo = _;\n';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'popot-combo-'));

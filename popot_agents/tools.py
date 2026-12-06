@@ -445,7 +445,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
 
 def _action_failure(action, completed):
     """The error for a failed file-worker action, carrying its diagnostics."""
-    if action == 'export_artifacts' and completed.returncode == 2:
+    if action in {'export_artifacts', 'export_repository'} and completed.returncode == 2:
         failure = _artifact_failure(completed.stdout)
         if failure:
             return failure

@@ -46,6 +46,24 @@ class ContextCompactionTests(unittest.TestCase):
         self.assertEqual(result['outputArtifact'], 'saved.txt')
         self.assertEqual(data['outcome']['artifacts'][0]['content'], 'private binary bytes')
 
+    def test_child_output_paths_are_not_presented_as_local_files(self):
+        from popot_agents.worker.context import model_tool_output
+        child_path = '.tool-results/' + 'a' * 32 + '.txt'
+        parent_path = '.tool-results/' + 'b' * 32 + '.txt'
+        original = json.dumps({'results': [{'sessionId': 'a' * 16, 'outcome': {
+            'evidence': ['Checks passed. Full output: ' + child_path],
+            'checks': [{'outputArtifact': child_path}],
+            'artifacts': [{'name': 'report.md', 'content': 'report', 'sha256': 'c' * 64}],
+        }}]})
+        saved = []
+        rendered = model_tool_output(original, lambda text: saved.append(text) or parent_path)
+        self.assertNotIn(child_path, rendered)
+        self.assertIn('Checks passed.', rendered)
+        self.assertIn('read_child_artifact', rendered)
+        self.assertEqual(json.loads(rendered)['outputArtifact'], parent_path)
+        self.assertEqual(model_tool_output(rendered, self.fail), rendered)
+        self.assertEqual(saved, [original])
+
     def test_completed_child_reports_are_archived_without_losing_pending_work(self):
         from popot_agents.worker.context import compact_tool_results
         child = {'sessionId': 'a' * 16, 'role': 'backend_engineer', 'resumable': True,
@@ -173,3 +191,19 @@ def test_archiving_keeps_plain_output_and_session_without_outcome():
         {'sessionId': 'pending', 'detail': 'x' * 3000})}]
     assert compact_tool_results(messages, save, budget_chars=500, recent_results=0) == 1
     assert json.loads(messages[0]['content'])['sessionId'] == 'pending'
+
+
+def test_model_output_without_child_local_paths_is_preserved_verbatim():
+    from popot_agents.worker.context import model_tool_output
+
+    original = '{ "outcome": { "status": "completed" } }'
+    assert model_tool_output(original, None) == original
+
+
+def test_model_output_rewrites_child_path_even_without_an_exported_artifact():
+    from popot_agents.worker.context import model_tool_output
+
+    payload = {'outcome': {'status': 'partial', 'evidence': ['read .tool-results/' + 'a' * 32 + '.txt']}}
+    answer = json.loads(model_tool_output(json.dumps(payload), None))
+    assert answer['outcome']['evidence'] == [
+        'read [child workspace output. Use read_child_artifact for exported files or verify at the source.]']

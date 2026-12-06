@@ -144,6 +144,28 @@ def repository_context() -> dict:
             'adrs': adrs[:MAX_REPOSITORIES], 'adrs_truncated': len(adrs) > MAX_REPOSITORIES}
 
 
+def _export(action, arguments):
+    from popot_agents.artifacts import ArtifactError, collect_artifacts
+    from popot_agents.repository_handoff import capture_repository_artifacts, export_repository
+    try:
+        if action == 'export_repository':
+            return export_repository(arguments['path'], arguments.get('revision'))
+        if arguments.get('repository_revision') is not None:
+            capture_repository_artifacts(arguments['repository_revision'],
+                                         published=arguments.get('repository_published') is True)
+    except ArtifactError:
+        raise
+    except subprocess.TimeoutExpired:
+        raise ArtifactError('repository_git_timeout') from None
+    except subprocess.CalledProcessError:
+        raise ArtifactError('repository_git_failed') from None
+    except OSError:
+        raise ArtifactError('repository_io') from None
+    except ValueError:
+        raise ArtifactError('repository_handoff') from None
+    return collect_artifacts(WORKSPACE_ROOT)
+
+
 def main() -> None:
     action = sys.argv[1]
     if action == 'save_output':
@@ -155,32 +177,21 @@ def main() -> None:
         sys.stdout.write(str(path.relative_to(WORKSPACE_ROOT.resolve())))
         return
     arguments = json.load(sys.stdin)
-    if action in {'export_repository', 'receive_repository'}:
-        from popot_agents.repository_handoff import export_repository, receive_repository
-        value = (export_repository(arguments['path'], arguments.get('revision'))
-                 if action == 'export_repository' else receive_repository(arguments))
-        sys.stdout.write(json.dumps(value))
+    if action == 'receive_repository':
+        from popot_agents.repository_handoff import receive_repository
+        sys.stdout.write(json.dumps(receive_repository(arguments)))
         return
     if action == 'repository_context':
         sys.stdout.write(json.dumps(repository_context(), ensure_ascii=False))
         return
-    if action == 'export_artifacts':
-        from popot_agents.artifacts import ArtifactError, collect_artifacts
+    if action in {'export_artifacts', 'export_repository'}:
+        from popot_agents.artifacts import ArtifactError
         try:
-            if arguments.get('repository_revision') is not None:
-                from popot_agents.repository_handoff import capture_repository_artifacts
-                try:
-                    capture_repository_artifacts(arguments['repository_revision'],
-                                                 published=arguments.get('repository_published') is True)
-                except ArtifactError:
-                    raise
-                except (ValueError, OSError, subprocess.TimeoutExpired):
-                    raise ArtifactError('repository_handoff') from None
-            artifacts = collect_artifacts(WORKSPACE_ROOT)
+            result = _export(action, arguments)
         except ArtifactError as exc:
             sys.stdout.write(json.dumps({'artifact_error': exc.code, 'minimum': exc.minimum}))
             raise SystemExit(2) from None
-        sys.stdout.write(json.dumps(artifacts, ensure_ascii=False))
+        sys.stdout.write(json.dumps(result, ensure_ascii=False))
         return
     path = workspace_path(arguments["path"], allow_root=action == 'read')
     if action == 'read_tool_output' and ((WORKSPACE_ROOT / '.tool-results').is_symlink()

@@ -1,10 +1,12 @@
-# Selected by ax_local/compose.sh when a role uses an OmniRoute profile.
+# Selected when a role, the primary profile or an enabled Harness2 optimizer uses OmniRoute.
 services:
   api:
     environment:
       SSL_CERT_FILE: /run/popot-tls/ca-bundle.pem
       OMNIROUTE_CA_FILE: /run/popot-tls/ca-bundle.pem
+      POPOT_MODEL_ROUTE_SOCKET: /run/popot-routes/notify.sock
     volumes:
+      - model-routes:/run/popot-routes
       - type: volume
         source: omniroute-tls
         target: /run/popot-tls

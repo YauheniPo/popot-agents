@@ -11,6 +11,75 @@ class FinalResultTests(unittest.TestCase):
     result = staticmethod(helpers.AgentReliabilityTests.result)
     delegate_call = staticmethod(helpers.AgentReliabilityTests.delegate_call)
 
+    def test_sophea_effort_depends_on_role_and_final_request(self):
+        for host, model in [('platform.sophea.ai', 'qwen4-max:free'), ('omniroute', 'ax-free')]:
+            env = {'HARNESS_UPSTREAM_HOST': host, 'HARNESS_MODEL': model,
+                   'HARNESS_MODEL_PARAMETERS_JSON': '{"reasoning_effort":"high","max_tokens":8192}'}
+            for role, effort in [('planner', 'low'), ('backend_engineer', 'high')]:
+                with self.subTest(model=model, role=role):
+                    _, _, bodies = self.run_sequence([{'content': 'bad JSON'}, self.result()],
+                        role={'tools': ['calculate'], '_ax_role': role}, env=env)
+                    self.assertEqual([b['reasoning_effort'] for b in bodies], [effort, 'low'])
+
+    def test_unfinished_qa_retains_the_observed_suite_without_approving_the_task(self):
+        sid = 'a' * 16
+        check = {'source': 'tool_result', 'kind': 'checks', 'status': 'passed', 'tool': 'run_checks',
+                 'revision': 'b' * 40, 'callId': 'qa-suite', 'sourceSessionId': sid, 'exitCode': 0,
+                 'workingTreeClean': True, 'summary': '1641 passed, 32 skipped', 'skipCount': 32,
+                 'outputArtifact': '.tool-results/' + 'c' * 32 + '.txt'}
+        child = {'session_id': sid, 'role': 'qa_engineer', 'status': 'blocked', 'pending': False,
+                 'error': 'report truncated', 'outcome': {'status': 'blocked', 'remaining_work': ['Check coverage']},
+                 'observations': [check]}
+        state = {'messages': [{'role': 'user', 'content': 'QA was pending'}],
+                 'outcome': {'status': 'partial'}, 'failed_delegations': [[['qa_engineer', 'QA'], child]]}
+        _, state, bodies = self.run_sequence([self.result('partial', remaining=['Check coverage'])], state=state)
+        model_context = json.dumps(bodies[0]['messages'])
+        self.assertIn('1641 passed, 32 skipped', model_context)
+        self.assertNotIn(check['outputArtifact'], model_context)
+        self.assertIn(check, state['outcome']['checks'])
+        self.assertNotEqual(state['outcome']['status'], 'completed')
+
+    def test_truncated_final_keeps_checks_without_retrying_an_empty_report(self):
+        call = {'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate',
+                               'arguments': '{"expression":"2+2"}'}}]}
+        answer, state, bodies = self.run_sequence([call, ({'content': ''}, 'length'), self.result()],
+            role={'tools': ['calculate'], 'max_tool_rounds': 1})
+        self.assertEqual(len(bodies), 2)
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertIn('calculate', answer)
+        self.assertIn('truncated_result', ' '.join(state['outcome']['errors']))
+
+    def test_truncated_nonempty_final_can_be_replaced_by_a_short_report(self):
+        call = {'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate',
+                               'arguments': '{"expression":"2+2"}'}}]}
+        answer, state, bodies = self.run_sequence(
+            [call, ({'content': '{"status":"completed","answer":"unfinished'}, 'length'), self.result()],
+            role={'tools': ['calculate'], 'max_tool_rounds': 1})
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertIn('truncated_result', bodies[-1]['messages'][0]['content'])
+        self.assertIn('Return a shorter JSON object', bodies[-1]['messages'][0]['content'])
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertEqual(answer, 'Result verified')
+
+    def test_resumed_sophea_request_excludes_previous_turn_reasoning(self):
+        prior = {'role': 'assistant', 'content': 'Inspect file', 'reasoning_content': 'r' * 32000,
+                 'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate', 'arguments': '{}'}}]}
+        state = {'messages': [prior, {'role': 'tool', 'tool_call_id': 'calc', 'content': '4'}],
+                 'outcome': {'status': 'partial'}}
+        _, _, bodies = self.run_sequence([self.result()], state=state, env={
+            'HARNESS_UPSTREAM_HOST': 'platform.sophea.ai', 'HARNESS_MODEL': 'qwen4-max:free'})
+        self.assertNotIn('reasoning_content', bodies[0]['messages'][0])
+        self.assertIn('tool_calls', bodies[0]['messages'][0])
+        self.assertEqual(bodies[0]['messages'][1]['content'], '4')
+
+    def test_sophea_preserves_reasoning_for_the_active_tool_exchange(self):
+        call = {'reasoning_content': 'current tool step', 'tool_calls': [{'id': 'calc', 'function': {
+            'name': 'calculate', 'arguments': '{"expression":"2+2"}'}}]}
+        _, _, bodies = self.run_sequence([call, self.result()], env={
+            'HARNESS_UPSTREAM_HOST': 'platform.sophea.ai', 'HARNESS_MODEL': 'qwen4-max:free'})
+        self.assertIn({**call, 'role': 'assistant'}, bodies[-1]['messages'])
+
     def test_single_text_evidence_keeps_partial_report_without_another_request(self):
         message = self.result('partial', answer='Review finished. CI remains unverified.',
                               remaining=['Check CI'])
@@ -664,3 +733,11 @@ class FinalResultTests(unittest.TestCase):
         first = f"Child backend_engineer (sessionId={'a'*16}) reported: "
         second = f"Child qa_engineer (sessionId={'b'*16}) reported: "
         self.assertEqual(receipts, [first + 'first [REDACTED]', first + 'check passed', second + 'second'])
+
+
+def test_remote_observation_receipt_keeps_child_attribution():
+    from popot_agents.worker.final_result import _observation_receipt
+
+    receipt = {'kind': 'ci', 'tool': 'mcp__github__pull_request_read',
+               'sourceSessionId': 'child-1', 'status': 'passed'}
+    assert 'child_session=child-1' in _observation_receipt(receipt, 400)

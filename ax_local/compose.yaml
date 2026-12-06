@@ -24,11 +24,15 @@ services:
       OMNIROUTE_TLS_CERT: /run/popot-tls/cert.pem
       OMNIROUTE_TLS_KEY: /run/popot-tls/key.pem
       NODE_EXTRA_CA_CERTS: /run/popot-tls/ca.pem
+      POPOT_MODEL_ROUTE_SOCKET: /run/popot-routes/notify.sock
+    labels:
+      popot.route.sha256: ${POPOT_OMNIROUTE_ROUTE_SHA256:-}
     command: ["node", "/app/popot-start.mjs"]
     ports:
       - "127.0.0.1:20128:20128"
     volumes:
       - omniroute-data:/app/data
+      - model-routes:/run/popot-routes:ro
       - ./omniroute_start.mjs:/app/popot-start.mjs:ro
       - ./omniroute_conversation_fallback.mjs:/app/popot-conversation-fallback.mjs:ro
       - ./omniroute_continuation_status.mjs:/app/popot-continuation-status.mjs:ro
@@ -62,6 +66,7 @@ services:
       OMNIROUTE_URL: https://omniroute:20128
       SSL_CERT_FILE: /run/popot-tls/ca-bundle.pem
       OMNIROUTE_INITIAL_PASSWORD: ${OMNIROUTE_INITIAL_PASSWORD:-}
+      SOPHEA_API_KEY: ${SOPHEA_API_KEY:-}
       OMNIROUTE_API_KEY: ${OMNIROUTE_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
@@ -145,6 +150,7 @@ services:
       - kind
     environment:
       AX_LOCAL_API_PORT: 8002
+      AX_WORKER_LEASE_DIR: /var/lib/popot-worker-leases
       COGNEE_API_URL: http://cognee:8000
       AX_LOCAL_PGHOST: db
       AX_LOCAL_PGPORT: 5432
@@ -155,6 +161,7 @@ services:
     volumes:
       - ../config:/app/config
       - phoenix-outbox:/var/lib/popot-traces
+      - worker-leases:/var/lib/popot-worker-leases
       - type: bind
         source: ./.local/kubeconfig-container
         target: /run/ax-local/kubeconfig
@@ -193,9 +200,11 @@ services:
     restart: unless-stopped
 
 volumes:
+  worker-leases:
   phoenix-outbox:
   omniroute-data:
   omniroute-tls:
+  model-routes:
   ax-postgres:
 
 networks:

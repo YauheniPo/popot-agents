@@ -380,6 +380,22 @@ class AxLifecycleTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], 'resume')
         self.assertEqual(self.chat.status, 'running')
 
+    def test_maintenance_parks_a_retained_worker_without_another_user_turn(self):
+        self.runner.worker_pool = SimpleNamespace(release=lambda name: released.append(name))
+        released = []
+        with patch.object(self.runner, '_run', side_effect=subprocess.TimeoutExpired('ax', 1)):
+            self.chat.after_turn()
+        with patch.object(self.runner, 'task_status', return_value=('Running', None)), \
+             patch.object(self.runner, '_run') as run:
+            self.runner.maintenance()
+            self.assertEqual(run.call_args.args, ('suspend', 'task', self.chat.container_name))
+        self.assertFalse(released)
+        with patch.object(self.runner, 'task_status', return_value=('Suspended', None)), \
+             patch('ax_local.api.ax_runner.time.monotonic', return_value=self.runner._next_suspend_check):
+            self.runner.maintenance()
+        self.assertEqual(released, [self.chat.container_name])
+        self.assertEqual(self.chat.status, 'suspended')
+
     def test_unconfirmed_suspend_waits_before_issuing_resume(self):
         self.chat.suspended = True
         self.chat._snapshot_issue = 'snapshot_unconfirmed'
@@ -430,6 +446,38 @@ class AxLifecycleTests(unittest.TestCase):
             self.chat.resume(timeout_seconds=10)
         status.assert_called_once()
         self.assertFalse(self.chat._suspend_pending)
+
+    def test_background_suspend_retry_keeps_busy_and_failed_sessions_for_next_pass(self):
+        self.chat._suspend_pending = True
+        pending = self.runner._pending_suspensions
+        pending[self.chat.container_name] = self.chat
+        phases = [OSError('transport unavailable'), ('Suspending', None),
+                  ('Running', None), ('Suspended', None)]
+        with patch.object(self.runner, 'task_status', side_effect=phases) as status, \
+             patch.object(self.runner, '_run') as command, \
+             patch.object(self.chat, '_close_lock') as lock:
+            lock.acquire.return_value = False
+            self.runner._retry_pending_suspensions()
+            status.assert_not_called()
+            lock.acquire.return_value = True
+            for _ in phases.copy():
+                self.runner._next_suspend_check = 0
+                self.runner._retry_pending_suspensions()
+        command.assert_called_once()
+        self.assertEqual(command.call_args.args, ('suspend', 'task', self.chat.container_name))
+        self.assertNotIn(self.chat.container_name, pending)
+
+    def test_suspend_retry_does_not_remove_replacement_pending_record(self):
+        old = self.chat
+        pending = self.runner._pending_suspensions
+        pending[old.container_name] = old
+        old.closed = True
+        old._suspend_pending = True
+        # The maintenance loop takes a snapshot before locking a Task.
+        replacement = AxChat(self.runner, old.container_name, 60)
+        pending[old.container_name] = replacement
+        self.runner._retry_suspension(old)
+        self.assertIs(pending[old.container_name], replacement)
 
     def test_suspend_retry_is_bounded_and_timeout_preserves_last_phase(self):
         self.chat.suspended = True
@@ -598,3 +646,22 @@ class AxLifecycleTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_worker_deletion_releases_ownership_only_after_not_found(tmp_path):
+    from ax_local.api.worker_ownership import WorkerOwnership
+
+    runner = AxAgentRunner('fixture@sha256:' + 'a' * 64, 'model', 'http://fixture.invalid')
+    owner = WorkerOwnership(tmp_path)
+    released = []
+    runner.worker_pool = SimpleNamespace(ownership=owner, release=released.append)
+    task = 'popot-chat-' + 'b' * 16
+    def command(action, *_args, **_kwargs):
+        assert task in owner.handles
+        if action == 'delete':
+            return subprocess.CompletedProcess([], 0)
+        return subprocess.CompletedProcess([], 1, '', 'code = NotFound')
+    with patch.object(runner, '_run', side_effect=command):
+        runner._delete_worker(task, None)
+    assert released == [task]
+    assert not (tmp_path / task).exists()

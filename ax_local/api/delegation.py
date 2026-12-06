@@ -31,7 +31,7 @@ from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
 from popot_agents.workflow_config import role_policy
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError, WorkerCapacityTimeout
-from popot_agents.progress import emit_progress, observe_progress, scoped_progress, forward_progress
+from popot_agents.progress import emit_progress, observe_progress, scoped_progress, forward_progress, ProgressModel
 
 ACTIVE = {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}
 TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
@@ -40,21 +40,48 @@ SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
 
+COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
+
+
+def _publication_observation_fields(r, fields):
+    push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
+            and r.get('status') == 'observed' and r.get('exitCode') == 0)
+    head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
+            and r.get('status') == 'observed' and COMMIT_SHA.fullmatch(r.get('revision', '')))
+    checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
+              and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
+              and ('revision' not in r or COMMIT_SHA.fullmatch(r['revision'])))
+    scoped = (re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
+              and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
+    if push or scoped and checks:
+        return fields | {'exitCode', 'summary'}
+    if scoped and head:
+        return fields
+    return None
+
+
 def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
               'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool'}
-    return [{**{key: value for key, value in receipt.items() if key in fields},
-             'sourceSessionId': saved['sessionId']}
-            for receipt in config.get('_work_evidence', [])
-            if run_id and receipt.get('runId') == run_id
-            and receipt.get('source') == 'tool_result' and receipt.get('kind') == 'revision'
-            and receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
-            and re.fullmatch(r'[a-f0-9]{40}', receipt.get('revision', ''))
-            and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', receipt.get('repository', ''))
-            and isinstance(receipt.get('pullRequest'), int) and receipt['pullRequest'] > 0
-            and isinstance(receipt.get('observedAt'), str)][-MAX_RECEIPTS:]
+    observations = []
+    for r in config.get('_work_evidence', []):
+        if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
+            continue
+        if (r.get('kind') == 'checks' and r.get('tool') in {'bash', 'run_checks'}
+                and isinstance(r.get('revision'), str) and COMMIT_SHA.fullmatch(r['revision'])):
+            check_fields = {'kind', 'source', 'status', 'revision', 'runId', 'callId', 'observedAt', 'tool',
+                            'command', 'commandSha256', 'commandTruncated', 'outputSha256', 'exitCode', 'summary',
+                            'workingTreeClean', 'skipCount', 'skippedTests', 'skipsTruncated',
+                            'unknownSkipReasons', 'outcomeUnknown'}
+            observations.append({**{key: r[key] for key in check_fields if key in r}, 'sourceSessionId': saved['sessionId']})
+            continue
+        selected = _publication_observation_fields(r, fields)
+        if selected is None:
+            continue
+        observations.append({**{key: r[key] for key in selected if key in r}, 'sourceSessionId': saved['sessionId']})
+    return observations[-MAX_RECEIPTS:]
 
 
 def _json_bytes(value) -> int:
@@ -76,7 +103,13 @@ def _bounded_progress(entry: dict, limit: int) -> dict | None:
     # Keep native event attribution and a raw preview; never synthesize a summary
     # that could be mistaken for harness output. Truncation is explicit.
     preview = {'event': native['event'][:128], 'truncated': True,
+               'model': native['model'][:300] if isinstance(native.get('model'), str) else None,
                'original_bytes': original_bytes, 'preview': ''}
+    for key in ('requested_model', 'provider', 'model_id', 'route_state', 'fallback_reason', 'request_id'):
+        if isinstance(native.get(key), str):
+            preview[key] = native[key][:300]
+    if type(native.get('route_index')) is int:
+        preview['route_index'] = native['route_index']
     if isinstance(native.get('agent_role'), str):
         preview['agent_role'] = native['agent_role'][:128]
     for key in ('agent_session_id', 'root_session_id', 'parent_session_id'):
@@ -243,6 +276,7 @@ class Job:
     activity_seq: int = 0
     messages: list = field(default_factory=list)
     waiting_for: str | None = None
+    progress_model: ProgressModel = field(default_factory=ProgressModel)
 
 
 class DelegationService:
@@ -492,6 +526,9 @@ class DelegationService:
             receipt['observations'] = _revision_observations(saved)
             if meta.get('outcomeRecordedAt'):
                 receipt['reportedAt'] = meta['outcomeRecordedAt']
+            if isinstance(meta.get('failure'), dict):
+                receipt['failure'] = {key: meta['failure'][key] for key in ('code', 'stage', 'error_type')
+                                      if key in meta['failure']}
             if meta.get('error'):
                 receipt.update(isError=True,error=meta['error'])
             receipts[sid] = receipt
@@ -924,7 +961,7 @@ class DelegationService:
                     raise A2AError('Stored repository handoff is invalid: ' + str(exc)) from None
         if not isinstance(assignment, str) or len(assignment) > RUNTIME['limits']['message_chars']:
             raise A2AError('invalid delegated assignment')
-        if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{40}',revision)):
+        if revision is not None and (not isinstance(revision, str) or not COMMIT_SHA.fullmatch(revision)):
             raise A2AError('invalid target revision')
         dependencies = extra.get('depends_on',[])
         if not isinstance(dependencies,list) or len(dependencies)>16 or any(
@@ -1074,7 +1111,9 @@ class DelegationService:
                                    if name in self.roles[role].get('tools', [])]
                 config = self._probe_config(parent, probe, self.roles[role])
                 deadline = min(deadline, time.monotonic() + probe['timeout_seconds'])
-            job = Job(session_id, config, task, grant.run, deadline, chat=chat, messages=previous_messages)
+            job = Job(session_id, config, task, grant.run, deadline, chat=chat, messages=previous_messages,
+                      progress_model=ProgressModel(getattr(self.runners[config['agent']], 'model', None),
+                          provider=getattr(self.runners[config['agent']], 'model_provider', None)))
             try:
                 self._save(job, "TASK_STATE_SUBMITTED")
                 self.jobs[session_id] = job
@@ -1180,7 +1219,8 @@ class DelegationService:
     def _record_progress(self, job: Job, message: str):
         meta = job.config.get('_ax_delegation', {})
         message = scoped_progress(job.config['_ax_role'], message, session_id=job.session_id,
-            root_session_id=meta.get('root_session_id'), parent_session_id=meta.get('parent_session_id'))
+            root_session_id=meta.get('root_session_id'), parent_session_id=meta.get('parent_session_id'),
+            model=job.progress_model)
         if message is None:
             return
         event = json.loads(message)

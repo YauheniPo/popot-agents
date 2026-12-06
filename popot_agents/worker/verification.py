@@ -6,6 +6,7 @@ from itertools import chain
 _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)',
                           re.IGNORECASE)
 # Several requested pull requests: acceptance must not trust any pr_head receipt.
+COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 AMBIGUOUS = object()
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -91,12 +92,59 @@ def requested_pull_request(messages):
 
 
 def observed_revision(report, receipts, target=None):
-    observed = [r['revision'] for r in receipts if re.fullmatch(r'[a-f0-9]{40}', r.get('revision',''))
+    observed = [r['revision'] for r in receipts if COMMIT_SHA.fullmatch(r.get('revision',''))
                 and r.get('status') not in {'failed','unknown'}]
     requested = (report or {}).get('revision') or target
     if requested:
         return requested if requested in observed else None
     return observed[-1] if observed else None
+
+
+def published_pr_state(receipts, target):
+    """Latest push, subsequent PR head, and check runs observed for that head."""
+    if not isinstance(target, dict):
+        return None
+    def matches(r):
+        return r.get('repository', '').lower() == target['repository'] and r.get('pullRequest') == target['pullRequest']
+
+    # An unscoped push from an older checkpoint can invalidate a cached head,
+    # but only a read of the requested PR can establish the new revision.
+    push = max((r for r in receipts if r.get('kind') == 'publication' and r.get('source') == 'tool_result'
+                and r.get('tool') == 'bash' and r.get('exitCode') == 0 and r.get('status') == 'observed'
+                and (not r.get('repository') or matches(r)) and _moment(r.get('observedAt'))),
+               key=lambda r: _moment(r['observedAt']), default=None)
+    if not push:
+        return None
+    later = sorted((r for r in receipts if matches(r) and _fresh(r, _moment(push['observedAt']))),
+                   key=lambda r: _moment(r['observedAt']))
+    head, checks = _match_pr_checks(later)
+    return push, head, checks
+
+
+def _observed_pr_head(receipt, sha):
+    return (receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
+            and COMMIT_SHA.fullmatch(sha or ''))
+
+
+def _match_pr_checks(receipts):
+    head = unpinned_checks = None
+    checks_by_sha = {}
+    for r in receipts:
+        sha = r.get('revision')
+        if _observed_pr_head(r, sha):
+            # Minimal GitHub MCP check runs omit head_sha. Two reads of the
+            # same PR head bracket the query, including when a specialist did it.
+            if unpinned_checks and head and head['revision'] == sha:
+                checks_by_sha[sha] = {**unpinned_checks, 'revision': sha}
+            head, unpinned_checks = r, None
+        elif r.get('revisionSource') == 'pr_checks' and r.get('kind') == 'ci':
+            if sha:
+                checks_by_sha[sha] = r
+                unpinned_checks = None
+            else:
+                unpinned_checks = r
+    checks = checks_by_sha.get(head['revision']) if head and not unpinned_checks else None
+    return head, checks
 
 
 def acceptance_revision(children, receipts, target=None):
@@ -114,8 +162,15 @@ def acceptance_revision(children, receipts, target=None):
                       if (child.get('outcome') or {}).get('status') == 'completed'
                       for r in child.get('observations', [])
                       if child.get('sessionId') and r.get('sourceSessionId') == child['sessionId'])
-    fresh = (r for r in chain(receipts, child_receipts)
-             if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
+    receipts = list(chain(receipts, child_receipts))
+    publication = published_pr_state(receipts, target)
+    if publication:
+        push, head, _ = publication
+        if head and (not revision or revision == head['revision'] or _fresh(head, reported)):
+            return head['revision']
+        return revision if not _fresh(push, reported) else None
+    fresh = (r for r in receipts
+             if COMMIT_SHA.fullmatch(r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
              and r.get('status') not in {'failed','unknown'}
              and _fresh(r, reported)
              and (target is None or (str(r.get('repository','')).lower() == target['repository']

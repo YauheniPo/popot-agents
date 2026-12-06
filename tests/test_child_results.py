@@ -115,6 +115,17 @@ def test_rejected_child_identity_cannot_supply_observations(change):
     assert list(children.observations()) == []
 
 
+def test_handoff_keeps_one_attributed_copy_of_each_observed_check():
+    child = report()
+    legacy = {'kind': 'checks', 'callId': 'test', 'outputSha256': '1' * 64}
+    native = {**legacy, 'sourceSessionId': SESSION}
+    independent = {**legacy, 'callId': 'lint'}
+    child['observations'] = [native]
+    child['outcome']['checks'] = [legacy, independent]
+    children = ChildResults({'completed_delegations': {SESSION: child}})
+    assert list(children.handoff_checks()) == [independent, native]
+
+
 def test_response_recovery_resolves_its_session_when_assignment_text_changes():
     saved = checkpoint()
     sibling_key = (ROLE, 'Verify another artifact')

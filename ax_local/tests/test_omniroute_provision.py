@@ -9,7 +9,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from ax_local.omniroute import Api, ProvisionError, provision
@@ -63,9 +63,10 @@ class ManagedConfigTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         settings = json.loads((root / 'config/omniroute/settings.json').read_text())
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
-        variants = json.loads((root / 'evals/config.json').read_text())['x-evals']['variants']
-        models = [variant['model'] for variant in variants]
-        environment = {item['apiKeyEnv']: 'test-' + provider for provider, item in settings['providers'].items()}
+        from ax_local.omniroute import gateway_eval_models
+        models = gateway_eval_models(json.loads((root / 'evals/config.json').read_text()), settings['providers'])
+        environment = {item['apiKeyEnv']: 'test-' + provider
+                       for provider, item in settings['providers'].items() if 'apiKeyEnv' in item}
         environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
         gateway = Gateway()
         provision(gateway, settings, combos, environment, eval_models=models)
@@ -78,6 +79,8 @@ class ManagedConfigTests(unittest.TestCase):
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
         self.assertEqual(set(combos), {'ax-free', 'ax-ollama'})
         self.assertEqual([target['model'] for target in combos['ax-free']['models']], [
+            'sophea/qwen4-max:free',
+            'ollama-local/inkling-2-mini:latest',
             'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b',
             'openrouter/cohere/north-mini-code:free'])
         self.assertEqual([target['model'] for target in combos['ax-ollama']['models']
@@ -100,10 +103,20 @@ class ManagedConfigTests(unittest.TestCase):
             if name.endswith('-free'):
                 self.assertNotIn('ollama-cloud', {target['providerId'] for target in combo['models']})
         environment = {item['apiKeyEnv']: 'test-' + provider
-                       for provider, item in config['providers'].items()}
+                       for provider, item in config['providers'].items() if 'apiKeyEnv' in item}
         environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
         gateway = Gateway()
         provision(gateway, config, combos, environment)
+        nodes = {node['prefix']: node for node in gateway.state['providerNodes']}
+        self.assertEqual(nodes['sophea']['baseUrl'], 'https://platform.sophea.ai/api/v1')
+        self.assertEqual(nodes['ollama-local']['baseUrl'], 'http://host.docker.internal:11434/v1')
+        free = next(c for c in gateway.state['combos'] if c['name'] == 'ax-free')
+        first = free['models'][0]
+        self.assertEqual(first['providerId'], nodes['sophea']['id'])
+        self.assertEqual(free['models'][1]['providerId'], nodes['ollama-local']['id'])
+        self.assertEqual(first['model'], 'sophea/qwen4-max:free')
+        self.assertIn(first['model'], gateway.state['apiKeys'][0]['allowedModels'])
+        self.assertIn(first['connectionId'], gateway.state['apiKeys'][0]['allowedConnections'])
         ollama = next(c for c in gateway.state['providerConnections'] if c['provider'] == 'ollama-cloud')
         self.assertEqual(ollama['apiKey'], environment['OLLAMA_API_KEY'])
         actual = next(c for c in gateway.state['combos'] if c['name'] == 'ax-ollama')
@@ -120,6 +133,11 @@ class ManagedConfigTests(unittest.TestCase):
         writes = len(gateway.writes)
         provision(gateway, config, combos, environment)
         self.assertEqual(len(gateway.writes), writes)
+        sophea = next(c for c in gateway.state['providerConnections'] if c['id'] == first['connectionId'])
+        sophea.update(isActive=False, testStatus='unknown')
+        provision(gateway, config, combos, environment)
+        self.assertEqual(gateway.writes[writes:], [('POST', '/api/providers/' + sophea['id'] + '/test', {})])
+        self.assertTrue(sophea['isActive'])
 
     def test_cooldown_budget_leaves_time_for_model_fallback(self):
         root = Path(__file__).resolve().parents[2]
@@ -136,10 +154,23 @@ class ManagedConfigTests(unittest.TestCase):
                     self.assertLessEqual(max(wait['budgetMs'], connection_wait_ms) + budget['targetTimeoutMs'],
                                          budget['comboTimeoutMs'])
 
+    def test_existing_sophea_prefix_must_match_the_configured_endpoint_before_key_setup(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        env = {item['apiKeyEnv']: 'test-' + name for name, item in config['providers'].items() if 'apiKeyEnv' in item}
+        env.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
+        gateway = Gateway()
+        gateway.state['providerNodes'] = [{**config['providers']['sophea']['node'],
+            'id': 'prior-node', 'prefix': 'sophea', 'baseUrl': 'https://old.example.test/v1'}]
+        with self.assertRaisesRegex(ProvisionError, 'unexpected endpoint'):
+            provision(gateway, config, combos, env)
+        self.assertEqual(gateway.writes, [])
+
 
 class Gateway:
     def __init__(self):
-        self.state = {'settings': {'unmanaged': True}, 'providerConnections': [],
+        self.state = {'settings': {'unmanaged': True}, 'providerNodes': [], 'providerConnections': [],
                       'combos': [], 'apiKeys': []}
         self.compression = {'enabled': True, 'defaultMode': 'light'}
         self.resilience = {'providerCooldown': {'enabled': False}}
@@ -160,8 +191,20 @@ class Gateway:
             self.compression.update(body)
         elif path == '/api/resilience':
             self.resilience.update(body)
+        elif path == '/api/provider-nodes':
+            node = {**body, 'id': 'openai-compatible-chat-' + body['prefix']}
+            self.state['providerNodes'].append(node)
+            return {'node': node}
+        elif path.endswith('/test') and path.startswith('/api/providers/'):
+            next(c for c in self.state['providerConnections'] if c['id'] == path.split('/')[-2]).update(
+                isActive=True, testStatus='active')
+            return {'valid': True}
         elif path == '/api/providers':
             conn = {**body, 'id': f'connection-{len(self.state["providerConnections"])}'}
+            node = next((n for n in self.state['providerNodes'] if n['id'] == conn['provider']), None)
+            if node:
+                conn['providerSpecificData'] = {'baseUrl': node['baseUrl']}
+                conn.update(isActive=False, testStatus='unknown')
             self.state['providerConnections'].append(conn)
             return {'connection': conn}
         elif path.startswith('/api/providers/'):
@@ -494,15 +537,20 @@ class CliTests(unittest.TestCase):
             settings = Path(directory) / 'settings.json'
             combos = Path(directory) / 'combos.json'
             evals = Path(directory) / 'evals.json'
-            settings.write_text('{"settings":"custom"}')
+            config = {'providers': {'nvidia': {}, 'ollama-cloud': {}}}
+            settings.write_text(json.dumps(config))
             combos.write_text('{"combos":"custom"}')
-            evals.write_text('{"x-evals":{"variants":[{"model":"nvidia/eval-only"}]}}')
+            evals.write_text(json.dumps({
+                'x-evals': {'variants': [{'model': 'nvidia/vendor/eval-only'}, {'model': 'ollama-cloud/inkling'},
+                                         {'model': 'sophea/qwen4-max:free'},
+                                         {'model': 'ollama-local/inkling-2-mini:latest'}]},
+            }))
             args = ['omniroute', '--config', str(settings), '--combos', str(combos), '--evals-config', str(evals)]
             with patch('sys.argv', args), patch('ax_local.omniroute.provision', return_value={'apiKeys': 1}) as apply, \
                  redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(main(), 0)
-            self.assertEqual(apply.call_args.args[1:3], ({'settings': 'custom'}, {'combos': 'custom'}))
-            self.assertEqual(apply.call_args.kwargs['eval_models'], ['nvidia/eval-only'])
+            self.assertEqual(apply.call_args.args[1:3], (config, {'combos': 'custom'}))
+            self.assertEqual(apply.call_args.kwargs['eval_models'], ['nvidia/vendor/eval-only', 'ollama-cloud/inkling'])
             self.assertIn('configuration verified', output.getvalue())
             settings.write_text('not JSON')
             with patch('sys.argv', args), patch('ax_local.omniroute.provision') as apply, \
@@ -634,3 +682,54 @@ class ConfigPathSafetyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_eval_variant_names_are_validated_before_provisioning():
+    import pytest
+    from ax_local.omniroute import gateway_eval_models
+
+    for model, detail in ((42, 'must be strings'), ('nvidia/*', 'explicit provider/model'),
+                          ('unknown/model', 'Unknown eval provider')):
+        with pytest.raises(ProvisionError, match=detail):
+            gateway_eval_models({'x-evals': {'variants': [{'model': model}]}}, {})
+
+
+def test_connection_conflicts_do_not_reassign_managed_name_or_endpoint():
+    import pytest
+    from ax_local.omniroute import existing_connections
+
+    config = {'sophea': {'name': 'managed', 'node': {'baseUrl': 'https://provider.test/v1'}}}
+    before = {'providerConnections': [{'name': 'managed', 'provider': 'unrelated'}]}
+    with pytest.raises(ProvisionError, match='belongs to another provider'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+    before['providerConnections'][0].update(provider='custom',
+        providerSpecificData={'baseUrl': 'https://different.test/v1'})
+    with pytest.raises(ProvisionError, match='unexpected endpoint settings'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+
+
+def test_duplicate_compatible_node_or_credentials_require_unique_gateway_configuration():
+    import pytest
+    from ax_local.omniroute import existing_connections, resolve_provider_ids
+
+    nodes = {'providerNodes': [{'prefix': 'fixture'}, {'prefix': 'fixture'}]}
+    api = Mock()
+    with pytest.raises(ProvisionError, match='Duplicate compatible provider prefix'):
+        resolve_provider_ids(api, nodes, {'fixture': {'node': {'name': 'Compatible'}}})
+    api.request.assert_not_called()
+    connections = {'providerConnections': [{'name': name, 'provider': 'fixture', 'apiKey': 'value'}
+                                           for name in ('one', 'two')]}
+    with pytest.raises(ProvisionError, match='Several connections'):
+        existing_connections(connections, {'fixture': {'name': 'managed'}},
+                             {'fixture': 'value'}, {'fixture': 'fixture'})
+
+
+def test_managed_connection_can_update_credentials_in_place():
+    from ax_local.omniroute import apply_connections
+
+    api = Mock()
+    result = apply_connections(api, {'fixture': {'name': 'managed'}}, {'fixture': 'new'},
+                               {'fixture': {'id': 'existing', 'name': 'managed', 'provider': 'fixture',
+                                            'apiKey': 'old'}}, {'fixture': 'fixture'})
+    assert result == {'fixture': 'existing'}
+    api.request.assert_called_once_with('PUT', '/api/providers/existing', {'name': 'managed', 'apiKey': 'new'})

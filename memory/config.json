@@ -14,15 +14,15 @@
     "quote_chars": 600,
     "trace_tool_limit": 200,
     "timeouts": {
-      "memory_request_seconds": 5,
-      "memory_recall_seconds": 20,
+      "memory_request_seconds": 10,
+      "memory_recall_seconds": 40,
       "memory_session_start_seconds": 15,
       "memory_session_finish_seconds": 5,
-      "memory_summary_seconds": 30,
-      "memory_capture_min_seconds": 8,
+      "memory_summary_seconds": 120,
+      "memory_capture_min_seconds": 15,
       "memory_capture_margin_seconds": 5,
       "memory_recall_min_seconds": 1,
-      "memory_tool_request_seconds": 60,
+      "memory_tool_request_seconds": 120,
       "memory_skill_import_seconds": 600
     }
   },

@@ -47,6 +47,23 @@ class ReviewProgressTests(unittest.TestCase):
                 self.assertIsNone(progress.snapshot)
                 self.assertFalse(progress.finished)
 
+    def test_remaining_work_error_explains_which_correction_to_make(self):
+        from popot_agents.tools import ToolInputError
+        from popot_agents.worker.review_progress import MAX_ITEMS, ReviewProgress
+        progress = ReviewProgress()
+        valid = {'covered_files': [], 'decisions': [], 'remaining_work': ['Verify CI']}
+        progress.record(valid, timeout_seconds=10, call_id='valid')
+        for fields, reason in (({}, 'missing'), ({'remaining_work': 'private task'}, 'array'),
+                               ({'remaining_work': ['task'] * (MAX_ITEMS + 1)}, 'too many')):
+            with self.subTest(reason=reason), self.assertRaises(ToolInputError) as caught:
+                progress.record({'covered_files': [], 'decisions': [], **fields},
+                                timeout_seconds=10, call_id='invalid')
+            message = str(caught.exception)
+            self.assertIn(reason, message.lower())
+            self.assertIn('"remaining_work": [', message)
+            self.assertNotIn('private task', message)
+            self.assertEqual(progress.snapshot, valid)
+
     def test_review_requests_include_evidence_and_rerun_policy(self):
         _, _, bodies = self.run_sequence([
             {'tool_calls': [checkpoint(['Compare test_parser failure against base'])]},

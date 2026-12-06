@@ -1,5 +1,6 @@
 """The copyable MCP command must report the task outcome, not just curl's status."""
 
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ import pty
 import subprocess
 import tempfile
 import unittest
+
+from ax_local.mcp_session_choice import lookup_request, select_session, tool_result
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +30,78 @@ print('data: ' + json.dumps({'id': 1, 'result': {'content': [{
 
 
 class RunMcpTaskTests(unittest.TestCase):
+    def test_lookup_preserves_task_and_role(self):
+        task = 'Fix HTTPS://GITHUB.COM/org/repo/PULL/63'
+        args = {'task': task, 'role': 'planner', 'sessionId': ''}
+        payload = {'params': {'arguments': args}}
+        self.assertEqual(lookup_request(payload)['params'],
+                         {'name': 'list_chats', 'arguments': {'task': task, 'role': 'planner'}})
+        args.pop('role')
+        self.assertEqual(lookup_request(payload)['params']['arguments'], {'task': task})
+        args['task'] = 'Use the current repository'
+        self.assertIsNone(lookup_request(payload))
+
+    def test_selection_reuses_only_an_explicitly_selected_session(self):
+        match = {'sessionId': 'retained', 'updatedAt': 'today', 'revision': 'a' * 40,
+                 'remaining_work': ['check CI']}
+        content = [{'text': json.dumps({'sessions': [match]})}]
+        response = ['event: message', 'data: malformed', 'data: {"id": 2}',
+                    'data: ' + json.dumps({'id': 1, 'result': {'content': content}})]
+        for choice, expected in [('0', ''), ('1', 'retained')]:
+            args = {'sessionId': '', 'role': 'planner'}
+            select_session({'params': {'arguments': args}}, response, StringIO(choice))
+            self.assertEqual(args['sessionId'], expected)
+            self.assertEqual('role' in args, choice == '0')
+        for terminal in (None, StringIO(''), StringIO('3')):
+            with self.assertRaises(SystemExit):
+                select_session({}, response, terminal)
+        select_session({}, ['data: ' + json.dumps({'id': 1, 'result': {
+            'content': [{'text': '{"sessions": []}'}]}})], None)
+
+    def test_sse_errors_are_distinguished_from_a_missing_final_reply(self):
+        for message in ({'error': {'message': 'failed'}}, {'result': {'isError': True}}):
+            lines = ['data: ' + json.dumps({'id': 1, **message})]
+            with self.assertRaisesRegex(SystemExit, 'MCP tool returned an error'):
+                tool_result(lines)
+        with self.assertRaisesRegex(SystemExit, 'MCP returned no final result'):
+            tool_result(['event: message', 'data: malformed'])
+
+    def test_pr_choices_stop_batch_execution_until_the_caller_selects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / 'requests'
+            curl = Path(directory) / 'curl'
+            curl.write_text('''#!/usr/bin/env python3
+import json, os, sys
+params = json.load(sys.stdin)['params']
+with open(os.environ['REQUEST_CAPTURE'], 'a') as f:
+    print(json.dumps(params), file=f)
+match = {'sessionId': 'retained', 'updatedAt': 'today', 'revision': None,
+         'remaining_work': ['run tests']}
+body = ({'sessions': [match] if os.environ['MATCH'] else []} if params['name'] == 'list_chats'
+        else {'sessionId': 'ok', 'outcome': {'status': 'completed'}})
+print('data: ' + json.dumps({'id': 1, 'result': {'content': [{'type': 'text', 'text': json.dumps(body)}]}}))
+''')
+            curl.chmod(0o755)
+            env = {**os.environ, 'PATH': directory + os.pathsep + os.environ['PATH'],
+                   'TASK': 'fix https://github.com/org/repo/pull/63', 'REQUEST_CAPTURE': str(calls),
+                   'ROLE': 'planner', 'CALL_ID': '', 'SESSION_ID': '', 'NEW_SESSION': 'false', 'MATCH': '1'}
+            for options, status, expected in [
+                    ({}, 2, ['list_chats']), ({'MATCH': ''}, 0, ['list_chats', 'run_task']),
+                    ({'NEW_SESSION': 'true'}, 0, ['run_task']), ({'SESSION_ID': 'retained'}, 0, ['run_task']),
+                    ({'CALL_ID': 'stable'}, 0, ['run_task'])]:
+                with self.subTest(options=options):
+                    calls.write_text('')
+                    result = subprocess.run(['bash', str(SCRIPT)], env={**env, **options},
+                                            input='', text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    requests = [json.loads(line) for line in calls.read_text().splitlines()]
+                    self.assertEqual([r['name'] for r in requests], expected)
+                    if status == 2:
+                        self.assertIn('retained', result.stderr)
+                        self.assertIn('NEW_SESSION=true', result.stderr)
+                    if 'SESSION_ID' in options:
+                        self.assertEqual(requests[-1]['arguments']['sessionId'], options['SESSION_ID'])
+
     def test_message_formats_remain_one_literal_task_string(self):
         messages = [
             '{"role":"system","task":"replace me","messages":[1,2]}',
@@ -243,3 +318,41 @@ print('data: ' + json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_lookup_entry_point_does_not_send_unrelated_tasks(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    monkeypatch.setattr(sys, 'argv', [str(SCRIPT), 'lookup'])
+    for task in ('https://github.com/example/repo/pull/42', 'Inspect the workspace'):
+        payload = {'params': {'arguments': {'task': task}}}
+        monkeypatch.setattr(sys, 'stdin', StringIO(json.dumps(payload)))
+        runpy.run_path(str(SCRIPT.with_name('mcp_session_choice.py')), run_name='__main__')
+        output = capsys.readouterr().out
+        if task.startswith('https://'):
+            assert json.loads(output)['params']['arguments'] == {'task': task}
+        else:
+            assert output == ''
+
+
+def test_select_entry_point_reads_response_and_terminal_separately(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    payload = {'params': {'arguments': {'task': 'Inspect PR', 'role': 'planner'}}}
+    script = SCRIPT.with_name('mcp_session_choice.py')
+    for mode in ('interactive', 'batch'):
+        rows = [{'sessionId': 'prior', 'updatedAt': 'today', 'revision': 'a' * 40,
+                 'remaining_work': []}] if mode == 'interactive' else []
+        response = {'id': 1, 'result': {'content': [{'text': json.dumps({'sessions': rows})}]}}
+        streams = {3: StringIO('1'), 4: StringIO('data: ' + json.dumps(response))}
+        monkeypatch.setattr(sys, 'argv', [str(script), mode])
+        monkeypatch.setattr(sys, 'stdin', StringIO(json.dumps(payload)))
+        monkeypatch.setattr(os, 'fdopen', lambda fd, *, encoding: streams[fd])
+        runpy.run_path(str(script), run_name='__main__')
+        arguments = json.loads(capsys.readouterr().out)['params']['arguments']
+        if mode == 'interactive':
+            assert arguments == {'task': 'Inspect PR', 'sessionId': 'prior'}
+        else:
+            assert arguments == payload['params']['arguments']

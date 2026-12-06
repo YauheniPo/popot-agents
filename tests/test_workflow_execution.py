@@ -207,6 +207,15 @@ def test_known_model_rate_limit_preserves_evidence_without_uncertain_execution_o
     assert '429' in result['answer']
 
 
+def test_provider_rejection_survives_root_worker_send(tmp_path):
+    context = execution('root', tmp_path, [(AgentRunError('model endpoint returned HTTP 400'), None)])
+    result = context.invoke()
+    assert result['outcome']['reason'] == 'model_http_error'
+    assert result['outcome']['failure']['code'] == 'model_http_400'
+    assert 'HTTP 400' in result['answer']
+    assert context.worker.calls == ['publish once']
+
+
 def test_failed_root_parks_alive_worker_only_after_failure_is_persisted(tmp_path):
     context = execution('root', tmp_path, [(AgentRunError('model endpoint returned HTTP 403'), None)])
     def park():
@@ -220,7 +229,7 @@ def test_failed_root_parks_alive_worker_only_after_failure_is_persisted(tmp_path
     assert context.worker.calls == ['publish once']
     assert context.worker.suspends == 1
     assert context.worker.closes == 0
-    assert context.workflow.meta['outcome']['reason'] == 'workflow_execution_uncertain'
+    assert context.workflow.meta['outcome']['reason'] == 'model_http_error'
 
 
 def test_failed_root_keeps_original_failure_when_parking_also_fails(tmp_path):
@@ -324,3 +333,54 @@ def test_wait_failure_preserves_partial_receipts_and_does_not_send_again(mode, t
     assert outcome['evidence'] == ['publication receipt']
     assert context.workflow.meta['checkpoint'] == checkpoint
     assert context.worker.suspends == 0
+
+
+@pytest.mark.parametrize(('owner', 'state'), [
+    (SESSION, 'TASK_STATE_FAILED'), ('d' * 16, 'TASK_STATE_FAILED'), (SESSION, 'TASK_STATE_WORKING')])
+def test_child_wait_error_reads_only_an_owned_terminal_failure(tmp_path, owner, state):
+    context = execution('root', tmp_path, [(report('partial', reason='child_pending'), pending_checkpoint())])
+    context.store.save(CHILD, 'fixture', [], 'qa_engineer', {'_ax_delegation': {
+        'parent_session_id': owner, 'state': state,
+        'failure': {'code': 'ax_command_timeout', 'stage': 'worker_message', 'error_type': 'TimeoutExpired'},
+        'outcome': {'status': 'failed', 'reason': 'AX command timed out'}}})
+
+    def wait(_session, worker, _history, _deadline):
+        if worker.checkpoint:
+            raise OSError('lost connection while waiting')
+
+    install_wait(context, wait)
+    result = context.invoke()
+    assert context.worker.calls == ['publish once']
+    assert result['outcome']['evidence'] == ['publication receipt']
+    if owner == SESSION and state == 'TASK_STATE_FAILED':
+        assert result['outcome']['reason'] == 'delegated_task_blocked'
+        assert 'ax_command_timeout' in result['answer']
+        assert 'worker_message' in result['answer']
+        assert CHILD in result['answer']
+        assert context.worker.closes == 0
+    else:
+        assert result['outcome']['reason'] == 'workflow_execution_uncertain'
+        assert 'ax_command_timeout' not in str(result)
+
+
+@pytest.mark.parametrize('selection', [None, {'session_ids': 'invalid'}])
+def test_wait_failure_only_preserves_eligible_child_diagnostics(selection, tmp_path):
+    from popot_agents.orchestrator.workflow_execution import _RootExecution
+
+    workflow = WorkflowRun(POLICY, 'finish checks')
+    first, second = 'c' * 16, 'd' * 16
+    def read(child):
+        if child == first:
+            raise OSError('store temporarily unavailable')
+        return {'roleConfig': {'_ax_delegation': {'parent_session_id': SESSION,
+            'state': 'TASK_STATE_COMPLETED', 'outcome': {'status': 'completed'}}}}
+    record = ChatRecord('fixture', None, [], 'backend_engineer', {})
+    active = _RootExecution(SimpleNamespace(store=SimpleNamespace(get=read)),
+                            SESSION, record, 'finish checks', workflow, None, None)
+    active.stage = 'waiting_for_children'
+    workflow.meta['checkpoint'] = {'await_tasks': selection,
+        'failed_delegations': [[['qa_engineer', 'check it'], {'session_id': child, 'pending': True}]
+                               for child in (first, second)]}
+    result = active.interrupted(OSError(5, 'runtime unavailable'))
+    assert result['outcome']['failure']['childSessionIds'] == [first, second]
+    assert 'children' not in result['outcome']['failure']
