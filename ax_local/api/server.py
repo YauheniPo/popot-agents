@@ -224,11 +224,13 @@ def _run_server(context, kind_ip, kubeconfig):
             idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
         for runner in server.worker_managers:
             runner.worker_pool = worker_pool
-        worker_pool.start()
+        # Let startup cleanup finish before orphan reconciliation claims leases.
         if server.delegation:
             server.delegation.recover_interrupted()
-            a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
         server.cron.recover_interrupted()
+        worker_pool.start()
+        if server.delegation:
+            a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
         server.cron.start()
     except Exception:
         _close_server_components(server, worker_pool, proxy, tracer, a2a=a2a)

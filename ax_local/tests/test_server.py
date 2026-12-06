@@ -424,6 +424,20 @@ class ServerMainTests(unittest.TestCase):
     def test_main_wires_the_shared_pool_and_closes_it_after_sigterm(self):
         with tempfile.TemporaryDirectory() as temp:
             server, proxy, pool = FakeServer(Mock()), FakeProxy(), self.make_pool()
+            startup = []
+            start_pool = pool.start
+
+            def recover(name):
+                self.assertIs(server.worker_managers[0].worker_pool, pool)
+                startup.append(name)
+
+            def start_tracked_pool():
+                startup.append('pool')
+                start_pool()
+
+            server.delegation.recover_interrupted.side_effect = lambda: recover('delegation')
+            server.cron.recover_interrupted = lambda: recover('cron')
+            pool.start = start_tracked_pool
             a2a = Mock()
             with patch.object(server_module, 'ROOT', self.make_root(temp)), \
                  patch.object(server_module, 'load_dotenv'), \
@@ -441,6 +455,7 @@ class ServerMainTests(unittest.TestCase):
                 server_module.main()
                 self.assertEqual(os.environ['AX_LOCAL_BASE_URL'],
                                  f"http://127.0.0.1:{server_module.AX_CONFIG['proxy']['port']}/v1")
+            self.assertEqual(startup, ['delegation', 'cron', 'pool'])
             a2a.server_close.assert_called_once_with()
             self.assertEqual(pool.started, 1)
             self.assertEqual(pool.closed, 1)
