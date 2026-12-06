@@ -22,11 +22,11 @@ from urllib.parse import urlsplit, urlunsplit
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError
 from popot_agents.role_env import selected_role_env
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
-from popot_agents.progress import is_progress_message, emit_progress, progress_observer, format_progress
+from popot_agents.progress import is_progress_message, emit_progress, progress_observer, redact_text, format_progress
 from ax_local.config import AX_CONFIG
 from ..worker.remote_client import RESPONSE_PREFIX, PROGRESS_PREFIX
-from .delegation import SESSION_ID_RE
 from .model_routes import RouteStream
+from .delegation import SESSION_ID_RE
 from .worker_queue import WorkerQueue
 
 
@@ -37,8 +37,12 @@ def _harness_timeout(timeout):
 
 
 class AxCommandError(AgentRunError):
-    def __init__(self, command, result):
-        stderr = (result.stderr or '')[-2000:]
+    def __init__(self, command, result, secrets=()):
+        stderr = redact_text(result.stderr or '')
+        for secret in secrets:
+            if isinstance(secret, str) and len(secret) >= 4:
+                stderr = stderr.replace(secret, '[REDACTED]')
+        stderr = stderr[-2000:]
         self.diagnostic = {'command': command, 'exit_code': result.returncode, 'stderr': stderr}
         super().__init__(stderr.splitlines()[-1] if stderr.strip() else 'AX command failed: ' + command)
 
@@ -85,7 +89,11 @@ class AxAgentRunner:
         return getattr(self.worker_pool, 'ownership', None)
 
     def _command_error(self, command, result):
-        return AxCommandError(command, result)
+        secrets = [self.proxy_token, *self.harness2_environment.values()]
+        if self.delegation:
+            for grant in self.delegation.tokens.copy().values():
+                secrets.extend((grant.token, grant.probe_token))
+        return AxCommandError(command, result, secrets)
 
     def _run(self, *args: str, input: str | None = None,
              timeout: int = AX_CONFIG["cli_timeout_seconds"],
@@ -324,7 +332,7 @@ class AxAgentRunner:
                             selector.unregister(key.fileobj)
                             continue
                         if key.data == 'err':
-                            # Keep a bounded tail of the original diagnostic output
+                            # Keep a bounded tail; _command_error redacts capabilities
                             # before any diagnostic leaves the adapter.
                             stderr = (stderr + chunk)[-8192:]
                             continue
@@ -640,22 +648,25 @@ class AxAgentRunner:
             if not chat._close_lock.acquire(blocking=False):
                 continue
             try:
-                if chat._suspend_pending and not chat.closed:
-                    limit = AX_CONFIG['delete_timeout_seconds']
-                    phase, reason = self.task_status(chat.container_name, timeout=limit)
-                    if phase == 'Suspended':
-                        chat._mark_suspended()
-                    elif chat._can_retry_suspend(phase, reason):
-                        self._run('suspend', 'task', chat.container_name, timeout=limit)
-                    if chat._suspend_pending:
-                        continue
-                with self._cleanup_lock:
-                    if self._pending_suspensions.get(chat.container_name) is chat:
-                        del self._pending_suspensions[chat.container_name]
+                self._retry_suspension(chat)
             except (AgentRunError, OSError, subprocess.TimeoutExpired):
                 continue  # Keep the lease and check the phase again on the next pass.
             finally:
                 chat._close_lock.release()
+
+    def _retry_suspension(self, chat):
+        if chat._suspend_pending and not chat.closed:
+            limit = AX_CONFIG['delete_timeout_seconds']
+            phase, reason = self.task_status(chat.container_name, timeout=limit)
+            if phase == 'Suspended':
+                chat._mark_suspended()
+            elif chat._can_retry_suspend(phase, reason):
+                self._run('suspend', 'task', chat.container_name, timeout=limit)
+            if chat._suspend_pending:
+                return
+        with self._cleanup_lock:
+            if self._pending_suspensions.get(chat.container_name) is chat:
+                del self._pending_suspensions[chat.container_name]
 
     def maintenance(self) -> None:
         self._retry_pending_suspensions()
@@ -675,6 +686,14 @@ class AxAgentRunner:
     def shutdown_worker_queue(self) -> None:
         self.worker_queue.close()
 
+    def recover_workers(self) -> None:
+        """Remove previous-process Tasks before accepting requests with a new proxy token."""
+        result = self._run('get', 'tasks')
+        names = [line.split()[0] for line in result.stdout.splitlines()
+                 if line.split() and re.fullmatch(r"popot-chat-" + SESSION_ID_RE, line.split()[0])]
+        for name in names:
+            # Failure blocks startup, so an orphan cannot bypass the new limit.
+            self._run('delete', 'task', name)
 
 
 @dataclass

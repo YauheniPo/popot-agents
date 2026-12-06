@@ -46,6 +46,7 @@ class LiveProvisionTests(unittest.TestCase):
                    '-e', 'REQUIRE_API_KEY=true',
                    '-e', 'NODE_OPTIONS=--require=/tmp/omniroute-quota.cjs --import=/app/popot-run-cooldown.mjs',
                    '-e', 'POPOT_OMNIROUTE_RUN_COOLDOWN=1',
+                   '-e', 'POPOT_MODEL_ROUTE_SOCKET=/tmp/popot-route-fixture.sock',
                    '-v', str(ROOT / 'ax_local/tests/fixtures/omniroute-quota.cjs') + ':/tmp/omniroute-quota.cjs:ro',
                    '-v', str(ROOT / 'ax_local/omniroute_run_cooldown.mjs') + ':/app/popot-run-cooldown.mjs:ro',
                    '-v', str(ROOT / 'config/omniroute/settings.json') + ':/app/popot-omniroute-settings.json:ro',
@@ -222,7 +223,7 @@ class InnerProvisionTests(unittest.TestCase):
                 else:
                     self.assertEqual(content, expected)
 
-    def test_credentials_diff_and_tool_calls_are_preserved_verbatim(self):
+    def test_credential_redaction_preserves_diff_and_tool_calls(self):
         api = Api('http://127.0.0.1:20128')
         api.request('POST', '/api/auth/login', {'password': os.environ['OMNIROUTE_INITIAL_PASSWORD']})
         fake_token = 'ghp_' + 'a' * 36
@@ -237,7 +238,13 @@ class InnerProvisionTests(unittest.TestCase):
         ]}
         result = api.request('POST', '/api/guardrails/test', {'input': payload})
         self.assertFalse(result['blocked'])
-        self.assertEqual(result['payload'], payload)
+        redacted = result['payload']
+        self.assertNotIn(fake_token, json.dumps(redacted))
+        self.assertIn('[REDACTED:', json.dumps(redacted))
+        self.assertEqual(redacted['model'], payload['model'])
+        self.assertIn(diff, redacted['messages'][0]['content'])
+        self.assertEqual(redacted['messages'][1], payload['messages'][1])
+        self.assertEqual(redacted['messages'][2]['tool_call_id'], 'review-read-1')
 
     def test_repeat_policy_and_failure(self):
         env = dict(os.environ)

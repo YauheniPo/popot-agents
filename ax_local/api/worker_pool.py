@@ -2,27 +2,40 @@
 
 import fcntl
 import json
+import logging
 import os
 import subprocess
 import threading
 import time
 
+from ax_local.config import AX_CONFIG
 from .worker_ownership import WorkerOwnership
 
 
+log = logging.getLogger(__name__)
+
+
 class KubernetesWorkerPool:
-    def __init__(self, context, namespace, name, kubeconfig, cli='kubectl-ate'):
+    def __init__(self, context, namespace, name, kubeconfig, cli='kubectl-ate', *, legacy_session=None):
         self.namespace, self.name = namespace, name
         self.flags = [f'--kubeconfig={kubeconfig}', f'--context={context}']
         self.cli = cli
         self.ownership = WorkerOwnership.local(context, namespace)
         self.ax = ['ax', f'--context={context}', f'--atespace={namespace}']
         self.kubeconfig = kubeconfig
+        self.legacy_session = legacy_session
 
     def recover_workers(self):
         def run(*args, timeout):
             return subprocess.run([*self.ax, *args], capture_output=True, text=True,
                                   timeout=timeout, env={**os.environ, 'KUBECONFIG': str(self.kubeconfig)})
+        if self.legacy_session is not None:
+            result = run('get', 'tasks', timeout=AX_CONFIG['cli_timeout_seconds'])
+            if result.returncode:
+                log.warning('AX legacy task listing failed (exit %d); will retry', result.returncode)
+            else:
+                self.ownership.adopt_legacy(result.stdout, self.legacy_session)
+                self.legacy_session = None
         self.ownership.reconcile(run)
 
     def _read(self, command):
@@ -119,19 +132,7 @@ class WorkerPoolController:
                 if self.closed:
                     return
                 try:
-                    snapshot = self.backend.inspect()
-                    if snapshot['busy'] or self.pending or self.admitted:
-                        self.last_demand = self.clock()
-                    external = snapshot['busy'] - self.admitted
-                    self.ready = max(0, snapshot['ready'] - len(external))
-                    target = min(self.max_workers, max(self.warm_workers,
-                                 len(self.pending) + len(self.admitted) + len(external)))
-                    if target > snapshot['desired']:
-                        self.backend.scale(target, snapshot)
-                    elif not self.pending and not self.admitted and not snapshot['busy'] \
-                            and self.clock() - self.last_demand >= self.idle_seconds \
-                            and snapshot['desired'] > self.warm_workers:
-                        self.backend.scale(self.warm_workers, snapshot, idle_seconds=self.idle_seconds)
+                    self._update_capacity()
                     self.error = None
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                     self.ready = 0
@@ -145,6 +146,21 @@ class WorkerPoolController:
                     self.error = type(exc).__name__
                 next_recovery = self.clock() + self.idle_seconds
 
+    def _update_capacity(self):
+        snapshot = self.backend.inspect()
+        if snapshot['busy'] or self.pending or self.admitted:
+            self.last_demand = self.clock()
+        external = snapshot['busy'] - self.admitted
+        self.ready = max(0, snapshot['ready'] - len(external))
+        target = min(self.max_workers, max(self.warm_workers,
+                     len(self.pending) + len(self.admitted) + len(external)))
+        if target > snapshot['desired']:
+            self.backend.scale(target, snapshot)
+        elif not self.pending and not self.admitted and not snapshot['busy'] \
+                and self.clock() - self.last_demand >= self.idle_seconds \
+                and snapshot['desired'] > self.warm_workers:
+            self.backend.scale(self.warm_workers, snapshot, idle_seconds=self.idle_seconds)
+
     def acquire(self, name, *, deadline, cancel_event=None):
         with self.condition:
             if name in self.admitted:
@@ -156,33 +172,41 @@ class WorkerPoolController:
             self.last_demand = self.clock()
             self.condition.notify_all()
             try:
-                while True:
-                    if self.closed:
-                        raise RuntimeError('AX worker pool is shutting down')
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise TimeoutError('AX worker startup canceled')
-                    remaining = deadline - self.clock()
-                    if remaining <= 0:
-                        raise TimeoutError('AX worker pool readiness deadline exceeded')
-                    if self.ownership is not None and self._demand is None:
-                        try:
-                            self._demand = self.backend.demand_lock(fcntl.LOCK_SH)
-                            self.ready = 0  # A peer could have shrunk the pool since our last inspection.
-                            self.condition.notify_all()
-                        except BlockingIOError:
-                            self.condition.wait(min(remaining, .1))
-                            continue
-                    if next(iter(self.pending.values())) is ticket and len(self.admitted) < self.ready:
-                        self.admitted.add(name)
-                        self.pending.pop(name)
-                        self.condition.notify_all()
-                        return
-                    self.condition.wait(min(remaining, .1))
+                self._await_capacity(name, ticket, deadline, cancel_event)
             finally:
                 if self.pending.get(name) is ticket:
                     self.pending.pop(name)
                     self._release_idle_demand()
                     self.condition.notify_all()
+
+    def _await_capacity(self, name, ticket, deadline, cancel_event):
+        while True:
+            if self.closed:
+                raise RuntimeError('AX worker pool is shutting down')
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError('AX worker startup canceled')
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise TimeoutError('AX worker pool readiness deadline exceeded')
+            if not self._lock_demand():
+                self.condition.wait(min(remaining, .1))
+                continue
+            if next(iter(self.pending.values())) is ticket and len(self.admitted) < self.ready:
+                self.admitted.add(name)
+                self.pending.pop(name)
+                self.condition.notify_all()
+                return
+            self.condition.wait(min(remaining, .1))
+
+    def _lock_demand(self):
+        if self.ownership is not None and self._demand is None:
+            try:
+                self._demand = self.backend.demand_lock(fcntl.LOCK_SH)
+                self.ready = 0  # A peer could have shrunk the pool since our last inspection.
+                self.condition.notify_all()
+            except BlockingIOError:
+                return False
+        return True
 
     def _release_idle_demand(self):
         if self._demand is not None and (self.closed or not (self.pending or self.admitted)):

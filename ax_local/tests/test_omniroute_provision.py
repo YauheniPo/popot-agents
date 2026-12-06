@@ -9,7 +9,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from ax_local.omniroute import Api, ProvisionError, provision
@@ -54,10 +54,25 @@ class ManagedConfigTests(unittest.TestCase):
         manual = set(config['apiKey']['permissions'].get('allowedModels', []))
         self.assertFalse(manual & {variant['model'] for variant in variants})
 
-    def test_gateway_provisions_unmasked_credentials(self):
+    def test_gateway_enables_credential_redaction(self):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
-        self.assertIs(config['settings']['credentialRedactionEnabled'], False)
+        self.assertIs(config['settings']['credentialRedactionEnabled'], True)
+
+    def test_restricted_key_covers_each_managed_eval_variant(self):
+        root = Path(__file__).resolve().parents[2]
+        settings = json.loads((root / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        from ax_local.omniroute import gateway_eval_models
+        models = gateway_eval_models(json.loads((root / 'evals/config.json').read_text()), settings['providers'])
+        environment = {item['apiKeyEnv']: 'test-' + provider
+                       for provider, item in settings['providers'].items() if 'apiKeyEnv' in item}
+        environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
+        gateway = Gateway()
+        provision(gateway, settings, combos, environment, eval_models=models)
+        key = gateway.state['apiKeys'][0]
+        self.assertEqual(key['modelAccessMode'], 'restricted')
+        self.assertLessEqual(set(models), set(key['allowedModels']))
 
     def test_only_two_distinct_managed_routes_remain(self):
         root = Path(__file__).resolve().parents[2]
@@ -115,7 +130,7 @@ class ManagedConfigTests(unittest.TestCase):
         self.assertTrue(all(t['connectionId'] == ollama['id'] for t in actual['models']
                             if t['kind'] == 'model'))
         self.assertNotIn('connectionId', actual['models'][-1])
-        self.assertTrue({t['model'] for t in paid_targets} <= set(gateway.state['apiKeys'][0]['allowedModels']))
+        self.assertLessEqual({t['model'] for t in paid_targets}, set(gateway.state['apiKeys'][0]['allowedModels']))
         writes = len(gateway.writes)
         provision(gateway, config, combos, environment)
         self.assertEqual(len(gateway.writes), writes)
@@ -296,6 +311,32 @@ class ProvisionTests(unittest.TestCase):
     def apply(self):
         return provision(self.gateway, self.config, self.combos, self.env)
 
+    def test_explicit_compression_can_be_updated(self):
+        self.apply()
+        self.combos['ax-free']['config']['compressionMode'] = 'lite'
+        self.apply()
+        self.assertEqual(self.gateway.state['combos'][0]['config']['compressionMode'], 'lite')
+
+    def test_existing_key_with_another_name_is_not_reassigned(self):
+        self.apply()
+        self.gateway.state['apiKeys'][0]['name'] = 'other'
+        with self.assertRaisesRegex(ProvisionError, 'another named API key'):
+            self.apply()
+
+    def test_refused_compression_reset_is_reported(self):
+        self.apply()
+        self.gateway.state['combos'][0]['config']['compressionMode'] = 'lite'
+        request = self.gateway.request
+
+        def ignore_combo_write(method, path, body=None):
+            if method == 'PUT' and path.startswith('/api/combos/'):
+                return {}
+            return request(method, path, body)
+
+        with patch.object(self.gateway, 'request', side_effect=ignore_combo_write):
+            with self.assertRaisesRegex(ProvisionError, 'inheritance'):
+                self.apply()
+
     def test_nested_combo_is_provisioned_after_its_dependency_without_expanding_permissions(self):
         self.combos = {'paid': {
             'name': 'paid', 'strategy': 'priority',
@@ -310,6 +351,14 @@ class ProvisionTests(unittest.TestCase):
         writes = len(self.gateway.writes)
         self.apply()
         self.assertEqual(len(self.gateway.writes), writes)
+
+    def test_invalid_combo_name_or_empty_targets_prevent_gateway_requests(self):
+        for override in ({'name': 'different'}, {'models': []}):
+            with self.subTest(override=override), patch.dict(self.combos['ax-free'], override), \
+                    patch.object(self.gateway, 'request') as request:
+                with self.assertRaisesRegex(ProvisionError, 'configured name and model targets'):
+                    self.apply()
+                request.assert_not_called()
 
     def test_unknown_or_cyclic_combo_reference_is_rejected_before_any_gateway_request(self):
         for target in ('missing', 'ax-free'):
@@ -602,5 +651,96 @@ class ApiTests(unittest.TestCase):
         self.assertIn('HTTP 400', str(result.exception))
 
 
+class ConfigPathSafetyTests(unittest.TestCase):
+    """CLI-supplied config paths must not escape the repository (path traversal)."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[2]
+
+    def test_read_config_accepts_in_repo_path(self):
+        from ax_local.omniroute import _read_config_file
+        cfg = self.root / 'config/omniroute/settings.json'
+        self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_accepts_temp_path(self):
+        from ax_local.omniroute import _read_config_file
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'settings.json'
+            cfg.write_text('{"settings": "custom"}')
+            self.assertIsInstance(_read_config_file(cfg, "--config", self.root), str)
+
+    def test_read_config_rejects_absolute_system_path(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "must point inside"):
+            _read_config_file(Path("/etc/passwd"), "--evals-config", self.root)
+
+    def test_read_config_rejects_relative_traversal(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        with self.assertRaisesRegex(ProvisionError, "traverse|point inside"):
+            _read_config_file(Path("../README.md"), "--combos", self.root)
+
+    def test_read_config_rejects_symlink_outside_repo(self):
+        from ax_local.omniroute import _read_config_file, ProvisionError
+        link = self.root / "config/omniroute/evil-link.json"
+        try:
+            link.symlink_to("/etc/passwd")
+            with self.assertRaisesRegex(ProvisionError, "must point inside"):
+                _read_config_file(link, "--config", self.root)
+        finally:
+            if link.exists() or link.is_symlink():
+                link.unlink()
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_eval_variant_names_are_validated_before_provisioning():
+    import pytest
+    from ax_local.omniroute import gateway_eval_models
+
+    for model, detail in ((42, 'must be strings'), ('nvidia/*', 'explicit provider/model'),
+                          ('unknown/model', 'Unknown eval provider')):
+        with pytest.raises(ProvisionError, match=detail):
+            gateway_eval_models({'x-evals': {'variants': [{'model': model}]}}, {})
+
+
+def test_connection_conflicts_do_not_reassign_managed_name_or_endpoint():
+    import pytest
+    from ax_local.omniroute import existing_connections
+
+    config = {'sophea': {'name': 'managed', 'node': {'baseUrl': 'https://provider.test/v1'}}}
+    before = {'providerConnections': [{'name': 'managed', 'provider': 'unrelated'}]}
+    with pytest.raises(ProvisionError, match='belongs to another provider'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+    before['providerConnections'][0].update(provider='custom',
+        providerSpecificData={'baseUrl': 'https://different.test/v1'})
+    with pytest.raises(ProvisionError, match='unexpected endpoint settings'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+
+
+def test_duplicate_compatible_node_or_credentials_require_unique_gateway_configuration():
+    import pytest
+    from ax_local.omniroute import existing_connections, resolve_provider_ids
+
+    nodes = {'providerNodes': [{'prefix': 'fixture'}, {'prefix': 'fixture'}]}
+    api = Mock()
+    with pytest.raises(ProvisionError, match='Duplicate compatible provider prefix'):
+        resolve_provider_ids(api, nodes, {'fixture': {'node': {'name': 'Compatible'}}})
+    api.request.assert_not_called()
+    connections = {'providerConnections': [{'name': name, 'provider': 'fixture', 'apiKey': 'value'}
+                                           for name in ('one', 'two')]}
+    with pytest.raises(ProvisionError, match='Several connections'):
+        existing_connections(connections, {'fixture': {'name': 'managed'}},
+                             {'fixture': 'value'}, {'fixture': 'fixture'})
+
+
+def test_managed_connection_can_update_credentials_in_place():
+    from ax_local.omniroute import apply_connections
+
+    api = Mock()
+    result = apply_connections(api, {'fixture': {'name': 'managed'}}, {'fixture': 'new'},
+                               {'fixture': {'id': 'existing', 'name': 'managed', 'provider': 'fixture',
+                                            'apiKey': 'old'}}, {'fixture': 'fixture'})
+    assert result == {'fixture': 'existing'}
+    api.request.assert_called_once_with('PUT', '/api/providers/existing', {'name': 'managed', 'apiKey': 'new'})

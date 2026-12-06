@@ -21,18 +21,6 @@ from popot_agents.orchestrator.main import create_server, AgentRunError
 
 
 class ProgressTests(unittest.TestCase):
-    def test_progress_preserves_credentials_and_request_ids_verbatim(self):
-        from popot_agents.progress import trace_output
-        request_id = 'a' * 14 + '1234' + 'a' * 14
-        payload = {'request_id': request_id, 'token': 'fixture-token',
-                   'input': {'password': '1234'}, 'content': 'password=1234'}
-        output = io.StringIO()
-        with patch.dict(os.environ, {'TEST_API_KEY': '1234'}), redirect_stderr(output):
-            event = json.loads(format_progress('model_request', **payload))
-            trace_output('password=1234')
-        self.assertEqual(event, {'event': 'model_request', 'model': None, **payload})
-        self.assertEqual(output.getvalue(), 'password=1234\n')
-
     def test_scoped_progress_keeps_root_source_and_immediate_parent_through_nested_forwarding(self):
         from popot_agents.progress import scoped_progress, TurnProgress
         root, parent, child = 'a' * 16, 'b' * 16, 'c' * 16
@@ -104,7 +92,7 @@ class ProgressTests(unittest.TestCase):
         def execute(*args, **kwargs):
             events = [json.loads(message) for message in received]
             self.assertIn({'event': 'assistant_reasoning', 'round': 1, 'model': 'upstream-1',
-                           'reasoning': 'Provider explanation. test-reasoning-secret',
+                           'reasoning': 'Provider explanation. [REDACTED]',
                            'reasoning_details': first['reasoning_details']}, events)
             return 'tool-result'
 
@@ -125,7 +113,7 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual([event['model'] for event in events if event['event'] == 'tool_result'],
                          ['upstream-1'])
         self.assertEqual(events[-1]['model'], 'upstream-2')
-        self.assertIn('test-reasoning-secret', '\n'.join(received))
+        self.assertNotIn('test-reasoning-secret', '\n'.join(received))
 
     def test_no_reasoning_event_is_invented_when_provider_omits_it(self):
         from popot_agents.worker.http_harness import run_http
@@ -156,8 +144,8 @@ class ProgressTests(unittest.TestCase):
             {'event': 'new_harness_event', 'model': None, 'phase': 'inspect', 'percent': 12, 'details': {'file': 'app.py'}},
             {'event': 'assistant_message', 'model': None, 'content': 'Проверяю обработку ошибок в PR.'},
             {'event': 'tool_error', 'model': None, 'name': 'mcp__github__pull_request_read', 'status': 404,
-             'error': 'not found', 'token': 'test-secret-value'},
-            {'event': 'assistant_answer', 'model': None, 'content': 'Готово. test-secret-value'}])
+             'error': 'not found', 'token': '[REDACTED]'},
+            {'event': 'assistant_answer', 'model': None, 'content': 'Готово. [REDACTED]'}])
 
     def test_forwarded_progress_keeps_native_fields_and_rejects_invalid_frames(self):
         messages = []
@@ -479,7 +467,7 @@ class StreamingProgressTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertTrue(result['isError'])
                                 text = '\n'.join(item['text'] for item in result['content'] if item['type'] == 'text')
                                 self.assertIn('HTTP 502: review failed sessionId=0123456789abcdef', text)
-                                self.assertIn('test-error-secret', text)
+                                self.assertNotIn('test-error-secret', text)
                 finally:
                     finish.set()
                     process.terminate()
@@ -592,3 +580,22 @@ def test_fallback_progress_preserves_provider_model_id_and_reason_through_nested
     assert events[-1]['model'] == 'nvidia/nemotron'
     assert events[-1]['model_id'] == 'nvidia/nemotron'
     assert events[-1]['provider'] == 'nvidia'
+
+
+def test_scoped_model_restores_leaf_identity_and_handles_older_routed_workers():
+    from popot_agents.progress import ProgressModel, scoped_progress
+
+    model = ProgressModel('ax-free', provider='omniroute_free')
+    source = {'event': 'model_response', 'requested_model': 'ax-free', 'model': 'leaf',
+              'provider': 'nvidia', 'model_id': 'leaf', 'route_state': 'responded'}
+    scoped = json.loads(scoped_progress('planner', json.dumps(source), model=model))
+    assert scoped['model'] == 'leaf'
+    assert model.name == 'nvidia/leaf'
+    old_request = json.loads(scoped_progress('planner', '{"event":"model_request","model":"ax-free"}', model=model))
+    assert old_request['model'] is None
+    assert old_request['route_state'] == 'pending'
+    old_alias = json.loads(scoped_progress('planner', '{"event":"model_request","model":"ax-free"}'))
+    assert old_alias['model'] == 'ax-free'
+    unusual = {**source, 'model': 'alias'}
+    unusual.pop('route_state')
+    assert json.loads(scoped_progress('planner', json.dumps(unusual)))['model'] == 'alias'

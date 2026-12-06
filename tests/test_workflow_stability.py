@@ -55,6 +55,32 @@ class WorkflowStabilityTests(unittest.TestCase):
                 else:
                     self.assertIn('check runs', ' '.join(state['outcome']['remaining_work']).lower())
 
+    def test_failed_checks_for_published_head_cannot_be_reported_as_passed(self):
+        from popot_agents.work_evidence import observe_tool_result
+
+        sha = 'b' * 40
+        name = 'mcp__github__pull_request_read'
+        args = {'owner': 'example', 'repo': 'repo', 'pullNumber': 63}
+        push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                                   'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> topic', 'push')
+        head = observe_tool_result(name, args, json.dumps({'head': {'sha': sha}}), 'head')
+        checks = observe_tool_result(name, {**args, 'method': 'get_check_runs'}, json.dumps({
+            'check_runs': [{'name': 'CI', 'conclusion': 'failure', 'head_sha': sha}]}), 'checks')
+        helper = reliability.AgentReliabilityTests()
+        for status in ('completed', 'partial'):
+            state = {'messages': [{'role': 'user', 'content': 'Verify the PR'}],
+                     'outcome': {'status': 'partial'}, 'tool_evidence': [push, head, checks]}
+            result = json.loads(helper.result(status)['content'])
+            result['verification_status'] = 'passed'
+            _, state, _ = helper.run_sequence([{'content': json.dumps(result)}],
+                role={'tools': []}, state=state,
+                run_context={'authorization': ['Verify https://github.com/example/repo/pull/63']})
+            outcome = state['outcome']
+            self.assertEqual(outcome['revision'], sha)
+            self.assertEqual(outcome['status'], 'partial')
+            self.assertEqual(outcome['verification_status'], 'failed')
+            self.assertIn('CI failures: CI', ' '.join(outcome['remaining_work']))
+
     def test_repository_io_after_clean_published_head_preserves_file_handoff(self):
         import hashlib
         from unittest.mock import patch
@@ -238,7 +264,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertNotIn('private', diagnostic)
         self.assertNotIn('private transport detail', str(response))
 
-    def test_root_ssh_interruption_retains_the_original_error_tail(self):
+    def test_root_ssh_interruption_retains_the_redacted_error_tail(self):
         import os
         import subprocess
         from unittest.mock import patch
@@ -253,7 +279,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertEqual(diagnostic['exit_code'], 1)
         self.assertIn('connection reset', diagnostic['stderr'])
         self.assertLessEqual(len(diagnostic['stderr']), 2000)
-        self.assertIn(secret, json.dumps(response))
+        self.assertNotIn(secret, json.dumps(response))
         self.assertEqual(response['outcome']['reason'], 'workflow_execution_uncertain')
 
     def test_planner_accepts_attributed_child_pr_readback_without_own_git_tools(self):
@@ -481,19 +507,33 @@ class WorkflowStabilityTests(unittest.TestCase):
             state = {'messages': [{'role': 'user', 'content': 'Prepare local work for review'}],
                      'outcome': {'status': 'partial'}, 'tool_evidence': receipts}
             helper = reliability.AgentReliabilityTests()
-            def checkpoint():
-                _, result, _ = helper.run_sequence([helper.result('partial', remaining=['Verify the local fix'])],
+            def checkpoint(report):
+                _, result, _ = helper.run_sequence([report],
                     state=dict(state), role={'_ax_role': 'backend_engineer', 'tools': ['bash'],
                                             'permissions': {'shell': True}},
                     run_context={'authorization': ['Prepare https://github.com/example/repo/pull/47']})
                 return result['outcome']
 
-            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]):
-                self.assertEqual(checkpoint()['revision'], head)
-            outcome = checkpoint()
+            partial = helper.result('partial', remaining=['Verify the local fix'])
+            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]) as export:
+                self.assertEqual(checkpoint(partial)['revision'], head)
+                completed = checkpoint(helper.result())
+                self.assertEqual(completed['status'], 'completed')
+                self.assertEqual(completed['revision'], head)
+                self.assertEqual(export.call_args.kwargs['repository_revision'], head)
+                self.assertTrue(export.call_args.kwargs['repository_published'])
+            outcome = checkpoint(partial)
             self.assertEqual(outcome['status'], 'partial')
             self.assertEqual(outcome['revision'], local)
             self.assertEqual(bundle_from_artifacts(outcome['artifacts'], local)['revision'], local)
+
+            damaged = [{**artifact, 'sha256': '0' * 64} for artifact in outcome['artifacts']]
+            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=damaged):
+                rejected = checkpoint(partial)
+            self.assertEqual(rejected['reason'], 'artifact_export_failed')
+            self.assertEqual(rejected['status'], 'partial')
+            self.assertEqual(rejected['revision'], head)
+            self.assertIn('Repository handoff', ' '.join(rejected['errors']))
 
     def test_acceptance_uses_the_newest_pr_head_for_the_requested_pull_request(self):
         from popot_agents.worker.verification import acceptance_revision, requested_pull_request
@@ -529,3 +569,83 @@ class WorkflowStabilityTests(unittest.TestCase):
                  'observedAt':'2026-11-01T13:00:00Z'}
         self.assertEqual(acceptance_revision(children,[foreign,unbound],target),'2'*40)
         self.assertEqual(acceptance_revision(children,[unbound]),'6'*40)
+
+
+def test_combined_test_and_push_receipt_is_scoped_and_failed_readback_degrades_claimed_pass():
+    from unittest.mock import patch
+    from tests.test_harness_loops import tool_call
+
+    helper = reliability.AgentReliabilityTests()
+    url = 'https://github.com/example/repo/pull/42'
+    name = 'mcp__github__pull_request_read'
+    schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+        'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+    state = {'messages': [{'role': 'user', 'content': url}], 'outcome': {'status': 'partial'}}
+    report = json.loads(helper.result()['content'])
+    report['verification_status'] = 'passed'
+    output = 'exit_code=0\n1 passed\n   aaaaaaa..bbbbbbb  HEAD -> feature\n'
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=output), \
+         patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+         patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=RuntimeError('unavailable')) as read:
+        _, state, _ = helper.run_sequence([
+            {'tool_calls': [tool_call('publish', 'bash', {'command': 'python -m pytest -q && git push origin HEAD:feature'})]},
+            {'tool_calls': [tool_call('calculation', 'calculate', {'expression': '1 + 1'})]},
+            {'content': json.dumps(report)}], state=state,
+            role={'tools': ['bash', 'calculate'], 'permissions': {'shell': True}, 'mcpServers': {'github': {}}},
+            run_context={'authorization': [url]})
+    read.assert_called_once()
+    publication = next(receipt for receipt in state['tool_evidence'] if receipt['kind'] == 'publication')
+    assert publication['repository'] == 'example/repo'
+    assert publication['pullRequest'] == 42
+    assert state['outcome']['reason'] == 'publication_readback_missing'
+    assert 'verification_status' not in state['outcome']
+
+
+def test_unscoped_git_push_is_preserved_without_starting_pr_refresh():
+    from unittest.mock import patch
+    from tests.test_harness_loops import tool_call
+
+    helper = reliability.AgentReliabilityTests()
+    state = {'outcome': {'status': 'partial'}}
+    with patch('popot_agents.worker.http_harness.execute_tool',
+               return_value='exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> feature\n'):
+        _, state, _ = helper.run_sequence([
+            {'tool_calls': [tool_call('publish', 'bash', {'command': 'git push origin HEAD:feature'})]},
+            helper.result()], state=state, role={'tools': ['bash'], 'permissions': {'shell': True}})
+    publication = next(receipt for receipt in state['tool_evidence'] if receipt['kind'] == 'publication')
+    assert 'repository' not in publication
+    assert 'pullRequest' not in publication
+
+
+def test_pr_readback_stops_without_a_head_or_time_for_the_query():
+    from unittest.mock import patch
+    from popot_agents.work_evidence import observe_tool_result
+
+    helper = reliability.AgentReliabilityTests()
+    url = 'https://github.com/example/repo/pull/42'
+    name = 'mcp__github__pull_request_read'
+    schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+        'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+    push = observe_tool_result('bash', {'command': 'git push origin HEAD:feature'},
+                               'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> feature', 'push')
+    for budget_exhausted in (False, True):
+        state = {'messages': [{'role': 'user', 'content': url}],
+                 'outcome': {'status': 'partial'}, 'tool_evidence': [push]}
+        clock = [0.0]
+        def discover(*_args, **_kwargs):
+            if budget_exhausted:
+                clock[0] = 60.0
+            return {name: schema}
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', side_effect=discover), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool', return_value='{}') as read:
+            model = [] if budget_exhausted else [helper.result('partial', remaining=['Recheck the head'])]
+            _, state, bodies = helper.run_sequence(model, state=state, timeout=60, clock=clock,
+                role={'tools': [], 'mcpServers': {'github': {}}}, run_context={'authorization': [url]})
+        assert state['outcome']['status'] == 'partial'
+        if budget_exhausted:
+            read.assert_not_called()
+            assert bodies == []
+        else:
+            read.assert_called_once()
+            assert read.call_args.args[2]['method'] == 'get'
+            assert 'revision' not in state['outcome']

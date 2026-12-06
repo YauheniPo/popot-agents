@@ -331,6 +331,22 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(read_file.call_count, 3)
         self.assertEqual(state['outcome']['status'], 'completed')
 
+    def test_successful_read_preserves_missing_output_retry_limit(self):
+        from popot_agents import tools
+
+        available = tools.save_tool_output('Saved content')
+        missing = '.tool-results/' + 'f' * 32 + '.txt'
+        def read(call_id, path):
+            return {'tool_calls': [{'id': call_id, 'function': {'name': 'read_tool_output',
+                'arguments': json.dumps({'path': path})}}]}
+
+        _, saved, bodies = self.run_sequence([
+            read('first', missing), read('available', available), read('again', missing),
+            self.result('partial', remaining=['Recover the unavailable result'])],
+            role={'tools': ['read_tool_output']})
+        self.assertEqual(bodies[2]['messages'][-1]['content'], 'Saved content')
+        self.assertEqual(saved['outcome']['reason'], 'output_read_loop')
+
     def test_repeated_read_of_missing_saved_output_stops_with_a_partial_report(self):
         path = '.tool-results/' + 'f' * 32 + '.txt'
         def read(call_id, offset):

@@ -5,7 +5,7 @@ import subprocess
 import time
 from contextlib import ExitStack
 
-from popot_agents.progress import emit_progress, trace_event, observe_progress, progress_observer
+from popot_agents.progress import emit_progress, trace_event, redact_text, observe_progress, progress_observer
 from popot_agents.runtime_config import RUNTIME
 from .errors import AgentRunError
 from .workflow import include_interventions
@@ -16,21 +16,37 @@ def _at_implementation_boundary(remaining):
         RUNTIME['timeouts']['turn_response_margin_seconds'] + RUNTIME['timeouts']['min_turn_seconds'])
 
 
+def _execute_turn(execution):
+    execution.stage = 'begin_turn'
+    terminal = execution.begin()
+    if terminal is not None:
+        return terminal
+    emit_progress('turn_started')
+    execution.stage = 'worker_send'
+    result = execution.send()
+    terminal = execution.record_result(result)
+    if terminal is not None:
+        return terminal
+    return execution.advance(result)
+
+
 def _run_turns(execution):
     while True:
-        execution.stage = 'begin_turn'
-        terminal = execution.begin()
+        terminal = _execute_turn(execution)
         if terminal is not None:
             return terminal
-        emit_progress('turn_started')
-        execution.stage = 'worker_send'
-        result = execution.send()
-        terminal = execution.record_result(result)
-        if terminal is not None:
-            return terminal
-        terminal = execution.advance(result)
-        if terminal is not None:
-            return terminal
+
+
+def _interruption_code(stage, exc, model_http):
+    if model_http:
+        code = 'model_http_' + model_http[1]
+    elif isinstance(exc, AgentRunError):
+        code = 'agent_run_error'
+    elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        code = 'child_wait_interrupted' if stage == 'waiting_for_children' else 'worker_timeout'
+    else:
+        code = 'os_error'
+    return code
 
 
 class _RootExecution:
@@ -152,45 +168,47 @@ class _RootExecution:
                              'stage': diag.get('stage'), 'resumable': bool(meta.get('resumable'))})
         return failures
 
+    @staticmethod
+    def _add_failure_diagnostics(failure, exc):
+        diagnostic = getattr(exc, 'diagnostic', None)
+        if isinstance(diagnostic, dict):
+            failure['diagnostic'] = {key: diagnostic[key] for key in
+                ('task', 'phase', 'reason', 'operation', 'command', 'exit_code', 'probe') if key in diagnostic}
+            if isinstance(diagnostic.get('stderr'), str):
+                failure['diagnostic']['stderr'] = redact_text(diagnostic['stderr'])[-2000:]
+        if isinstance(exc, OSError) and type(exc.errno) is int:
+            failure['errno'] = exc.errno
+
+    def _add_child_failures(self, failure, checkpoint):
+        if self.stage != 'waiting_for_children':
+            return []
+        children = []
+        selection = checkpoint.get('await_tasks')
+        selected = selection.get('session_ids') if isinstance(selection, dict) else None
+        if selected is None:
+            selected = failure['childSessionIds']
+        if isinstance(selected, list):
+            ids = [sid for sid in selected if isinstance(sid, str) and re.fullmatch(r'[0-9a-f]{16}', sid)]
+            failure['childSessionIds'] = list(dict.fromkeys(ids))[:16]
+            children = self.saved_child_failures(failure['childSessionIds'])
+        if children:
+            failure['children'] = children
+        return children
+
     def interrupted(self, exc):
         workflow = self.workflow
         checkpoint = workflow.meta.get('checkpoint')
         checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
         pending = [value.get('session_id') for _, value in checkpoint.get('failed_delegations', [])
                    if isinstance(value, dict) and value.get('pending')]
-        model_http = (re.fullmatch(r'model endpoint returned HTTP (4[0-9]{2})', str(exc))
+        model_http = (re.fullmatch(r'model endpoint returned HTTP (4\d{2})', str(exc), re.ASCII)
                       if self.stage == 'worker_send' and isinstance(exc, AgentRunError) else None)
-        if model_http:
-            code = 'model_http_' + model_http[1]
-        elif isinstance(exc, AgentRunError):
-            code = 'agent_run_error'
-        elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-            code = 'child_wait_interrupted' if self.stage == 'waiting_for_children' else 'worker_timeout'
-        else:
-            code = 'os_error'
+        code = _interruption_code(self.stage, exc, model_http)
         failure = {'code': code, 'stage': self.stage, 'error_type': type(exc).__name__,
                    'childSessionIds': list(dict.fromkeys(sid for sid in pending if isinstance(sid, str))),
                    'deadlineExpired': workflow.remaining() <= 0}
-        diagnostic = getattr(exc, 'diagnostic', None)
-        if isinstance(diagnostic, dict):
-            failure['diagnostic'] = {key: diagnostic[key] for key in
-                ('task', 'phase', 'reason', 'operation', 'command', 'exit_code', 'probe') if key in diagnostic}
-            if isinstance(diagnostic.get('stderr'), str):
-                failure['diagnostic']['stderr'] = diagnostic['stderr'][-2000:]
-        if isinstance(exc, OSError) and type(exc.errno) is int:
-            failure['errno'] = exc.errno
-        children = []
-        if self.stage == 'waiting_for_children':
-            selection = checkpoint.get('await_tasks')
-            selected = selection.get('session_ids') if isinstance(selection, dict) else None
-            if selected is None:
-                selected = failure['childSessionIds']
-            if isinstance(selected, list):
-                ids = [sid for sid in selected if isinstance(sid, str) and re.fullmatch(r'[0-9a-f]{16}', sid)]
-                failure['childSessionIds'] = list(dict.fromkeys(ids))[:16]
-                children = self.saved_child_failures(failure['childSessionIds'])
-            if children:
-                failure['children'] = children
+        self._add_failure_diagnostics(failure, exc)
+        children = self._add_child_failures(failure, checkpoint)
         trace_event('workflow_interrupted', session_id=self.session_id, **failure)
         prior = workflow.meta.get('outcome')
         prior = prior if isinstance(prior, dict) else {}

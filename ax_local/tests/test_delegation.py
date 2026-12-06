@@ -99,6 +99,14 @@ class DelegationTests(unittest.TestCase):
                     self.assertEqual(saved.get('repository_bundle') is not None, expected)
                     if expected:
                         self.assertEqual(saved['repository_bundle']['revision'], revision)
+                        meta['outcome']['artifacts'][0] = {**artifacts[0], 'sha256': '0' * 64}
+                        self.store.save(owner, 'test', [], 'backend_engineer', {
+                            'tools': ['bash'], 'permissions': {'shell': True}, '_ax_delegation': meta})
+                        with self.service.turn(self.parent, 5), self.assertRaisesRegex(A2AError, 'handoff is invalid'):
+                            self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', {
+                                'message': {'messageId': 'invalid-bundle', 'role': 'ROLE_USER',
+                                            'parts': [{'text': 'Verify'}], 'metadata': {'revision': revision}}})
+
 
     def test_catalog_exposes_configured_capabilities_without_credentials(self):
         self.roles['backend_engineer'].update(tools=['bash', 'git_clone'],
@@ -428,7 +436,11 @@ class DelegationTests(unittest.TestCase):
                         {'session_id': task['id'], 'pending': True}]]}
                 def restore(inner, history, **options): inner.checkpoint = options['checkpoint']
             parent = Parent()
+            diagnostic = {'code': 'request_failed', 'stage': 'worker_send', 'error_type': 'RuntimeError'}
+            saved['roleConfig']['_ax_delegation']['failure'] = {**diagnostic, 'internal': 'private'}
+            self.store.save(task['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
             self.service.await_children(self.parent, parent, [], time.monotonic() + 3)
+            self.assertEqual(parent.checkpoint['completed_delegations'][task['id']]['failure'], diagnostic)
             self.assertEqual(parent.checkpoint['completed_delegations'][task['id']]['observations'], expected)
 
     def test_standalone_implementation_role_keeps_its_verification_ownership(self):
@@ -669,6 +681,19 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(len(self.store.get(first['id'])['messages']), 4)
         self.assertTrue(self.runner.chats[0].closed)
 
+    def test_continuation_rejects_unrecognized_saved_outcome(self):
+        self.runner.callback = lambda *_: {'answer': 'Incomplete', 'outcome': {'status': 'partial'}}
+        with self.service.turn(self.parent, 5):
+            first = self.wait_task(self.send()['id'])
+            saved = self.store.get(first['id'])
+            saved['roleConfig']['_ax_delegation']['outcome']['status'] = 'unknown'
+            self.store.save(first['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
+            params = {'message': {'messageId': 'continue', 'role': 'ROLE_USER',
+                                  'taskId': first['id'], 'parts': [{'text': 'Continue'}]}}
+            with self.assertRaisesRegex(A2AError, 'only unfinished'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', params)
+        self.assertEqual(len(self.runner.chats), 1)
+
     def test_continuation_enforces_parent_role_call_limit_and_missing_checkpoint(self):
         self.runner.callback = lambda *_: {'answer': 'Incomplete', 'outcome': {'status': 'partial'}}
         with self.service.turn(self.parent, 5):
@@ -816,6 +841,14 @@ class DelegationTests(unittest.TestCase):
                 return task
             time.sleep(0.01)
         self.fail("child did not finish")
+
+    def test_invalid_revision_is_rejected_before_delegation(self):
+        message = {'messageId': 'invalid-revision', 'role': 'ROLE_USER',
+                   'parts': [{'text': 'Review the current source'}],
+                   'metadata': {'revision': 'topic-branch'}}
+        with self.service.turn(self.parent, 5):
+            with self.assertRaisesRegex(A2AError, 'invalid target revision'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': message})
 
     def test_delegates_and_saves_child_transcript_and_parent_link(self):
         with self.service.turn(self.parent, 5):
@@ -1005,7 +1038,7 @@ class DelegationTests(unittest.TestCase):
                 self.assertEqual(event['model'], event['agent_role'] + '-model')
             self.assertEqual(event['parent_session_id'],
                              parent_id if event['agent_session_id'] == child_id else self.parent)
-        self.assertIn('PRIVATE', json.dumps(received))
+        self.assertNotIn('PRIVATE', json.dumps(received))
         wait_for(lambda: not self.service.jobs)
         self.assertTrue(all(chat.closed for chat in self.runner.chats))
 
@@ -1036,7 +1069,7 @@ class DelegationTests(unittest.TestCase):
             task = self.wait_task(task_id)
             self.assertEqual(task['status']['state'], 'TASK_STATE_COMPLETED')
             self.assertIn('activity', task['metadata'])
-            self.assertIn('PRIVATE', json.dumps(task))
+            self.assertNotIn('PRIVATE', json.dumps(task))
 
     def test_large_progress_does_not_hide_completed_child_result_over_a2a(self):
         from ax_local.worker.delegation import make_tools
@@ -2184,3 +2217,16 @@ class RestartRecoveryTests(unittest.TestCase):
         self.assertIn('Continuation sandbox unavailable after API restart',
                       orphan['outcome']['errors'])
         self.assertEqual(self.runner.recovered, [])
+
+
+def test_bounded_route_event_retains_public_attribution():
+    from ax_local.api.delegation import _bounded_progress
+
+    entry = {'seq': 2, 'message': json.dumps({'event': 'model_route', 'model': 'nvidia/leaf',
+        'route_state': 'selected', 'request_id': 'a' * 32, 'route_index': 2,
+        'fallback_reason': 'http_503', 'large_payload': 'x' * 1500})}
+    bounded = json.loads(_bounded_progress(entry, 500)['message'])
+    assert bounded['truncated']
+    assert bounded['route_index'] == 2
+    assert bounded['fallback_reason'] == 'http_503'
+    assert bounded['request_id'] == 'a' * 32

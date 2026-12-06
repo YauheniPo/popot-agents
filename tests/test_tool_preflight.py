@@ -44,3 +44,21 @@ def test_missing_role_directory_fails_preflight(tmp_path):
     from ax_local.worker.tool_preflight import check_github_roles
     with pytest.raises(RuntimeError,match='directory'):
         check_github_roles(tmp_path/'missing')
+
+
+def test_preflight_cli_reports_success_and_redacted_failure(tmp_path, monkeypatch, capsys):
+    import runpy
+    import sys
+    from ax_local.worker import tool_preflight
+    role = {'env_names': ['GITHUB_PERSONAL_ACCESS_TOKEN'], 'mcpServers': {'github': {'tools': ['read']}}}
+    (tmp_path / 'engineer.json').write_text(json.dumps(role))
+    monkeypatch.setattr(sys, 'argv', ['preflight', str(tmp_path)])
+    monkeypatch.delenv('GITHUB_PERSONAL_ACCESS_TOKEN', raising=False)
+    with patch('popot_agents.worker.mcp_client.discover_tools', return_value={'read': {}}):
+        runpy.run_path(tool_preflight.__file__, run_name='__main__')
+    assert json.loads(capsys.readouterr().out) == {'engineer': 1}
+    with patch('popot_agents.worker.mcp_client.discover_tools', side_effect=RuntimeError('unavailable')), \
+            pytest.raises(SystemExit) as failure:
+        runpy.run_path(tool_preflight.__file__, run_name='__main__')
+    assert failure.value.code == 1
+    assert 'engineer: unavailable' in capsys.readouterr().err

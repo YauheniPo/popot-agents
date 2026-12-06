@@ -32,20 +32,38 @@ def refresh_repository_handoff(messages, instructions):
         messages.append({'role': 'system', 'content': current[0].rstrip('\n')})
 
 
+def _should_keep_message(saved, message, seen_system):
+    """Decide whether to keep a saved message in the upserted context."""
+    role, content = saved.get('role'), saved.get('content')
+    if role == message['role'] and content == message['content']:
+        return False
+    if role == 'system' and isinstance(content, str):
+        if content in seen_system:
+            return False
+        seen_system.add(content)
+    return True
+
+
 def upsert_context(messages, message, *, index=None):
     """Refresh context; retain the latest copy of each identical system message."""
     retained, seen_system = [], set()
     for saved in reversed(messages):
-        role, content = saved.get('role'), saved.get('content')
-        if role == message['role'] and content == message['content']:
-            continue
-        if role == 'system' and isinstance(content, str):
-            if content in seen_system:
-                continue
-            seen_system.add(content)
-        retained.append(saved)
+        if _should_keep_message(saved, message, seen_system):
+            retained.append(saved)
     messages[:] = reversed(retained)
     messages.insert(len(messages) if index is None else index, message)
+
+
+def _artifact_entries(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from _artifact_entries(item)
+    elif isinstance(value, dict):
+        artifacts = value.get('artifacts')
+        if isinstance(artifacts, list):
+            yield from (item for item in artifacts if isinstance(item, dict) and {'name', 'sha256', 'content'} <= item.keys())
+        for item in value.values():
+            yield from _artifact_entries(item)
 
 
 def model_tool_output(output, save_output):
@@ -56,28 +74,24 @@ def model_tool_output(output, save_output):
         return output
     if not isinstance(data, dict):
         return output
-    archived_artifacts = False
-
+    changed = False
+    for artifact in _artifact_entries(data):
+        artifact.pop('content')
+        changed = True
     def strip(value):
-        nonlocal archived_artifacts
         if isinstance(value, list):
             return [strip(item) for item in value]
-        elif isinstance(value, dict):
-            artifacts = value.get('artifacts')
-            if isinstance(artifacts, list):
-                for artifact in artifacts:
-                    if isinstance(artifact, dict) and 'name' in artifact and 'sha256' in artifact and 'content' in artifact:
-                        artifact.pop('content')
-                        archived_artifacts = True
+        if isinstance(value, dict):
             return {key: strip(item) for key, item in value.items()}
-        elif isinstance(value, str):
+        if isinstance(value, str):
             return _WORKER_OUTPUT_PATH.sub(
                 '[child workspace output. Use read_child_artifact for exported files or verify at the source.]',
                 value)
         return value
+
     # A top-level outputArtifact is the parent copy created here or by compaction.
     model_data = {key: value if key == 'outputArtifact' else strip(value) for key, value in data.items()}
-    if archived_artifacts:
+    if changed:
         model_data['outputArtifact'] = save_output(output)
     elif model_data == data:
         return output

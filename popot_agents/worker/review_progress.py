@@ -22,6 +22,21 @@ SCHEMA = {'type': 'function', 'function': {
         'required': list(FIELDS), 'additionalProperties': False}}}
 
 
+def _validate_checkpoint_field(arguments, key):
+    example = f'Example: {json.dumps({key: [FIELD_EXAMPLES[key]]})}.'
+    if key not in arguments:
+        raise ToolInputError(f'Checkpoint {key} is missing. {example}')
+    items = arguments[key]
+    if not isinstance(items, list):
+        raise ToolInputError(f'Checkpoint {key} must be an array of strings. {example}')
+    if len(items) > MAX_ITEMS:
+        raise ToolInputError(f'Checkpoint {key} has too many items. Supply at most {MAX_ITEMS}. {example}')
+    for index, item in enumerate(items):
+        if not isinstance(item, str) or not item.strip() or len(item) > MAX_ITEM_LENGTH:
+            raise ToolInputError(f'Checkpoint {key}[{index}] must be a nonempty string of '
+                                 f'at most {MAX_ITEM_LENGTH} characters.')
+
+
 class ReviewProgress:
     def __init__(self, previous=None):
         self.snapshot = previous
@@ -38,18 +53,7 @@ class ReviewProgress:
         if isinstance(arguments.get('decisions'), str):
             arguments = {**arguments, 'decisions': [arguments['decisions']]}
         for key in FIELDS:
-            example = f'Example: {json.dumps({key: [FIELD_EXAMPLES[key]]})}.'
-            if key not in arguments:
-                raise ToolInputError(f'Checkpoint {key} is missing. {example}')
-            items = arguments[key]
-            if not isinstance(items, list):
-                raise ToolInputError(f'Checkpoint {key} must be an array of strings. {example}')
-            if len(items) > MAX_ITEMS:
-                raise ToolInputError(f'Checkpoint {key} has too many items. Supply at most {MAX_ITEMS}. {example}')
-            for index, item in enumerate(items):
-                if not isinstance(item, str) or not item.strip() or len(item) > MAX_ITEM_LENGTH:
-                    raise ToolInputError(f'Checkpoint {key}[{index}] must be a nonempty string of '
-                                         f'at most {MAX_ITEM_LENGTH} characters.')
+            _validate_checkpoint_field(arguments, key)
         if arguments.keys() - set(FIELDS):
             raise ToolInputError('Checkpoint accepts only covered_files, decisions and remaining_work.')
         previous = self.snapshot or {}

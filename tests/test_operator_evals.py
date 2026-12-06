@@ -99,8 +99,9 @@ class OperatorEvalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict('os.environ', {'PHOENIX_ADMIN_SECRET': 'admin-only'}, clear=True), \
                 patch('evals.operator_tools.BoundedAPI') as api:
+            runner = RuntimeEvals(tmp)
             with self.assertRaisesRegex(ValueError, 'PHOENIX_API_KEY'):
-                RuntimeEvals(tmp).run()
+                runner.run()
             api.assert_not_called()
 
     def test_failed_publish_returns_saved_run_and_unknown_write_count(self):
@@ -132,6 +133,12 @@ class OperatorEvalTests(unittest.TestCase):
             self.assertTrue(second['reused'])
             self.assertEqual(annotate.call_count, 1)
             self.assertEqual(api.return_value.call.call_count, read_count)
+            (runner.directory(first['run_id']) / 'publication.json').unlink()
+            recovered = runner.run(end='2026-11-12T11:00:00Z')
+            self.assertTrue(recovered['published'])
+            self.assertTrue(recovered['reused'])
+            self.assertEqual(annotate.call_count, 2)
+            self.assertEqual(api.return_value.call.call_count, read_count)
 
     def test_bad_windows_and_report_paths_fail_before_access(self):
         from evals.operator_tools import RuntimeEvals
@@ -140,7 +147,7 @@ class OperatorEvalTests(unittest.TestCase):
             for hours in (True, 0, -1, 169, float('nan'), float('inf')):
                 with self.subTest(hours=hours), self.assertRaises(ValueError):
                     runner.run(hours=hours)
-            for run_id in ('../.env', '/etc/passwd', 'not-a-run'):
+            for run_id in ('../.env', '/reports/example.json', 'not-a-run'):
                 with self.subTest(run_id=run_id), self.assertRaises(ValueError):
                     runner.read(run_id, 'summary')
             with self.assertRaises(ValueError):
@@ -200,7 +207,7 @@ class OperatorEvalTests(unittest.TestCase):
                      'Phoenix experiments and saved reports', 'separate retention',
                      'Качество результата', 'Ошибки и повторы'):
             with self.subTest(text=text):
-                self.assertTrue(text in instructions, 'Runbook must cover: ' + text)
+                self.assertIn(text, instructions, 'Runbook must cover: ' + text)
 
     def test_worker_packages_evaluator_and_local_mcp_entrypoint(self):
         dockerfile = (ROOT / 'ax_local/docker/worker.Dockerfile').read_text()

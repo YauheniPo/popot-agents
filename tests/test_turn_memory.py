@@ -123,7 +123,7 @@ class TurnMemoryTests(unittest.TestCase):
                 memory.observe(call_id, 'bash', {}, call_id + ' private-password')
             memory.observe('error', 'bash', {}, '{"isError": true}')
             self.assertEqual(memory.evidence, {'user': TASK,
-                'second': 'second private-password', 'third': 'third private-password'})
+                'second': 'second [REDACTED]', 'third': 'third [REDACTED]'})
             self.assertEqual(memory.tools, [{'name': 'bash', 'status': 'success',
                                             'output_chars': len('first private-password')}])
 
@@ -214,7 +214,7 @@ class TurnMemoryTests(unittest.TestCase):
             self.assertNotIn('private output', json.dumps(event))
             self.assertNotIn('private task', json.dumps(event))
 
-    def test_partial_model_failure_remains_failed_with_original_reason(self):
+    def test_partial_model_failure_remains_failed_with_redacted_reason(self):
         client = Mock()
         with patch.dict(os.environ, ENV, clear=True):
             memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
@@ -226,7 +226,7 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(event['status'], 'failed')
         self.assertEqual(event['outcome'], 'partial')
         self.assertIn('model timeout', event['errors'][0])
-        self.assertIn('private-password', json.dumps(event))
+        self.assertNotIn('private-password', json.dumps(event))
 
     def test_returned_partial_is_forwarded_to_memory(self):
         client = Mock()
@@ -353,6 +353,20 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertNotIn('reasoning', bodies[1])
         self.assertNotIn('response_format', bodies[1])
         self.assertEqual(bodies[1]['temperature'], 0)
+        client.remember.assert_not_called()
+
+    def test_non_object_summary_reply_is_retried_before_memory_write(self):
+        client = Mock()
+        client.recall.return_value = []
+        replies = [{'choices': [{'message': {'content': 'done'}}]}, [],
+                   {'choices': [{'message': {'content': '{"memories":[]}'}}]}]
+        with patch.dict(os.environ, ENV, clear=True), \
+             patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+                   io.BytesIO(json.dumps(replies.pop(0)).encode())) as model:
+            self.assertEqual(run_http(TASK, ROLE), 'done')
+        self.assertEqual(model.call_count, 3)
         client.remember.assert_not_called()
 
     def test_truncated_summary_is_retried_even_if_its_json_parses(self):
@@ -647,11 +661,11 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertNotEqual(dataset('https://github.com/a-b/c'),
                             dataset('https://github.com/a/b-c'))
 
-    def test_queries_and_summaries_preserve_original_values(self):
+    def test_secrets_are_removed_from_queries_and_summaries(self):
         with patch.dict(os.environ, {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test-secret'}, clear=True):
             result = scrub('token test-secret password=unknown-secret ghp_abcdefghijklmnopqrstuvwx')
         for secret in ('test-secret', 'unknown-secret', 'ghp_abcdefghijklmnopqrstuvwx'):
-            self.assertIn(secret, result)
+            self.assertNotIn(secret, result)
 
     def test_only_supported_durable_items_are_saved_with_provenance(self):
         with patch.dict(os.environ, ENV, clear=True):
@@ -811,7 +825,7 @@ class TurnMemoryTests(unittest.TestCase):
         client.remember.assert_not_called()
         self.assertEqual(client.session_event.call_args.args[0]['status'], 'failed')
 
-    def test_recall_failure_reports_original_cause_and_remains_optional(self):
+    def test_recall_failure_reports_redacted_cause_and_remains_optional(self):
         client = Mock()
         client.recall.side_effect = RuntimeError('HTTP 503 private-password')
         with patch.dict(os.environ, ENV, clear=True), \
@@ -820,7 +834,7 @@ class TurnMemoryTests(unittest.TestCase):
             self.assertEqual(memory.context(10), '')
         event = next(c.kwargs for c in trace.call_args_list if c.args[0] == 'memory_recall_failed')
         self.assertIn('HTTP 503', event['error'])
-        self.assertIn('private-password', event['error'])
+        self.assertNotIn('private-password', event['error'])
 
     def test_optional_model_recall_failure_is_recoverable(self):
         client = Mock()

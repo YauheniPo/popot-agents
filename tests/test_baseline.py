@@ -212,7 +212,8 @@ class BaselineTests(unittest.TestCase):
                 span = proxy.call_args.kwargs['tracer'].model_span(sid, short_model)
                 span.model_input(b'{}', request_id='b' * 32)
                 span.model_result(200, json.dumps({'model': short_model, 'choices': []}).encode())
-                (directory / 'events.jsonl').touch()
+                (directory / 'events.jsonl').write_text(json.dumps({
+                    'event': 'model_request', 'agent_session_id': sid, 'request_id': 'b' * 32}) + '\n')
                 row = {'case_id': 'honest_blocker', 'repetition': 1, 'session_id': sid, 'trace_file': 'events.jsonl',
                        'elapsed_seconds': 1, 'observed': {}, 'outcome': {'status': 'blocked'}, 'result': {}}
                 report = enrich({'results': [row]}, [], directory, config)

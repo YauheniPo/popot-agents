@@ -448,6 +448,22 @@ class ModelTimeoutTests(unittest.TestCase):
         partial = next(c.kwargs for c in trace.call_args_list if c.args == ('turn_partial',))
         self.assertEqual(partial['error'], 'model endpoint returned HTTP 503')
 
+    def test_nonfinal_503_at_deadline_reaches_saved_outcome(self):
+        state, now = {}, [0.0]
+
+        def unavailable(call, timeout):
+            now[0] = 60.0
+            raise HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())
+
+        with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
+                'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
+             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
+             redirect_stderr(io.StringIO()):
+            run_http('task', {'tools': ['calculate']}, state=state)
+        model.assert_called_once()
+        self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
+
     def test_service_retry_after_cannot_be_bypassed_by_final_fallback(self):
         for elapsed in (0, 41):
             state, now = {}, [0.0]
@@ -524,3 +540,26 @@ class ModelTimeoutTests(unittest.TestCase):
              redirect_stderr(io.StringIO()):
             self.assertEqual(run_http('task'), 'ok')
         self.assertEqual(timeouts, [45, 15])
+
+
+def test_expiring_before_the_next_request_preserves_only_a_known_http_failure():
+    from popot_agents.worker.http_harness import _ModelRequestError, _TurnDeadlineExceeded, _attempt_timeout
+    import pytest
+
+    def exhausted():
+        raise _TurnDeadlineExceeded('turn deadline exceeded')
+
+    for code, expected, message in (
+        (503, _ModelRequestError, 'model endpoint returned HTTP 503'),
+        (None, _TurnDeadlineExceeded, 'turn deadline exceeded'),
+    ):
+        failure = _ModelRequestError('model endpoint returned HTTP 503', retryable=True, http_status=code)
+        with pytest.raises(expected, match=message):
+            _attempt_timeout(exhausted, None, failure)
+
+
+def test_retryable_response_with_other_headers_has_no_retry_hint():
+    from popot_agents.worker.http_harness import _retry_after_seconds
+
+    failure = HTTPError('http://model', 503, 'unavailable', {'Content-Type': 'application/json'}, io.BytesIO())
+    assert _retry_after_seconds(failure) is None
