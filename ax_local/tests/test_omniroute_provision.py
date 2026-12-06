@@ -9,10 +9,10 @@ from contextlib import redirect_stdout, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from ax_local.omniroute import Api, ProvisionError, gateway_eval_models, provision
+from ax_local.omniroute import Api, ProvisionError, provision
 from popot_agents.runtime_config import RUNTIME
 
 
@@ -63,9 +63,10 @@ class ManagedConfigTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         settings = json.loads((root / 'config/omniroute/settings.json').read_text())
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        from ax_local.omniroute import gateway_eval_models
         models = gateway_eval_models(json.loads((root / 'evals/config.json').read_text()), settings['providers'])
-        environment = {item['apiKeyEnv']: 'test-' + provider for provider, item in settings['providers'].items()
-                       if item.get('enabled', True) and 'apiKeyEnv' in item}
+        environment = {item['apiKeyEnv']: 'test-' + provider
+                       for provider, item in settings['providers'].items() if 'apiKeyEnv' in item}
         environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
         gateway = Gateway()
         provision(gateway, settings, combos, environment, eval_models=models)
@@ -692,3 +693,54 @@ class ConfigPathSafetyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_eval_variant_names_are_validated_before_provisioning():
+    import pytest
+    from ax_local.omniroute import gateway_eval_models
+
+    for model, detail in ((42, 'must be strings'), ('nvidia/*', 'explicit provider/model'),
+                          ('unknown/model', 'Unknown eval provider')):
+        with pytest.raises(ProvisionError, match=detail):
+            gateway_eval_models({'x-evals': {'variants': [{'model': model}]}}, {})
+
+
+def test_connection_conflicts_do_not_reassign_managed_name_or_endpoint():
+    import pytest
+    from ax_local.omniroute import existing_connections
+
+    config = {'sophea': {'name': 'managed', 'node': {'baseUrl': 'https://provider.test/v1'}}}
+    before = {'providerConnections': [{'name': 'managed', 'provider': 'unrelated'}]}
+    with pytest.raises(ProvisionError, match='belongs to another provider'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+    before['providerConnections'][0].update(provider='custom',
+        providerSpecificData={'baseUrl': 'https://different.test/v1'})
+    with pytest.raises(ProvisionError, match='unexpected endpoint settings'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+
+
+def test_duplicate_compatible_node_or_credentials_require_unique_gateway_configuration():
+    import pytest
+    from ax_local.omniroute import existing_connections, resolve_provider_ids
+
+    nodes = {'providerNodes': [{'prefix': 'fixture'}, {'prefix': 'fixture'}]}
+    api = Mock()
+    with pytest.raises(ProvisionError, match='Duplicate compatible provider prefix'):
+        resolve_provider_ids(api, nodes, {'fixture': {'node': {'name': 'Compatible'}}})
+    api.request.assert_not_called()
+    connections = {'providerConnections': [{'name': name, 'provider': 'fixture', 'apiKey': 'value'}
+                                           for name in ('one', 'two')]}
+    with pytest.raises(ProvisionError, match='Several connections'):
+        existing_connections(connections, {'fixture': {'name': 'managed'}},
+                             {'fixture': 'value'}, {'fixture': 'fixture'})
+
+
+def test_managed_connection_can_update_credentials_in_place():
+    from ax_local.omniroute import apply_connections
+
+    api = Mock()
+    result = apply_connections(api, {'fixture': {'name': 'managed'}}, {'fixture': 'new'},
+                               {'fixture': {'id': 'existing', 'name': 'managed', 'provider': 'fixture',
+                                            'apiKey': 'old'}}, {'fixture': 'fixture'})
+    assert result == {'fixture': 'existing'}
+    api.request.assert_called_once_with('PUT', '/api/providers/existing', {'name': 'managed', 'apiKey': 'new'})

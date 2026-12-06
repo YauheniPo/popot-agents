@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {test} from 'node:test';
 
-const comboSource = 'async function _(a){let b=a.combo?.traceInvocationId,d=new Response();' +
+const comboSource = 'async function _(a){let b=a.combo?.traceInvocationId;const d=new Response();' +
   'd.headers.set("X-OmniRoute-Combo-Trace",b);return b}\nexport const combo = _;\n';
 
 function fixture(t) {

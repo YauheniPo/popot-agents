@@ -180,6 +180,21 @@ class AxRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(AgentRunError, 'worker response is too large'):
                     self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None)
 
+    def test_unterminated_reply_respects_limit_and_polls_model_routes(self):
+        from ax_local.api.model_routes import LiveModelRoutes
+
+        real_popen = subprocess.Popen
+        def spawn(*args, **kwargs):
+            return real_popen([sys.executable, '-c', 'import sys; sys.stdout.write("x" * 50)'], **kwargs)
+
+        with LiveModelRoutes().listen('fixture-task', lambda _message: None) as stream, \
+             patch.object(stream, 'flush', wraps=stream.flush) as flush, \
+             patch('ax_local.api.ax_runner.subprocess.Popen', side_effect=spawn), \
+             patch.dict(RUNTIME['limits'], socket_message_bytes=50):
+            with self.assertRaisesRegex(AgentRunError, 'worker response is too large'):
+                self.runner._stream_command(('ssh', 'fixture-task'), 10, stream)
+            flush.assert_called()
+
     def test_stream_failure_keeps_bounded_redacted_stderr_and_does_not_retry(self):
         from ax_local.api.delegation import _worker_failure
         secret = 'fixture-stream-capability'

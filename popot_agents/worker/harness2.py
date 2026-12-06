@@ -45,6 +45,18 @@ def save_refinement(state, fingerprint, candidate, model, mode):
     return prompt, report
 
 
+def _configure_execution_probe(payload, messages):
+    # Actual probes must receive the complete input, not a truncated
+    # approximation of the task. Oversized turns retain normal execution.
+    task = json.dumps(messages, ensure_ascii=False)
+    from popot_agents.runtime_config import RUNTIME
+    if len(task) > RUNTIME['limits']['message_chars']:
+        raise ValueError('Input is too large for an isolated Harness2 probe')
+    payload['messages'] = messages
+    payload['probe'] = {key: os.environ[key] for key in
+                       ('AX_HARNESS2_URL', 'AX_HARNESS2_TOKEN', 'AX_HARNESS2_ROLE')}
+
+
 def refine_role(messages, role, *, deadline, tool_names):
     """Failure preserves the role; real probes run in separate AX actors."""
     settings = role.get('harness2', {})
@@ -86,15 +98,7 @@ def refine_role(messages, role, *, deadline, tool_names):
             'session_id': os.getenv('HARNESS_CHAT_ID', ''),
         }
         if mode == 'execution':
-            # Actual probes must receive the complete input, not a truncated
-            # approximation of the task. Oversized turns retain normal execution.
-            task = json.dumps(messages, ensure_ascii=False)
-            from popot_agents.runtime_config import RUNTIME
-            if len(task) > RUNTIME['limits']['message_chars']:
-                raise ValueError('Input is too large for an isolated Harness2 probe')
-            payload['messages'] = messages
-            payload['probe'] = {key: os.environ[key] for key in
-                               ('AX_HARNESS2_URL', 'AX_HARNESS2_TOKEN', 'AX_HARNESS2_ROLE')}
+            _configure_execution_probe(payload, messages)
         # The subprocess enforces a wall-clock bound even if an upstream response
         # keeps its socket alive. Its environment contains no tool credentials.
         child_env = {key: os.environ[key] for key in

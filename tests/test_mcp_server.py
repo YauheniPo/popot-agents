@@ -184,12 +184,12 @@ class GatewayTests(unittest.TestCase):
         url = 'https://github.com/Org/Repo/pull/63'
         root = {'sessionId': 'first', 'role': 'planner', 'status': 'suspended',
                 'updatedAt': '2026-10-01', 'workflow': {'state': 'blocked'}}
-        rows = [root, dict(root, sessionId='other'), dict(root, parentSessionId='first'),
+        rows = [root, dict(root, sessionId='other'), dict(root, sessionId='active'), dict(root, parentSessionId='first'),
                 dict(root, status='stopped'), dict(root, role='qa_engineer'),
                 dict(root, workflow={'state': 'completed'})]
         def details(sid):
             ref = url if sid == 'first' else url.replace('/Org/', '/Another/')
-            return {'sessionId': sid, 'status': 'suspended',
+            return {'sessionId': sid, 'status': 'running' if sid == 'active' else 'suspended',
                     'workflow': {'result': {'outcome': {'revision': 'a' * 40}}},
                     'work': {'tasks': [{'sessionId': sid, 'references': [{'url': ref}],
                                        'outcome': {'remaining_work': ['finish tests']}}]}}
@@ -198,10 +198,11 @@ class GatewayTests(unittest.TestCase):
             for task in ('PR #63', url + ' ' + url + '4', url.replace('github.com', 'evilgithub.com')):
                 self.assertEqual(client.previous_sessions(task, 'planner', None), [])
             listing.assert_not_called()
-            found = client.previous_sessions('review ' + url.lower() + '#discussion_r123', 'planner', None)
-            self.assertEqual([(r['sessionId'], r['revision'], r['remaining_work']) for r in found],
-                             [('first', 'a' * 40, ['finish tests'])])
-            self.assertEqual(detail.call_count, 2)
+            for role in (None, 'planner'):
+                found = client.previous_sessions('review ' + url.lower() + '#discussion_r123', role, None)
+                self.assertEqual([(r['sessionId'], r['revision'], r['remaining_work']) for r in found],
+                                 [('first', 'a' * 40, ['finish tests'])])
+            self.assertEqual(detail.call_count, 6)
 
     def test_server_registers_expected_tools_over_streamable_http(self):
         from popot_agents.mcp_server import main
@@ -270,6 +271,17 @@ class GatewayTests(unittest.TestCase):
                     self.assertEqual(run(pr, ctx=context)['sessionId'], 'replayed')
                     self.assertEqual(replay.call_args.args[2]['requestId'], 'solo-call')
                 lookup.assert_called_once_with(pr, 'planner', None)
+            list_chats = FakeMCPServer.instance.tools['list_chats']
+            with patch('popot_agents.mcp_server.OrchestratorClient.list_chats', return_value={'chats': []}):
+                self.assertEqual(list_chats(), {'chats': []})
+            with patch('popot_agents.mcp_server.OrchestratorClient.previous_sessions', return_value=matches) as lookup:
+                self.assertEqual(list_chats(task=pr, role='planner'), {'sessions': matches})
+                lookup.assert_called_once_with(pr, 'planner', None)
+            no_id = types.SimpleNamespace(request_context=types.SimpleNamespace(meta={}))
+            with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as fresh:
+                fresh.return_value = {'sessionId': 'fresh'}
+                self.assertEqual(run(pr, new_session=True, ctx=no_id)['sessionId'], 'fresh')
+                self.assertNotIn('requestId', fresh.call_args.args[2])
             with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as streamed:
                 streamed.return_value = {'sessionId': 'solo123', 'answer': 'done'}
                 solo = FakeMCPServer.instance.tools["run_task"](

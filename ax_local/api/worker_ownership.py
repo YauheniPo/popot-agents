@@ -74,6 +74,22 @@ class WorkerOwnership:
         elif time.time() - path.stat().st_mtime >= AX_CONFIG['cli_timeout_seconds']:
             path.unlink()
 
+    def adopt_legacy(self, tasks, session_exists):
+        """Track pre-lease Tasks belonging to persisted sessions of this API."""
+        for line in tasks.splitlines():
+            fields = line.split()
+            if not fields or not TASK_NAME.fullmatch(fields[0]):
+                continue
+            name = fields[0]
+            marker = self.directory / name
+            if marker.exists() or not session_exists(name.removeprefix('popot-chat-')):
+                continue
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError:
+                continue  # Another process registered this Task concurrently.
+
     def reconcile(self, run):
         """Park abandoned work. Retry an existing deletion until AX confirms absence."""
         if not self.directory.is_dir():
@@ -83,26 +99,29 @@ class WorkerOwnership:
                 continue
             try:
                 with self._lock(path, 'r+') as handle:
-                    options = {'timeout': AX_CONFIG['delete_timeout_seconds']}
-                    state = run('describe', 'task', path.name, **options)
-                    if state.returncode:
-                        if 'code = NotFound' in state.stderr:
-                            self._confirm_idle(path, handle)
-                        else:
-                            log.warning('AX orphan status unavailable for %s (exit %d)', path.name, state.returncode)
-                        continue
-                    phase = re.search(r'^Phase:[ \t]*(\w+)', state.stdout, re.MULTILINE)
-                    if phase is None:
-                        continue
-                    if phase[1] == 'Suspended':
-                        self._confirm_idle(path, handle)
-                        continue
-                    handle.truncate(0)
-                    action = 'delete' if phase[1] == 'Terminating' else 'suspend'
-                    result = run(action, 'task', path.name, **options)
-                    if result.returncode:
-                        log.warning('AX orphan %s failed for %s (exit %d)', action, path.name, result.returncode)
+                    self._reconcile_task(path, handle, run)
             except (FileNotFoundError, BlockingIOError):
                 continue  # Already released or still owned.
             except subprocess.TimeoutExpired:
                 log.warning('AX orphan recovery timed out for %s; will retry', path.name)
+
+    def _reconcile_task(self, path, handle, run):
+        options = {'timeout': AX_CONFIG['delete_timeout_seconds']}
+        state = run('describe', 'task', path.name, **options)
+        if state.returncode:
+            if 'code = NotFound' in state.stderr:
+                self._confirm_idle(path, handle)
+            else:
+                log.warning('AX orphan status unavailable for %s (exit %d)', path.name, state.returncode)
+            return
+        phase = re.search(r'^Phase:[ \t]*(\w+)', state.stdout, re.MULTILINE)
+        if phase is None:
+            return
+        if phase[1] == 'Suspended':
+            self._confirm_idle(path, handle)
+            return
+        handle.truncate(0)
+        action = 'delete' if phase[1] == 'Terminating' else 'suspend'
+        result = run(action, 'task', path.name, **options)
+        if result.returncode:
+            log.warning('AX orphan %s failed for %s (exit %d)', action, path.name, result.returncode)

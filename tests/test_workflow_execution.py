@@ -361,3 +361,26 @@ def test_child_wait_error_reads_only_an_owned_terminal_failure(tmp_path, owner, 
     else:
         assert result['outcome']['reason'] == 'workflow_execution_uncertain'
         assert 'ax_command_timeout' not in str(result)
+
+
+@pytest.mark.parametrize('selection', [None, {'session_ids': 'invalid'}])
+def test_wait_failure_only_preserves_eligible_child_diagnostics(selection, tmp_path):
+    from popot_agents.orchestrator.workflow_execution import _RootExecution
+
+    workflow = WorkflowRun(POLICY, 'finish checks')
+    first, second = 'c' * 16, 'd' * 16
+    def read(child):
+        if child == first:
+            raise OSError('store temporarily unavailable')
+        return {'roleConfig': {'_ax_delegation': {'parent_session_id': SESSION,
+            'state': 'TASK_STATE_COMPLETED', 'outcome': {'status': 'completed'}}}}
+    record = ChatRecord('fixture', None, [], 'backend_engineer', {})
+    active = _RootExecution(SimpleNamespace(store=SimpleNamespace(get=read)),
+                            SESSION, record, 'finish checks', workflow, None, None)
+    active.stage = 'waiting_for_children'
+    workflow.meta['checkpoint'] = {'await_tasks': selection,
+        'failed_delegations': [[['qa_engineer', 'check it'], {'session_id': child, 'pending': True}]
+                               for child in (first, second)]}
+    result = active.interrupted(OSError(5, 'runtime unavailable'))
+    assert result['outcome']['failure']['childSessionIds'] == [first, second]
+    assert 'children' not in result['outcome']['failure']

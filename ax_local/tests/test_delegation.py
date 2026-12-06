@@ -464,7 +464,11 @@ class DelegationTests(unittest.TestCase):
                         {'session_id': task['id'], 'pending': True}]]}
                 def restore(inner, history, **options): inner.checkpoint = options['checkpoint']
             parent = Parent()
+            diagnostic = {'code': 'request_failed', 'stage': 'worker_send', 'error_type': 'RuntimeError'}
+            saved['roleConfig']['_ax_delegation']['failure'] = {**diagnostic, 'internal': 'private'}
+            self.store.save(task['id'], saved['agent'], saved['messages'], saved['role'], saved['roleConfig'])
             self.service.await_children(self.parent, parent, [], time.monotonic() + 3)
+            self.assertEqual(parent.checkpoint['completed_delegations'][task['id']]['failure'], diagnostic)
             self.assertEqual(parent.checkpoint['completed_delegations'][task['id']]['observations'], expected)
 
     def test_standalone_implementation_role_keeps_its_verification_ownership(self):
@@ -865,6 +869,14 @@ class DelegationTests(unittest.TestCase):
                 return task
             time.sleep(0.01)
         self.fail("child did not finish")
+
+    def test_invalid_revision_is_rejected_before_delegation(self):
+        message = {'messageId': 'invalid-revision', 'role': 'ROLE_USER',
+                   'parts': [{'text': 'Review the current source'}],
+                   'metadata': {'revision': 'topic-branch'}}
+        with self.service.turn(self.parent, 5):
+            with self.assertRaisesRegex(A2AError, 'invalid target revision'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': message})
 
     def test_delegates_and_saves_child_transcript_and_parent_link(self):
         with self.service.turn(self.parent, 5):
@@ -2233,3 +2245,16 @@ class RestartRecoveryTests(unittest.TestCase):
         self.assertIn('Continuation sandbox unavailable after API restart',
                       orphan['outcome']['errors'])
         self.assertEqual(self.runner.recovered, [])
+
+
+def test_bounded_route_event_retains_public_attribution():
+    from ax_local.api.delegation import _bounded_progress
+
+    entry = {'seq': 2, 'message': json.dumps({'event': 'model_route', 'model': 'nvidia/leaf',
+        'route_state': 'selected', 'request_id': 'a' * 32, 'route_index': 2,
+        'fallback_reason': 'http_503', 'large_payload': 'x' * 1500})}
+    bounded = json.loads(_bounded_progress(entry, 500)['message'])
+    assert bounded['truncated']
+    assert bounded['route_index'] == 2
+    assert bounded['fallback_reason'] == 'http_503'
+    assert bounded['request_id'] == 'a' * 32

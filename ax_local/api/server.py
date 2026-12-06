@@ -14,7 +14,7 @@ from popot_agents.orchestrator.main import AgentProfile, create_server, load_dot
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.workflow_config import POLICY as WORKFLOW_POLICY, role_policy
-from .model_routes import LiveModelRoutes
+from .model_routes import LiveModelRoutes, RouteNotificationServer
 from .provider_proxy import network_address_toward, resolve_provider, start_proxy
 from .ax_runner import AxAgentRunner
 from .cron import CronScheduler
@@ -82,20 +82,7 @@ def configure_delegation(server, roles, policy, runners):
             runner.delegation = server.delegation
 
 
-def make_server():
-    image = os.environ["AX_LOCAL_WORKER_IMAGE"]
-    profiles = json.loads((ROOT / "config" / "agents.json").read_text(encoding="utf-8"))
-    roles = load_roles(ROOT / "config" / "roles",
-                       {name: AgentProfile(**profile) for name, profile in profiles.items()})
-    if not roles:
-        raise ValueError("AX requires at least one configured role")
-    if RUNTIME['mcp']['default_role'] not in roles:
-        raise ValueError('mcp.default_role must name a configured role')
-    depth = AX_CONFIG['delegation']['max_depth'] if AX_CONFIG['delegation']['enabled'] else 0
-    if any(role_policy(config) for config in roles.values()) and WORKFLOW_POLICY['max_concurrent'] * (depth + 1) > AX_CONFIG['max_workers']:
-        raise ValueError('workflow concurrency/delegation depth exceeds worker capacity')
-    queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
-    runners, routes = {}, {}
+def _select_profiles(profiles, roles):
     configured_profiles = {config['agent'] for config in roles.values()}
     local_model_env = profiles.get('ollama_local', {}).get('model_env')
     if local_model_env and os.getenv(local_model_env, '').strip():
@@ -109,6 +96,10 @@ def make_server():
         configured_profiles.add(primary)
         for config in roles.values():
             config['agent'] = primary
+    return configured_profiles, primary
+
+
+def _configure_runners(configured_profiles, primary, profiles, image, queue, runners, routes):
     for name in sorted(configured_profiles):
         profile = profiles[name]
         model = profile_model(profile)
@@ -125,6 +116,34 @@ def make_server():
             context=AX_CONFIG['context'], proxy_token=token,
             model_parameters=profile.get('model_parameters'), worker_queue=queue,
             upstream_host=urlsplit(selected.base_url).hostname, model_provider=selected.name)
+
+
+def _session_store():
+    backend = os.getenv("AX_LOCAL_SESSION_BACKEND", AX_CONFIG["session_backend"])
+    if backend == "postgres":
+        from popot_agents.orchestrator.postgres_session_store import PostgresSessionStore
+        return PostgresSessionStore()
+    elif backend == "file":
+        return None
+    raise ValueError("AX_LOCAL_SESSION_BACKEND must be postgres or file")
+
+
+def make_server():
+    image = os.environ["AX_LOCAL_WORKER_IMAGE"]
+    profiles = json.loads((ROOT / "config" / "agents.json").read_text(encoding="utf-8"))
+    roles = load_roles(ROOT / "config" / "roles",
+                       {name: AgentProfile(**profile) for name, profile in profiles.items()})
+    if not roles:
+        raise ValueError("AX requires at least one configured role")
+    if RUNTIME['mcp']['default_role'] not in roles:
+        raise ValueError('mcp.default_role must name a configured role')
+    depth = AX_CONFIG['delegation']['max_depth'] if AX_CONFIG['delegation']['enabled'] else 0
+    if any(role_policy(config) for config in roles.values()) and WORKFLOW_POLICY['max_concurrent'] * (depth + 1) > AX_CONFIG['max_workers']:
+        raise ValueError('workflow concurrency/delegation depth exceeds worker capacity')
+    queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
+    runners, routes = {}, {}
+    configured_profiles, primary = _select_profiles(profiles, roles)
+    _configure_runners(configured_profiles, primary, profiles, image, queue, runners, routes)
     configure_harness2(roles, profiles, runners, routes)
     policy = AX_CONFIG["delegation"]
     for name, config in roles.items():
@@ -141,14 +160,7 @@ def make_server():
                 "requirements and checks, or a readable repository/ref/PR. If the tool is absent "
                 "or a review fails, explicitly report that limitation. Do not claim delegation "
                 "or approval without a successful delegate_task result.")
-    backend = os.getenv("AX_LOCAL_SESSION_BACKEND", AX_CONFIG["session_backend"])
-    if backend == "postgres":
-        from popot_agents.orchestrator.postgres_session_store import PostgresSessionStore
-        store = PostgresSessionStore()
-    elif backend == "file":
-        store = None
-    else:
-        raise ValueError("AX_LOCAL_SESSION_BACKEND must be postgres or file")
+    store = _session_store()
     server = create_server(
         runners,
         host=os.getenv("AX_LOCAL_BIND_HOST", "127.0.0.1"),
@@ -197,7 +209,16 @@ def _run_server(context, kind_ip, kubeconfig):
     """Start the AX API server and return running components."""
     proxy = a2a = worker_pool = tracer = None
     server = make_server()
+    server.route_notifications = None
     try:
+        if socket_path := os.getenv('POPOT_MODEL_ROUTE_SOCKET'):
+            notifications = RouteNotificationServer(socket_path, server.model_routes)
+            try:
+                notifications.start()
+            except Exception:
+                notifications.server_close()
+                raise
+            server.route_notifications = notifications
         from .phoenix import PhoenixTracer, load_config
         tracing = load_config()
         if tracing['enabled']:
@@ -209,16 +230,19 @@ def _run_server(context, kind_ip, kubeconfig):
         configure_ax_server_tunnel(context, AX_CONFIG['atespace'])
         proxy = start_proxy(server.provider_routes, host=kind_ip, tracer=tracer, model_routes=server.model_routes)
         worker_pool = WorkerPoolController(
-            KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig),
+            KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig,
+                                 legacy_session=server.store.get),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
             idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
         for runner in server.worker_managers:
             runner.worker_pool = worker_pool
-        worker_pool.start()
+        # Let startup cleanup finish before orphan reconciliation claims leases.
         if server.delegation:
             server.delegation.recover_interrupted()
-            a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
         server.cron.recover_interrupted()
+        worker_pool.start()
+        if server.delegation:
+            a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
         server.cron.start()
     except Exception:
         _close_server_components(server, worker_pool, proxy, tracer, a2a=a2a)
@@ -233,6 +257,9 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     if a2a:
         a2a.server_close()
     if server is not None:
+        if notifications := getattr(server, 'route_notifications', None):
+            notifications.shutdown()
+            notifications.server_close()
         if hasattr(server, 'cron'):
             server.cron.close()
         if server.delegation:

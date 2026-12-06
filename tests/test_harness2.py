@@ -393,3 +393,16 @@ class Harness2NativeTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_execution_probe_rejects_oversized_input_before_dispatch():
+    import pytest
+    from popot_agents.runtime_config import RUNTIME
+    from popot_agents.worker.harness2 import _configure_execution_probe
+
+    payload = {'messages': []}
+    with patch.dict(RUNTIME['limits'], message_chars=35):
+        messages = [{'role': 'user', 'content': 'Fixture content larger than the configured maximum'}]
+        with pytest.raises(ValueError, match='too large'):
+            _configure_execution_probe(payload, messages)
+    assert payload['messages'] == []

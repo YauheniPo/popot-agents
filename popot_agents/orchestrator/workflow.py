@@ -5,9 +5,11 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from popot_agents.progress import redact_text
 from popot_agents.worker.verification import pr_requirements
 from popot_agents.runtime_config import RUNTIME
+from popot_agents.progress import redact_text
+
+
 from popot_agents.workflow_config import POLICY, validate_policy, role_policy
 
 

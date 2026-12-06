@@ -2,16 +2,32 @@
 const originalFetch = globalThis.fetch;
 let paidCalls = 0;
 const routeReports = new Map();
+const http = require('node:http');
+const {EventEmitter} = require('node:events');
+const request = http.request;
+http.request = function (options, callback) {
+  if (options.socketPath !== '/tmp/popot-route-fixture.sock' || options.path !== '/internal/model-route') {
+    return request.apply(this, arguments);
+  }
+  const headers = new Headers(options.headers);
+  const ticket = headers.get('X-Popot-Route-Ticket');
+  const reports = routeReports.get(ticket) ?? [];
+  reports.push([headers.get('X-Popot-Route-Index'), headers.get('X-Popot-Model'),
+    headers.get('X-Popot-Route-Reason')]);
+  routeReports.set(ticket, reports);
+  const call = new EventEmitter();
+  call.end = () => {
+    const response = new EventEmitter();
+    response.resume = () => {};
+    callback(response);
+    response.emit('end');
+  };
+  return call;
+};
+require('node:module').syncBuiltinESMExports();
+
 globalThis.fetch = async function (input, init) {
   const url = new URL(typeof input === 'string' ? input : input.url ?? input.href);
-  if (url.origin === 'http://api:8002' && url.pathname === '/internal/model-route') {
-    const headers = new Headers(init.headers);
-    const ticket = headers.get('X-Popot-Route-Ticket');
-    const reports = routeReports.get(ticket) ?? [];
-    reports.push([headers.get('X-Popot-Route-Index'), headers.get('X-Popot-Model'), headers.get('X-Popot-Route-Reason')]);
-    routeReports.set(ticket, reports);
-    return new Response(null, {status: 204});
-  }
   if (!['ollama.com', 'api.ollama.com', 'openrouter.ai', 'integrate.api.nvidia.com'].includes(url.hostname)) {
     return originalFetch(input, init);
   }

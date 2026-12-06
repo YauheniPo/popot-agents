@@ -24,6 +24,7 @@ services:
       OMNIROUTE_TLS_CERT: /run/popot-tls/cert.pem
       OMNIROUTE_TLS_KEY: /run/popot-tls/key.pem
       NODE_EXTRA_CA_CERTS: /run/popot-tls/ca.pem
+      POPOT_MODEL_ROUTE_SOCKET: /run/popot-routes/notify.sock
     labels:
       popot.route.sha256: ${POPOT_OMNIROUTE_ROUTE_SHA256:-}
     command: ["node", "/app/popot-start.mjs"]
@@ -31,6 +32,7 @@ services:
       - "127.0.0.1:20128:20128"
     volumes:
       - omniroute-data:/app/data
+      - model-routes:/run/popot-routes:ro
       - ./omniroute_start.mjs:/app/popot-start.mjs:ro
       - ./omniroute_conversation_fallback.mjs:/app/popot-conversation-fallback.mjs:ro
       - ./omniroute_continuation_status.mjs:/app/popot-continuation-status.mjs:ro
@@ -202,6 +204,7 @@ volumes:
   phoenix-outbox:
   omniroute-data:
   omniroute-tls:
+  model-routes:
   ax-postgres:
 
 networks:
