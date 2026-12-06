@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import ssl
 import sys
@@ -30,7 +31,7 @@ from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, artifact_error_
 from popot_agents.repository_handoff import bundle_from_artifacts
 from popot_agents.work_evidence import executed_commands, observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head, last_clean_checkout
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
-from popot_agents.workflow_config import role_policy
+from popot_agents.workflow_config import final_answer_reserve, repository_handoff_reserve, role_policy, tool_round_threshold
 from .context import (HISTORY_BUDGET_CHARS, compact_history, compact_tool_results, upsert_context,
                       model_tool_output, refresh_repository_handoff, without_past_reasoning)
 from .checks import full_pytest
@@ -380,7 +381,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                           and role_config.get('permissions', {}).get('shell') is True)
     if repository_handoff:
         # Leave part of the remaining turn for the file worker even if the final model request times out.
-        deadline -= min(RUNTIME['timeouts']['file_action_seconds'], max(0, deadline - time.monotonic()) / 10)
+        deadline -= repository_handoff_reserve(deadline - time.monotonic())
     _trace('harness_started', telemetry_version=VERSION,
            harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            input_sha256=payload_attributes('input', task)['popot.input.sha256'],
@@ -466,8 +467,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     mcp_servers = {} if assessment_stage else role_config.get("mcpServers", {})
     if mcp_servers and discovery_cache is None:
         discovery_cache = mcp_client.DiscoveryCache()
-    final_reserve = min(RUNTIME['model']['final_answer_reserve_seconds'],
-                        turn_timeout / RUNTIME['model']['final_answer_reserve_divisor'])
+    final_reserve = final_answer_reserve(turn_timeout)
     discovery_budget = (max(0.0, deadline - time.monotonic() - final_reserve)
                         if mcp_servers and not repairing_checkpoint else 0.0)
     mcp_tools = (mcp_client.discover_tools(mcp_servers, timeout_seconds=discovery_budget,
@@ -1203,8 +1203,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if output_read_loop:
             report = {**report, 'errors': list(dict.fromkeys([*report.get('errors', []), output_read_loop])),
                 'remaining_work': report.get('remaining_work') or [
-                    'Verify missing output details from this worker\'s saved result or an explicitly exported child artifact; '
-                    'preserve completed work and do not repeat writes.']}
+                    'Verify the path against the checkout, this worker\'s saved results, or the child\'s exported '
+                    'artifacts. Preserve completed work and do not repeat writes.']}
         if not answer.strip() and report['evidence']:
             answer = 'Retained evidence (not a completion claim):\n' + '\n'.join(
                 item[:400] for item in report['evidence'][:4])
@@ -1327,7 +1327,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if changed or archived:
             _trace('context_compacted', tool_results=changed, archived_messages=archived, before_chars=before_chars,
                    after_chars=len(json.dumps(messages, ensure_ascii=False)),
-                   budget_chars=RUNTIME['model']['context_tool_budget_chars'])
+                   budget_chars=RUNTIME['model']['context_tool_budget_chars'],
+                   history_budget_chars=HISTORY_BUDGET_CHARS)
         request_messages = without_past_reasoning(messages) if sophea_qwen and not final else messages
         if review_progress and review_progress.snapshot and not final:
             request_messages = [*request_messages, {'role': 'system', 'content': review_progress.focus()}]
@@ -1482,8 +1483,23 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if remaining is None:
             _trace('turn_partial', reason='turn_deadline_exhausted', round=round_number)
             return partial_answer()
-        forced_final = bool(invalid_results or repairing_checkpoint or delegated_work_finished or tool_loop_detected or output_read_loop or review_progress and review_progress.finished or round_number > max_tool_rounds
-                            or final_reserve and remaining <= final_reserve + min(30, turn_timeout / 2))
+        budget_final = bool(final_reserve and remaining <= tool_round_threshold(turn_timeout, final_reserve))
+        if (budget_final and round_number == 1 and repository_handoff and not repairing_checkpoint
+                and run_context and run_context.get('root_session_id') != run_context.get('session_id')):
+            if any(value.get('pending') for value in failed_delegations.values()):
+                return wait_for_children()
+            detail = 'Worker setup left no time for an implementation tool round.'
+            _trace('turn_partial', reason='turn_work_budget_exhausted', remaining_seconds=round(remaining, 3),
+                   tool_round_threshold_seconds=round(tool_round_threshold(turn_timeout, final_reserve), 3))
+            receipts = retained_receipts(messages, completed_delegations, [*tool_evidence, *child_checks()],
+                                         target_revision=current_revision())
+            return save_result(detail, 'blocked', 'turn_work_budget_exhausted',
+                               {'evidence': receipts, 'errors': [detail],
+                                'remaining_work': ['Resume corrective work from the saved checkout and evidence '
+                                                   'with enough time to run tools.']})
+        forced_final = bool(invalid_results or repairing_checkpoint or delegated_work_finished or tool_loop_detected
+                            or output_read_loop or review_progress and review_progress.finished
+                            or round_number > max_tool_rounds or budget_final)
         try:
             try:
                 result = completion(round_number, forced_final)
@@ -1892,10 +1908,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                   check_cache=check_cache, checkpoint_required=checkpoint_checks)
                         else:
                             output = execute_tool(name, arguments, allowed, timeout_seconds=tool_seconds())
-                            if name == 'read_tool_output':
-                                # The worker recovered from the earlier invalid read arguments.
+                            if name in {'read_file', 'read_tool_output'}:
+                                read_path = posixpath.normpath(arguments['path']).removeprefix('/workspace/')
                                 for key in input_errors.copy():
-                                    if key[:2] == (name, 'ToolInputError'):
+                                    fixed_output = name == 'read_tool_output' and key[:2] == (name, 'ToolInputError')
+                                    fixed_file = (name == 'read_file' and key[0] == name
+                                                  and isinstance(key[2], tuple) and key[2][0] == read_path)
+                                    if fixed_output or fixed_file:
                                         del input_errors[key]
                                         round_input_errors.discard(key)
                 except (ToolInputError, ToolExecutionError, mcp_client.MCPToolError) as exc:
@@ -1925,6 +1944,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                             if path in {f"artifacts/{item['name']}", f"/workspace/artifacts/{item['name']}"}]
                     invalid_review_checkpoint = bool(review_progress and name == REVIEW_CHECKPOINT
                                                      and isinstance(exc, ToolInputError))
+                    failed_file_read = (name == 'read_file' and isinstance(exc, ToolExecutionError)
+                                        and isinstance(arguments.get('path'), str) and not copy_options)
                     if invalid_review_checkpoint:
                         next_step = 'Continue the review using the retained evidence. A progress checkpoint is optional.'
                     elif copy_options:
@@ -1935,6 +1956,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     elif missing_output:
                         next_step = ('Use the saved report or read_child_artifact for an exported child artifact. '
                                      'Verify any missing details at their source without repeating writes.')
+                    elif failed_file_read:
+                        next_step = ('Verify the path ' + repr(redact_text(arguments['path'])) +
+                                     ' against the checkout or list its parent directory. '
+                                     'Changing only the offset will not fix a missing file.')
                     elif recovery_denied:
                         next_step = ('Use the retained child report and any exported artifacts. Continue independent work '
                                      'within your capabilities, then report remaining work and the blocked child.')
@@ -1985,18 +2010,24 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         repeated_recovery_denial |= exc.session_id in prior_recovery_denials
                         child_recovery_errors[exc.session_id] = str(exc)
                     elif not invalid_review_checkpoint and (
-                            missing_output or isinstance(exc, ToolInputError)
+                            missing_output or failed_file_read or isinstance(exc, ToolInputError)
                             or isinstance(exc, mcp_client.MCPToolError)
                             and not isinstance(exc, mcp_client.MCPTransportError) and not optional_mcp):
-                        fingerprint = (name, type(exc).__name__,
-                                       arguments['path'] if missing_output else str(exc)[:400])
+                        detail = str(exc)[:400]
+                        if failed_file_read:
+                            path = posixpath.normpath(arguments['path']).removeprefix('/workspace/')
+                            detail = (path, detail)
+                        elif missing_output:
+                            detail = arguments['path']
+                        fingerprint = (name, type(exc).__name__, detail)
                         if fingerprint not in round_input_errors:
                             input_errors[fingerprint] = input_errors.get(fingerprint,0)+1
                             round_input_errors.add(fingerprint)
                         if (getattr(exc, 'retryable', None) is not False
-                                and name in {'read_tool_output', 'read_child_artifact'}
+                                and (failed_file_read or name in {'read_tool_output', 'read_child_artifact'})
                                 and input_errors[fingerprint] >= RUNTIME['workflow']['max_no_progress']):
-                            output_read_loop = str(exc)
+                            output_read_loop = ('Repeated read_file failure for ' + repr(redact_text(arguments['path']))
+                                                if failed_file_read else str(exc))
                             _trace('tool_loop_detected', reason='output_read_errors', name=name)
                         elif getattr(exc,'retryable',None) is False or input_errors[fingerprint] >= RUNTIME['workflow']['max_no_progress']:
                             structural_blocker = str(exc)

@@ -51,7 +51,7 @@ def evidence_transcript(messages, context=()):
         if role == 'assistant' and message not in context:
             if message.get('tool_calls'):
                 transcript.append({'source': 'tool_calls_not_proof_of_execution',
-                                   'tool_calls': message['tool_calls']})
+                                   'tool_calls': [_report_tool_call(call) for call in message['tool_calls']]})
         elif role == 'tool':
             name = names.get(message.get('tool_call_id'), 'unknown')
             source = ('model_reported_progress' if name == 'review_checkpoint' else
@@ -64,6 +64,15 @@ def evidence_transcript(messages, context=()):
             transcript.append({'source': 'scope_or_context_not_execution_evidence',
                                'role': role, 'content': message.get('content')})
     return transcript
+
+
+def _report_tool_call(call):
+    function = call.get('function', {})
+    arguments = function.get('arguments')
+    if not isinstance(arguments, str) or len(arguments) <= 1024:
+        return call
+    return {**call, 'function': {**function, 'arguments': arguments[:512],
+                                 'arguments_truncated': True}}
 
 
 def _quoted_step(char, escaped):

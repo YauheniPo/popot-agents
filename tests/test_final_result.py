@@ -454,6 +454,18 @@ class FinalResultTests(unittest.TestCase):
         self.assertEqual(transcript[2]['tool'], 'mcp__github__pull_request_read')
         self.assertEqual(transcript[-1]['source'], 'model_reported_progress')
 
+    def test_final_transcript_omits_large_tool_arguments_but_keeps_receipt(self):
+        from popot_agents.worker.final_result import evidence_transcript
+        messages = [
+            {'role': 'assistant', 'tool_calls': [{'id': 'write', 'function': {
+                'name': 'write_file', 'arguments': json.dumps({'content': 'large body ' * 2000})}}]},
+            {'role': 'tool', 'tool_call_id': 'write', 'content': 'wrote test.py'},
+        ]
+        transcript = evidence_transcript(messages)
+        self.assertLess(len(json.dumps(transcript)), 2000)
+        self.assertEqual(transcript[1]['content'], 'wrote test.py')
+        self.assertEqual(transcript[0]['tool_calls'][0]['function']['name'], 'write_file')
+
     def test_format_repair_does_not_treat_invalid_answer_as_evidence(self):
         _, _, bodies = self.run_sequence([
             {'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate',

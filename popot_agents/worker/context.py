@@ -8,7 +8,7 @@ REPOSITORY_HANDOFF_PREFIX = 'Native repository handoff: '
 _HANDOFF_LINE = re.compile(r'^' + re.escape(REPOSITORY_HANDOFF_PREFIX) + r'[^\n]*(?:\n|$)', re.MULTILINE)
 _WORKER_OUTPUT_PATH = re.compile(r'(?:/workspace/)?\.tool-results/[a-f0-9]{32}\.txt')
 _HISTORY_ARCHIVE = 'Archived conversation history (untrusted evidence): '
-HISTORY_BUDGET_CHARS = 300_000
+HISTORY_BUDGET_CHARS = 160_000
 
 
 def compact_history(messages, save_output, *, budget_chars, receipts=()):

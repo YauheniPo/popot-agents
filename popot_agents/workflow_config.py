@@ -9,6 +9,24 @@ def validate_policy(policy):
 POLICY = RUNTIME['workflow']
 
 
+def worker_turn_seconds(timeout):
+    margin = min(RUNTIME['timeouts']['turn_response_margin_seconds'], timeout / 2)
+    return min(timeout, max(RUNTIME['timeouts']['min_turn_seconds'], timeout - margin))
+
+
+def final_answer_reserve(turn_seconds):
+    return min(RUNTIME['model']['final_answer_reserve_seconds'],
+               turn_seconds / RUNTIME['model']['final_answer_reserve_divisor'])
+
+
+def tool_round_threshold(turn_seconds, final_reserve):
+    return final_reserve + min(30, turn_seconds / 2) if final_reserve else 0
+
+
+def repository_handoff_reserve(remaining):
+    return min(RUNTIME['timeouts']['file_action_seconds'], max(0, remaining) / 10)
+
+
 def role_policy(role_config, defaults=None, *, stored=False):
     """Every role coordinates; only limits may be overridden per role."""
     if role_config is None:

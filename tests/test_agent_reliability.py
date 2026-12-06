@@ -276,6 +276,29 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertTrue(saved['outcome']['errors'])
         self.assertIn('.tool-results', saved['outcome']['errors'][0])
 
+    def test_repeated_missing_source_file_forces_a_checkpoint(self):
+        replies = [{'tool_calls': [{'id': f'file-{offset}', 'function': {'name': 'read_file',
+            'arguments': json.dumps({'path': 'missing/source.py', 'offset': offset})}}]}
+            for offset in (0, 100)]
+        _, state, bodies = self.run_sequence([*replies, self.result('partial')],
+                                             role={'tools': ['read_file']})
+        self.assertIn('source.py', bodies[1]['messages'][-1]['content'])
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['reason'], 'output_read_loop')
+
+    def test_short_delegated_edit_does_not_send_a_final_only_model_request(self):
+        clock = [0]
+        def discovery(*args, **kwargs):
+            clock[0] += 6
+            return {}
+        role = {'_ax_role': 'backend_engineer', 'tools': ['bash'], 'permissions': {'shell': True},
+                'mcpServers': {'github': {}}}
+        with patch.object(mcp_client, 'discover_tools', side_effect=discovery):
+            _, state, bodies = self.run_sequence([self.result('blocked')], timeout=49.5, role=role,
+                run_context={'run_id': 'run', 'session_id': 'child', 'root_session_id': 'root'}, clock=clock)
+        self.assertEqual(bodies, [])
+        self.assertEqual(state['outcome']['reason'], 'turn_work_budget_exhausted')
+
     def test_output_read_finalization_cannot_execute_model_tool_calls(self):
         read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
             'arguments': '{"path":".tool-results/not-a-returned-id.txt"}'}}]}
