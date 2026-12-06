@@ -595,3 +595,15 @@ def test_unknown_primary_profile_is_rejected(monkeypatch):
     monkeypatch.setenv('AX_PRIMARY_PROFILE', 'fixture-unknown')
     with pytest.raises(ValueError, match='Unknown AX_PRIMARY_PROFILE'):
         server_module._select_profiles({}, {})
+
+
+def test_session_backend_factory_supports_postgres_and_validates_kind(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv('AX_LOCAL_SESSION_BACKEND', 'postgres')
+    with patch('popot_agents.orchestrator.postgres_session_store.PostgresSessionStore') as pg:
+        assert server_module._session_store() is pg.return_value
+        pg.assert_called_once_with()
+    monkeypatch.setenv('AX_LOCAL_SESSION_BACKEND', 'unsupported')
+    with pytest.raises(ValueError, match='must be postgres or file'):
+        server_module._session_store()

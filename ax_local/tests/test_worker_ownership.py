@@ -35,6 +35,10 @@ class WorkerOwnershipTests(unittest.TestCase):
             run = Mock(return_value=subprocess.CompletedProcess([], 0, 'Phase: Suspended\n', ''))
             recovery.reconcile(run)
             self.assertTrue((directory / dead).exists())
+            with patch('ax_local.api.worker_ownership.time.time',
+                       return_value=(directory / dead).stat().st_mtime + 1):
+                recovery.reconcile(run)
+            self.assertTrue((directory / dead).exists(), 'an early status reply cannot retire the marker')
             with patch('ax_local.api.worker_ownership.time.time', return_value=(directory / dead).stat().st_mtime + 120):
                 recovery.reconcile(run)
             self.assertFalse((directory / dead).exists())

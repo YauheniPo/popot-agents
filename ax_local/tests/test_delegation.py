@@ -842,6 +842,14 @@ class DelegationTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("child did not finish")
 
+    def test_invalid_revision_is_rejected_before_delegation(self):
+        message = {'messageId': 'invalid-revision', 'role': 'ROLE_USER',
+                   'parts': [{'text': 'Review the current source'}],
+                   'metadata': {'revision': 'topic-branch'}}
+        with self.service.turn(self.parent, 5):
+            with self.assertRaisesRegex(A2AError, 'invalid target revision'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': message})
+
     def test_delegates_and_saves_child_transcript_and_parent_link(self):
         with self.service.turn(self.parent, 5):
             task = self.wait_task(self.send()["id"])

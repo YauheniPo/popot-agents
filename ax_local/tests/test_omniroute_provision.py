@@ -9,7 +9,7 @@ from contextlib import redirect_stdout, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from ax_local.omniroute import Api, ProvisionError, provision
@@ -706,3 +706,30 @@ def test_connection_conflicts_do_not_reassign_managed_name_or_endpoint():
         providerSpecificData={'baseUrl': 'https://different.test/v1'})
     with pytest.raises(ProvisionError, match='unexpected endpoint settings'):
         existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+
+
+def test_duplicate_compatible_node_or_credentials_require_unique_gateway_configuration():
+    import pytest
+    from ax_local.omniroute import existing_connections, resolve_provider_ids
+
+    nodes = {'providerNodes': [{'prefix': 'fixture'}, {'prefix': 'fixture'}]}
+    api = Mock()
+    with pytest.raises(ProvisionError, match='Duplicate compatible provider prefix'):
+        resolve_provider_ids(api, nodes, {'fixture': {'node': {'name': 'Compatible'}}})
+    api.request.assert_not_called()
+    connections = {'providerConnections': [{'name': name, 'provider': 'fixture', 'apiKey': 'value'}
+                                           for name in ('one', 'two')]}
+    with pytest.raises(ProvisionError, match='Several connections'):
+        existing_connections(connections, {'fixture': {'name': 'managed'}},
+                             {'fixture': 'value'}, {'fixture': 'fixture'})
+
+
+def test_managed_connection_can_update_credentials_in_place():
+    from ax_local.omniroute import apply_connections
+
+    api = Mock()
+    result = apply_connections(api, {'fixture': {'name': 'managed'}}, {'fixture': 'new'},
+                               {'fixture': {'id': 'existing', 'name': 'managed', 'provider': 'fixture',
+                                            'apiKey': 'old'}}, {'fixture': 'fixture'})
+    assert result == {'fixture': 'existing'}
+    api.request.assert_called_once_with('PUT', '/api/providers/existing', {'name': 'managed', 'apiKey': 'new'})

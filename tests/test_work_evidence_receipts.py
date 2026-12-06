@@ -121,3 +121,12 @@ def test_git_checkout_rejects_mixed_stdout_as_a_clean_tree_receipt():
     result = bash(f'{SHA}\n0\nextra diagnostic', 'git rev-parse HEAD && git status --porcelain | wc -l')
     assert result['revision'] == SHA
     assert 'workingTreeClean' not in result
+
+
+def test_evidence_without_publication_keeps_latest_receipts_at_capacity():
+    from popot_agents.work_evidence import MAX_RECEIPTS, retain_evidence
+
+    scope = {'runId': 'one', 'kind': 'ci', 'observedAt': '2026-12-01T10:00:00Z'}
+    old = [{**scope, 'callId': str(i)} for i in range(MAX_RECEIPTS)]
+    new = {**scope, 'callId': 'latest'}
+    assert retain_evidence(old, new) == old[1:] + [new]

@@ -535,3 +535,45 @@ def test_route_socket_replaces_stale_path_and_accepts_repeated_cleanup():
         receiver = RouteNotificationServer(path, LiveModelRoutes())
         receiver.server_close()
         receiver.server_close()
+
+
+def test_late_live_notification_does_not_overwrite_newer_reported_target():
+    from ax_local.api.model_routes import LiveModelRoutes
+
+    routes = LiveModelRoutes()
+    sid, rid = 'a' * 16, 'b' * 32
+    events = []
+    with routes.listen(sid, events.append) as stream:
+        stream(json.dumps({'event': 'model_request', 'request_id': rid}))
+        stream(json.dumps({'event': 'model_route', 'request_id': rid, 'route_index': 2, 'model': 'nvidia/latest'}))
+        with routes.request(sid, rid) as ticket:
+            assert routes.notify(ticket, '1', 'nvidia/earlier', 'initial')
+            stream.flush()
+    assert stream.target == 'nvidia/latest'
+    assert len(events) == 2
+
+
+def test_sophea_cooldown_without_header_sink_still_avoids_upstream_request():
+    from ax_local.api.provider_proxy import Provider, ProviderCooldown
+
+    provider = Provider('sophea', 'qwen4-max:free', 'https://provider.test/v1', None)
+    cooldown = ProviderCooldown()
+    cooldown.record(provider, '45')
+    with patch('urllib.request.urlopen') as upstream:
+        status, _ = dispatch_request({'fixture': provider}, '/v1/chat/completions',
+                                     'Bearer fixture', b'{"model":"qwen4-max:free"}', cooldown=cooldown)
+    assert status == 429
+    upstream.assert_not_called()
+
+
+def test_proxy_reports_transport_exception_to_the_open_span():
+    import pytest
+    from ax_local.api.provider_proxy import Provider, _dispatch_observed
+
+    provider = Provider('direct', 'requested', 'https://provider.test/v1', None)
+    tracer, dispatch = Mock(), Mock(side_effect=RuntimeError('unexpected transport error'))
+    span = tracer.model_span.return_value
+    for observer in (tracer, None):
+        with pytest.raises(RuntimeError, match='unexpected transport error'):
+            _dispatch_observed(dispatch, provider, b'{}', {}, observer, None)
+    span.model_result.assert_called_once_with(502, b'{}')

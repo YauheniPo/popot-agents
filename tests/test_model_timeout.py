@@ -556,3 +556,10 @@ def test_expiring_before_the_next_request_preserves_only_a_known_http_failure():
         failure = _ModelRequestError('model endpoint returned HTTP 503', retryable=True, http_status=code)
         with pytest.raises(expected, match=message):
             _attempt_timeout(exhausted, None, failure)
+
+
+def test_retryable_response_with_other_headers_has_no_retry_hint():
+    from popot_agents.worker.http_harness import _retry_after_seconds
+
+    failure = HTTPError('http://model', 503, 'unavailable', {'Content-Type': 'application/json'}, io.BytesIO())
+    assert _retry_after_seconds(failure) is None

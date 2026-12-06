@@ -451,7 +451,8 @@ class AxLifecycleTests(unittest.TestCase):
         self.chat._suspend_pending = True
         pending = self.runner._pending_suspensions
         pending[self.chat.container_name] = self.chat
-        phases = [OSError('transport unavailable'), ('Running', None), ('Suspended', None)]
+        phases = [OSError('transport unavailable'), ('Suspending', None),
+                  ('Running', None), ('Suspended', None)]
         with patch.object(self.runner, 'task_status', side_effect=phases) as status, \
              patch.object(self.runner, '_run') as command, \
              patch.object(self.chat, '_close_lock') as lock:
@@ -459,12 +460,24 @@ class AxLifecycleTests(unittest.TestCase):
             self.runner._retry_pending_suspensions()
             status.assert_not_called()
             lock.acquire.return_value = True
-            for _ in range(3):
+            for _ in phases.copy():
                 self.runner._next_suspend_check = 0
                 self.runner._retry_pending_suspensions()
         command.assert_called_once()
         self.assertEqual(command.call_args.args, ('suspend', 'task', self.chat.container_name))
         self.assertNotIn(self.chat.container_name, pending)
+
+    def test_suspend_retry_does_not_remove_replacement_pending_record(self):
+        old = self.chat
+        pending = self.runner._pending_suspensions
+        pending[old.container_name] = old
+        old.closed = True
+        old._suspend_pending = True
+        # The maintenance loop takes a snapshot before locking a Task.
+        replacement = AxChat(self.runner, old.container_name, 60)
+        pending[old.container_name] = replacement
+        self.runner._retry_suspension(old)
+        self.assertIs(pending[old.container_name], replacement)
 
     def test_suspend_retry_is_bounded_and_timeout_preserves_last_phase(self):
         self.chat.suspended = True

@@ -198,10 +198,11 @@ class GatewayTests(unittest.TestCase):
             for task in ('PR #63', url + ' ' + url + '4', url.replace('github.com', 'evilgithub.com')):
                 self.assertEqual(client.previous_sessions(task, 'planner', None), [])
             listing.assert_not_called()
-            found = client.previous_sessions('review ' + url.lower() + '#discussion_r123', None, None)
-            self.assertEqual([(r['sessionId'], r['revision'], r['remaining_work']) for r in found],
-                             [('first', 'a' * 40, ['finish tests'])])
-            self.assertEqual(detail.call_count, 3)
+            for role in (None, 'planner'):
+                found = client.previous_sessions('review ' + url.lower() + '#discussion_r123', role, None)
+                self.assertEqual([(r['sessionId'], r['revision'], r['remaining_work']) for r in found],
+                                 [('first', 'a' * 40, ['finish tests'])])
+            self.assertEqual(detail.call_count, 6)
 
     def test_server_registers_expected_tools_over_streamable_http(self):
         from popot_agents.mcp_server import main

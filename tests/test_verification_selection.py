@@ -71,3 +71,14 @@ def test_stale_published_head_cannot_override_new_implementation():
     assert acceptance_revision([implementation], [push, published], scope) == 'b' * 40
     assert acceptance_revision([implementation], [push, {
         **published, 'observedAt': '2026-11-01T10:03:00Z'}], scope) == 'a' * 40
+
+
+def test_publication_check_matching_ignores_scoped_non_ci_observations():
+    from popot_agents.worker.verification import published_pr_state
+
+    scope = {'repository': 'example/project', 'pullRequest': 1}
+    push = {**scope, 'source': 'tool_result', 'kind': 'publication', 'tool': 'bash',
+            'exitCode': 0, 'status': 'observed', 'observedAt': '2026-11-01T10:01:00Z'}
+    extra = {**scope, 'kind': 'revision', 'revisionSource': 'repository_content',
+             'revision': 'a' * 40, 'observedAt': '2026-11-01T10:02:00Z'}
+    assert published_pr_state([push, extra], scope) == (push, None, None)
