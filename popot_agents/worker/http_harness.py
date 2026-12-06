@@ -257,7 +257,8 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
     retry_deadline = None
     failure = _ModelRequestError('Insufficient model request budget', retryable=True)
     last_retry = False
-    for attempt in range(1, attempts + 1):
+    attempt = 1
+    while True:
         timeout = _attempt_timeout(remaining_seconds, retry_deadline, failure)
         result, failure, reset = _model_attempt(
             call, timeout, configured_attempts, messages, schemas, model, {'round': round_number, 'attempt': attempt})
@@ -274,6 +275,7 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
                reason=str(failure), remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
         if delay:
             time.sleep(delay)
+        attempt += 1
 
 
 def _turn_budget(timeout_seconds: float | None) -> float:
