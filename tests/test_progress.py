@@ -580,3 +580,22 @@ def test_fallback_progress_preserves_provider_model_id_and_reason_through_nested
     assert events[-1]['model'] == 'nvidia/nemotron'
     assert events[-1]['model_id'] == 'nvidia/nemotron'
     assert events[-1]['provider'] == 'nvidia'
+
+
+def test_scoped_model_restores_leaf_identity_and_handles_older_routed_workers():
+    from popot_agents.progress import ProgressModel, scoped_progress
+
+    model = ProgressModel('ax-free', provider='omniroute_free')
+    source = {'event': 'model_response', 'requested_model': 'ax-free', 'model': 'leaf',
+              'provider': 'nvidia', 'model_id': 'leaf', 'route_state': 'responded'}
+    scoped = json.loads(scoped_progress('planner', json.dumps(source), model=model))
+    assert scoped['model'] == 'leaf'
+    assert model.name == 'nvidia/leaf'
+    old_request = json.loads(scoped_progress('planner', '{"event":"model_request","model":"ax-free"}', model=model))
+    assert old_request['model'] is None
+    assert old_request['route_state'] == 'pending'
+    old_alias = json.loads(scoped_progress('planner', '{"event":"model_request","model":"ax-free"}'))
+    assert old_alias['model'] == 'ax-free'
+    unusual = {**source, 'model': 'alias'}
+    unusual.pop('route_state')
+    assert json.loads(scoped_progress('planner', json.dumps(unusual)))['model'] == 'alias'

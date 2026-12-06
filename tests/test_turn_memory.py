@@ -355,6 +355,20 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(bodies[1]['temperature'], 0)
         client.remember.assert_not_called()
 
+    def test_non_object_summary_reply_is_retried_before_memory_write(self):
+        client = Mock()
+        client.recall.return_value = []
+        replies = [{'choices': [{'message': {'content': 'done'}}]}, [],
+                   {'choices': [{'message': {'content': '{"memories":[]}'}}]}]
+        with patch.dict(os.environ, ENV, clear=True), \
+             patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+                   io.BytesIO(json.dumps(replies.pop(0)).encode())) as model:
+            self.assertEqual(run_http(TASK, ROLE), 'done')
+        self.assertEqual(model.call_count, 3)
+        client.remember.assert_not_called()
+
     def test_truncated_summary_is_retried_even_if_its_json_parses(self):
         for recovered in (True, False):
             with self.subTest(recovered=recovered):

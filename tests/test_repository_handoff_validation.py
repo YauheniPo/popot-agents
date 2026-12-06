@@ -107,3 +107,13 @@ def test_invalid_export_metadata_cannot_be_used_for_delegation(metadata, reason)
 @pytest.mark.parametrize('artifacts', [[], [{'name': handoff.REVIEW_REPOSITORY_JSON}]])
 def test_incomplete_artifact_pair_cannot_supply_repository(artifacts):
     assert handoff.bundle_from_artifacts(artifacts, 'a' * 40) is None
+
+
+def test_export_rejects_bundle_over_the_encoded_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, 'WORKSPACE_ROOT', tmp_path)
+    monkeypatch.setattr(handoff, '_bundle_limit', lambda: 5)
+    with patch.object(handoff, '_run_git', side_effect=['a' * 40, '']), \
+         patch.object(handoff, '_create_bundle', return_value=(b'abc123', None)):
+        with pytest.raises(handoff.ArtifactError) as failure:
+            handoff.export_repository('.')
+        assert failure.value.code == 'repository_bundle_limit'

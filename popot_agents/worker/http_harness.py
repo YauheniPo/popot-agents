@@ -149,108 +149,129 @@ class _ModelRequestError(RuntimeError):
         self.http_status = http_status
 
 
+def _attempt_timeout(remaining_seconds, retry_deadline, failure):
+    try:
+        remaining = remaining_seconds() or 0
+    except _TurnDeadlineExceeded:
+        if failure.http_status is not None:
+            raise failure from None
+        raise
+    timeout = min(RUNTIME['timeouts']['model_request_seconds'], remaining)
+    if retry_deadline is not None:
+        timeout = min(timeout, retry_deadline - time.monotonic())
+    if timeout < RUNTIME['timeouts']['min_turn_seconds']:
+        raise failure
+    return timeout
+
+
+def _retry_after_seconds(exc):
+    if exc.code not in {429, 503} or not exc.headers:
+        return None
+    hint = exc.headers.get('Retry-After', '')
+    if not hint:
+        return None
+    try:
+        if hint.isascii() and hint.isdecimal():
+            return int(hint)
+        return max(0, parsedate_to_datetime(hint).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _model_transport_failure(exc, timeout, started_at, configured_attempts, event):
+    if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
+        elapsed = time.monotonic() - started_at
+        _trace('model_timeout', elapsed_seconds=round(elapsed, 1), timeout_seconds=round(timeout, 3), **event)
+        return _ModelRequestError(
+            f"model request timed out (round={event['round']}, socket timeout={timeout:.1f}s, "
+            f"elapsed={elapsed:.1f}s, attempt={event['attempt']}/{configured_attempts})", retryable=True)
+    _trace('model_transport_error', error_type=type(exc).__name__, **event)
+    return _ModelRequestError('model endpoint is unreachable',
+                              retryable=not isinstance(getattr(exc, 'reason', exc), ssl.SSLError))
+
+
+def _model_attempt(call, timeout, configured_attempts, messages, schemas, model, event):
+    started_at = time.monotonic()
+    request_id = uuid.uuid4().hex
+    # Correlation must survive the same redaction applied to trace events.
+    while redact_text(request_id) != request_id:
+        request_id = uuid.uuid4().hex
+    event = {**event, 'request_id': request_id}
+    call.add_header('X-Popot-Request-Id', request_id)
+    select_worker_model(model)
+    _trace('model_request', message_count=len(messages), timeout_seconds=round(timeout, 3),
+           available_tools=[schema['function']['name'] for schema in schemas], **event)
+    trace_output(f"LLM request started round={event['round']} attempt={event['attempt']}")
+    try:
+        with request.urlopen(call, timeout=timeout) as response:
+            result = json.load(response)
+            response_headers = getattr(response, 'headers', None)
+    except error.HTTPError as exc:
+        worker_model_response(exc.headers, **event)
+        status = exc.code
+        retry_after = _retry_after_seconds(exc)
+        exc.close()
+        _trace('model_http_error', status=status, **event)
+        return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
+            retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
+    except ConnectionResetError:
+        _trace('model_transport_error', error_type='ConnectionResetError', **event)
+        return None, _ModelRequestError('model connection reset before a complete response', retryable=True), True
+    except (TimeoutError, error.URLError, ConnectionError) as exc:
+        return None, _model_transport_failure(exc, timeout, started_at, configured_attempts, event), False
+    worker_model_response(response_headers, result.get('model'), **event)
+    trace_output(f'LLM response received after {time.monotonic() - started_at:.1f}s')
+    choices = result.get('choices') or []
+    message = (choices[0].get('message') or {}) if choices else {}
+    _trace('model_response', tool_calls=len(message.get('tool_calls') or []), **event)
+    return result, None, False
+
+
+def _remaining_retry_budget(remaining_seconds, failure):
+    if not failure.retryable:
+        raise failure
+    try:
+        return remaining_seconds() or 0
+    except (_TurnDeadlineExceeded, _FinalAnswerRequired) as exc:
+        if failure.retry_after or (isinstance(exc, _TurnDeadlineExceeded) and failure.http_status is not None):
+            raise failure from None
+        raise
+
+
+def _retry_pause(attempt, remaining, retry_deadline, failure):
+    available = min(remaining, retry_deadline - time.monotonic()) - RUNTIME['timeouts']['min_turn_seconds']
+    retry_after = failure.retry_after or 0
+    if available <= retry_after:
+        raise failure
+    delay = max(min(2 ** min(attempt, 4), 15), retry_after)
+    if delay >= available:
+        # Keep the last viable request window without retrying in a tight loop.
+        return retry_after, True
+    return delay, False
+
+
 def _model_request(call, *, round_number, messages, schemas, remaining_seconds, final=False, model=None):
     """Retry only completion generation; tools run after a complete response."""
-    configured_attempts = 1 + RUNTIME["model"]["request_retries"]
+    configured_attempts = 1 + RUNTIME['model']['request_retries']
     attempts = configured_attempts if final else max(2, configured_attempts)
     retry_deadline = None
     failure = _ModelRequestError('Insufficient model request budget', retryable=True)
     last_retry = False
     for attempt in range(1, attempts + 1):
-        try:
-            remaining = remaining_seconds() or 0
-        except _TurnDeadlineExceeded:
-            if failure.http_status is not None:
-                raise failure from None
-            raise
-        request_timeout = min(RUNTIME["timeouts"]["model_request_seconds"], remaining)
-        if retry_deadline is not None:
-            request_timeout = min(request_timeout, retry_deadline - time.monotonic())
-        if request_timeout < RUNTIME['timeouts']['min_turn_seconds']:
-            raise failure
-        started_at = time.monotonic()
-        request_id = uuid.uuid4().hex
-        # Correlation must survive the same redaction applied to trace events.
-        while redact_text(request_id) != request_id:
-            request_id = uuid.uuid4().hex
-        call.add_header('X-Popot-Request-Id', request_id)
-        select_worker_model(model)
-        _trace("model_request", round=round_number, attempt=attempt, message_count=len(messages),
-               request_id=request_id,
-               timeout_seconds=round(request_timeout, 3),
-               available_tools=[schema["function"]["name"] for schema in schemas])
-        trace_output(f"LLM request started round={round_number} attempt={attempt}")
-        retryable = reset = False
-        retry_after = code = None
-        try:
-            with request.urlopen(call, timeout=request_timeout) as response:
-                result = json.load(response)
-                response_headers = getattr(response, 'headers', None)
-        except error.HTTPError as exc:
-            worker_model_response(exc.headers, round=round_number, attempt=attempt, request_id=request_id)
-            code = exc.code
-            hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-            if code in {429, 503} and hint:
-                try:
-                    retry_after = (int(hint) if hint.isascii() and hint.isdecimal() else
-                                   max(0, parsedate_to_datetime(hint).timestamp() - time.time()))
-                except (ValueError, TypeError, OverflowError):
-                    pass
-            exc.close()
-            error_message = f"model endpoint returned HTTP {code}"
-            retryable = code in {429, 502, 503, 504}
-            _trace("model_http_error", round=round_number, attempt=attempt, status=code, request_id=request_id)
-        except ConnectionResetError:
-            error_message = "model connection reset before a complete response"
-            retryable = reset = True
-            _trace("model_transport_error", round=round_number, attempt=attempt,
-                   error_type="ConnectionResetError", request_id=request_id)
-        except (TimeoutError, error.URLError, ConnectionError) as exc:
-            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
-                elapsed = time.monotonic() - started_at
-                _trace("model_timeout", round=round_number, attempt=attempt,
-                       elapsed_seconds=round(elapsed, 1), timeout_seconds=round(request_timeout, 3), request_id=request_id)
-                error_message = (f"model request timed out (round={round_number}, "
-                                 f"socket timeout={request_timeout:.1f}s, elapsed={elapsed:.1f}s, "
-                                 f"attempt={attempt}/{configured_attempts})")
-                retryable = True
-            else:
-                _trace('model_transport_error', round=round_number, attempt=attempt,
-                       request_id=request_id, error_type=type(exc).__name__)
-                error_message = "model endpoint is unreachable"
-                retryable = not isinstance(getattr(exc, 'reason', exc), ssl.SSLError)
-        else:
-            worker_model_response(response_headers, result.get('model'), round=round_number,
-                                  attempt=attempt, request_id=request_id)
-            trace_output(f"LLM response received after {time.monotonic() - started_at:.1f}s")
-            choices = result.get('choices') or []
-            message = (choices[0].get('message') or {}) if choices else {}
-            _trace('model_response', round=round_number, attempt=attempt, request_id=request_id,
-                   tool_calls=len(message.get('tool_calls') or []))
+        timeout = _attempt_timeout(remaining_seconds, retry_deadline, failure)
+        result, failure, reset = _model_attempt(
+            call, timeout, configured_attempts, messages, schemas, model, {'round': round_number, 'attempt': attempt})
+        if failure is None:
             return result
-        failure = _ModelRequestError(error_message, retryable=retryable, retry_after=retry_after, http_status=code)
-        if not retryable:
-            raise failure
-        try:
-            remaining = remaining_seconds() or 0
-        except (_TurnDeadlineExceeded, _FinalAnswerRequired) as exc:
-            if retry_after or (isinstance(exc, _TurnDeadlineExceeded) and code is not None):
-                raise failure from None
-            raise
-        if last_retry or attempt >= (attempts if reset else configured_attempts):
+        remaining = _remaining_retry_budget(remaining_seconds, failure)
+        limit = attempts if reset else configured_attempts
+        if last_retry or attempt >= limit:
             raise failure
         if retry_deadline is None:
             retry_deadline = time.monotonic() + RUNTIME['model']['request_retry_window_seconds']
-        available = min(remaining, retry_deadline - time.monotonic()) - RUNTIME['timeouts']['min_turn_seconds']
-        if available <= (retry_after or 0):
-            raise failure
-        delay = max(min(2 ** min(attempt, 4), 15), retry_after or 0)
-        if delay >= available:
-            # Keep the last viable request window without retrying in a tight loop.
-            delay = retry_after or 0
-            last_retry = True
-        _trace("model_retry", round=round_number, next_attempt=attempt + 1,
-               reason=error_message, remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
+        delay, last_retry = _retry_pause(attempt, remaining, retry_deadline, failure)
+        _trace('model_retry', round=round_number, next_attempt=attempt + 1,
+               reason=str(failure), remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
         if delay:
             time.sleep(delay)
 

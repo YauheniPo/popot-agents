@@ -409,7 +409,8 @@ def test_proxy_delivers_gateway_callback_while_the_completion_is_pending():
         if call.full_url != provider.base_url + '/chat/completions':
             return original(call, **kwargs)
         ticket = call.get_header('X-popot-route-ticket')
-        assert ticket and ticket != 'untrusted'
+        assert ticket
+        assert ticket != 'untrusted'
         assert notify('unknown', '1', 'other/first', 'initial') == 404
         assert notify(ticket, '1', 'other/first', 'initial') == 204
         assert notify(ticket, '2', target, 'http_404') == 204
@@ -466,3 +467,71 @@ def test_optimizer_routes_are_matched_by_cycle_and_reset_for_each_model_call():
                 stream.flush()
         assert [(event['model'], event['request_id']) for event in events[1:]] == [
             ('provider/c', 'c' * 32), ('provider/f', 'f' * 32)]
+
+
+def test_route_headers_fall_back_to_native_model_without_trusting_invalid_history():
+    from ax_local.api.provider_proxy import Provider, copy_route_headers
+
+    provider = Provider('omniroute_free', 'nvidia/model', 'https://gateway.test/v1', None)
+    for headers, expected in (
+        ({'X-OmniRoute-Provider': 'nvidia', 'X-OmniRoute-Model': 'nvidia/model'}, {'X-Popot-Model': 'nvidia/model'}),
+        ({'X-OmniRoute-Provider': 'nvidia', 'X-OmniRoute-Model': 'other'}, {'X-Popot-Model': 'nvidia/other'}),
+        ({'X-Popot-Model': 'alias', 'X-Popot-Route': 'alias'}, {}),
+        ({'X-Popot-Route': 'nvidia/model', 'X-Popot-Route-Reasons': 'initial,unknown',
+          'X-Popot-Route-Index': '1x'}, {'X-Popot-Route': 'nvidia/model'}),
+    ):
+        result = {}
+        copy_route_headers(provider, headers, result)
+        assert result == expected
+
+
+def test_route_stream_preserves_child_events_and_deduplicates_current_route():
+    from ax_local.api.model_routes import LiveModelRoutes
+
+    events = []
+    sid, rid = 'a' * 16, 'b' * 32
+    routes = LiveModelRoutes()
+    def emit(message):
+        events.append(json.loads(message))
+    with routes.listen(sid, emit) as stream:
+        with routes.request(sid, 'invalid') as ticket:
+            assert ticket is None
+        assert not routes.notify('none', '0', 'not-a-leaf')
+        stream(json.dumps({'event': 'harness2_started', 'request_id': rid}))
+        stream(json.dumps({'event': 'tool_started', 'agent_session_id': 'child', 'model': None}))
+        leaf = {'event': 'model_route', 'request_id': rid, 'model': 'nvidia/leaf', 'route_index': 2}
+        stream(json.dumps(leaf))
+        stream(json.dumps(leaf))
+        stream(json.dumps({'event': 'harness2_completed', 'request_id': rid}))
+        assert stream.target is None
+    assert [(event['event'], event.get('model')) for event in events] == [
+        ('harness2_started', None), ('tool_started', None), ('model_route', 'nvidia/leaf'),
+        ('harness2_completed', 'nvidia/leaf')]
+
+
+def test_route_listener_leaves_replacement_registered():
+    from ax_local.api.model_routes import LiveModelRoutes
+
+    routes = LiveModelRoutes()
+    sid = 'a' * 16
+    with routes.listen(sid, lambda _e: None):
+        route = routes.listen(sid, lambda _e: None)
+        current = route.__enter__()
+    try:
+        assert routes.streams[sid] is current
+    finally:
+        route.__exit__(None, None, None)
+
+
+def test_route_socket_replaces_stale_path_and_accepts_repeated_cleanup():
+    import socket
+    import tempfile
+    from ax_local.api.model_routes import LiveModelRoutes, RouteNotificationServer
+
+    with tempfile.TemporaryDirectory(dir='/tmp') as root:
+        path = root + '/routes.sock'
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(path)
+        receiver = RouteNotificationServer(path, LiveModelRoutes())
+        receiver.server_close()
+        receiver.server_close()

@@ -99,26 +99,29 @@ class WorkerOwnership:
                 continue
             try:
                 with self._lock(path, 'r+') as handle:
-                    options = {'timeout': AX_CONFIG['delete_timeout_seconds']}
-                    state = run('describe', 'task', path.name, **options)
-                    if state.returncode:
-                        if 'code = NotFound' in state.stderr:
-                            self._confirm_idle(path, handle)
-                        else:
-                            log.warning('AX orphan status unavailable for %s (exit %d)', path.name, state.returncode)
-                        continue
-                    phase = re.search(r'^Phase:[ \t]*(\w+)', state.stdout, re.MULTILINE)
-                    if phase is None:
-                        continue
-                    if phase[1] == 'Suspended':
-                        self._confirm_idle(path, handle)
-                        continue
-                    handle.truncate(0)
-                    action = 'delete' if phase[1] == 'Terminating' else 'suspend'
-                    result = run(action, 'task', path.name, **options)
-                    if result.returncode:
-                        log.warning('AX orphan %s failed for %s (exit %d)', action, path.name, result.returncode)
+                    self._reconcile_task(path, handle, run)
             except (FileNotFoundError, BlockingIOError):
                 continue  # Already released or still owned.
             except subprocess.TimeoutExpired:
                 log.warning('AX orphan recovery timed out for %s; will retry', path.name)
+
+    def _reconcile_task(self, path, handle, run):
+        options = {'timeout': AX_CONFIG['delete_timeout_seconds']}
+        state = run('describe', 'task', path.name, **options)
+        if state.returncode:
+            if 'code = NotFound' in state.stderr:
+                self._confirm_idle(path, handle)
+            else:
+                log.warning('AX orphan status unavailable for %s (exit %d)', path.name, state.returncode)
+            return
+        phase = re.search(r'^Phase:[ \t]*(\w+)', state.stdout, re.MULTILINE)
+        if phase is None:
+            return
+        if phase[1] == 'Suspended':
+            self._confirm_idle(path, handle)
+            return
+        handle.truncate(0)
+        action = 'delete' if phase[1] == 'Terminating' else 'suspend'
+        result = run(action, 'task', path.name, **options)
+        if result.returncode:
+            log.warning('AX orphan %s failed for %s (exit %d)', action, path.name, result.returncode)

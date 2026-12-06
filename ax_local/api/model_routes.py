@@ -47,10 +47,7 @@ class RouteStream:
         rid = event.get('request_id')
         kind = event['event']
         if kind in {'model_request', 'memory_summary_request', 'harness2_started'}:
-            self.cycle_id = rid if kind == 'harness2_started' else None
-            self.request = {key: event[key] for key in ('request_id', 'round', 'attempt', 'requested_model')
-                            if key in event}
-            self.index, self.target = 0, None
+            self._start_request(event, rid, kind)
             self.emit(message)
             self.flush()
             return
@@ -69,6 +66,12 @@ class RouteStream:
         self.emit(message)
         if kind in {'harness2_completed', 'harness2_fallback'}:
             self.cycle_id, self.target, self.request = None, None, {}
+
+    def _start_request(self, event, rid, kind):
+        self.cycle_id = rid if kind == 'harness2_started' else None
+        self.request = {key: event[key] for key in ('request_id', 'round', 'attempt', 'requested_model')
+                        if key in event}
+        self.index, self.target = 0, None
 
 
 class LiveModelRoutes:
@@ -104,7 +107,7 @@ class LiveModelRoutes:
                 self.tickets.pop(ticket, None)
 
     def notify(self, ticket, sequence, target, reason=None):
-        if not valid_target(target) or not re.fullmatch(r'[1-9][0-9]{0,6}', sequence or ''):
+        if not valid_target(target) or not re.fullmatch(r'[1-9]\d{0,6}', sequence or '', re.ASCII):
             return False
         index = int(sequence)
         with self.lock:

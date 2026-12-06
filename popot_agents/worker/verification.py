@@ -6,6 +6,7 @@ from itertools import chain
 _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)',
                           re.IGNORECASE)
 # Several requested pull requests: acceptance must not trust any pr_head receipt.
+COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 AMBIGUOUS = object()
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -91,7 +92,7 @@ def requested_pull_request(messages):
 
 
 def observed_revision(report, receipts, target=None):
-    observed = [r['revision'] for r in receipts if re.fullmatch(r'[a-f0-9]{40}', r.get('revision',''))
+    observed = [r['revision'] for r in receipts if COMMIT_SHA.fullmatch(r.get('revision',''))
                 and r.get('status') not in {'failed','unknown'}]
     requested = (report or {}).get('revision') or target
     if requested:
@@ -116,11 +117,21 @@ def published_pr_state(receipts, target):
         return None
     later = sorted((r for r in receipts if matches(r) and _fresh(r, _moment(push['observedAt']))),
                    key=lambda r: _moment(r['observedAt']))
+    head, checks = _match_pr_checks(later)
+    return push, head, checks
+
+
+def _observed_pr_head(receipt, sha):
+    return (receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
+            and COMMIT_SHA.fullmatch(sha or ''))
+
+
+def _match_pr_checks(receipts):
     head = unpinned_checks = None
     checks_by_sha = {}
-    for r in later:
+    for r in receipts:
         sha = r.get('revision')
-        if r.get('revisionSource') == 'pr_head' and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', sha or ''):
+        if _observed_pr_head(r, sha):
             # Minimal GitHub MCP check runs omit head_sha. Two reads of the
             # same PR head bracket the query, including when a specialist did it.
             if unpinned_checks and head and head['revision'] == sha:
@@ -133,7 +144,7 @@ def published_pr_state(receipts, target):
             else:
                 unpinned_checks = r
     checks = checks_by_sha.get(head['revision']) if head and not unpinned_checks else None
-    return push, head, checks
+    return head, checks
 
 
 def acceptance_revision(children, receipts, target=None):
@@ -159,7 +170,7 @@ def acceptance_revision(children, receipts, target=None):
             return head['revision']
         return revision if not _fresh(push, reported) else None
     fresh = (r for r in receipts
-             if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
+             if COMMIT_SHA.fullmatch(r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
              and r.get('status') not in {'failed','unknown'}
              and _fresh(r, reported)
              and (target is None or (str(r.get('repository','')).lower() == target['repository']

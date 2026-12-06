@@ -540,3 +540,19 @@ class ModelTimeoutTests(unittest.TestCase):
              redirect_stderr(io.StringIO()):
             self.assertEqual(run_http('task'), 'ok')
         self.assertEqual(timeouts, [45, 15])
+
+
+def test_expiring_before_the_next_request_preserves_only_a_known_http_failure():
+    from popot_agents.worker.http_harness import _ModelRequestError, _TurnDeadlineExceeded, _attempt_timeout
+    import pytest
+
+    def exhausted():
+        raise _TurnDeadlineExceeded('turn deadline exceeded')
+
+    for code, expected, message in (
+        (503, _ModelRequestError, 'model endpoint returned HTTP 503'),
+        (None, _TurnDeadlineExceeded, 'turn deadline exceeded'),
+    ):
+        failure = _ModelRequestError('model endpoint returned HTTP 503', retryable=True, http_status=code)
+        with pytest.raises(expected, match=message):
+            _attempt_timeout(exhausted, None, failure)

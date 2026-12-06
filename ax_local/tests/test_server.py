@@ -560,3 +560,38 @@ class ServerMainFalsyPoolTests(unittest.TestCase):
             self.assertEqual(pool.started, 1)
             self.assertEqual(pool.closed, 0)
             self.assertEqual(server.cron.closed, 1)
+
+
+def test_model_route_listener_is_started_and_closed_with_ax(monkeypatch):
+    import pytest
+
+    for start_error in (None, OSError('socket permissions')):
+        server, proxy = FakeServer(), FakeProxy()
+        listener = Mock()
+        listener.start.side_effect = start_error
+        monkeypatch.setenv('POPOT_MODEL_ROUTE_SOCKET', '/tmp/fixture-routes/notify.sock')
+        with patch.object(server_module, 'make_server', return_value=server), \
+             patch.object(server_module, 'configure_ax_server_tunnel'), \
+             patch.object(server_module, 'start_proxy', return_value=proxy), \
+             patch.object(server_module, 'KubernetesWorkerPool'), \
+             patch.object(server_module, 'WorkerPoolController'), \
+             patch.object(server_module, 'RouteNotificationServer', return_value=listener) as factory:
+            if start_error:
+                with pytest.raises(OSError, match='socket permissions'):
+                    server_module._run_server('fixture', '127.0.0.1', '/tmp/config')
+                listener.shutdown.assert_not_called()
+            else:
+                server, pool, proxy, a2a, tracer = server_module._run_server(
+                    'fixture', '127.0.0.1', '/tmp/config')
+                server_module._close_server_components(server, pool, proxy, tracer, a2a)
+                listener.shutdown.assert_called_once()
+            factory.assert_called_once_with('/tmp/fixture-routes/notify.sock', server.model_routes)
+            listener.server_close.assert_called_once()
+
+
+def test_unknown_primary_profile_is_rejected(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv('AX_PRIMARY_PROFILE', 'fixture-unknown')
+    with pytest.raises(ValueError, match='Unknown AX_PRIMARY_PROFILE'):
+        server_module._select_profiles({}, {})

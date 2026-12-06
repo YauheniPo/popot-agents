@@ -37,7 +37,7 @@ class FinalResultTests(unittest.TestCase):
         self.assertIn('1641 passed, 32 skipped', model_context)
         self.assertNotIn(check['outputArtifact'], model_context)
         self.assertIn(check, state['outcome']['checks'])
-        self.assertNotEqual('completed', state['outcome']['status'])
+        self.assertNotEqual(state['outcome']['status'], 'completed')
 
     def test_truncated_final_keeps_checks_without_retrying_an_empty_report(self):
         call = {'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate',
@@ -733,3 +733,11 @@ class FinalResultTests(unittest.TestCase):
         first = f"Child backend_engineer (sessionId={'a'*16}) reported: "
         second = f"Child qa_engineer (sessionId={'b'*16}) reported: "
         self.assertEqual(receipts, [first + 'first [REDACTED]', first + 'check passed', second + 'second'])
+
+
+def test_remote_observation_receipt_keeps_child_attribution():
+    from popot_agents.worker.final_result import _observation_receipt
+
+    receipt = {'kind': 'ci', 'tool': 'mcp__github__pull_request_read',
+               'sourceSessionId': 'child-1', 'status': 'passed'}
+    assert 'child_session=child-1' in _observation_receipt(receipt, 400)

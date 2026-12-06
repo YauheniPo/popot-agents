@@ -648,22 +648,25 @@ class AxAgentRunner:
             if not chat._close_lock.acquire(blocking=False):
                 continue
             try:
-                if chat._suspend_pending and not chat.closed:
-                    limit = AX_CONFIG['delete_timeout_seconds']
-                    phase, reason = self.task_status(chat.container_name, timeout=limit)
-                    if phase == 'Suspended':
-                        chat._mark_suspended()
-                    elif chat._can_retry_suspend(phase, reason):
-                        self._run('suspend', 'task', chat.container_name, timeout=limit)
-                    if chat._suspend_pending:
-                        continue
-                with self._cleanup_lock:
-                    if self._pending_suspensions.get(chat.container_name) is chat:
-                        del self._pending_suspensions[chat.container_name]
+                self._retry_suspension(chat)
             except (AgentRunError, OSError, subprocess.TimeoutExpired):
                 continue  # Keep the lease and check the phase again on the next pass.
             finally:
                 chat._close_lock.release()
+
+    def _retry_suspension(self, chat):
+        if chat._suspend_pending and not chat.closed:
+            limit = AX_CONFIG['delete_timeout_seconds']
+            phase, reason = self.task_status(chat.container_name, timeout=limit)
+            if phase == 'Suspended':
+                chat._mark_suspended()
+            elif chat._can_retry_suspend(phase, reason):
+                self._run('suspend', 'task', chat.container_name, timeout=limit)
+            if chat._suspend_pending:
+                return
+        with self._cleanup_lock:
+            if self._pending_suspensions.get(chat.container_name) is chat:
+                del self._pending_suspensions[chat.container_name]
 
     def maintenance(self) -> None:
         self._retry_pending_suspensions()

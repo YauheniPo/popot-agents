@@ -142,3 +142,49 @@ class KubernetesWorkerPoolTests(unittest.TestCase):
         self.assertEqual(json.loads(command[command.index('-p') + 1]),
                          {'metadata': {'resourceVersion': '42'}, 'spec': {'replicas': 5}})
         self.assertEqual(kw['timeout'], 20)
+
+
+def test_legacy_recovery_retries_failed_listing(tmp_path, monkeypatch):
+    monkeypatch.setenv('AX_WORKER_LEASE_DIR', str(tmp_path))
+    known = mock.Mock(return_value=True)
+    backend = KubernetesWorkerPool('kind-fixture', NAMESPACE, 'counter', '/tmp/config', legacy_session=known)
+    with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', 'unavailable')):
+        backend.recover_workers()
+    assert backend.legacy_session is known
+    known.assert_not_called()
+
+
+def test_waiting_worker_retries_a_peer_demand_lock(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.setenv('AX_WORKER_LEASE_DIR', str(tmp_path))
+    backend = KubernetesWorkerPool('kind-fixture', NAMESPACE, 'counter', '/tmp/config')
+    controller = WorkerPoolController(backend, warm_workers=0, max_workers=1, idle_seconds=60)
+    with backend.demand_lock(fcntl.LOCK_EX) as peer:
+        def wait(_):
+            fcntl.flock(peer, fcntl.LOCK_UN)
+            controller.ready = 1
+
+        # On the next poll after acquiring the lock, the pool sees current capacity.
+        with mock.patch.object(controller.condition, 'wait', side_effect=wait) as poll:
+            controller.acquire('child', deadline=monotonic() + 2)
+        assert poll.call_count == 2
+        controller.release('child')
+    controller.close()
+
+
+def test_worker_pool_reports_a_lease_recovery_error():
+    class Backend:
+        ownership = object()
+
+        def inspect(self):
+            return {'ready': 0, 'desired': 0, 'busy': set()}
+
+        def recover_workers(self):
+            controller.closed = True
+            raise OSError('lease directory temporarily unavailable')
+
+    controller = WorkerPoolController(Backend(), warm_workers=0, max_workers=1,
+                                      idle_seconds=60, poll_seconds=.001)
+    controller._loop()
+    assert controller.status()['error'] == 'OSError'

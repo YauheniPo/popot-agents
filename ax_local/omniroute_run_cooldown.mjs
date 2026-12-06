@@ -61,8 +61,6 @@ export class RunCooldown {
   }
 }
 
-// Capture the leaf targets actually dispatched by this invocation. The native
-// response headers sometimes use an internal provider ID instead of its public alias.
 function reportRoute(socketPath, headers) {
   return new Promise((resolve, reject) => {
     const call = request({socketPath, path: '/internal/model-route', method: 'POST',
@@ -76,6 +74,29 @@ function reportRoute(socketPath, headers) {
   }).catch(error => console.warn('AX model route notification failed', error.name));
 }
 
+function routeFailure(error) {
+  switch (error?.name) {
+    case 'TimeoutError': return 'timeout';
+    case 'AbortError': return 'aborted';
+    default: return 'upstream_error';
+  }
+}
+
+function withTargetHeader(response, model) {
+  try {
+    response.headers.set('X-Popot-Model', model);
+    return response;
+  } catch (error) {
+    // Fetch responses can have immutable headers. Preserve their body stream.
+    if (!(error instanceof TypeError) || response.status < 200) throw error;
+    const headers = new Headers(response.headers);
+    headers.set('X-Popot-Model', model);
+    return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
+  }
+}
+
+// Capture the leaf targets actually dispatched by this invocation. The native
+// response headers sometimes use an internal provider ID instead of its public alias.
 export function traceTargets(options, socketPath = process.env.POPOT_MODEL_ROUTE_SOCKET) {
   const sid = header(options.requestHeaders, 'x-popot-session-id');
   const root = header(options.requestHeaders, 'x-popot-root-session-id');
@@ -108,20 +129,10 @@ export function traceTargets(options, socketPath = process.env.POPOT_MODEL_ROUTE
         response = await options.handleSingleModel(body, model, target);
         attempt.failure = response.status >= 400 ? 'http_' + response.status : undefined;
       } catch (error) {
-        attempt.failure = error?.name === 'TimeoutError' ? 'timeout' :
-          error?.name === 'AbortError' ? 'aborted' : 'upstream_error';
+        attempt.failure = routeFailure(error);
         throw error;
       }
-      try {
-        response.headers.set('X-Popot-Model', model);
-        return response;
-      } catch (error) {
-        // Fetch responses can have immutable headers. Preserve their body stream.
-        if (!(error instanceof TypeError) || response.status < 200) throw error;
-        const headers = new Headers(response.headers);
-        headers.set('X-Popot-Model', model);
-        return new Response(response.body, {status: response.status, statusText: response.statusText, headers});
-      }
+      return withTargetHeader(response, model);
     },
     finishRoute: response => {
       if (attempts.length) {

@@ -73,3 +73,69 @@ class WorkerOwnershipTests(unittest.TestCase):
             recovery.reconcile(run)
             self.assertEqual(run.call_args.args, ('suspend', 'task', name))
             self.assertEqual(marker.read_text(), '')
+
+
+def test_owner_keeps_unconfirmed_marker_and_makes_claim_idempotent(tmp_path):
+    import pytest
+    ownership = WorkerOwnership(tmp_path)
+    name = 'popot-chat-' + 'e' * 16
+    with pytest.raises(ValueError, match='Invalid AX task name'):
+        ownership.claim('another-task')
+    ownership.claim(name)
+    try:
+        handle = ownership.handles[name]
+        ownership.claim(name)
+        assert ownership.handles[name] is handle
+        ownership.release(name, confirmed=False)
+        assert (tmp_path / name).is_file()
+    finally:
+        ownership.release(name)
+
+
+def test_claim_detects_a_marker_replaced_during_locking(tmp_path):
+    import pytest
+    path = tmp_path / ('popot-chat-' + 'a' * 16)
+    path.touch()
+    with patch('ax_local.api.worker_ownership.os.path.samefile', return_value=False):
+        with pytest.raises(FileNotFoundError):
+            WorkerOwnership._lock(path, 'r+')
+    with WorkerOwnership._lock(path, 'r+'):
+        assert path.is_file()
+
+
+def test_claim_retries_vanished_marker_but_not_vanished_directory(tmp_path):
+    import pytest
+    name = 'popot-chat-' + 'a' * 16
+    ownership = WorkerOwnership(tmp_path)
+    with patch.object(ownership, '_lock', side_effect=[FileNotFoundError, Mock()]) as lock:
+        ownership.claim(name)
+    assert lock.call_count == 2
+
+    def vanish(path, mode):
+        path.parent.rmdir()
+        raise FileNotFoundError(path)
+
+    root = tmp_path / 'disappearing'
+    ownership = WorkerOwnership(root)
+    with patch.object(ownership, '_lock', side_effect=vanish), pytest.raises(FileNotFoundError):
+        ownership.claim(name)
+
+
+def test_discovery_ignores_racing_marker_creation_and_inconclusive_status(tmp_path, caplog):
+    ownership = WorkerOwnership(tmp_path)
+    name = 'popot-chat-' + 'b' * 16
+    with patch.object(Path, 'touch', side_effect=FileExistsError):
+        ownership.adopt_legacy(name, lambda _session: True)
+    ownership.reconcile(Mock())
+    (tmp_path / name).touch()
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, 'not a task phase', ''))
+    ownership.reconcile(run)
+    assert run.call_args.args == ('describe', 'task', name)
+    run.side_effect = [subprocess.CompletedProcess([], 0, 'Phase: Running', ''),
+                       subprocess.CompletedProcess([], 1, '', 'not available')]
+    ownership.reconcile(run)
+    assert (tmp_path / name).exists()
+    assert 'orphan suspend failed' in caplog.text
+    absent = Mock()
+    WorkerOwnership(tmp_path / 'absent').reconcile(absent)
+    absent.assert_not_called()

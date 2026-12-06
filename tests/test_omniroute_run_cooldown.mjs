@@ -236,3 +236,43 @@ test('cooldown wraps only pinned gateway chunks and keeps requests without run h
   assert.equal((await scoped.handleSingleModel({}, 'provider/first')).status, 503);
   assert.equal(scoped.isModelAvailable('provider/first'), false);
 });
+
+test('route trace leaves unrecognized models alone and bounds displayed attempts', async () => {
+  const dispatched = [];
+  const traced = traceTargets({
+    requestHeaders: {'x-popot-session-id': 'a'.repeat(16)},
+    handleSingleModel: async (_, model) => {
+      dispatched.push(model);
+      return new Response(null, {status: 200});
+    },
+  }, '/tmp/unused-route-observer.sock');
+  const unrecognized = await traced.handleSingleModel({}, 'alias');
+  assert.equal(unrecognized.headers.get('X-Popot-Model'), null);
+  const successful = Array.from({length: 13}, (_, index) => 'provider/leaf-' + index);
+  let finalResponse;
+  for (const model of successful) finalResponse = await traced.handleSingleModel({}, model);
+  await traced.handleSingleModel({}, successful.at(-1));
+  traced.finishRoute(finalResponse);
+  assert.equal(finalResponse.headers.get('X-Popot-Route-Index'), '2');
+  assert.deepEqual(finalResponse.headers.get('X-Popot-Route').split(','), successful.slice(1));
+  assert.deepEqual(dispatched, ['alias', ...successful, successful.at(-1)]);
+});
+
+test('route trace handles rejected dispatches and does not clone an error response', async () => {
+  const traced = traceTargets({
+    requestHeaders: {'x-popot-session-id': 'a'.repeat(16), 'x-popot-route-ticket': 'invalid'},
+    handleSingleModel: async (_, model) => {
+      switch (model) {
+        case 'provider/canceled': throw new DOMException('Canceled', 'AbortError');
+        case 'provider/unknown': throw new Error('Upstream error');
+        default: return Response.error();
+      }
+    },
+  });
+  await assert.rejects(traced.handleSingleModel({}, 'provider/canceled'), {name: 'AbortError'});
+  await assert.rejects(traced.handleSingleModel({}, 'provider/unknown'), /Upstream error/);
+  await assert.rejects(traced.handleSingleModel({}, 'provider/error'), TypeError);
+  const response = new Response(null);
+  traced.finishRoute(response);
+  assert.equal(response.headers.get('X-Popot-Route-Reasons'), 'initial,aborted,upstream_error');
+});

@@ -82,20 +82,7 @@ def configure_delegation(server, roles, policy, runners):
             runner.delegation = server.delegation
 
 
-def make_server():
-    image = os.environ["AX_LOCAL_WORKER_IMAGE"]
-    profiles = json.loads((ROOT / "config" / "agents.json").read_text(encoding="utf-8"))
-    roles = load_roles(ROOT / "config" / "roles",
-                       {name: AgentProfile(**profile) for name, profile in profiles.items()})
-    if not roles:
-        raise ValueError("AX requires at least one configured role")
-    if RUNTIME['mcp']['default_role'] not in roles:
-        raise ValueError('mcp.default_role must name a configured role')
-    depth = AX_CONFIG['delegation']['max_depth'] if AX_CONFIG['delegation']['enabled'] else 0
-    if any(role_policy(config) for config in roles.values()) and WORKFLOW_POLICY['max_concurrent'] * (depth + 1) > AX_CONFIG['max_workers']:
-        raise ValueError('workflow concurrency/delegation depth exceeds worker capacity')
-    queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
-    runners, routes = {}, {}
+def _select_profiles(profiles, roles):
     configured_profiles = {config['agent'] for config in roles.values()}
     local_model_env = profiles.get('ollama_local', {}).get('model_env')
     if local_model_env and os.getenv(local_model_env, '').strip():
@@ -109,6 +96,10 @@ def make_server():
         configured_profiles.add(primary)
         for config in roles.values():
             config['agent'] = primary
+    return configured_profiles, primary
+
+
+def _configure_runners(configured_profiles, primary, profiles, image, queue, runners, routes):
     for name in sorted(configured_profiles):
         profile = profiles[name]
         model = profile_model(profile)
@@ -125,6 +116,34 @@ def make_server():
             context=AX_CONFIG['context'], proxy_token=token,
             model_parameters=profile.get('model_parameters'), worker_queue=queue,
             upstream_host=urlsplit(selected.base_url).hostname, model_provider=selected.name)
+
+
+def _session_store():
+    backend = os.getenv("AX_LOCAL_SESSION_BACKEND", AX_CONFIG["session_backend"])
+    if backend == "postgres":
+        from popot_agents.orchestrator.postgres_session_store import PostgresSessionStore
+        return PostgresSessionStore()
+    elif backend == "file":
+        return None
+    raise ValueError("AX_LOCAL_SESSION_BACKEND must be postgres or file")
+
+
+def make_server():
+    image = os.environ["AX_LOCAL_WORKER_IMAGE"]
+    profiles = json.loads((ROOT / "config" / "agents.json").read_text(encoding="utf-8"))
+    roles = load_roles(ROOT / "config" / "roles",
+                       {name: AgentProfile(**profile) for name, profile in profiles.items()})
+    if not roles:
+        raise ValueError("AX requires at least one configured role")
+    if RUNTIME['mcp']['default_role'] not in roles:
+        raise ValueError('mcp.default_role must name a configured role')
+    depth = AX_CONFIG['delegation']['max_depth'] if AX_CONFIG['delegation']['enabled'] else 0
+    if any(role_policy(config) for config in roles.values()) and WORKFLOW_POLICY['max_concurrent'] * (depth + 1) > AX_CONFIG['max_workers']:
+        raise ValueError('workflow concurrency/delegation depth exceeds worker capacity')
+    queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
+    runners, routes = {}, {}
+    configured_profiles, primary = _select_profiles(profiles, roles)
+    _configure_runners(configured_profiles, primary, profiles, image, queue, runners, routes)
     configure_harness2(roles, profiles, runners, routes)
     policy = AX_CONFIG["delegation"]
     for name, config in roles.items():
@@ -141,14 +160,7 @@ def make_server():
                 "requirements and checks, or a readable repository/ref/PR. If the tool is absent "
                 "or a review fails, explicitly report that limitation. Do not claim delegation "
                 "or approval without a successful delegate_task result.")
-    backend = os.getenv("AX_LOCAL_SESSION_BACKEND", AX_CONFIG["session_backend"])
-    if backend == "postgres":
-        from popot_agents.orchestrator.postgres_session_store import PostgresSessionStore
-        store = PostgresSessionStore()
-    elif backend == "file":
-        store = None
-    else:
-        raise ValueError("AX_LOCAL_SESSION_BACKEND must be postgres or file")
+    store = _session_store()
     server = create_server(
         runners,
         host=os.getenv("AX_LOCAL_BIND_HOST", "127.0.0.1"),

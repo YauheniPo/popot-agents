@@ -682,3 +682,27 @@ class ConfigPathSafetyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_eval_variant_names_are_validated_before_provisioning():
+    import pytest
+    from ax_local.omniroute import gateway_eval_models
+
+    for model, detail in ((42, 'must be strings'), ('nvidia/*', 'explicit provider/model'),
+                          ('unknown/model', 'Unknown eval provider')):
+        with pytest.raises(ProvisionError, match=detail):
+            gateway_eval_models({'x-evals': {'variants': [{'model': model}]}}, {})
+
+
+def test_connection_conflicts_do_not_reassign_managed_name_or_endpoint():
+    import pytest
+    from ax_local.omniroute import existing_connections
+
+    config = {'sophea': {'name': 'managed', 'node': {'baseUrl': 'https://provider.test/v1'}}}
+    before = {'providerConnections': [{'name': 'managed', 'provider': 'unrelated'}]}
+    with pytest.raises(ProvisionError, match='belongs to another provider'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})
+    before['providerConnections'][0].update(provider='custom',
+        providerSpecificData={'baseUrl': 'https://different.test/v1'})
+    with pytest.raises(ProvisionError, match='unexpected endpoint settings'):
+        existing_connections(before, config, {'sophea': 'fixture'}, {'sophea': 'custom'})

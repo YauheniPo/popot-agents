@@ -40,6 +40,26 @@ SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
 
+COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
+
+
+def _publication_observation_fields(r, fields):
+    push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
+            and r.get('status') == 'observed' and r.get('exitCode') == 0)
+    head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
+            and r.get('status') == 'observed' and COMMIT_SHA.fullmatch(r.get('revision', '')))
+    checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
+              and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
+              and ('revision' not in r or COMMIT_SHA.fullmatch(r['revision'])))
+    scoped = (re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
+              and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
+    if push or scoped and checks:
+        return fields | {'exitCode', 'summary'}
+    if scoped and head:
+        return fields
+    return None
+
+
 def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
@@ -50,25 +70,16 @@ def _revision_observations(saved):
         if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
             continue
         if (r.get('kind') == 'checks' and r.get('tool') in {'bash', 'run_checks'}
-                and isinstance(r.get('revision'), str) and re.fullmatch(r'[a-f0-9]{40}', r['revision'])):
+                and isinstance(r.get('revision'), str) and COMMIT_SHA.fullmatch(r['revision'])):
             check_fields = {'kind', 'source', 'status', 'revision', 'runId', 'callId', 'observedAt', 'tool',
                             'command', 'commandSha256', 'commandTruncated', 'outputSha256', 'exitCode', 'summary',
                             'workingTreeClean', 'skipCount', 'skippedTests', 'skipsTruncated',
                             'unknownSkipReasons', 'outcomeUnknown'}
             observations.append({**{key: r[key] for key in check_fields if key in r}, 'sourceSessionId': saved['sessionId']})
             continue
-        push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
-                and r.get('status') == 'observed' and r.get('exitCode') == 0)
-        head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
-                and r.get('status') == 'observed' and re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')))
-        checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
-                  and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
-                  and ('revision' not in r or re.fullmatch(r'[a-f0-9]{40}', r['revision'])))
-        scoped = (re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
-                  and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
-        if not (push or scoped and (head or checks)):
+        selected = _publication_observation_fields(r, fields)
+        if selected is None:
             continue
-        selected = fields | {'exitCode', 'summary'} if push or checks else fields
         observations.append({**{key: r[key] for key in selected if key in r}, 'sourceSessionId': saved['sessionId']})
     return observations[-MAX_RECEIPTS:]
 
@@ -950,7 +961,7 @@ class DelegationService:
                     raise A2AError('Stored repository handoff is invalid: ' + str(exc)) from None
         if not isinstance(assignment, str) or len(assignment) > RUNTIME['limits']['message_chars']:
             raise A2AError('invalid delegated assignment')
-        if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9]{40}',revision)):
+        if revision is not None and (not isinstance(revision, str) or not COMMIT_SHA.fullmatch(revision)):
             raise A2AError('invalid target revision')
         dependencies = extra.get('depends_on',[])
         if not isinstance(dependencies,list) or len(dependencies)>16 or any(

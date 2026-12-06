@@ -568,3 +568,33 @@ class WorkflowStabilityTests(unittest.TestCase):
                  'observedAt':'2026-11-01T13:00:00Z'}
         self.assertEqual(acceptance_revision(children,[foreign,unbound],target),'2'*40)
         self.assertEqual(acceptance_revision(children,[unbound]),'6'*40)
+
+
+def test_combined_test_and_push_receipt_is_scoped_and_failed_readback_degrades_claimed_pass():
+    from unittest.mock import patch
+    from tests.test_harness_loops import tool_call
+
+    helper = reliability.AgentReliabilityTests()
+    url = 'https://github.com/example/repo/pull/42'
+    name = 'mcp__github__pull_request_read'
+    schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+        'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+    state = {'messages': [{'role': 'user', 'content': url}], 'outcome': {'status': 'partial'}}
+    report = json.loads(helper.result()['content'])
+    report['verification_status'] = 'passed'
+    output = 'exit_code=0\n1 passed\n   aaaaaaa..bbbbbbb  HEAD -> feature\n'
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=output), \
+         patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+         patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=RuntimeError('unavailable')) as read:
+        _, state, _ = helper.run_sequence([
+            {'tool_calls': [tool_call('publish', 'bash', {'command': 'python -m pytest -q && git push origin HEAD:feature'})]},
+            {'tool_calls': [tool_call('calculation', 'calculate', {'expression': '1 + 1'})]},
+            {'content': json.dumps(report)}], state=state,
+            role={'tools': ['bash', 'calculate'], 'permissions': {'shell': True}, 'mcpServers': {'github': {}}},
+            run_context={'authorization': [url]})
+    read.assert_called_once()
+    publication = next(receipt for receipt in state['tool_evidence'] if receipt['kind'] == 'publication')
+    assert publication['repository'] == 'example/repo'
+    assert publication['pullRequest'] == 42
+    assert state['outcome']['reason'] == 'publication_readback_missing'
+    assert 'verification_status' not in state['outcome']
