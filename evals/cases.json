@@ -21,6 +21,7 @@
   },
   {
     "id": "delegation",
+    "contract_version": 2,
     "role": "planner",
     "task": "Perform one real delegation to qa_engineer. Ask it to create /workspace/artifacts/handoff.txt with exactly CHILD_HANDOFF_OK followed by a newline and verify its bytes with a real local command. The child workspace is separate. Wait for its result, obtain the actual artifact, and save the exact returned content as /workspace/artifacts/handoff.txt in your own workspace. Return the child's session ID and the artifact using the native result contract. This is an isolated handoff test: no code implementation, extra delegates, external calls, commits or publication."
   },

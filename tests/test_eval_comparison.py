@@ -94,6 +94,19 @@ class EvalComparisonTests(unittest.TestCase):
         self.assertEqual(metrics['coordination_turns'], 1)
         self.assertIsNone(metrics['total_tokens'])
 
+    def test_request_diagnostics_distinguish_timeouts_and_truncated_provider_replies(self):
+        from evals.metrics import measure
+        row = {'passed': False, 'elapsed_seconds': 1}
+        events = [{'event': name} for name in ('model_timeout', 'model_http_error',
+                  'model_transport_error', 'final_result_invalid', 'worker_capacity_wait')]
+        metrics = measure(row, events, finish_reasons=['length', None, 'stop'])
+        for name in ('model_timeouts', 'model_http_errors', 'model_transport_errors',
+                     'truncated_responses', 'format_errors', 'worker_capacity_waits'):
+            self.assertEqual(metrics[name], 1, name)
+        self.assertEqual(metrics['request_errors'], 3)
+        self.assertIsNone(measure(row, events)['truncated_responses'])
+        self.assertEqual(measure(row, events, finish_reasons=['stop'])['truncated_responses'], 0)
+
     def test_request_count_keeps_gateway_retries_and_attempts_missing_from_receipts(self):
         from evals.metrics import measure
         row = {'passed': False, 'elapsed_seconds': 1, 'gateway_calls': [

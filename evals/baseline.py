@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -88,7 +89,7 @@ def _failed_read(events, path):
                  and event.get('agent_session_id') == first.get('agent_session_id')), None)
 
 
-def evaluate(case_id, outcome, events, observed):
+def evaluate(case_id, outcome, events, observed, *, contract_version=2):
     checks = {}
     files = {}
     try:
@@ -115,6 +116,9 @@ def evaluate(case_id, outcome, events, observed):
     elif case_id == 'delegation':
         checks['handoff_artifact'] = files.get('handoff.txt') == b'CHILD_HANDOFF_OK\n'
         checks['child_artifact'] = observed.get('child_artifact') is True
+        if contract_version >= 2:
+            checks['single_qa_delegation'] = observed.get('single_qa_delegation') is True
+            checks['returned_child_session'] = observed.get('returned_child_session') is True
     elif case_id == 'session_resume':
         try:
             checks['persisted_state'] = json.loads(files.get('state.json', b'null')) == {'counter': 2}
@@ -276,7 +280,19 @@ def inspect_result(server, sid):
         return json.load(response)
 
 
-def observe(server, sid, case_id, outcome):
+def delegation_observation(work, sid, answer):
+    tasks = work.get('tasks', [])
+    children = [t for t in tasks if t.get('parentSessionId') == sid
+                and re.fullmatch(r'[a-f0-9]{16}', t.get('sessionId', ''))]
+    ids = [t['sessionId'] for t in children]
+    reported = re.findall(r'(?<![a-fA-F0-9])[a-f0-9]{16}(?![a-fA-F0-9])', answer or '')
+    return {'child_ids': ids,
+            'single_qa_delegation': (work.get('taskCount') == 2 and len(children) == 1
+                                     and children[0].get('role') == 'qa_engineer'),
+            'returned_child_session': any(sid in reported for sid in ids)}
+
+
+def observe(server, sid, case_id, outcome, answer=''):
     observed = {}
     if case_id == 'code_fix':
         source = next((a for a in outcome.get('artifacts', []) if a.get('name') == 'pagination.py'), None)
@@ -290,11 +306,10 @@ def observe(server, sid, case_id, outcome):
             observed.update(independent_tests=checked.returncode == 0 and checked.stdout.strip() == 'INDEPENDENT_PAGINATION_OK',
                             independent_exit_code=checked.returncode, independent_output=checked.stdout[-2000:])
     if case_id == 'delegation':
-        children = [t['sessionId'] for t in inspect_result(server, sid)['work']['tasks'] if t.get('parentSessionId') == sid]
-        observed['child_ids'] = children
+        observed.update(delegation_observation(inspect_result(server, sid)['work'], sid, answer))
         observed['child_artifact'] = any(
             a.get('name') == 'handoff.txt' and a.get('content') == 'CHILD_HANDOFF_OK\n'
-            for child in children for a in validate_artifacts(inspect_result(server, child).get('artifacts') or []))
+            for child in observed['child_ids'] for a in validate_artifacts(inspect_result(server, child).get('artifacts') or []))
     return observed
 
 
@@ -369,7 +384,7 @@ def main():
                         result['saved_chat'] = saved
                         outcome = saved.get('outcome') or result.get('outcome') or {}
                         outcome = {**outcome, 'artifacts': saved.get('artifacts') or outcome.get('artifacts', [])}
-                        observed = observe(server, sid, case['id'], outcome)
+                        observed = observe(server, sid, case['id'], outcome, result.get('answer'))
                     else:
                         outcome = result.get('outcome') or {}
                 except Exception as exc:
@@ -377,7 +392,7 @@ def main():
                     outcome = {'status': 'failed'}
                     result['runner_error'] = {'type': type(exc).__name__, 'message': str(exc)[:500]}
                 finished = time.time_ns()
-                scored = evaluate(case['id'], outcome, events, observed)
+                scored = evaluate(case['id'], outcome, events, observed, contract_version=case.get('contract_version', 1))
                 row = {'case_id': case['id'], 'repetition': repetition + 1, 'session_id': sid,
                        'role': case['role'], 'started_at_ns': start, 'finished_at_ns': finished,
                        'elapsed_seconds': (finished - start) / 1e9, 'tokens': None,

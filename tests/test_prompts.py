@@ -172,6 +172,13 @@ class PromptConfigTests(unittest.TestCase):
                      'project_analyses', 'does not prove'):
             self.assertIn(text, inspection)
 
+    def test_sonar_pr_repair_starts_from_bounded_findings(self):
+        from popot_agents.prompts import render_prompt
+        inspection = render_prompt('tools/inspection')
+        for text in ('/api/issues/search', 'pullRequest=<number>', 'small pages',
+                     'checkpoint a focused correction before waiting'):
+            self.assertIn(text, inspection)
+
     def test_exported_reports_cannot_claim_a_newer_revision_than_the_assessment(self):
         from popot_agents.prompts import render_prompt
         contract = render_prompt('reporting/result_contract', artifact_count_limit=16,

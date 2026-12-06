@@ -314,8 +314,8 @@ class BaselineTests(unittest.TestCase):
                    'trace_file': 'delegation-1.jsonl', 'elapsed_seconds': 1,
                    'outcome': {'status': 'completed', 'artifacts': [delivered]},
                    'observed': {'child_artifact': False},
-                   'result': {'saved_chat': {'work': {'tasks': [
-                       {'sessionId': child, 'parentSessionId': root}]}}}}
+                   'result': {'answer': child, 'saved_chat': {'work': {'taskCount': 2, 'tasks': [
+                       {'sessionId': child, 'parentSessionId': root, 'role': 'qa_engineer'}]}}}}
             calls = [{'root_session_id': root, 'tokens': 7, 'requested_model': 'cloud/fixed',
                       'model': 'fixed', 'provider': 'cloud'}]
             scored = enrich({'results': [row]}, calls, directory, {'primary_model': 'cloud/fixed'})
@@ -408,7 +408,19 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(evaluate('session_resume', output, events, {})['passed'])
         delegated = {'status': 'completed', 'artifacts': [artifact('handoff.txt', b'CHILD_HANDOFF_OK\n')]}
         self.assertFalse(evaluate('delegation', delegated, [], {})['passed'])
-        self.assertTrue(evaluate('delegation', delegated, [], {'child_artifact': True})['passed'])
+        from evals.baseline import delegation_observation
+        root, sid = 'a' * 16, 'b' * 16
+        child = {'role': 'qa_engineer', 'sessionId': sid, 'parentSessionId': root}
+        for tasks, count, answer, expected in (([child], 2, sid, True), ([child], 2, '', False),
+                ([child], 2, sid + 'abc', False),
+                ([child, {**child, 'sessionId': 'c' * 16}], 3, sid, False), ([child], 3, sid, False),
+                ([{**child, 'role': 'planner'}], 2, sid, False)):
+            observed = delegation_observation({'taskCount': count, 'tasks': tasks}, root, answer)
+            observed['child_artifact'] = True
+            score = evaluate('delegation', delegated, [], observed)
+            self.assertEqual(score['passed'], expected)
+            self.assertEqual(score['false_completion'], not expected)
+        self.assertTrue(evaluate('delegation', delegated, [], {'child_artifact': True}, contract_version=1)['passed'])
 
     def test_summary_keeps_failures_in_denominator_and_unknown_usage_unknown(self):
         results = [{'passed': True, 'false_completion': False, 'elapsed_seconds': 10, 'tokens': None},

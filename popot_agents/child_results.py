@@ -1,5 +1,6 @@
 """Reconcile child reports while preserving unrelated assignments and evidence."""
 
+import hashlib
 import json
 import re
 from copy import deepcopy
@@ -10,7 +11,13 @@ from popot_agents.progress import redact_text
 from popot_agents.work_evidence import child_resolution, MAX_RECEIPTS
 
 
-_UPSTREAM_RETRY_ERRORS = frozenset(f'model endpoint returned HTTP {status}' for status in (502, 503, 504))
+_UPSTREAM_RETRY_ERRORS = {
+    'model endpoint returned HTTP 502', 'model endpoint returned HTTP 503', 'model endpoint returned HTTP 504',
+    'model endpoint is unreachable', 'model connection reset before a complete response',
+    'model response interrupted before a complete response', 'model request timed out',
+}
+_MODEL_TIMEOUT = re.compile(r'model request timed out \(round=\d+, socket timeout=\d+\.\d+s, '
+                            r'elapsed=\d+\.\d+s, attempt=\d+/\d+\)')
 _UPSTREAM_OUTAGE_REASONS = {
     'model_request_failed', 'artifact_export_failed', 'invalid_final_result',
     'workflow_no_progress', 'workflow_turn_limit',
@@ -33,6 +40,34 @@ _COPY_ACTION = re.compile(
     r"скопир(?:уй|уйте|овать))\b", re.I)
 _CHILD_SOURCE = re.compile(r'\b(?:child|returned|полученн\w*|дочерн\w*)\b', re.I)
 _EXACT_COPY = re.compile(r'\b(?:exact|unchanged|byte[- ]for[- ]byte|verbatim|точн\w* копи\w*|без изменений|побайтно)\b', re.I)
+
+# Recognize a literal single-line deliverable, not arbitrary prose or code.
+# A child-only creation request is a parent obligation only for a requested copy.
+_LITERAL_LINE = re.compile(
+    r'(?:^|(?<=[.!?])[^\S\n]+)(?P<delegated>ask (?:it|the child) to )?'
+    r'(?:create|write) (?:the file )?[`"]?(?:/workspace/)?artifacts/(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,199})[`"]?'
+    r'(?: in (?:your|the)(?: own)?(?: \(child\))? workspace)?'
+    r' (?:with|containing) exactly (?:the text )?'
+    r'(?:"(?P<quoted>[^"\\\r\n]+)"|`(?P<code>[^`\\\r\n]+)`|(?P<token>[\w.-]+))'
+    r' followed by (?:a single|one|a) newline(?: character)?'
+    r'(?=$|\.(?:\s|$)| \(\d+ bytes?\b|(?:,? (?:then|and) |, )verify\b)', re.I | re.M)
+
+
+def _literal_lines(messages):
+    lines = {}
+    for message in messages:
+        text = message.get('content')
+        if message.get('role') not in {'user', 'assigning_agent'} or not isinstance(text, str):
+            continue
+        # A later instruction for the same path can replace the original literal.
+        for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
+            if re.match(r'(?:replace|rewrite|change|update|delete|remove)\b', clause, re.I):
+                for path in _ARTIFACT_PATH.finditer(clause):
+                    lines.pop(path[1].removesuffix('.'), None)
+        for match in _LITERAL_LINE.finditer(text):
+            value = match['quoted'] or match['code'] or match['token']
+            lines[match['name']] = (value + '\n', bool(match['delegated']))
+    return lines
 
 
 def _requested_copies(messages, exported_names):
@@ -76,6 +111,15 @@ def _outage_receipts(outcome):
     return {receipt for item in evidence if (receipt := _outage_receipt(item)) is not None}
 
 
+def _outage_errors(outcome):
+    errors = outcome.get('errors')
+    if not isinstance(errors, list) or not all(isinstance(item, str) for item in errors):
+        return set()
+    # A final request may lack time after an outage consumed the working turn.
+    return {'model request timed out' if _MODEL_TIMEOUT.fullmatch(item) else item for item in errors
+            if item != 'Insufficient model request budget'}
+
+
 def model_outage_recovery(failure):
     """Identify a retained child whose provider outage interrupted local work."""
     if not failure.get('resumable') or failure.get('pending'):
@@ -83,10 +127,7 @@ def model_outage_recovery(failure):
     outcome = failure.get('outcome', {})
     if outcome.get('reason') not in _UPSTREAM_OUTAGE_REASONS:
         return False
-    errors = outcome.get('errors')
-    if not isinstance(errors, list) or not all(isinstance(item, str) for item in errors):
-        return False
-    reported = set(errors)
+    reported = _outage_errors(outcome)
     return bool(reported & _UPSTREAM_RETRY_ERRORS and reported <= _UPSTREAM_RETRY_ERRORS | _OUTAGE_COMPANION_ERRORS)
 
 
@@ -111,11 +152,11 @@ def child_recovery_allowed(failure, used, limit):
             return True
         outcome = failure['outcome']
         previous = failure.get('previous_failure', {}).get('outcome', {})
+        reported = _outage_errors(outcome)
         # If the provider alone stopped both activations, requiring new tool
         # output would make the remaining attempt unreachable.
         if (used == 1 and previous.get('reason') in _UPSTREAM_OUTAGE_REASONS
-                and outcome['errors'] == previous.get('errors')
-                and set(outcome['errors']) <= _UPSTREAM_RETRY_ERRORS):
+                and reported == _outage_errors(previous) and reported <= _UPSTREAM_RETRY_ERRORS):
             return True
         return _has_new_outage_receipts(failure, outcome, previous)
     return False
@@ -243,11 +284,15 @@ class ChildResults:
         """Compare exact handoffs with this turn's verified parent export."""
         expected = dict(self.copied_artifacts)
         exported_names = {a['name'] for _, a in self._exports() if isinstance(a.get('name'), str)}
-        if exported_names:
-            for name in _requested_copies(messages, exported_names):
-                expected.setdefault(name, None)
-        for name, receipt in expected.items():
-            if receipt is None:
+        literals = _literal_lines(messages)
+        for name in _requested_copies(messages, exported_names | literals.keys()):
+            expected.setdefault(name, None)
+        local_literals = {name: content for name, (content, delegated) in literals.items()
+                          if not delegated or name in expected}
+        for name in dict.fromkeys([*expected, *local_literals]):
+            receipt = expected.get(name)
+            content = local_literals.get(name)
+            if name in expected and receipt is None:
                 try:
                     source, artifact = self.artifact(name, text_only=False)
                 except ValueError as exc:
@@ -256,7 +301,18 @@ class ChildResults:
                 receipt = {'session_id': source, 'sha256': artifact['sha256']}
                 if 'encoding' in artifact:
                     receipt['encoding'] = artifact['encoding']
-            if exported.get(name, {}).get('sha256') != receipt['sha256']:
+            if content is not None:
+                data = content.encode('utf-8')
+                digest = hashlib.sha256(data).hexdigest()
+                if receipt and receipt['sha256'] != digest:
+                    yield name, (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
+                                 f'Correct the source to the requested UTF-8 literal including its final LF '
+                                 f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
+                    continue
+                if not receipt and exported.get(name, {}).get('sha256') != digest:
+                    yield name, (f'Write the requested UTF-8 literal including its final LF to artifacts/{name} '
+                                 f'and verify its {len(data)} bytes (SHA-256 {digest}).')
+            if receipt and exported.get(name, {}).get('sha256') != receipt['sha256']:
                 method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
                 yield name, (f"Restore artifacts/{name} from child {receipt['session_id']} "
                              f"using {method}. Expected SHA-256 {receipt['sha256']}.")

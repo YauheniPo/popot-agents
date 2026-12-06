@@ -1,5 +1,5 @@
 """Provisioned experiment overview; Phoenix retains detailed task evidence."""
-from evals.metrics import METRICS
+from evals.metrics import DIAGNOSTIC_METRICS, METRICS
 
 
 METRIC_HELP = {
@@ -204,6 +204,25 @@ def dashboard():
     ]:
         sections.append((title, [metric_panels[name] for name in metrics]))
     sections.append(('Параметры и ссылки', [[panels[-1]]]))
+    diagnostics = '|'.join(DIAGNOSTIC_METRICS)
+    problem_table = {
+        'id': 1021, 'type': 'table', 'title': 'Причины сбоев и ожиданий', 'datasource': datasource,
+        'description': 'Среднее число событий на прогон. Обрезание считается по finish_reason=length '
+            'и может совпасть с таймаутом одного запроса. При неполных трассах это нижняя оценка. '
+            'Пропуск данных в серии оставляет метрику неизвестной.',
+        'targets': [{'refId': 'A', 'instant': True, 'format': 'table',
+            'expr': unique(f'last_over_time(popot_eval_value{{{selected},metric=~"{diagnostics}"}}[$__range])')}],
+        'fieldConfig': {'defaults': {'noValue': 'нет данных'}, 'overrides': [
+            {'matcher': {'id': 'byName', 'options': 'Показатель'}, 'properties': [
+                {'id': 'mappings', 'value': [{'type': 'value', 'options': {
+                    key: {'text': value} for key, value in DIAGNOSTIC_METRICS.items()}}]}]},
+        ]},
+        'transformations': [{'id': 'organize', 'options': {
+            'includeByName': {'experiment': True, 'metric': True, 'Value': True},
+            'renameByName': {'experiment': 'Эксперимент', 'metric': 'Показатель', 'Value': 'На прогон'},
+            'indexByName': {'experiment': 0, 'metric': 1, 'Value': 2}}}],
+    }
+    next(rows for title, rows in sections if title == 'Ошибки и повторы').append([problem_table])
     coverage = []
     for metric, label in [('judge', 'Полнота оценок judge'), ('self', 'Полнота самооценки')]:
         known = unique(f'last_over_time(popot_eval_progress{{{selected},metric="{metric}_scored_runs"}}[$__range])')

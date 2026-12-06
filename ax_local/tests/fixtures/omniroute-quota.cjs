@@ -31,7 +31,7 @@ globalThis.fetch = async function (input, init) {
     return Response.json({error: 'temporary provider failure'}, {status: 503});
   }
   if ((paid && !prompt.includes('paid-available')) ||
-      (url.hostname === 'integrate.api.nvidia.com' && prompt.includes('free-primary-unavailable'))) {
+      (url.hostname === 'openrouter.ai' && prompt.includes('free-primary-unavailable'))) {
     return new Response(JSON.stringify({ error: 'you have reached your monthly usage limit' }), {
       status: 429, headers: { 'Content-Type': 'application/json' },
     });
@@ -43,7 +43,7 @@ globalThis.fetch = async function (input, init) {
       JSON.stringify({messages: body.messages, tools: body.tools}) : prompt.includes('run-cooldown-probe') ?
       body.model : prompt.includes('quota-repeat-probe') ?
       'OLLAMA_CALLS=' + paidCalls : paid ? 'PAID_OK' :
-      url.hostname === 'integrate.api.nvidia.com' ? 'FREE_PRIMARY_OK' : 'FREE_SECONDARY_OK' }, finish_reason: 'stop' }],
+      url.hostname === 'openrouter.ai' ? 'FREE_PRIMARY_OK' : 'FREE_SECONDARY_OK' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
   }), { headers: { 'Content-Type': 'application/json' } });
 };

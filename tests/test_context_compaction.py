@@ -3,6 +3,34 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_request_archives_old_exchanges_with_large_assistant_arguments(self):
+        import io
+        from unittest.mock import patch
+        from popot_agents.worker import http_harness as harness
+
+        scope = {'role': 'user', 'content': 'Do not publish. Verify the current SHA.'}
+        policy = {'role': 'system', 'content': 'Preserve user authorization.'}
+        messages = [policy, scope]
+        for i in range(10):
+            messages.extend([{'role': 'assistant', 'tool_calls': [{'id': str(i), 'function': {
+                'name': 'write_file', 'arguments': json.dumps({'content': str(i) * 4000})}}]},
+                {'role': 'tool', 'tool_call_id': str(i), 'content': 'saved'}])
+        with patch.dict(harness.os.environ, {'HARNESS_BASE_URL': 'http://example.test/v1', 'HARNESS_MODEL': 'test'}), \
+             patch.object(harness, 'HISTORY_BUDGET_CHARS', 10000), \
+             patch.object(harness, 'save_tool_output', return_value='.tool-results/' + 'a' * 32 + '.txt') as save, \
+             patch.object(harness.request, 'urlopen',
+                          return_value=io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')) as opened:
+            self.assertEqual(harness.run_http(messages), 'ok')
+        sent = json.loads(opened.call_args.args[0].data)['messages']
+        self.assertIn(policy, sent)
+        self.assertIn(scope, sent)
+        self.assertEqual(sent[-2:], messages[-2:])
+        self.assertLessEqual(len(json.dumps(sent)), 10000)
+        archived = json.loads(save.call_args.args[0])
+        self.assertIn(messages[2], archived)
+        self.assertIn(messages[3], archived)
+        self.assertNotIn(messages[-1], archived)
+
     def test_historical_review_checkpoint_pairs_are_archived_with_latest_kept(self):
         from popot_agents.worker.context import compact_tool_results
         scope = {'role': 'user', 'content': 'Keep all acceptance criteria and do not publish'}

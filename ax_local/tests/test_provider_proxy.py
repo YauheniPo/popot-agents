@@ -2,6 +2,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stderr
+from http.client import IncompleteRead
 from urllib.error import URLError
 from unittest.mock import Mock, patch
 
@@ -179,6 +180,21 @@ class ProviderProxyTests(unittest.TestCase):
                 self.assertEqual(event['provider'], 'openrouter')
                 self.assertNotIn('private-key', logs.getvalue())
                 self.assertNotIn('capability', logs.getvalue())
+
+    def test_interrupted_upstream_response_returns_retryable_gateway_error(self):
+        selected = resolve_provider('openrouter', 'example/model', self.profiles,
+                                    {'OPENROUTER_API_KEY': 'fixture-key'})
+        for failure in (IncompleteRead(b'{'), None):
+            response = io.BytesIO(b'{')
+            response.status = 200
+            response.length = 5  # HTTPResponse.read(size) can hit EOF without raising.
+            with self.subTest(failure=failure), \
+                 patch('ax_local.api.provider_proxy.request.urlopen', return_value=response,
+                       side_effect=failure), redirect_stderr(io.StringIO()) as logs:
+                result = dispatch_request({'capability': selected}, '/v1/chat/completions',
+                                          'Bearer capability', b'{"model":"example/model"}')
+                self.assertEqual(result, (502, b'{}'))
+                self.assertEqual(json.loads(logs.getvalue())['event'], 'model_upstream_error')
 
     def test_proxy_handles_disconnected_client_at_headers_or_body(self):
         with patch('ax_local.api.provider_proxy.ThreadingHTTPServer') as server, \

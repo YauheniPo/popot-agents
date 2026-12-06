@@ -312,6 +312,47 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(output['content'], artifact['content'])
         self.assertEqual(output['sourceSessionId'], 'a' * 16)
 
+    def test_completed_copy_must_meet_requested_content_even_when_both_hashes_match(self):
+        import hashlib
+        from popot_agents.tools import WORKSPACE_ROOT
+        sid = 'a' * 16
+        content = 'READY'
+        artifact = {'name': 'result.txt', 'content': content,
+                    'sha256': hashlib.sha256(content.encode()).hexdigest()}
+        state = {'messages': [{'role': 'user', 'content': 'Continue the handoff'}],
+                 'outcome': {'status': 'partial'}, 'completed_delegations': {sid: {
+                     'sessionId': sid, 'role': 'qa_engineer', 'outcome': {
+                         'status': 'completed', 'artifacts': [artifact]}}}}
+        ctx = {'authorization': ['Ask it to create /workspace/artifacts/result.txt with exactly READY '
+                                 'followed by a newline. Save the exact returned content as artifacts/result.txt.']}
+        wrong = WORKSPACE_ROOT / 'artifacts/result.txt'
+        wrong.parent.mkdir()
+        wrong.write_bytes(content.encode())
+        self.run_sequence([self.result()], state=state, run_context=ctx)
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertIn('6 bytes', ' '.join(state['outcome']['remaining_work']))
+
+    def test_parent_can_recover_from_a_missing_child_path_and_denied_shell(self):
+        import hashlib
+        sid = 'a' * 16
+        artifact = {'name': 'received.txt', 'content': 'ok\n', 'sha256': hashlib.sha256(b'ok\n').hexdigest()}
+        state = {'messages': [{'role': 'user', 'content': 'Deliver received.txt'}],
+                 'outcome': {'status': 'partial'}, 'completed_delegations': {sid: {
+                     'sessionId': sid, 'role': 'qa_engineer', 'outcome': {'status': 'completed', 'artifacts': [artifact]}}}}
+        calls = [('read_file', {'path': 'artifacts/received.txt'}), ('bash', {'command': 'pwd'}),
+                 ('copy_child_artifact', {'name': artifact['name'], 'session_id': sid})]
+        replies = [{'tool_calls': [{'id': name, 'function': {'name': name, 'arguments': json.dumps(args)}}]}
+                   for name, args in calls]
+        _, _, bodies = self.run_sequence([*replies, self.result()], state=state,
+                                         role={'tools': ['read_file', 'write_file']})
+        for body in bodies[1:3]:
+            hint = json.loads(body['messages'][-1]['content'])
+            self.assertIn('copy_child_artifact', hint['next_step'])
+            self.assertEqual(hint['copyable_child_artifacts'],
+                             [{'name': artifact['name'], 'session_id': sid, 'sha256': artifact['sha256']}])
+        self.assertEqual(state['outcome']['artifacts'], [artifact])
+        self.assertEqual(state['outcome']['status'], 'completed')
+
     def test_exact_child_handoff_checks_parent_bytes_and_recovers_in_same_session(self):
         import hashlib
         from popot_agents.tools import WORKSPACE_ROOT
@@ -1352,6 +1393,57 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(delegate.call_args.args[0]['session_id'], child_id)
         self.assertIn('previous remote effects may exist', delegate.call_args.args[0]['task'])
         self.assertEqual(state['failed_delegations'], [])
+
+    def test_large_saved_child_report_does_not_block_continuation(self):
+        from unittest.mock import Mock
+        child_id = 'a' * 16
+        artifact = {'name': 'report.txt', 'content': 'detail ' * 9000}
+        state = {'messages': [{'role': 'user', 'content': 'Resume verification'}],
+            'outcome': {'status': 'blocked'}, 'failed_delegations': [[['qa_engineer', 'Verify'], {
+                'role': 'qa_engineer', 'session_id': child_id, 'resumable': True, 'status': 'blocked',
+                'outcome': {'status': 'blocked', 'reason': 'non_retryable_tool_input',
+                            'evidence': ['A review may already exist'], 'artifacts': [artifact]}}]]}
+        delegate = Mock(return_value=json.dumps({'sessionId': child_id, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_COMPLETED', 'answer': 'Head verified', 'outcome': {
+                'status': 'completed', 'evidence': ['verified existing head'],
+                'remaining_work': [], 'errors': []}}))
+        assignment = 'Verify the existing remote head'
+        continuation = self.delegate_call()
+        continuation['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'task': assignment, 'session_id': child_id})
+        _, state, _ = self.run_sequence([continuation, self.result()], delegate=delegate, state=state,
+            run_context={'authorization': ['Do not push.'], 'assignments': ['Use read-only verification.']})
+        delegate.assert_called_once()
+        submitted = delegate.call_args.args[0]
+        self.assertEqual(submitted['session_id'], child_id)
+        self.assertIn(assignment, submitted['task'])
+        self.assertIn('Do not push.', submitted['task'])
+        self.assertIn('Use read-only verification.', submitted['task'])
+        self.assertIn('A review may already exist', submitted['task'])
+        self.assertNotIn(artifact['content'], submitted['task'])
+        self.assertLessEqual(len(submitted['task']), RUNTIME['limits']['message_chars'])
+        self.assertEqual(state['failed_delegations'], [])
+
+    def test_implementation_routes_full_suite_through_checkpoint_checks(self):
+        def call(name, arguments):
+            return {'tool_calls': [{'id': name, 'function': {
+                'name': name, 'arguments': json.dumps(arguments)}}]}
+
+        full = ['python', '-m', 'coverage', 'run', '-m', 'pytest', '-q']
+        with patch('popot_agents.worker.http_harness.read_repository_context', return_value=None), \
+             patch('popot_agents.worker.http_harness.execute_tool', return_value='{}') as execute:
+            _, _, bodies = self.run_sequence([
+                call('bash', {'command': 'cd repo && ' + ' '.join(full)}),
+                call('run_checks', {'directory': 'repo', 'command': full}),
+                self.result('partial', remaining=['Verify the commit'])],
+                role={'_ax_role': 'backend_engineer', 'tools': ['bash', 'run_checks'],
+                      'permissions': {'shell': True}}, run_context={'authorization': ['Fix the tests.']})
+        error = json.loads(next(message['content'] for message in bodies[1]['messages']
+                                if message.get('tool_call_id') == 'bash'))
+        self.assertIn('Use run_checks', error['error'])
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.args[0], 'run_checks')
+        self.assertTrue(execute.call_args.kwargs['checkpoint_required'])
 
     def test_terminal_worker_failure_does_not_repeat_coordinator_turn(self):
         from unittest.mock import Mock

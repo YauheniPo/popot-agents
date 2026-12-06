@@ -97,6 +97,22 @@ class TraceAnalysisTests(unittest.TestCase):
         self.assertEqual(len(result['workflows']), 1)
         self.assertEqual(result['evaluator_tokens_known'], 30)
 
+    def test_runtime_diagnostics_keep_truncation_and_timeout_as_separate_observations(self):
+        spans = execution()
+        spans[1]['events'] += [event('model_timeout'), event('final_result_invalid'),
+                              event('worker_capacity_wait')]
+        spans[-1]['attributes']['llm.finish_reason'] = 'length'
+        metrics = self.analyze(spans)['workflows'][0]['metrics']
+        self.assertEqual(metrics['model_timeouts'], 1)
+        self.assertEqual(metrics['truncated_responses'], 1)
+        self.assertEqual(metrics['format_errors'], 1)
+        self.assertEqual(metrics['worker_capacity_waits'], 1)
+        del spans[-1]['attributes']['llm.finish_reason']
+        spans[1]['events'][0]['attributes']['popot.event.truncated'] = True
+        metrics = self.analyze(spans)['workflows'][0]['metrics']
+        self.assertIsNone(metrics['model_timeouts'])
+        self.assertIsNone(metrics['truncated_responses'])
+
     def test_missing_usage_and_truncated_payloads_are_not_zero_or_complete(self):
         spans = execution()
         del spans[-1]['attributes']['llm.token_count.total']

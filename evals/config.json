@@ -8,7 +8,10 @@
     "parallel_models": 4,
     "variants": [
       {"name": "nemotron-3.5-lightning", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 8192}},
-      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 8192}}
+      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 8192}},
+      {"name": "ernie-5.5-flash-free", "model": "openrouter/baidu/ernie-5.5-flash-preview:free", "parameters": {"max_tokens": 8192}},
+      {"name": "particle-1-free", "model": "openrouter/particle-ai/particle-1:free", "parameters": {"max_tokens": 8192}},
+      {"name": "gemma-4-31b-free", "model": "openrouter/google/gemma-4-31b-it:free", "parameters": {"max_tokens": 8192}}
     ],
     "repetitions": 2,
     "workflow": {
@@ -45,7 +48,7 @@
     {
       "name": "OpenRouter", "provider": "openrouter",
       "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY",
-      "models": ["baidu/ernie-5.5-flash-preview:free"]
+      "models": ["baidu/ernie-5.5-flash-preview:free", "particle-ai/particle-1:free", "google/gemma-4-31b-it:free"]
     },
     {
       "name": "NVIDIA NIM", "provider": "nvidia",

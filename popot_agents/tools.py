@@ -78,10 +78,13 @@ TOOL_SCHEMAS.update({
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
+        "Use for full pytest runs. Repository implementation workflows require a clean local commit for a full run. "
+        "A reused result reports reused=true with its original log. Use focused tests to investigate failures. "
+        "Set fresh=true when a new full execution is needed to verify a suspected flaky check. "
         "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
         "Provider/GitHub/Sonar credentials are excluded from the check environment.",
         {"directory":{"type":"string"}, "command":{"type":"array","minItems":1,
-         "items":{"type":"string"}}, "postgres":{"type":"boolean"}}, ['directory','command']),
+         "items":{"type":"string"}}, "postgres":{"type":"boolean"}, "fresh":{"type":"boolean"}}, ['directory','command']),
     "bash": _tool("bash", "Run a bash command (at most 4000 characters) in the writable workspace. "
                   "For larger scripts use write_file, then invoke the saved script with a short command.",
                   {"command": {"type": "string", "maxLength": 4000},
@@ -304,7 +307,8 @@ def _evaluate(node):
 
 
 def execute_tool(name: str, arguments: dict, allowed: list[str],
-                 *, timeout_seconds: float | None = None) -> str:
+                 *, timeout_seconds: float | None = None, check_cache: dict | None = None,
+                 checkpoint_required: bool = False) -> str:
     if name not in allowed or name not in TOOL_SCHEMAS:
         raise ValueError(f"tool is not allowed: {name}")
     if not isinstance(arguments, dict):
@@ -329,11 +333,11 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             raise ToolExecutionError('PR readiness could not read remote evidence')
         return result.stdout
     if name == 'run_checks':
-        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres'} \
+        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres', 'fresh'} \
                 or not isinstance(arguments['command'], list) or not arguments['command'] \
                 or not all(isinstance(item, str) and item and '\0' not in item for item in arguments['command']) \
-                or type(arguments.get('postgres', False)) is not bool:
-            raise ToolInputError('run_checks requires directory, command argv array and optional postgres boolean')
+                or any(type(arguments.get(flag, False)) is not bool for flag in ('postgres', 'fresh')):
+            raise ToolInputError('run_checks requires directory, command argv array and optional postgres and fresh booleans')
         if not workspace_path(arguments['directory']).is_dir():
             raise ToolInputError('run_checks directory must exist inside workspace')
         timeout = min(RUNTIME['timeouts']['tool_command_seconds'], timeout_seconds) \
@@ -349,7 +353,9 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                               **options) as process:
             try:
                 stdout, stderr = process.communicate(
-                    json.dumps({'arguments':arguments, 'timeout':timeout}),
+                    json.dumps({'arguments':arguments, 'timeout':timeout,
+                                'cached': list(check_cache.values()) if check_cache is not None else [],
+                                'checkpoint_required':checkpoint_required}),
                     timeout=timeout + 15)
             except BaseException:
                 process.terminate()
@@ -360,6 +366,13 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 raise
         if process.returncode:
             raise ToolExecutionError('Check runner failed: ' + stderr[-2000:])
+        if check_cache is not None:
+            report = json.loads(stdout)
+            key = report.get('cache_key')
+            if not report.get('reused'):
+                check_cache.clear()
+                if key:
+                    check_cache[key] = report
         return stdout
     if name == "bash":
         unexpected = set(arguments) - {'command', 'timeout_ms'}

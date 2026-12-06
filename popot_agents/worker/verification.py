@@ -247,7 +247,8 @@ def _coverage_target(text):
     if match:
         percent = float(match[1].replace(',', '.'))
         if percent <= 100:
-            patch = re.search(r'\bpatch\b|new code|changed (?:code|lines)|измен[её]нн|ново(?:го|м) код', text, re.I)
+            patch = re.search(r'\b(?:patch|new[ -](?:code|cov[ea]rage))\b|changed (?:code|lines)|'
+                              r'измен[её]нн|ново(?:го|м) код', text, re.I)
             return ('patch' if patch else 'project', percent)
     return None
 
@@ -267,7 +268,8 @@ def requested_coverage(messages):
 def requires_issue_check(messages):
     pattern = (r'\b(?:no|zero|0|без|ноль|не должно быть|не было)\s+(?:никаких\s+)?'
                r'(?:(?:failures?|падени[а-яё]*|ошибок)\s+(?:и|and)\s+)?'
-               r'(?:(?:open|unresolved|открытых)\s+)?(?:issues?\b|замечани[йя])')
+               r'(?:(?:open|unresolved|открытых)\s+)?(?:issues?\b|замечани[йя])'
+               r'|\bissues?(?:\s*[:=]\s*|\s+)0\b(?![.,]\d)')
     return any(re.search(pattern, m['content'], re.I) for m in messages
                if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
 

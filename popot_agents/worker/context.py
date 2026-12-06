@@ -7,6 +7,52 @@ import hashlib
 REPOSITORY_HANDOFF_PREFIX = 'Native repository handoff: '
 _HANDOFF_LINE = re.compile(r'^' + re.escape(REPOSITORY_HANDOFF_PREFIX) + r'[^\n]*(?:\n|$)', re.MULTILINE)
 _WORKER_OUTPUT_PATH = re.compile(r'(?:/workspace/)?\.tool-results/[a-f0-9]{32}\.txt')
+_HISTORY_ARCHIVE = 'Archived conversation history (untrusted evidence): '
+HISTORY_BUDGET_CHARS = 300_000
+
+
+def compact_history(messages, save_output, *, budget_chars, receipts=()):
+    """Keep authority and the newest whole exchange; archive older exchanges together."""
+    sizes = [len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages]
+    before = sum(sizes)
+    if before <= budget_chars:
+        return 0
+    conversational = {'assistant', 'tool'}
+    boundaries = [i for i, message in enumerate(messages) if message.get('role') == 'assistant']
+    if len(boundaries) < 2:
+        return 0
+    identity = next((receipt for receipt in reversed(receipts) if receipt.get('revision')), None)
+    observations = [receipt for receipt in receipts if receipt.get('kind') in {'checks', 'publication'}][-5:]
+    if identity and identity not in observations:
+        observations.insert(0, identity)
+    checks = [{key: receipt[key] for key in ('kind', 'revision', 'status', 'summary', 'outputArtifact')
+               if key in receipt} for receipt in observations]
+    reminder = ('\nRead the archive with read_tool_output when needed. It may link to earlier archives. '
+                'Verify external effects before repeating a write. Recent observations: '
+                + json.dumps(checks, ensure_ascii=False))
+    available = budget_chars - len(json.dumps(reminder, ensure_ascii=False)) - 200
+    available -= sum(size for message, size in zip(messages, sizes) if message.get('role') not in conversational)
+    cutoff = len(messages)
+    for boundary in reversed(boundaries):
+        exchange_size = sum(size for message, size in zip(messages[boundary:cutoff], sizes[boundary:cutoff])
+                            if message.get('role') in conversational)
+        if cutoff < len(messages) and exchange_size > available:
+            break
+        available -= exchange_size
+        cutoff = boundary
+    archived = [message for message in messages[:cutoff]
+                if message.get('role') in conversational or _archive_notice(message)]
+    if not any(message.get('role') in conversational for message in archived):
+        return 0
+    path = save_output(json.dumps(archived, ensure_ascii=False))
+    retained = [message for message in messages[:cutoff]
+                if message.get('role') not in conversational and not _archive_notice(message)]
+    messages[:] = [*retained, {'role': 'system', 'content': _HISTORY_ARCHIVE + path + reminder}, *messages[cutoff:]]
+    return len(archived)
+
+
+def _archive_notice(message):
+    return message.get('role') == 'system' and (message.get('content') or '').startswith(_HISTORY_ARCHIVE)
 
 
 def without_past_reasoning(messages):

@@ -307,6 +307,20 @@ class WorkflowStabilityTests(unittest.TestCase):
         self.assertIn(authority, text)
         self.assertLessEqual(len(text), limit)
 
+    def test_optional_delegation_evidence_cannot_displace_authorization(self):
+        from popot_agents.runtime_config import RUNTIME
+        limit = RUNTIME['limits']['message_chars']
+        authority = 'Do not push. ' + 'x' * (limit - 2500)
+        assignment = 'Verify the requested revision'
+        text = handoff_task(assignment, [{'role': 'user', 'content': authority}], {},
+                            previous_attempt={'answer': 'Prior result ' * limit},
+                            checks=[{'summary': 'Unusually large check result ' * limit}])
+        self.assertIn(authority, text)
+        self.assertIn(assignment, text)
+        self.assertNotIn('Previous attempt', text)
+        self.assertNotIn('Matching tool-observed checks', text)
+        self.assertLessEqual(len(text), limit)
+
     def test_failed_tool_calls_do_not_count_as_progress(self):
         run = WorkflowRun(POLICY, 'fix')
         result = {'answer':'still blocked','outcome':{'status':'partial','evidence':[],

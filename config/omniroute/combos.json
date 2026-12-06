@@ -1,12 +1,7 @@
 {
   "ax-free": {
-    "description": "Shared free route: NVIDIA Nemotron 3.5 Lightning, OpenRouter ERNIE 5.5 Flash Preview, then NVIDIA Nemotron 3.5 Super VL.",
+    "description": "Shared free route: OpenRouter ERNIE 5.5 Flash Preview, NVIDIA Nemotron 3.5 Super VL, then NVIDIA Nemotron 3.5 Lightning.",
     "models": [
-      {
-        "kind": "model",
-        "providerId": "nvidia",
-        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
-      },
       {
         "kind": "model",
         "providerId": "openrouter",
@@ -16,6 +11,11 @@
         "kind": "model",
         "providerId": "nvidia",
         "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+      },
+      {
+        "kind": "model",
+        "providerId": "nvidia",
+        "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b"
       }
     ],
     "config": {

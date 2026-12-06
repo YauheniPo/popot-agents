@@ -987,6 +987,8 @@ def observe_tool_result(name, arguments, output, call_id):
     except (ValueError, TypeError):
         data = {}
     data = data if isinstance(data, dict) else {}
+    if name == 'run_checks' and (data.get('reused') is True or data.get('executed') is False):
+        return None
     command = arguments.get('command', '') if name == 'bash' else ''
     command = command if isinstance(command, str) else ''
     exit_code = int(exit_match[1]) if exit_match else None

@@ -353,7 +353,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/84 подготовь в merge чтобы не было никаких паденияй и issues и covarage 100%
+https://github.com/YauheniPo/popot-agents/pull/84 подготовь в merge чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqibe проблем
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
@@ -483,12 +483,12 @@ receipts with verification specialists. Review focuses on source and findings;
 QA runs missing regression checks and verifies existing results against the
 exact revision, scope and working-tree state.
 
-Before model requests, old large tool results are saved under `.tool-results/`
-and replaced by bounded previews, failure/uncertainty flags and artifact links.
-Use `read_tool_output` for omitted details. `model.context_tool_budget_chars`
-(48000) and `model.context_recent_tool_results` (6) in `config/runtime.json`
-control this reduction; recent results and delegation state can exceed the soft
-budget. User/system instructions and tool-call associations remain intact.
+Before a model request, AX archives large tool results and older whole exchanges
+under `.tool-results/`. `model.context_tool_budget_chars` (96000) and
+`model.context_recent_tool_results` (6) control tool output compaction. The
+history budget is 300000 characters. User and system messages
+and the newest complete exchange can exceed the history budget. Use
+`read_tool_output` to recover archived details.
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
@@ -992,10 +992,10 @@ when there are no new findings. Parent agents must not restart the search just t
 produce comments. Role instructions require explicit original-user authorization
 to resolve or reopen threads; a missing reply tool is not such authorization.
 These are model instructions, not a deterministic authorization filter.
-The runtime adds `review_checkpoint` for reviewers. After six work rounds, only
-that tool is offered and other tools are refused until a valid checkpoint is
-recorded. Covered paths and candidate decisions accumulate without discarding older
-entries; a changed decision must cite new evidence and identify what it supersedes.
+The runtime offers `review_checkpoint` for optional review notes and reminds the
+reviewer every six work rounds. A rejected checkpoint leaves the previous notes
+and tool evidence available. Covered paths and candidate decisions accumulate.
+A changed decision must cite new evidence and identify what it supersedes.
 Only `remaining_work` is replaced. Each subsequent work request is reminded of
 the accumulated decisions and the specific unfinished work, rather than restarting
 the review. Empty `remaining_work` switches the next
@@ -1058,8 +1058,9 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
 `OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
-OmniRoute tries NVIDIA Nemotron 3.5 Lightning first, then OpenRouter ERNIE 5.5 Flash Preview and NVIDIA Nemotron 3.5 Super VL. Existing sessions
-use their saved profiles while those profiles are configured.
+OmniRoute tries OpenRouter ERNIE 5.5 Flash Preview first, then NVIDIA Nemotron 3.5
+Super VL and NVIDIA Nemotron 3.5 Lightning. Existing sessions use their saved
+profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
 | --- | --- | --- |

@@ -206,7 +206,7 @@ class InnerProvisionTests(unittest.TestCase):
                     with request.urlopen(call, timeout=30) as response:
                         result = json.load(response)
                         target = {'PAID_OK': 'ollama-cloud/',
-                                  'FREE_PRIMARY_OK': 'nvidia/', 'FREE_SECONDARY_OK': 'openrouter/'}[expected]
+                                  'FREE_PRIMARY_OK': 'openrouter/', 'FREE_SECONDARY_OK': 'nvidia/'}[expected]
                         self.assertTrue((response.headers.get('X-Popot-Model') or '').startswith(target),
                                         response.headers.get('X-Popot-Model'))
                         self.assertTrue(response.headers['X-Popot-Route'].split(',')[-1].startswith(target))
@@ -217,8 +217,8 @@ class InnerProvisionTests(unittest.TestCase):
                 content = result['choices'][0]['message']['content']
                 if 'live-route-probe' in prompt:
                     self.assertEqual(json.loads(content), [
-                        ['1', 'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b', 'initial'],
-                        ['2', 'openrouter/baidu/ernie-5.5-flash-preview:free', 'http_429']])
+                        ['1', 'openrouter/baidu/ernie-5.5-flash-preview:free', 'initial'],
+                        ['2', 'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b', 'http_429']])
                 else:
                     self.assertEqual(content, expected)
 

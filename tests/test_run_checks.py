@@ -75,6 +75,49 @@ def test_success_receipt_is_bound_to_clean_git_head():
     assert result['dirty'] == result['dirty_after'] == 0
 
 
+def test_full_suite_requires_checkpoint_and_reuses_unchanged_result(tmp_path):
+    from popot_agents.worker import checks
+
+    directory = tools.WORKSPACE_ROOT / 'repo'
+    subprocess.run(['git', 'init', '-q', str(directory)], check=True)
+    test_file = directory / 'test_example.py'
+    test_file.write_text('fixture')
+    subprocess.run(['git', '-C', str(directory), 'add', '.'], check=True)
+    commit = ['git', '-C', str(directory), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+              'commit', '-qm', 'Checkpoint']
+    subprocess.run(commit, check=True)
+    script = tmp_path / 'pytest'
+    script.write_text('#!/bin/sh\nprintf x >> ' + str(tmp_path / 'calls') + '\necho "1 passed"\n')
+    script.chmod(0o700)
+    arguments = {'directory': 'repo', 'command': [str(script), '-q']}
+    test_file.write_text('uncommitted edit')
+    blocked = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True)
+    assert blocked['code'] == 'check_checkpoint_required'
+    assert not (tmp_path / 'calls').exists()
+    subprocess.run(commit[:8] + ['-a'] + commit[8:], check=True)
+    first = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True)
+    second = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True, cached=[first])
+    assert first['exit_code'] == second['exit_code'] == 0
+    assert second['reused'] is True
+    assert second['output_path'] == first['output_path']
+    assert (tmp_path / 'calls').read_text() == 'x'
+    fresh = checks.run_checks({**arguments, 'fresh': True}, tools.WORKSPACE_ROOT, 5, cached=[second])
+    assert not fresh.get('reused')
+    assert (tmp_path / 'calls').read_text() == 'xx'
+    test_file.write_text('next revision')
+    subprocess.run(commit[:8] + ['-a'] + commit[8:], check=True)
+    changed = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[fresh])
+    assert changed['revision'] != first['revision']
+    assert not changed.get('reused')
+    assert (tmp_path / 'calls').read_text() == 'xxx'
+
+
+def test_reused_check_does_not_create_new_evidence():
+    from popot_agents.work_evidence import observe_tool_result
+    assert observe_tool_result('run_checks', {}, '{"reused":true}', 'same-check') is None
+    assert observe_tool_result('run_checks', {}, '{"executed":false}', 'skipped-check') is None
+
+
 @pytest.mark.parametrize('exit_code,timed_out,clean,dirty,expected', [
     (0,False,True,0,'passed'), (1,False,True,0,'failed'),
     (None,True,True,0,'unknown'), (0,False,False,0,'observed'),

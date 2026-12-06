@@ -103,6 +103,62 @@ class ChildRecoveryTests(unittest.TestCase):
         self.assertEqual(len(bodies), 1)
         self.assertEqual(state['outcome']['status'], 'blocked')
 
+    def test_missing_session_id_can_resume_one_verification_child_at_same_revision(self):
+        revision = 'b' * 40
+        state = self.checkpoint('workflow_no_progress')
+        child = state['failed_delegations'][0][1]
+        child['target_revision'] = revision
+        child['outcome']['revision'] = revision
+        call = self.continuation(revision)
+        arguments = json.loads(call['tool_calls'][0]['function']['arguments'])
+        del arguments['session_id']
+        arguments['stage'] = 'subtask'
+        call['tool_calls'][0]['function']['arguments'] = json.dumps(arguments)
+        delegate = Mock(return_value=self.completed(revision))
+        _, state, _ = self.run_sequence([call, self.result()], delegate=delegate, state=state)
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(delegate.call_args.args[0]['_scope_revision'], revision)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_verification_continuation_can_use_observed_revision_when_argument_is_missing(self):
+        revision = 'b' * 40
+        state = self.checkpoint('workflow_no_progress')
+        state['failed_delegations'][0][1]['target_revision'] = revision
+        call = self.continuation()
+        call['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'stage': 'subtask', 'task': 'Run the one failed CI test again'})
+        delegate = Mock(return_value=self.completed(revision))
+        with patch('popot_agents.worker.http_harness.acceptance_revision', return_value=revision):
+            self.run_sequence([call, self.result()], delegate=delegate, state=state)
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(delegate.call_args.args[0]['_scope_revision'], revision)
+
+    def test_missing_session_id_does_not_guess_at_scope_or_repeat_recovery(self):
+        revision = 'b' * 40
+        for case in ('same_task', 'different_revision', 'wrong_checkout', 'ambiguous', 'already_recovered'):
+            with self.subTest(case=case):
+                state = self.checkpoint('workflow_no_progress')
+                child = state['failed_delegations'][0][1]
+                child['target_revision'] = revision
+                if case == 'wrong_checkout':
+                    child['outcome']['revision'] = 'd' * 40
+                if case == 'ambiguous':
+                    state['failed_delegations'].append([['qa_engineer', 'Verify a second task'],
+                                                       {**child, 'session_id': 'c' * 16}])
+                if case == 'already_recovered':
+                    state['child_recoveries'] = {'a' * 16: 1}
+                call = self.continuation()
+                call['tool_calls'][0]['function']['arguments'] = json.dumps({
+                    'role': 'qa_engineer', 'stage': 'subtask',
+                    'task': ' verify\n' if case == 'same_task' else 'Run the one failed CI test again',
+                    'revision': 'd' * 40 if case == 'different_revision' else revision})
+                delegate = Mock()
+                self.run_sequence([call, call], delegate=delegate, state=state)
+                delegate.assert_not_called()
+
     def test_final_fallback_after_503_yields_for_recovery_in_the_same_child(self):
         import io
         from urllib.error import HTTPError
@@ -133,6 +189,40 @@ class ChildRecoveryTests(unittest.TestCase):
         self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
         self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
         self.assertEqual(state['failed_delegations'], [])
+
+    def test_child_reconnects_in_the_same_session_after_model_timeout(self):
+        state = self.outage_checkpoint()
+        child = state['failed_delegations'][0][1]
+        child['outcome']['errors'] = [
+            'model request timed out (round=3, socket timeout=62.4s, elapsed=62.4s, attempt=1/9)',
+            'Insufficient model request budget']
+        delegate = Mock(return_value=self.completed())
+        _, state, _ = self.run_sequence([self.result('partial', remaining=['Resume verification']),
+            self.continuation(), self.result()],
+            delegate=delegate, state=state)
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_partial_checkpoint_keeps_recovery_when_another_child_is_blocked(self):
+        state = self.outage_checkpoint()
+        state['failed_delegations'].extend(self.checkpoint('workflow_no_progress',
+                                                         role='code_reviewer')['failed_delegations'])
+        state['failed_delegations'][-1][1]['session_id'] = 'c' * 16
+        delegate = Mock()
+        clock = [0]
+
+        def partial():
+            clock[0] = 890
+            return self.result('partial', remaining=['Resume verification'])
+
+        answer, state, _ = self.run_sequence([partial], delegate=delegate, state=state, clock=clock)
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertEqual(state['outcome']['reason'], 'child_recovery_required')
+        self.assertIn('code_reviewer', answer)
+        self.assertIn('a' * 16, ' '.join(state['outcome']['remaining_work']))
+        delegate.assert_not_called()
 
     def test_outage_recovery_is_bounded(self):
         state = self.outage_checkpoint()

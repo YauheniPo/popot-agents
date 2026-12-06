@@ -210,6 +210,7 @@ def workflow_usage(spans):
 
 
 def _metrics(spans, observation):
+    from evals.metrics import request_diagnostics
     from evals.runtime import duration, timestamp
 
     llm = [s for s in spans if s['span_kind'] == 'LLM']
@@ -227,6 +228,9 @@ def _metrics(spans, observation):
         result[target + '_known'] = sum(known)
         result[target] = sum(known) if llm and len(known) == len(llm) else None
     control = list(events(spans))
+    result.update(request_diagnostics((name for _, name, _, _ in control),
+                                      (attributes(s).get('llm.finish_reason') for s in llm),
+                                      events_complete=observation['events_complete']))
     requests = [data for _, name, data, _ in control if name == 'model_request']
     result['steps'] = sum(data.get('attempt', 1) == 1 for data in requests) if observation['events_complete'] else None
     result['model_retries'] = sum(number(data.get('attempt')) and data['attempt'] > 1 for data in requests) if observation['events_complete'] else None

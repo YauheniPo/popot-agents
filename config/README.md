@@ -27,8 +27,8 @@
 
 В `.env.example` заданы `AX_PRIMARY_PROFILE=omniroute_free` и `OMNIROUTE_FREE_MODEL=ax-free`.
 Все новые сессии, делегирования и задачи cron используют это комбо. Порядок
-маршрутов — NVIDIA Nemotron 3.5 Lightning, OpenRouter ERNIE 5.5 Flash Preview,
-NVIDIA Nemotron 3.5 Super VL.
+маршрутов — OpenRouter ERNIE 5.5 Flash Preview, NVIDIA Nemotron 3.5 Super VL,
+NVIDIA Nemotron 3.5 Lightning.
 Пустое значение `AX_PRIMARY_PROFILE` возвращает выбор профиля по полю `agent` роли.
 Сохранённые чаты продолжают использовать прежний профиль, пока настроены его
 модель и ключ.
@@ -77,6 +77,13 @@ SHA до/после, количество изменённых файлов, к�
 ```json
 {"directory":"popot-agents","command":["python","-m","pytest","-q","-rs","tests/test_postgres_store.py"],"postgres":true}
 ```
+
+В workflow реализации backend/frontend распознанный полный `pytest` выполняется
+через `run_checks` на чистом локальном коммите. Для исправления конкретного теста
+можно запускать проверки с путём или фильтром в рабочем дереве. В пределах рабочего
+хода AX может вернуть предыдущий результат полного прогона без PostgreSQL при
+совпадении каталога, команды, чистого SHA и окружения запуска. `reused: true`
+указывает на прежний прогон и его лог. `fresh: true` запускает новый прогон.
 
 При `postgres=true` создаётся временный PostgreSQL той же major-версии, что в
 build pins (сейчас 17), с отдельным Unix socket и отключённым TCP. В окружение

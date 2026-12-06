@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime, format_datetime
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import error, request
 
@@ -152,7 +153,7 @@ def _observe_http_error(error_observer, exc):
             captured = exc.read(65537)
             observe(error_observer, {'status': exc.code, 'body': captured[:65536].decode('utf-8', errors='replace'),
                                      'truncated': len(captured) > 65536})
-        except OSError as failure:
+        except (OSError, IncompleteRead) as failure:
             observe(error_observer, {'status': exc.code, 'error_type': type(failure).__name__})
 
 
@@ -189,6 +190,10 @@ def dispatch_request(routes: dict[str, Provider], path: str,
             answer = response.read(AX_CONFIG["proxy"]["max_response_bytes"] + 1)
             if len(answer) > AX_CONFIG["proxy"]["max_response_bytes"]:
                 return 502, b'{}'
+            # A bounded HTTPResponse.read can return early on EOF without raising.
+            unread = getattr(response, 'length', None)
+            if isinstance(unread, int) and unread > 0:
+                raise IncompleteRead(answer, unread)
             copy_route_headers(selected, getattr(response, 'headers', None), response_headers)
             return response.status, answer
     except error.HTTPError as exc:
@@ -209,7 +214,7 @@ def dispatch_request(routes: dict[str, Provider], path: str,
         _observe_http_error(error_observer, exc)
         exc.close()
         return exc.code, b'{}'
-    except (error.URLError, TimeoutError, OSError) as exc:
+    except (OSError, IncompleteRead) as exc:
         return _transport_failure(selected, exc, timeout, started_at, error_observer)
 
 

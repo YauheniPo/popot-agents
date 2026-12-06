@@ -395,6 +395,16 @@ def test_run_preserves_merge_requirements_from_original_request():
     assert WorkflowRun(policy, 'Continue', previous=run.meta).meta['pr_requirements'] == expected
 
 
+def test_run_preserves_explicit_new_coverage_and_zero_issues():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+
+    task = ('https://github.com/YauheniPo/popot-agents/pull/84 подготовь в merge '
+            'чтобы не было никаких падений в CI и issues 0 и new covarage 100%')
+    assert WorkflowRun({'total_seconds': 60}, task).meta['pr_requirements'] == {
+        'repository': 'yauhenipo/popot-agents', 'pullRequest': 84, 'coverage_scope': 'patch',
+        'minimum_coverage': 100, 'issues': True, 'repair': True}
+
+
 def test_read_only_follow_up_revokes_repair_intent():
     from popot_agents.orchestrator.workflow import WorkflowRun
     run = WorkflowRun({'total_seconds': 60}, INCIDENT)

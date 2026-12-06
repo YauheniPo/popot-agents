@@ -1,5 +1,6 @@
 """Unprivileged check runner; each PostgreSQL check owns a temporary cluster."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,7 +71,47 @@ def _check_directory(root, directory):
     return directory
 
 
-def run_checks(arguments, root, timeout):
+def full_pytest(command):
+    """Recognize full pytest runs without guessing the behavior of shell scripts."""
+    if not isinstance(command, (list, tuple)) or not command or not all(isinstance(part, str) for part in command):
+        return False
+    program, *args = command
+    program = Path(program).name
+    if re.fullmatch(r'python(?:3(?:\.\d+)?)?', program) and args[:1] == ['-m'] and len(args) > 1:
+        program, *args = args[1:]
+    if program == 'coverage' and args[:1] == ['run'] and '-m' in args:
+        module = args.index('-m') + 1
+        if module >= len(args) or any(not re.fullmatch(r'--branch|--(?:source|omit|include)=[^\s]+', arg)
+                                      for arg in args[1:module - 1]):
+            return False
+        program, *args = args[module:]
+    return program == 'pytest' and all(
+        re.fullmatch(r'-[qvsx]+|-r[A-Za-z]+|--(?:disable-warnings|strict-markers|strict-config)|'
+                     r'--(?:tb|maxfail|junitxml|cov|cov-report|durations|color)=[^\s]+', arg) for arg in args)
+
+
+def _check_key(directory, revision, argv, env):
+    executable = shutil.which(argv[0], path=env.get('PATH'))
+    if not executable:
+        return None
+    try:
+        info = Path(executable).stat()
+    except OSError:
+        return None
+    material = [str(directory), revision, argv, env, executable, info.st_ino, info.st_mtime_ns, info.st_size]
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+
+
+def _cached_full_check(cached, key, root):
+    for report in cached:
+        path = report.get('output_path')
+        if (report.get('cache_key') == key and isinstance(path, str)
+                and re.fullmatch(r'\.tool-results/[a-f0-9]{32}\.txt', path) and (root / path).is_file()):
+            return {**report, 'reused': True, 'elapsed_seconds': 0}
+    return None
+
+
+def run_checks(arguments, root, timeout, *, cached=(), checkpoint_required=False):
     root = Path(root).resolve()
     started = time.monotonic()
     deadline = started + timeout
@@ -79,6 +120,16 @@ def run_checks(arguments, root, timeout):
         'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
     revision, dirty = git_state(directory, env)
     result = {'revision':revision, 'dirty':dirty, 'exit_code':None, 'timed_out':False}
+    full_suite = full_pytest(arguments['command'])
+    if checkpoint_required and full_suite and (not revision or dirty != 0):
+        return {**result, 'isError': True, 'code': 'check_checkpoint_required', 'executed': False,
+                'error': 'Commit the intended changes locally before a full pytest run. Use focused tests '
+                         'while repairing an individual failure; keep unrelated files out of the checkpoint.'}
+    key = None
+    if full_suite and revision and dirty == 0 and not arguments.get('postgres'):
+        key = _check_key(directory, revision, arguments['command'], env)
+        if key and not arguments.get('fresh') and (previous := _cached_full_check(cached, key, root)):
+            return previous
     output_dir = root / '.tool-results'
     output_dir.mkdir(mode=0o700, exist_ok=True)
     if output_dir.is_symlink():
@@ -125,6 +176,9 @@ def run_checks(arguments, root, timeout):
     summary_pattern = r'(?:\b\d+ (?:passed|failed|skipped|errors?)\b|^[#ℹ] pass \d+|^OK(?:\s|$))'
     summaries = [line for line in tail.splitlines() if re.search(summary_pattern, line)]
     result['summary'] = summaries[-1].strip('= ') if summaries else None
+    if (key and result['revision_after'] == revision and result['dirty_after'] == 0
+            and result['exit_code'] in (0, 1) and result['summary'] and 'error' not in result):
+        result['cache_key'] = key
     return result
 
 
@@ -133,4 +187,6 @@ if __name__ == '__main__':
         raise KeyboardInterrupt('Check runner interrupted')
     signal.signal(signal.SIGTERM, interrupted)
     payload = json.load(sys.stdin)
-    print(json.dumps(run_checks(payload['arguments'], os.environ['TOOL_WORKSPACE_ROOT'], payload['timeout'])))
+    print(json.dumps(run_checks(payload['arguments'], os.environ['TOOL_WORKSPACE_ROOT'], payload['timeout'],
+                              cached=payload.get('cached', ()),
+                              checkpoint_required=payload.get('checkpoint_required', False))))

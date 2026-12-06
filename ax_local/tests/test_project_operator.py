@@ -668,7 +668,7 @@ class OperatorRoleTests(unittest.TestCase):
         self.assertEqual(agents['omniroute_ops']['model_parameters'],
                          agents['omniroute_cloud']['model_parameters'])
         self.assertEqual(combos['ax-free']['models'][0]['model'],
-                         'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b')
+                         'openrouter/baidu/ernie-5.5-flash-preview:free')
         self.assertEqual(roles['chat']['agent'],'omniroute_free')
 
 

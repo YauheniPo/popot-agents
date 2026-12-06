@@ -6,6 +6,7 @@ import time
 import unittest
 from contextlib import redirect_stderr
 from urllib.error import HTTPError, URLError
+from http.client import IncompleteRead
 from urllib.request import Request
 from unittest.mock import Mock, patch
 
@@ -368,7 +369,7 @@ class ModelTimeoutTests(unittest.TestCase):
             {'id': 'write-1', 'function': {'name': 'write_file',
                                          'arguments': '{"path":"a.txt","content":"done"}'}}]}}]}
         final = b'{"choices":[{"message":{"content":"done"}}]}'
-        for failure in (TimeoutError(), URLError(TimeoutError()), ConnectionResetError(),
+        for failure in (TimeoutError(), URLError(TimeoutError()), ConnectionResetError(), IncompleteRead(b'{'),
                         HTTPError('http://model', 504, 'timeout', {}, io.BytesIO())):
             with self.subTest(failure=type(failure).__name__), \
                  patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',

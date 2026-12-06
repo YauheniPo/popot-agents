@@ -78,9 +78,9 @@ class ManagedConfigTests(unittest.TestCase):
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
         self.assertEqual(set(combos), {'ax-free', 'ax-ollama'})
         self.assertEqual([target['model'] for target in combos['ax-free']['models']], [
-            'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b',
             'openrouter/baidu/ernie-5.5-flash-preview:free',
-            'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b'])
+            'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b',
+            'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b'])
         self.assertEqual([target['model'] for target in combos['ax-ollama']['models']
                           if target['kind'] == 'model'], [
             'ollama-cloud/deepseek-v4.1-flash:1017',
@@ -113,7 +113,7 @@ class ManagedConfigTests(unittest.TestCase):
         self.assertNotIn('ollama-local', nodes)
         free = next(c for c in gateway.state['combos'] if c['name'] == 'ax-free')
         first = free['models'][0]
-        self.assertEqual(first['providerId'], 'nvidia')
+        self.assertEqual(first['providerId'], 'openrouter')
         self.assertEqual(first['model'], combos['ax-free']['models'][0]['model'])
         self.assertIn(first['model'], gateway.state['apiKeys'][0]['allowedModels'])
         self.assertIn(first['connectionId'], gateway.state['apiKeys'][0]['allowedConnections'])

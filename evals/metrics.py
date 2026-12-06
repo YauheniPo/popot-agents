@@ -12,6 +12,30 @@ import time
 from urllib import request
 
 
+DIAGNOSTIC_EVENTS = {
+    'model_timeouts': 'model_timeout',
+    'model_http_errors': 'model_http_error',
+    'model_transport_errors': 'model_transport_error',
+    'worker_capacity_waits': 'worker_capacity_wait',
+}
+DIAGNOSTIC_METRICS = {
+    'model_timeouts': 'Таймауты запросов к модели',
+    'model_http_errors': 'HTTP-ошибки запросов к модели',
+    'model_transport_errors': 'Сетевые ошибки запросов к модели',
+    'truncated_responses': 'Обрезанные ответы модели',
+    'worker_capacity_waits': 'Попытки ожидания воркера',
+}
+
+
+def request_diagnostics(events, finish_reasons, *, events_complete=True):
+    counts = Counter(events)
+    reasons = Counter(reason for reason in finish_reasons if isinstance(reason, str) and reason)
+    return {
+        **{metric: counts[event] if events_complete else None for metric, event in DIAGNOSTIC_EVENTS.items()},
+        'truncated_responses': reasons['length'] if reasons else None,
+    }
+
+
 # One source for Phoenix optimization directions, comparisons and Grafana signs.
 METRICS = {
     'objective_score': ('MAXIMIZE', 'Проверенный успех', 'percentunit'),
@@ -61,7 +85,7 @@ def model_attempts(events, calls):
     return count, steps, retries
 
 
-def measure(row, events):
+def measure(row, events, *, finish_reasons=()):
     counts = Counter(e.get('event') for e in events)
     tools = {(e.get('agent_session_id'), e.get('call_id')) for e in events if e.get('event') == 'tool_call'}
     calls = row.get('gateway_calls')
@@ -86,12 +110,13 @@ def measure(row, events):
         values = [(c.get('usage') or {}).get(source + '_tokens') for c in calls or []]
         result[source + '_tokens'] = (sum(values) if row.get('usage_complete') is True
                                      and values and all(numeric(v) for v in values) else None)
+    result.update(request_diagnostics((event.get('event') for event in events), finish_reasons))
     return {k: v if numeric(v) else None for k, v in result.items()}
 
 
 def aggregate(rows):
     return {name: sum(values) / len(values) if values and all(numeric(v) for v in values) else None
-            for name in METRICS for values in [[r.get('metrics', {}).get(name) for r in rows]]}
+            for name in (*METRICS, *DIAGNOSTIC_METRICS) for values in [[r.get('metrics', {}).get(name) for r in rows]]}
 
 
 def labels(config):
