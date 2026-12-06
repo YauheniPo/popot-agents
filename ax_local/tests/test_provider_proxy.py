@@ -65,7 +65,7 @@ class ProviderProxyTests(unittest.TestCase):
                         self.assertTrue(0 < int(result.headers['Retry-After']) <= 45)
         self.assertEqual(upstream, ['Bearer shared', 'Bearer other'])
 
-    def test_rate_limit_hint_reaches_worker_without_other_upstream_headers_or_body(self):
+    def test_retry_after_hint_reaches_worker_without_other_upstream_headers_or_body(self):
         from urllib import request
         from urllib.error import HTTPError
         from ax_local.api.provider_proxy import Provider
@@ -76,19 +76,21 @@ class ProviderProxyTests(unittest.TestCase):
         self.addCleanup(proxy.shutdown)
         endpoint = f'http://127.0.0.1:{proxy.server_port}/v1/chat/completions'
         original = request.urlopen
-        for hint, expected in [('12', '12'), ('Wed, 18 Nov 2026 12:00:00 GMT', 'Wed, 18 Nov 2026 12:00:00 GMT'),
-                               ('secret\r\nSet-Cookie: secret', None), ('secret', None)]:
+        for code, hint, expected in [
+                (429, '12', '12'), (503, '12', '12'),
+                (429, 'Wed, 18 Nov 2026 12:00:00 GMT', 'Wed, 18 Nov 2026 12:00:00 GMT'),
+                (503, 'secret\r\nSet-Cookie: secret', None), (429, 'secret', None)]:
             def opened(call, **kwargs):
                 if call.full_url == endpoint:
                     return original(call, **kwargs)
-                raise HTTPError(call.full_url, 429, 'limited',
+                raise HTTPError(call.full_url, code, 'unavailable',
                     {'Retry-After': hint, 'Set-Cookie': 'secret'}, io.BytesIO(b'{"apiKey":"secret"}'))
-            with self.subTest(hint=hint), patch('ax_local.api.provider_proxy.request.urlopen', side_effect=opened):
+            with self.subTest(code=code, hint=hint), patch('ax_local.api.provider_proxy.request.urlopen', side_effect=opened):
                 call = request.Request(endpoint, data=b'{"model":"model"}',
                                        headers={'Authorization': 'Bearer capability'})
                 with self.assertRaises(HTTPError) as failure:
                     request.urlopen(call, timeout=2)
-                self.assertEqual(failure.exception.code, 429)
+                self.assertEqual(failure.exception.code, code)
                 self.assertEqual(failure.exception.headers.get('Retry-After'), expected)
                 self.assertIsNone(failure.exception.headers.get('Set-Cookie'))
                 self.assertEqual(failure.exception.read(), b'{}')
@@ -369,41 +371,48 @@ def test_live_routes_report_fallback_before_response_and_survive_transport_reset
         assert seen[-1]['model'] is None
 
 
-def test_proxy_delivers_gateway_callback_while_the_completion_is_pending(tmp_path):
+def test_proxy_delivers_gateway_callback_while_the_completion_is_pending():
     from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPResponse
+    import socket
+    import tempfile
     import threading
     from urllib import request
-    from ax_local.api.model_routes import LiveModelRoutes
+    from ax_local.api.model_routes import LiveModelRoutes, RouteNotificationServer
     from ax_local.api.provider_proxy import Provider
-    from popot_agents.orchestrator.main import create_server
 
     routes = LiveModelRoutes()
-    api = create_server({}, port=0, session_dir=tmp_path)
-    api.model_routes = routes
-    thread = threading.Thread(target=api.serve_forever, daemon=True)
-    thread.start()
+    # Unix socket paths have a low platform limit. Keep the fixture path short.
+    socket_directory = tempfile.TemporaryDirectory(dir='/tmp')
+    callback = RouteNotificationServer(socket_directory.name + '/routes.sock', routes)
+    callback.start()
     provider = Provider('omniroute_free', 'ax-free', 'http://gateway.test/v1', 'fixture')
     proxy = start_proxy({'worker': provider}, host='127.0.0.1', port=0, model_routes=routes)
     endpoint = f'http://127.0.0.1:{proxy.server_port}/v1/chat/completions'
-    callback = f'http://127.0.0.1:{api.server_port}/internal/model-route'
     original = request.urlopen
     dispatched, release = threading.Event(), threading.Event()
     target, sid, rid = 'sophea/qwen4-max:free', 'a' * 16, 'c' * 32
+
+    def notify(ticket, index, model, reason):
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(2)
+            connection.connect(str(callback.path))
+            connection.sendall(('POST /internal/model-route HTTP/1.1\r\n'
+                                'Host: localhost\r\nContent-Length: 0\r\n'
+                                f'X-Popot-Route-Ticket: {ticket}\r\nX-Popot-Route-Index: {index}\r\n'
+                                f'X-Popot-Model: {model}\r\nX-Popot-Route-Reason: {reason}\r\n\r\n').encode())
+            with HTTPResponse(connection) as response:
+                response.begin()
+                return response.status
 
     def upstream(call, **kwargs):
         if call.full_url != provider.base_url + '/chat/completions':
             return original(call, **kwargs)
         ticket = call.get_header('X-popot-route-ticket')
         assert ticket and ticket != 'untrusted'
-        with original(request.Request(callback, data=b'', headers={
-                'X-Popot-Route-Ticket': ticket, 'X-Popot-Route-Index': '1', 'X-Popot-Model': 'other/first'}),
-                timeout=2) as ack:
-            assert ack.status == 204
-        with original(request.Request(callback, data=b'', headers={
-                'X-Popot-Route-Ticket': ticket, 'X-Popot-Route-Index': '2', 'X-Popot-Model': target,
-                'X-Popot-Route-Reason': 'http_404'}),
-                timeout=2) as ack:
-            assert ack.status == 204
+        assert notify('unknown', '1', 'other/first', 'initial') == 404
+        assert notify(ticket, '1', 'other/first', 'initial') == 204
+        assert notify(ticket, '2', target, 'http_404') == 204
         dispatched.set()
         assert release.wait(4)
         response = io.BytesIO(b'{}')
@@ -438,9 +447,10 @@ def test_proxy_delivers_gateway_callback_while_the_completion_is_pending(tmp_pat
     finally:
         proxy.shutdown()
         proxy.server_close()
-        api.shutdown()
-        api.server_close()
-        thread.join()
+        callback.shutdown()
+        callback.server_close()
+        assert not callback.path.exists()
+        socket_directory.cleanup()
 
 
 def test_optimizer_routes_are_matched_by_cycle_and_reset_for_each_model_call():

@@ -1,5 +1,6 @@
 """The copyable MCP command must report the task outcome, not just curl's status."""
 
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ import pty
 import subprocess
 import tempfile
 import unittest
+
+from ax_local.mcp_session_choice import lookup_request, select_session, tool_result
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +30,41 @@ print('data: ' + json.dumps({'id': 1, 'result': {'content': [{
 
 
 class RunMcpTaskTests(unittest.TestCase):
+    def test_lookup_preserves_task_and_role(self):
+        task = 'Fix HTTPS://GITHUB.COM/org/repo/PULL/63'
+        args = {'task': task, 'role': 'planner', 'sessionId': ''}
+        payload = {'params': {'arguments': args}}
+        self.assertEqual(lookup_request(payload)['params'],
+                         {'name': 'list_chats', 'arguments': {'task': task, 'role': 'planner'}})
+        args.pop('role')
+        self.assertEqual(lookup_request(payload)['params']['arguments'], {'task': task})
+        args['task'] = 'Use the current repository'
+        self.assertIsNone(lookup_request(payload))
+
+    def test_selection_reuses_only_an_explicitly_selected_session(self):
+        match = {'sessionId': 'retained', 'updatedAt': 'today', 'revision': 'a' * 40,
+                 'remaining_work': ['check CI']}
+        content = [{'text': json.dumps({'sessions': [match]})}]
+        response = ['event: message', 'data: malformed', 'data: {"id": 2}',
+                    'data: ' + json.dumps({'id': 1, 'result': {'content': content}})]
+        for choice, expected in [('0', ''), ('1', 'retained')]:
+            args = {'sessionId': '', 'role': 'planner'}
+            select_session({'params': {'arguments': args}}, response, StringIO(choice))
+            self.assertEqual(args['sessionId'], expected)
+            self.assertEqual('role' in args, choice == '0')
+        for terminal in (None, StringIO(''), StringIO('3')):
+            with self.assertRaises(SystemExit):
+                select_session({}, response, terminal)
+        select_session({}, ['data: ' + json.dumps({'id': 1, 'result': {
+            'content': [{'text': '{"sessions": []}'}]}})], None)
+
+    def test_sse_errors_are_distinguished_from_a_missing_final_reply(self):
+        for message in ({'error': {'message': 'failed'}}, {'result': {'isError': True}}):
+            with self.assertRaisesRegex(SystemExit, 'MCP tool returned an error'):
+                tool_result(['data: ' + json.dumps({'id': 1, **message})])
+        with self.assertRaisesRegex(SystemExit, 'MCP returned no final result'):
+            tool_result(['event: message', 'data: malformed'])
+
     def test_pr_choices_stop_batch_execution_until_the_caller_selects(self):
         with tempfile.TemporaryDirectory() as directory:
             calls = Path(directory) / 'requests'

@@ -74,6 +74,22 @@ class WorkerOwnership:
         elif time.time() - path.stat().st_mtime >= AX_CONFIG['cli_timeout_seconds']:
             path.unlink()
 
+    def adopt_legacy(self, tasks, session_exists):
+        """Track pre-lease Tasks belonging to persisted sessions of this API."""
+        for line in tasks.splitlines():
+            fields = line.split()
+            if not fields or not TASK_NAME.fullmatch(fields[0]):
+                continue
+            name = fields[0]
+            marker = self.directory / name
+            if marker.exists() or not session_exists(name.removeprefix('popot-chat-')):
+                continue
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError:
+                continue  # Another process registered this Task concurrently.
+
     def reconcile(self, run):
         """Park abandoned work. Retry an existing deletion until AX confirms absence."""
         if not self.directory.is_dir():

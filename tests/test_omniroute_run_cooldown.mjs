@@ -1,10 +1,12 @@
 import fs, {mkdtempSync, writeFileSync} from 'node:fs';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {RunCooldown, installRunCooldown, patchComboRunCooldown} from '../ax_local/omniroute_run_cooldown.mjs';
+import {RunCooldown, installRunCooldown, patchComboRunCooldown, traceTargets} from '../ax_local/omniroute_run_cooldown.mjs';
 
 const headers = run => new Headers({'X-Popot-Root-Session-Id': 'a'.repeat(16),
   'X-Popot-Run-Id': run.repeat(32)});
@@ -138,7 +140,6 @@ test('pinned bundle patch wraps the real combo entry exactly once and rejects dr
 });
 
 test('fallback preserves the previous HTTP failure through the response headers', async () => {
-  const {traceTargets} = await import('../ax_local/omniroute_run_cooldown.mjs');
   const traced = traceTargets({requestHeaders: {'x-popot-session-id': 'a'.repeat(16)},
     handleSingleModel: async (_, model) => new Response('{}', {status: model === 'one/model' ? 404 : 200})});
   await traced.handleSingleModel({}, 'one/model');
@@ -146,6 +147,64 @@ test('fallback preserves the previous HTTP failure through the response headers'
   traced.finishRoute(winner);
   assert.equal(winner.headers.get('X-Popot-Route-Reasons'), 'initial,http_404');
   assert.equal(winner.headers.get('X-Popot-Model'), 'two/model');
+});
+
+test('route tracing keeps streamed bodies and records provider timeouts', async () => {
+  const traced = traceTargets({requestHeaders: {'x-popot-session-id': 'a'.repeat(16)},
+    handleSingleModel: async (_, model) => {
+      if (model === 'one/model') throw new DOMException('Provider timeout', 'TimeoutError');
+      return fetch('data:text/plain,answer');
+    }});
+  await assert.rejects(traced.handleSingleModel({}, 'one/model'), {name: 'TimeoutError'});
+  const response = await traced.handleSingleModel({}, 'two/model');
+  traced.finishRoute(response);
+  assert.equal(response.headers.get('X-Popot-Model'), 'two/model');
+  assert.equal(response.headers.get('X-Popot-Route-Reasons'), 'initial,timeout');
+  assert.equal(await response.text(), 'answer');
+});
+
+test('missing route observer leaves the completion untouched', async t => {
+  let logged;
+  const warning = new Promise(resolve => { logged = resolve; });
+  t.mock.method(console, 'warn', logged);
+  const traced = traceTargets({
+    requestHeaders: {'x-popot-session-id': 'a'.repeat(16), 'x-popot-route-ticket': 't'.repeat(32)},
+    handleSingleModel: async () => new Response('answer'),
+  }, join(chunkDirectory(t), 'missing.sock'));
+  assert.equal(await (await traced.handleSingleModel({}, 'one/model')).text(), 'answer');
+  await warning;
+});
+
+test('route notifications reach the private socket before generation finishes', async t => {
+  const socketPath = join(chunkDirectory(t), 'routes.sock');
+  const reports = t.mock.fn();
+  const server = createServer((request, response) => {
+    reports(request.method, request.url, request.headers['x-popot-route-ticket'],
+      request.headers['x-popot-route-index'], request.headers['x-popot-model'],
+      request.headers['x-popot-route-reason']);
+    response.writeHead(204).end();
+    server.emit('reported');
+  });
+  t.after(() => server.close());
+  server.listen(socketPath);
+  await once(server, 'listening');
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected network request'); });
+  const ticket = 't'.repeat(32);
+  const traced = traceTargets({
+    requestHeaders: {'x-popot-session-id': 'a'.repeat(16), 'x-popot-route-ticket': ticket},
+    handleSingleModel: async (_, model) => {
+      if (model === 'one/model') return new Response(null, {status: 503});
+      const signal = AbortSignal.timeout(1000);
+      while (reports.mock.callCount() < 2) await once(server, 'reported', {signal});
+      return new Response(null, {status: 200});
+    },
+  }, socketPath);
+  await traced.handleSingleModel({}, 'one/model');
+  await traced.handleSingleModel({}, 'two/model');
+  assert.deepEqual(reports.mock.calls.map(call => call.arguments), [
+    ['POST', '/internal/model-route', ticket, '1', 'one/model', 'initial'],
+    ['POST', '/internal/model-route', ticket, '2', 'two/model', 'http_503'],
+  ]);
 });
 
 const comboSource = 'async function _(a){let b=a.combo?.traceInvocationId;const d=new Response();' +

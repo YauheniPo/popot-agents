@@ -55,6 +55,31 @@ class WorkflowStabilityTests(unittest.TestCase):
                 else:
                     self.assertIn('check runs', ' '.join(state['outcome']['remaining_work']).lower())
 
+    def test_failed_checks_for_published_head_cannot_be_reported_as_passed(self):
+        from popot_agents.work_evidence import observe_tool_result
+
+        sha = 'b' * 40
+        name = 'mcp__github__pull_request_read'
+        args = {'owner': 'example', 'repo': 'repo', 'pullNumber': 63}
+        push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                                   'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> topic', 'push')
+        head = observe_tool_result(name, args, json.dumps({'head': {'sha': sha}}), 'head')
+        checks = observe_tool_result(name, {**args, 'method': 'get_check_runs'}, json.dumps({
+            'check_runs': [{'name': 'CI', 'conclusion': 'failure', 'head_sha': sha}]}), 'checks')
+        state = {'messages': [{'role': 'user', 'content': 'Verify the PR'}],
+                 'outcome': {'status': 'partial'}, 'tool_evidence': [push, head, checks]}
+        helper = reliability.AgentReliabilityTests()
+        result = json.loads(helper.result()['content'])
+        result['verification_status'] = 'passed'
+        _, state, _ = helper.run_sequence([{'content': json.dumps(result)}],
+            role={'tools': []}, state=state,
+            run_context={'authorization': ['Verify https://github.com/example/repo/pull/63']})
+        outcome = state['outcome']
+        self.assertEqual(outcome['revision'], sha)
+        self.assertEqual(outcome['status'], 'partial')
+        self.assertEqual(outcome['verification_status'], 'failed')
+        self.assertIn('CI failures: CI', ' '.join(outcome['remaining_work']))
+
     def test_repository_io_after_clean_published_head_preserves_file_handoff(self):
         import hashlib
         from unittest.mock import patch

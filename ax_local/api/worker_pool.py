@@ -2,27 +2,40 @@
 
 import fcntl
 import json
+import logging
 import os
 import subprocess
 import threading
 import time
 
+from ax_local.config import AX_CONFIG
 from .worker_ownership import WorkerOwnership
 
 
+log = logging.getLogger(__name__)
+
+
 class KubernetesWorkerPool:
-    def __init__(self, context, namespace, name, kubeconfig, cli='kubectl-ate'):
+    def __init__(self, context, namespace, name, kubeconfig, cli='kubectl-ate', *, legacy_session=None):
         self.namespace, self.name = namespace, name
         self.flags = [f'--kubeconfig={kubeconfig}', f'--context={context}']
         self.cli = cli
         self.ownership = WorkerOwnership.local(context, namespace)
         self.ax = ['ax', f'--context={context}', f'--atespace={namespace}']
         self.kubeconfig = kubeconfig
+        self.legacy_session = legacy_session
 
     def recover_workers(self):
         def run(*args, timeout):
             return subprocess.run([*self.ax, *args], capture_output=True, text=True,
                                   timeout=timeout, env={**os.environ, 'KUBECONFIG': str(self.kubeconfig)})
+        if self.legacy_session is not None:
+            result = run('get', 'tasks', timeout=AX_CONFIG['cli_timeout_seconds'])
+            if result.returncode:
+                log.warning('AX legacy task listing failed (exit %d); will retry', result.returncode)
+            else:
+                self.ownership.adopt_legacy(result.stdout, self.legacy_session)
+                self.legacy_session = None
         self.ownership.reconcile(run)
 
     def _read(self, command):

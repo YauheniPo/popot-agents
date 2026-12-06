@@ -81,6 +81,33 @@ class KubernetesWorkerPoolTests(unittest.TestCase):
         return KubernetesWorkerPool('kind-popot-ax', NAMESPACE, 'counter',
                                     '/tmp/kubeconfig'), run
 
+    def test_startup_recovers_legacy_tasks_with_a_saved_session(self):
+        old = 'popot-chat-' + 'a' * 16
+        foreign = 'popot-chat-' + 'b' * 16
+        active = 'popot-chat-' + 'c' * 16
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict('os.environ', {'AX_WORKER_LEASE_DIR': root}):
+            backend, _ = self.backend()
+            backend.legacy_session = lambda session: session in {old[11:], active[11:]}
+            backend.ownership.claim(active)
+            try:
+                listing = f'NAME PHASE\n{old} Running\n{foreign} Running\n{active} Running\n'
+                with mock.patch('subprocess.run', side_effect=[
+                    subprocess.CompletedProcess([], 0, listing, ''),
+                    subprocess.CompletedProcess([], 0, 'Phase: Running', ''),
+                    subprocess.CompletedProcess([], 0, '', ''),
+                ]) as run:
+                    backend.recover_workers()
+                self.assertEqual([call.args[0][3:] for call in run.call_args_list],
+                                 [['get', 'tasks'], ['describe', 'task', old], ['suspend', 'task', old]])
+                self.assertTrue((backend.ownership.directory / old).exists())
+                self.assertFalse((backend.ownership.directory / foreign).exists())
+                with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(
+                        [], 0, 'Phase: Suspended', '')) as run:
+                    backend.recover_workers()
+                self.assertEqual(run.call_args.args[0][3:], ['describe', 'task', old])
+            finally:
+                backend.ownership.release(active)
+
     def test_inspect_counts_ready_registered_workers_and_busy_actors(self):
         backend, run = self.backend()
         with mock.patch('subprocess.run', side_effect=run):

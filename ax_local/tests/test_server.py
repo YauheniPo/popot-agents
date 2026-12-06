@@ -392,6 +392,7 @@ class FakeServer:
     def __init__(self, delegation=None):
         self.provider_routes = {'a2a': SimpleNamespace(name='a2a')}
         self.model_routes = server_module.LiveModelRoutes()
+        self.store = SimpleNamespace(get=lambda _session_id: None)
         self.worker_managers = [SimpleNamespace(recover_workers=lambda: None,
                                                 worker_pool=None)]
         self.delegation = delegation

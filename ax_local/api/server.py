@@ -14,7 +14,7 @@ from popot_agents.orchestrator.main import AgentProfile, create_server, load_dot
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.workflow_config import POLICY as WORKFLOW_POLICY, role_policy
-from .model_routes import LiveModelRoutes
+from .model_routes import LiveModelRoutes, RouteNotificationServer
 from .provider_proxy import network_address_toward, resolve_provider, start_proxy
 from .ax_runner import AxAgentRunner
 from .cron import CronScheduler
@@ -197,7 +197,16 @@ def _run_server(context, kind_ip, kubeconfig):
     """Start the AX API server and return running components."""
     proxy = a2a = worker_pool = tracer = None
     server = make_server()
+    server.route_notifications = None
     try:
+        if socket_path := os.getenv('POPOT_MODEL_ROUTE_SOCKET'):
+            notifications = RouteNotificationServer(socket_path, server.model_routes)
+            try:
+                notifications.start()
+            except Exception:
+                notifications.server_close()
+                raise
+            server.route_notifications = notifications
         from .phoenix import PhoenixTracer, load_config
         tracing = load_config()
         if tracing['enabled']:
@@ -209,7 +218,8 @@ def _run_server(context, kind_ip, kubeconfig):
         configure_ax_server_tunnel(context, AX_CONFIG['atespace'])
         proxy = start_proxy(server.provider_routes, host=kind_ip, tracer=tracer, model_routes=server.model_routes)
         worker_pool = WorkerPoolController(
-            KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig),
+            KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig,
+                                 legacy_session=server.store.get),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
             idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
         for runner in server.worker_managers:
@@ -233,6 +243,9 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     if a2a:
         a2a.server_close()
     if server is not None:
+        if notifications := getattr(server, 'route_notifications', None):
+            notifications.shutdown()
+            notifications.server_close()
         if hasattr(server, 'cron'):
             server.cron.close()
         if server.delegation:

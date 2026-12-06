@@ -154,7 +154,10 @@ def acceptance_revision(children, receipts, target=None):
     receipts = list(chain(receipts, child_receipts))
     publication = published_pr_state(receipts, target)
     if publication:
-        return publication[1]['revision'] if publication[1] else None
+        push, head, _ = publication
+        if head and (not revision or revision == head['revision'] or _fresh(head, reported)):
+            return head['revision']
+        return revision if not _fresh(push, reported) else None
     fresh = (r for r in receipts
              if re.fullmatch(r'[a-f0-9]{40}', r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
              and r.get('status') not in {'failed','unknown'}

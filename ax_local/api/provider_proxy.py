@@ -193,7 +193,7 @@ def dispatch_request(routes: dict[str, Provider], path: str,
     except error.HTTPError as exc:
         copy_route_headers(selected, exc.headers, response_headers)
         hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-        if exc.code == 429:
+        if exc.code in {429, 503}:
             safe_hint = None
             try:
                 if hint and len(hint) <= 128:
@@ -203,7 +203,7 @@ def dispatch_request(routes: dict[str, Provider], path: str,
                 pass
             if safe_hint and response_headers is not None:
                 response_headers['Retry-After'] = safe_hint
-            if cooldown is not None and selected.name == 'sophea':
+            if exc.code == 429 and cooldown is not None and selected.name == 'sophea':
                 cooldown.record(selected, safe_hint)
         _observe_http_error(error_observer, exc)
         exc.close()

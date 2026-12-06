@@ -122,6 +122,10 @@ def _trace_arguments(name: str, arguments: dict) -> dict:
     return {"argument_keys": sorted(arguments)}
 
 
+class _TurnDeadlineExceeded(RuntimeError):
+    pass
+
+
 class _FinalAnswerRequired(RuntimeError):
     pass
 
@@ -138,10 +142,11 @@ class _ChildRecoveryDenied(ToolInputError):
 
 
 class _ModelRequestError(RuntimeError):
-    def __init__(self, message, *, retryable, retry_after=None):
+    def __init__(self, message, *, retryable, retry_after=None, http_status=None):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+        self.http_status = http_status
 
 
 def _model_request(call, *, round_number, messages, schemas, remaining_seconds, final=False, model=None):
@@ -152,7 +157,13 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
     failure = _ModelRequestError('Insufficient model request budget', retryable=True)
     last_retry = False
     for attempt in range(1, attempts + 1):
-        request_timeout = min(RUNTIME["timeouts"]["model_request_seconds"], remaining_seconds() or 0)
+        try:
+            remaining = remaining_seconds() or 0
+        except _TurnDeadlineExceeded:
+            if failure.http_status is not None:
+                raise failure from None
+            raise
+        request_timeout = min(RUNTIME["timeouts"]["model_request_seconds"], remaining)
         if retry_deadline is not None:
             request_timeout = min(request_timeout, retry_deadline - time.monotonic())
         if request_timeout < RUNTIME['timeouts']['min_turn_seconds']:
@@ -170,7 +181,7 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
                available_tools=[schema["function"]["name"] for schema in schemas])
         trace_output(f"LLM request started round={round_number} attempt={attempt}")
         retryable = reset = False
-        retry_after = None
+        retry_after = code = None
         try:
             with request.urlopen(call, timeout=request_timeout) as response:
                 result = json.load(response)
@@ -217,14 +228,13 @@ def _model_request(call, *, round_number, messages, schemas, remaining_seconds, 
             _trace('model_response', round=round_number, attempt=attempt, request_id=request_id,
                    tool_calls=len(message.get('tool_calls') or []))
             return result
-        failure = _ModelRequestError(error_message, retryable=retryable, retry_after=retry_after)
+        failure = _ModelRequestError(error_message, retryable=retryable, retry_after=retry_after, http_status=code)
         if not retryable:
             raise failure
         try:
             remaining = remaining_seconds() or 0
-        except RuntimeError:
-            # A provider cooldown also applies to a request using the final-answer reserve.
-            if retry_after:
+        except (_TurnDeadlineExceeded, _FinalAnswerRequired) as exc:
+            if retry_after or (isinstance(exc, _TurnDeadlineExceeded) and code is not None):
                 raise failure from None
             raise
         if last_retry or attempt >= (attempts if reset else configured_attempts):
@@ -351,7 +361,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     def remaining_seconds() -> float:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError("turn deadline exceeded")
+            raise _TurnDeadlineExceeded("turn deadline exceeded")
         return remaining
 
     def remaining_or_none() -> float | None:
@@ -754,9 +764,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         # The verification owner still requires review and QA of the current head.
         target = pinned_revision or current_revision()
         publication = published_pr_state([*tool_evidence, *child_results.observations()], pull_request)
-        if publication and not pinned_revision and not publication[1]:
-            revision = None
-        if publication and not pinned_revision and not publication[2] and reason != 'child_pending':
+        published_checks = None
+        if publication and not pinned_revision:
+            _, published_head, checks = publication
+            if not published_head:
+                revision = None
+            if checks and checks['revision'] == target:
+                published_checks = checks
+        if publication and not pinned_revision and not published_checks and reason != 'child_pending':
             if status == 'completed':
                 status, reason = 'partial', 'publication_readback_missing'
             report = {**(report or {}), 'evidence': (report or {}).get('evidence', []),
@@ -766,6 +781,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                           'Use an authorized read-only specialist if needed.']}
             if report.get('verification_status') == 'passed':
                 report.pop('verification_status')
+        if published_checks and published_checks['status'] == 'failed' and reason != 'child_pending':
+            if status == 'completed':
+                status, reason = 'partial', 'publication_checks_failed'
+            report = {**(report or {}), 'verification_status': 'failed',
+                      'evidence': (report or {}).get('evidence', []),
+                      'errors': (report or {}).get('errors', []),
+                      'remaining_work': (report or {}).get('remaining_work', []) + [
+                          published_checks['summary']]}
         findings = list((report or {}).get('findings', []))
         if owns_verification:
             for child in latest_verification(children, target):
@@ -866,10 +889,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             outcome['warnings'] = warnings
         if revision or target:
             outcome['revision'] = target or revision
-        if publication and publication[2] and not pinned_revision:
-            checks = publication[2]
-            outcome['evidence'].insert(0, f"Post-push PR head {checks['revision']}, check runs {checks['status']}. "
-                                       + checks.get('summary', ''))
+        if published_checks:
+            outcome['evidence'].insert(0, f"Post-push PR head {published_checks['revision']}, "
+                                       f"check runs {published_checks['status']}. " + published_checks['summary'])
         if (report or {}).get('verification_status') in {'passed', 'failed'}:
             outcome['verification_status'] = report['verification_status']
         if 'findings' in (report or {}):
@@ -1286,7 +1308,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             except (_FinalAnswerRequired, _ModelRequestError) as exc:
                 if isinstance(exc, _ModelRequestError):
                     rate_limited = str(exc) == 'model endpoint returned HTTP 429'
-                    if rate_limited or exc.retry_after:
+                    if rate_limited or exc.retry_after or remaining_or_none() is None:
                         model_failure = str(exc)
                         _trace('turn_partial', round=round_number, error=model_failure,
                                reason='model_rate_limited' if rate_limited else 'model_http_error')

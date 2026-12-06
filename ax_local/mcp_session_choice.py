@@ -1,6 +1,6 @@
 """Choose a retained AX root before issuing an idempotent MCP task request."""
 import json
-import subprocess
+import os
 import sys
 
 
@@ -19,19 +19,20 @@ def tool_result(lines):
     raise SystemExit('MCP returned no final result')
 
 
-def select_session(payload, curl_args, interactive):
+def lookup_request(payload):
     args = payload['params']['arguments']
-    if 'github.com/' not in args['task'].lower() or '/pull/' not in args['task'].lower():
-        return
+    task = args['task'].lower()
+    if 'github.com/' not in task or '/pull/' not in task:
+        return None
     lookup = {'task': args['task']}
     if args.get('role'):
         lookup['role'] = args['role']
-    req = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-           'params': {'name': 'list_chats', 'arguments': lookup}}
-    # Use explicit argument list to prevent Command Argument Injection (S8705)
-    result = subprocess.run(curl_args, input=json.dumps(req), stdout=subprocess.PIPE,
-                            encoding='utf-8', check=True)
-    response = tool_result(result.stdout.split('\n'))
+    return {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'list_chats', 'arguments': lookup}}
+
+
+def select_session(payload, response_lines, terminal):
+    response = tool_result(response_lines)
     matches = json.loads(response['content'][0]['text'])['sessions']
     if not matches:
         return
@@ -41,21 +42,29 @@ def select_session(payload, curl_args, interactive):
               f"SHA {(row.get('revision') or 'неизвестен')[:12]}", file=sys.stderr)
         for step in row['remaining_work']:
             print('   ' + step, file=sys.stderr)
-    if not interactive:
+    if terminal is None:
         print('Повторите команду с SESSION_ID=<id> или NEW_SESSION=true.', file=sys.stderr)
         raise SystemExit(2)
     print('Введите номер сессии или 0 для новой: ', end='', file=sys.stderr, flush=True)
-    with open(3, encoding='utf-8', closefd=False) as terminal:
-        choice = terminal.readline().strip()
+    choice = terminal.readline().strip()
     if choice == '0':
         return
     if choice not in {str(i) for i in range(1, len(matches) + 1)}:
         raise SystemExit('Выбор отменён.')
+    args = payload['params']['arguments']
     args['sessionId'] = matches[int(choice) - 1]['sessionId']
     args.pop('role', None)
 
 
 if __name__ == '__main__':
     payload = json.load(sys.stdin)
-    select_session(payload, sys.argv[2:], sys.argv[1] == 'interactive')
-    print(json.dumps(payload))
+    mode = sys.argv[1]
+    if mode == 'lookup':
+        lookup = lookup_request(payload)
+        if lookup is not None:
+            print(json.dumps(lookup))
+    else:
+        with os.fdopen(3, encoding='utf-8') as terminal, os.fdopen(4, encoding='utf-8') as response:
+            # SSE framing uses LF, so Unicode separators remain in the JSON body.
+            select_session(payload, response, terminal if mode == 'interactive' else None)
+        print(json.dumps(payload))
