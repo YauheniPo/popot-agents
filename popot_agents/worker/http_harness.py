@@ -1745,28 +1745,48 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         next_step = ('Correct the arguments or choose another permitted step. '
                                      'Inspect any partial effects before repeating a write. '
                                      'Do not claim success without verification.')
-                    output = json.dumps({
+                    error_payload: dict[str, object] = {
                         "isError": True, "error": str(exc),
-                        **({'code': exc.code} if missing_output else {}),
-                        **({'code':exc.code,'retryable':False} if getattr(exc,'retryable',None) is False else {}),
-                        **({'session_id': exc.session_id, 'executed': False, 'recoveries_used': exc.used,
-                            'recovery_limit': exc.limit} if recovery_denied else {}),
-                        **({'code': 'child_continuation_required', 'executed': False,
-                            'required_arguments': continuation_args} if continuation_args else {}),
-                        **({'code': 'child_replacement_required', 'executed': False,
-                            **({'required_arguments': replacements[0]} if len(replacements) == 1
-                               else {'replacement_candidates': replacements})} if replacements else {}),
-                        **({'code': 'pending_review_missing'} if pending_review_missing else {}),
-                        **({'outcome_unknown': True} if isinstance(exc, mcp_client.MCPTransportError) else {}),
-                        **({'code': 'tool_not_available', 'executed': False, 'available_tools': names,
-                            'unfinished_children': [{'role': child['role'],
-                                'session_id': child['session_id'],
-                                'pending': bool(child.get('pending')),
-                                'resumable': bool(child.get('resumable'))}
-                                for child in failed_delegations.values() if child.get('session_id')]}
-                           if unavailable_tool else {}),
-                        "next_step": next_step,
-                    }, ensure_ascii=False)
+                    }
+                    if missing_output:
+                        error_payload["code"] = exc.code
+                    if getattr(exc, "retryable", None) is False:
+                        error_payload["code"] = exc.code
+                        error_payload["retryable"] = False
+                    if recovery_denied:
+                        error_payload["code"] = exc.code
+                        error_payload["retryable"] = False
+                        error_payload["session_id"] = exc.session_id
+                        error_payload["executed"] = False
+                        error_payload["recoveries_used"] = exc.used
+                        error_payload["recovery_limit"] = exc.limit
+                    if continuation_args:
+                        error_payload["code"] = "child_continuation_required"
+                        error_payload["executed"] = False
+                        error_payload["required_arguments"] = continuation_args
+                    if replacements:
+                        error_payload["code"] = "child_replacement_required"
+                        error_payload["executed"] = False
+                        if len(replacements) == 1:
+                            error_payload["required_arguments"] = replacements[0]
+                        else:
+                            error_payload["replacement_candidates"] = replacements
+                    if pending_review_missing:
+                        error_payload["code"] = "pending_review_missing"
+                    if isinstance(exc, mcp_client.MCPTransportError):
+                        error_payload["outcome_unknown"] = True
+                    if unavailable_tool:
+                        error_payload["code"] = "tool_not_available"
+                        error_payload["executed"] = False
+                        error_payload["available_tools"] = names
+                        error_payload["unfinished_children"] = [
+                            {"role": child["role"], "session_id": child["session_id"],
+                             "pending": bool(child.get("pending")),
+                             "resumable": bool(child.get("resumable"))}
+                            for child in failed_delegations.values() if child.get("session_id")
+                        ]
+                    error_payload["next_step"] = next_step
+                    output = json.dumps(error_payload, ensure_ascii=False)
                     optional_mcp = name in mcp_tools and (mcp_tools[name]['server'] == 'cognee'
                         or mcp_servers[mcp_tools[name]['server']].get('optional', False))
                     if recovery_denied:
