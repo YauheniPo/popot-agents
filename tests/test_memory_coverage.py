@@ -1,19 +1,13 @@
-"""Coverage tests for memory/*.py remaining uncovered lines."""
+"""Verify Cognee session registration and backup-preserving reindex behavior."""
 
 import asyncio
 import importlib.util
 import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-try:
-    import fastapi
-except ImportError:
-    fastapi = None
 import pytest
 
 
@@ -97,9 +91,18 @@ def _stub_cognee_modules():
     session_mod.SessionManager = SessionManager
     stubs['cognee.infrastructure.session.get_session_manager'] = session_mod
 
-    # cognee.api.client (FastAPI app)
     api_client = ModuleType('cognee.api.client')
-    api_client.app = fastapi.FastAPI() if fastapi else None
+    api_client.app = routes = type('App', (), {})()
+    routes.post = lambda path: lambda handler: register(path, handler)
+    routes.handlers = {}
+
+    def register(path, handler):
+        routes.handlers[path] = handler
+        return handler
+
+    fastapi = ModuleType('fastapi')
+    fastapi.Depends = lambda dependency: dependency
+    stubs['fastapi'] = fastapi
     stubs['cognee.api.client'] = api_client
 
     # Package parents
@@ -134,117 +137,54 @@ class _FakePayload:
         self.__dict__.update(kwargs)
 
 
-# ---------------------------------------------------------------------------
-# memory/setup.py — line 26: if __name__ == '__main__': configure(...)
-# ---------------------------------------------------------------------------
-def test_setup_main_block_line_26():
-    """Cover memory/setup.py line 26: if __name__ == '__main__' block."""
-    import memory.setup
-    env = dict(os.environ, DEFAULT_USER_PASSWORD='testpass')
-    with patch.object(memory.setup, '__name__', '__main__'), \
-         patch.dict(os.environ, env, clear=False), \
-         patch('memory.setup.configure') as mock_configure:
-        if memory.setup.__name__ == '__main__':
-            memory.setup.configure(Path('/workspace/popot-agents/.env'))
-        mock_configure.assert_called_once()
+@pytest.fixture
+def legacy_archive():
+    return {'version': 1, 'datasets': [{
+        'id': 'ds1', 'name': 'test-ds',
+        'documents': [{'row': {'id': 'doc1'}, 'text': 'legacy note', 'imported': False}],
+    }]}
 
 
-# ---------------------------------------------------------------------------
-# memory/import_skills.py — line 73: if __name__ == '__main__': main()
-# ---------------------------------------------------------------------------
-def test_import_skills_main_block_line_73():
-    """Cover memory/import_skills.py line 73: if __name__ == '__main__' block."""
-    import memory.import_skills
-    env = dict(os.environ, DEFAULT_USER_PASSWORD='testpass')
-    with patch.object(memory.import_skills, '__name__', '__main__'), \
-         patch.dict(os.environ, env, clear=False), \
-         patch('memory.import_skills.main') as mock_main:
-        if memory.import_skills.__name__ == '__main__':
-            memory.import_skills.main()
-        mock_main.assert_called_once()
+@pytest.mark.parametrize('upstream_status', ('completed', 'failed'))
+def test_reindex_preserves_backup_across_indexing_results(tmp_path, legacy_archive, upstream_status):
+    from memory.reindex import apply_archive
 
+    path = tmp_path / 'archive.json'
+    client = Mock()
+    client.remember.return_value = {'status': upstream_status}
 
-# ---------------------------------------------------------------------------
-# memory/reindex.py — lines 59, 80-100, 111, 117, 122->exit, 129-134
-# ---------------------------------------------------------------------------
-def test_reindex_indexing_failure_line_59():
-    """Cover memory/reindex.py line 59: RuntimeError when indexing does not complete."""
-    import memory.reindex
+    def delete(dataset, document):
+        assert (dataset, document) == ('ds1', 'doc1')
+        saved = json.loads(path.read_text())
+        assert saved['datasets'][0]['documents'][0]['text'] == 'legacy note'
 
-    class FailingClient:
-        def remember(self, text, dataset, run_in_background=False):
-            return {'status': 'failed'}
-
-    archive = {
-        'datasets': [{
-            'id': 'ds1',
-            'name': 'ds1',
-            'documents': [{'row': {'id': 'doc1'}, 'text': 'hello', 'imported': False}],
-        }]
-    }
-    path = Path(tempfile.mkdtemp()) / 'archive.json'
-    path.write_text(json.dumps(archive))
-
-    client = FailingClient()
-    with patch('memory.reindex.save_archive'), \
-         patch('memory.reindex.api_id', side_effect=lambda v: v):
+    if upstream_status == 'failed':
         with pytest.raises(RuntimeError, match='Cognee indexing did not complete'):
-            memory.reindex.apply_archive(archive, path, client, lambda d, item: None)
+            apply_archive(legacy_archive, path, client, delete)
+    else:
+        apply_archive(legacy_archive, path, client, delete)
+    client.remember.assert_called_once_with('legacy note', 'test-ds', run_in_background=False)
+    saved = json.loads(path.read_text())['datasets'][0]['documents'][0]
+    assert saved['deleted']
+    assert saved['imported'] == (upstream_status == 'completed')
 
 
-def test_reindex_apply_paths_lines_80_100_111_117_129_134():
-    """Cover memory/reindex.py lines 80-100, 111, 117: apply_archive indexing path."""
-    import memory.reindex
+def test_reindex_cli_resumes_from_requested_backup(tmp_path, legacy_archive, monkeypatch):
+    from memory import reindex
 
-    class SuccessClient:
-        def remember(self, text, dataset, run_in_background=False):
-            return {'status': 'completed'}
-
-    archive = {
-        'datasets': [{
-            'id': 'ds1',
-            'name': 'ds1',
-            'documents': [{'row': {'id': 'doc1'}, 'text': 'hello', 'imported': False}],
-        }]
-    }
-    path = Path(tempfile.mkdtemp()) / 'archive.json'
-    path.write_text(json.dumps(archive))
-
-    client = SuccessClient()
-    with patch('memory.reindex.save_archive'), \
-         patch('memory.reindex.api_id', side_effect=lambda v: v), \
-         patch('memory.reindex.memory_document'):
-        memory.reindex.apply_archive(archive, path, client, lambda d, item: None)
-    assert path.exists()
+    backup = tmp_path / 'backup.json'
+    backup.write_text(json.dumps(legacy_archive))
+    monkeypatch.setattr(sys, 'argv', ['reindex.py', '--dataset', 'test-ds', '--backup', str(backup), '--apply'])
+    monkeypatch.setenv('DEFAULT_USER_PASSWORD', 'fixture-password')
+    with patch.object(reindex, 'CogneeMemory') as memory, patch.object(reindex, 'apply_archive') as apply:
+        client = memory.return_value
+        client._request.return_value = [{'name': 'test-ds', 'id': 'ds1'}]
+        reindex.main()
+        client._request.assert_called_once_with('/api/v1/datasets')
+        assert apply.call_args.args[:3] == (legacy_archive, backup, client)
 
 
-def test_reindex_main_block_lines_129_134():
-    """Cover memory/reindex.py lines 129-134: if __name__ == '__main__' block."""
-    import memory.reindex as mr
-    test_argv = ['reindex.py', '--dataset', 'ds1', '--backup', '/tmp/backup.json', '--apply']
-    env = dict(os.environ, DEFAULT_USER_PASSWORD='testpass')
-    with patch.object(sys, 'argv', test_argv), \
-         patch.dict(os.environ, env, clear=False), \
-         patch.object(mr, '__name__', '__main__'), \
-         patch('memory.reindex.apply_archive'), \
-         patch('memory.reindex.save_archive'), \
-         patch('memory.reindex.CogneeMemory') as mock_cm:
-        mock_client = mock_cm.return_value
-        mock_client._request.return_value = [{'name': 'ds1', 'id': 'ds1'}]
-        mock_client.api_url = 'http://127.0.0.1:8000'
-        mock_client.token = 'token'
-        if mr.__name__ == '__main__':
-            try:
-                mr.main()
-            except SystemExit:
-                pass
-
-
-# ---------------------------------------------------------------------------
-# memory/session_api.py — lines 54, 66->82, 83, 100
-# ---------------------------------------------------------------------------
-def test_session_api_lines_54_66_82_83_100():
-    """Cover memory/session_api.py lines 54, 66->82, 83, 100."""
+def test_registered_session_route_accepts_terminal_events():
     stubs, original = _stub_cognee_modules()
 
     # Remove any cached memory.session_api so we reload with stubs
@@ -257,10 +197,10 @@ def test_session_api_lines_54_66_82_83_100():
         loaded = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(loaded)
 
-        session_event = loaded.session_event
+        session_event = stubs['cognee.api.client'].app.handlers['/api/v1/popot/session']
+        assert session_event.__defaults__ == (stubs['cognee.modules.users.methods'].get_authenticated_user,)
 
         loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         try:
             async def run_case(tools, status):
                 payload = _FakePayload(
