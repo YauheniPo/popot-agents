@@ -117,6 +117,27 @@ def test_pr_readback_reports_empty_and_paginated_results():
     assert 'revisionSource' not in mixed
 
 
+def test_workflow_run_listing_keeps_counts_and_conclusions_without_certifying_pr_checks():
+    arguments = {'owner': 'example', 'repo': 'project', 'method': 'list_workflow_runs'}
+    runs = [{'name': 'CI', 'conclusion': 'failure', 'head_sha': SHA},
+            {'name': 'Security', 'conclusion': 'success', 'head_sha': 'f' * 40}]
+    body = {'method': 'list_workflow_runs', 'workflow_runs': {'total_count': 1247, 'workflow_runs': runs}}
+    mixed = observe_tool_result('mcp__github__actions_list', arguments, json.dumps(body), 'list')
+    assert mixed['status'] == 'observed'
+    assert mixed['summary'] == 'Listed 2 of 1247 workflow runs. CI failures: CI'
+    assert 'revision' not in mixed
+    body['workflow_runs'] = {'total_count': 1, 'workflow_runs': [runs[-1]]}
+    single = observe_tool_result('mcp__github__actions_list', arguments, json.dumps(body), 'single')
+    assert single['status'] == 'observed'
+    assert single['revision'] == 'f' * 40
+    assert 'revisionSource' not in single
+    body['workflow_runs'] = {'total_count': 0, 'workflow_runs': []}
+    empty = observe_tool_result('mcp__github__actions_list', arguments, json.dumps(body), 'empty')
+    assert empty['status'] == 'observed'
+    assert empty['summary'] == 'Listed 0 workflow runs.'
+    assert 'revision' not in empty
+
+
 def test_git_checkout_rejects_mixed_stdout_as_a_clean_tree_receipt():
     result = bash(f'{SHA}\n0\nextra diagnostic', 'git rev-parse HEAD && git status --porcelain | wc -l')
     assert result['revision'] == SHA

@@ -106,14 +106,14 @@ TOOL_SCHEMAS.update({
     "git_clone": _tool("git_clone", "Clone a public HTTPS Git repository into the workspace at depth 1. "
                        "Use the GitHub compare API for PR ancestry when history is shallow. "
                        "For a PR or a pinned revision, pass its commit_sha to fetch, check out "
-                       "and verify that commit before reading source or running tests.",
+                       "and verify that commit before reading source or running tests. An existing checkout "
+                       "with matching origin and requested HEAD is reused without fetching or changing files.",
                        {"url": {"type": "string"}, "directory": {
                            "type": "string", "minLength": 1, "maxLength": 80,
                            "pattern": "^" + CLONE_DIRECTORY_PATTERN + "$",
-                           "description": "New folder name inside the workspace, e.g. popot-agents. "
+                           "description": "Folder name inside the workspace, e.g. popot-agents. "
                                           "Use only letters, digits, dots, underscores and hyphens; "
-                                          "start with a letter or digit. No absolute paths, slashes "
-                                          "or existing folders.",
+                                          "start with a letter or digit. No absolute paths or slashes.",
                        }, "commit_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$",
                            "description": "Full commit SHA from repository/PR metadata, not a file blob SHA. "
                                           "On failure, do not use the checkout as reviewed source."}},
@@ -230,6 +230,40 @@ def _run_command(command: list[str],
     if timed_out:
         raise ToolExecutionError(f"command timed out; partial output:\n{snippet}")
     return f"exit_code={process.returncode}\n{snippet}"
+
+
+def _same_clone_origin(origin: str, url: str) -> bool:
+    if origin == url:
+        return True
+    pattern = r'https://github\.com/([a-z0-9-]+/[a-z0-9_.-]+)'
+    stored = re.fullmatch(pattern, origin, re.IGNORECASE | re.ASCII)
+    requested = re.fullmatch(pattern, url, re.IGNORECASE | re.ASCII)
+    return bool(stored and requested
+                and stored[1].lower().removesuffix('.git') == requested[1].lower().removesuffix('.git'))
+
+
+def _existing_checkout(destination: Path, url: str, commit: str | None, deadline: float) -> str:
+    def read_git(*args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolExecutionError('git_clone timed out; checkout is unverified')
+        result = _run_command(['git', '-C', str(destination), *args], timeout=remaining)
+        return result.partition('\n')[2].strip() if result.startswith('exit_code=0\n') else ''
+
+    use_another_directory = ' Choose a different directory name or inspect the existing checkout.'
+    if not destination.is_dir() or read_git('rev-parse', '--show-toplevel') != str(destination):
+        raise ToolInputError('Clone destination already exists and is not the root of a Git checkout.'
+                             + use_another_directory)
+    if not _same_clone_origin(read_git('config', '--local', '--get-all', 'remote.origin.url'), url):
+        raise ToolInputError('Clone destination already exists with a different origin.' + use_another_directory)
+    head = read_git('rev-parse', '--verify', 'HEAD')
+    if not re.fullmatch(r'[a-f0-9]{40}', head):
+        raise ToolInputError('Clone destination already exists without a verified HEAD.' + use_another_directory)
+    if commit and head != commit:
+        raise ToolInputError(f'Clone destination already exists with a different HEAD ({head}).'
+                             + use_another_directory)
+    actual = f'verified_commit={head}' if commit else f'local_head={head} (not fetched)'
+    return f'reused checkout at {destination}\n{actual}\nexit_code=0\n{head}\n'
 
 
 def _file_action(action: str, arguments: dict, timeout_seconds: float | None = None,
@@ -446,11 +480,10 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 "(1-80 letters, digits, dots, underscores or hyphens; start with a letter or digit). "
                 "Do not pass an absolute path or slashes.")
         destination = workspace_path(directory)
-        if destination.exists():
-            raise ToolInputError("clone destination already exists; use the existing checkout "
-                                 "or choose a different directory name")
         budget = RUNTIME["timeouts"]["git_clone_seconds"]
         deadline = time.monotonic() + (min(budget, timeout_seconds) if timeout_seconds is not None else budget)
+        if destination.exists():
+            return _existing_checkout(destination, url, commit, deadline)
         commands = [["git", "clone", "--depth", "1", *(['--no-checkout'] if commit else []),
                      "--", url, str(destination)]]
         if commit:

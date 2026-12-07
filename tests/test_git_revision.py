@@ -50,6 +50,56 @@ class GitRevisionTests(unittest.TestCase):
         self.assertEqual(head, self.sha)
         self.assertIn('verified_commit=' + self.sha, result)
 
+    def test_existing_checkout_is_reused_at_the_requested_revision_without_changing_files(self):
+        from popot_agents.work_evidence import observe_tool_result
+
+        self.clone(self.sha)
+        file = self.root / 'checkout/version.txt'
+        file.write_text('keep unpublished edits')
+        result = self.clone(self.sha)
+        self.assertIn('reused checkout at ', result)
+        self.assertEqual(file.read_text(), 'keep unpublished edits')
+        receipt = observe_tool_result('git_clone', {'commit_sha': self.sha}, result, 'reuse')
+        self.assertEqual(receipt['revision'], self.sha)
+        self.assertNotIn('workingTreeClean', receipt)
+        arguments = {'url': 'https://example.com/repo.git', 'directory': 'checkout'}
+        unpinned = tools.execute_tool('git_clone', arguments, ['git_clone'])
+        self.assertIn(f'local_head={self.sha} (not fetched)', unpinned)
+        self.assertIsNone(observe_tool_result('git_clone', arguments, unpinned, 'unpinned'))
+
+    def test_existing_checkout_is_rejected_if_origin_or_revision_differs(self):
+        self.clone(self.sha)
+        with self.assertRaisesRegex(tools.ToolInputError, 'different HEAD'):
+            self.clone(self.git('rev-parse', 'main').strip())
+        with patch.object(tools, '_public_url', return_value='https://example.com/another.git'):
+            with self.assertRaisesRegex(tools.ToolInputError, 'different origin'):
+                self.clone(self.sha)
+        self.assertEqual((self.root / 'checkout/version.txt').read_text(), 'review')
+
+    def test_existing_github_checkout_accepts_the_same_url_without_git_suffix(self):
+        self.clone(self.sha)
+        checkout = self.root / 'checkout'
+        github_url = 'https://github.com/YauheniPo/popot-agents'
+        subprocess.run(['git', 'remote', 'set-url', 'origin', github_url + '.git'], cwd=checkout, check=True)
+        with patch.object(tools, '_public_url', return_value=github_url):
+            self.assertIn('verified_commit=' + self.sha, self.clone(self.sha))
+
+    def test_existing_directory_inside_another_checkout_is_not_reused(self):
+        with patch.object(tools, 'WORKSPACE_ROOT', self.source):
+            (self.source / 'checkout').mkdir()
+            with self.assertRaisesRegex(tools.ToolInputError, 'not the root of a Git checkout'):
+                self.clone(self.sha)
+
+    def test_existing_checkout_without_head_or_time_is_not_reused(self):
+        checkout = self.root / 'checkout'
+        subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+        subprocess.run(['git', 'remote', 'add', 'origin', self.source.as_uri()], cwd=checkout, check=True)
+        with self.assertRaisesRegex(tools.ToolInputError, 'without a verified HEAD'):
+            self.clone(self.sha)
+        with self.assertRaisesRegex(tools.ToolExecutionError, 'timed out'):
+            tools.execute_tool('git_clone', {'url': 'https://example.com/repo.git', 'directory': 'checkout'},
+                               ['git_clone'], timeout_seconds=0)
+
     def test_handoff_from_pinned_clone_transfers_only_unpublished_work(self):
         from popot_agents.artifacts import collect_artifacts
         from popot_agents.repository_handoff import bundle_from_artifacts, capture_repository_artifacts

@@ -27,7 +27,7 @@
 
 В `.env.example` заданы `AX_PRIMARY_PROFILE=omniroute_free` и `OMNIROUTE_FREE_MODEL=ax-free`.
 Все новые сессии, делегирования и задачи cron используют это комбо. Порядок
-маршрутов — OpenRouter ERNIE 5.5 Flash Preview, NVIDIA Nemotron 3.5 Super VL,
+маршрутов — NVIDIA Nemotron 3.5 Super VL, OpenRouter Particle 1,
 NVIDIA Nemotron 3.5 Lightning.
 Пустое значение `AX_PRIMARY_PROFILE` возвращает выбор профиля по полю `agent` роли.
 Сохранённые чаты продолжают использовать прежний профиль, пока настроены его

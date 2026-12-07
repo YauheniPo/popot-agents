@@ -538,7 +538,7 @@ Cognee и совместимые Fetch/Git используют SDK 2.x. Пос�
 `chat_template_kwargs.enable_thinking=false`. Оба параметра проверены через
 шлюз 2026-10-20. Это предотвращает расход всего выходного бюджета только на
 reasoning без видимого ответа, наблюдавшийся в эксперименте с Nemotron Super VL.
-Прямые профили сохранены для ручного назначения ролям: `OPENROUTER_MODEL=baidu/ernie-5.5-flash-preview:free`,
+Прямые профили сохранены для ручного назначения ролям: `OPENROUTER_MODEL=particle-ai/particle-1:free`,
 `NVIDIA_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b`. У них thinking тоже отключён.
 Профиль Nous сохранён для ручного выбора; Solar Mini 4 исключена из рабочих
 цепочек из-за некорректных аргументов инструментов.
@@ -694,7 +694,7 @@ Compose API/MCP. Уже запущенные контейнеры Compose при
 после следующего перезапуска кластера нужно снова выполнить `up.sh`.
 
 Для новых сессий, A2A и cron `AX_PRIMARY_PROFILE=omniroute_free` выбирает
-комбо `OMNIROUTE_FREE_MODEL=ax-free`. Его первая модель — OpenRouter ERNIE 5.5 Flash Preview `:free`.
+комбо `OMNIROUTE_FREE_MODEL=ax-free`. Его первая модель — NVIDIA Nemotron 3.5 Super VL.
 При пустом `AX_PRIMARY_PROFILE` действует поле `agent` в `config/roles/`.
 Адрес провайдера и параметры запросов берутся из `config/agents.json`. Все профили
 делят одну очередь с общим лимитом `max_workers`.
@@ -792,11 +792,11 @@ workflow. При выборе профилей OmniRoute порядок целе
 
 | Комбо | Роли | Порядок моделей |
 | --- | --- | --- |
-| `ax-free` | Все роли по умолчанию, Holmes, Harness² | OpenRouter ERNIE 5.5 Flash Preview `:free` → NVIDIA Nemotron 3.5 Super VL → NVIDIA Nemotron 3.5 Lightning |
+| `ax-free` | Все роли по умолчанию, Holmes, Harness² | NVIDIA Nemotron 3.5 Super VL → OpenRouter Particle 1 `:free` → NVIDIA Nemotron 3.5 Lightning |
 | `ax-ollama` | При пустом `AX_PRIMARY_PROFILE` — `planner`, `backend_engineer`, `frontend_engineer`, `code_reviewer`, `security_engineer`, `qa_engineer`, `project_operator` | DeepSeek V4.1 Flash 1017 → GLM 5.3 Flash → DeepSeek V4 Pro 0813 → `ax-free` |
 
-Первая модель в `ax-free` — `baidu/ernie-5.5-flash-preview:free` у OpenRouter,
-далее `nvidia/nemotron-3.5-super-vl-120b-a12b` и
+Первая модель в `ax-free` — `nvidia/nemotron-3.5-super-vl-120b-a12b` у NVIDIA,
+далее `particle-ai/particle-1:free` у OpenRouter и
 `nvidia/nemotron-3.5-lightning-30b-a3b` у NVIDIA. Отдельных комбо для кода,
 операций и Harness² больше нет: используются только два маршрута выше.
 Комбо и fallback-цепочки заданы в `config/omniroute/combos.json`, настройки,
@@ -820,7 +820,9 @@ cooldown, circuit breaker и ссылки на секреты — в `config/omn
 `request_retry_window_seconds: 600` и оставшимся временем хода. Постоянные HTTP
 ошибки и ошибки TLS-сертификата не повторяются. HTTP 429 повторяется в тех же
 границах с учётом `Retry-After` (секунды или HTTP-дата); proxy сохраняет этот
-заголовок. Если сетевой сбой прервал ход дочернего агента, координатор может
+заголовок. Если шлюз пропустил все модели из-за cooldown данного workflow,
+ответ HTTP 503 содержит `Retry-After` до окончания ближайшего cooldown.
+Если сетевой сбой прервал ход дочернего агента, координатор может
 продолжить его сохранённую сессию в пределах лимита восстановлений. Если ожидание
 после HTTP 429 не помещается в бюджет или повторы исчерпаны, worker
 сохраняет checkpoint и возвращает `model_rate_limited` без нового запроса для
@@ -2201,9 +2203,8 @@ Holmes использует OpenAI-совместимый endpoint шлюза н
 Ключ передаётся через stdin в Kubernetes Secret, в аргументы команд и ConfigMap
 не попадает. Платные/автоматические маршруты ограничены разрешениями этого ключа.
 Holmes использует fallback комбо из `HOLMES_MODEL`; по умолчанию это маршрут
-оператора `ax-free` с OpenRouter ERNIE 5.5 Flash Preview `:free` первой.
-Runner отключает thinking и задаёт выходной бюджет 8192 токена. Старый
-закреплённый Nemotron Super удалён из настройки из-за HTTP 404.
+оператора `ax-free` с NVIDIA Nemotron 3.5 Super VL первой.
+Runner отключает thinking и задаёт выходной бюджет 8192 токена.
 
 ServiceAccount `ax-diagnostics/holmes` получает только `get/list/watch` для
 `pods`, `pods/log`, `events` в `ax-system`, `ate-system`, namespace `atespace`

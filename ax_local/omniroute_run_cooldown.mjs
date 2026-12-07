@@ -34,9 +34,16 @@ export class RunCooldown {
       if (until <= this.now()) this.failures.delete(key);
     }
     const key = model => `${root}:${run}:${model}`;
+    let retryAt = Infinity;
+    let cooldownOnly = true;
     return {...options,
       isModelAvailable: (model, target) => {
-        if (this.blocked(key(model))) return false;
+        const until = this.blocked(key(model));
+        if (until) {
+          retryAt = Math.min(retryAt, until);
+          return false;
+        }
+        cooldownOnly = false;
         if (options.isModelAvailable) return options.isModelAvailable(model, target);
         return true;
       },
@@ -47,6 +54,7 @@ export class RunCooldown {
             code: 'RUN_TARGET_COOLDOWN'}}, {status: 429,
             headers: {'Retry-After': String(Math.max(1, Math.ceil((until - this.now()) / 1000)))}});
         }
+        cooldownOnly = false;
         try {
           const response = await options.handleSingleModel(body, model, target);
           if (response.status >= 400 && !options.signal?.aborted) {
@@ -56,6 +64,13 @@ export class RunCooldown {
         } catch (error) {
           if (!options.signal?.aborted) this.failures.set(key(model), this.now() + this.duration);
           throw error;
+        }
+      },
+      finishRoute: response => {
+        options.finishRoute?.(response);
+        if (response.status === 503 && cooldownOnly && Number.isFinite(retryAt)
+            && !options.signal?.aborted && !response.headers.has('Retry-After')) {
+          response.headers.set('Retry-After', String(Math.max(1, Math.ceil((retryAt - this.now()) / 1000))));
         }
       }};
   }

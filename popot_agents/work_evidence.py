@@ -1028,7 +1028,8 @@ def observe_tool_result(name, arguments, output, call_id):
     if name == 'git_clone':
         # Native git_clone verifies HEAD before emitting this receipt. Do not
         # infer a revision from requested arguments or arbitrary clone logs.
-        clone = re.fullmatch(r'cloned to [^\n]+\nverified_commit=('+_SHA+r')\nexit_code=0\n\1\n?', text)
+        clone = re.fullmatch(r'(?:cloned to |reused checkout at )[^\n]+\nverified_commit=('
+                             +_SHA+r')\nexit_code=0\n\1\n?', text)
         requested = arguments.get('commit_sha')
         if clone and isinstance(requested, str) and clone[1].lower() == requested.lower():
             revision = clone[1].lower()
@@ -1104,7 +1105,20 @@ def observe_tool_result(name, arguments, output, call_id):
             kind, summary = kind or 'revision', summary or 'Revision read-back observed in tool result.'
         pr_checks = (name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get_check_runs'
                      and isinstance(data.get('check_runs'), list))
-        if pr_checks or re.search(r'"conclusion"\s*:', text):
+        workflow_page = data.get('workflow_runs') if name == 'mcp__github__actions_list' else None
+        if isinstance(workflow_page, dict) and isinstance(workflow_page.get('workflow_runs'), list):
+            records = [run for run in workflow_page['workflow_runs'] if isinstance(run, dict)]
+            count, total = len(records), workflow_page.get('total_count')
+            listed = f'{count} of {total}' if type(total) is int and total > count else str(count)
+            kind, summary = 'ci', f'Listed {listed} workflow runs.'
+            if records:
+                result, detail = ci_result(records)
+                summary += (' All listed workflow runs finished successfully, neutral or skipped.'
+                            if result == 'passed' else ' ' + detail)
+                sha = records[0].get('head_sha')
+                if isinstance(sha, str) and re.fullmatch(_SHA, sha) and all(r.get('head_sha') == sha for r in records):
+                    revision = sha.lower()
+        elif pr_checks or re.search(r'"conclusion"\s*:', text):
             kind, summary = 'ci', 'GitHub check-run results observed; inspect individual conclusions.'
             records = data.get('check_runs', data.get('statusCheckRollup', []))
             records = [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []

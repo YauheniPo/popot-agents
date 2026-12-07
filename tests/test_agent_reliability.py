@@ -62,15 +62,77 @@ class AgentReliabilityTests(unittest.TestCase):
                                  [typo, {**typo, 'repo': 'popot-agents'}])
 
     def test_scoped_github_read_repairs_a_missing_character_or_repeated_pair(self):
-        from popot_agents.worker.verification import pr_read_repository_after_not_found
+        from popot_agents.worker.verification import github_read_repository_correction
         messages = [{'role': 'user', 'content': 'Check https://github.com/YauheniPo/popot-agents/pull/85'}]
         for repository, expected in (('popopot-agents', 'popot-agents'),
                                      ('popo-agents', 'popot-agents'), ('popo-agnts', None),
                                      ('popot-agents', None)):
             with self.subTest(repository=repository):
                 arguments = {'owner': 'YauheniPo', 'repo': repository}
-                self.assertEqual(pr_read_repository_after_not_found('actions_list', arguments, messages), expected)
-                self.assertIsNone(pr_read_repository_after_not_found('actions_run_trigger', arguments, messages))
+                self.assertEqual(github_read_repository_correction('actions_list', arguments, messages), expected)
+                self.assertIsNone(github_read_repository_correction('actions_run_trigger', arguments, messages))
+
+    def test_scoped_github_read_distinguishes_sentence_end_from_another_repository(self):
+        from popot_agents.worker.verification import github_read_repository_correction
+        pr_url = 'https://github.com/YauheniPo/popot-agents/pull/85'
+        arguments = {'owner': 'YauheniPo', 'repo': 'potot-agents'}
+        receipt = {'source': 'tool_result', 'tool': 'mcp__github__pull_request_read', 'revision': 'a' * 40,
+                   'revisionSource': 'pr_head', 'status': 'observed', 'pullRequest': 85,
+                   'repository': 'yauhenipo/popot-agents'}
+        for mention, expected in (
+            ('Repository https://github.com/YauheniPo/popot-agents. Then check CI.', 'popot-agents'),
+            ('Repository https://github.com/YauheniPo/popot-agents.', 'popot-agents'),
+            ('Compare https://github.com/YauheniPo/other-repo.', None),
+            ('Compare https://github.com/YauheniPo/popot-agents./actions', None),
+        ):
+            with self.subTest(mention=mention):
+                messages = [{'role': 'user', 'content': pr_url},
+                            {'role': 'tool', 'content': 'https://github.com/YauheniPo/tool-output-repo'},
+                            {'role': 'user', 'content': None},
+                            {'role': 'assigning_agent', 'content': mention}]
+                self.assertEqual(github_read_repository_correction('actions_list', arguments, messages), expected)
+                self.assertEqual(github_read_repository_correction('pull_request_read',
+                    {**arguments, 'pullNumber': 85}, messages, receipts=[receipt]), expected)
+
+    def test_followup_github_read_reuses_verified_pr_repository_before_dispatch(self):
+        pr_url = 'https://github.com/YauheniPo/popot-agents/pull/85'
+        names = {native: 'mcp__github__' + native for native in ('pull_request_read', 'actions_list')}
+        schemas = {name: {'server': 'github', 'native_name': native, 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+            for native, name in names.items()}
+        typo = {'owner': 'YauheniPo', 'repo': 'potot-agents'}
+        pull = {**typo, 'pullNumber': 85, 'method': 'get'}
+        actions = {**typo, 'method': 'list_workflow_runs', 'workflow_runs_filter': {'branch': 'fix/issue'}}
+        replies = [{'tool_calls': [{'id': call_id, 'function': {'name': names[native],
+                     'arguments': json.dumps(args)}}]} for call_id, native, args in (
+            ('pr', 'pull_request_read', pull), ('ci1', 'actions_list', actions), ('ci2', 'actions_list', actions))]
+
+        def github_read(_server, native, args, **_kwargs):
+            if args['repo'] == typo['repo']:
+                raise mcp_client.MCPToolError('404 Not Found')
+            return (json.dumps({'number': 85, 'head': {'sha': 'a' * 40}})
+                    if native == 'pull_request_read' else '{}')
+
+        for mention, verified_head, expected_repo in (
+            ('Repository https://github.com/YauheniPo/popot-agents.', True, 'popot-agents'),
+            ('Compare https://github.com/YauheniPo/other-repo.', True, 'potot-agents'),
+            ('Repository https://github.com/YauheniPo/popot-agents.', False, 'potot-agents'),
+        ):
+            with self.subTest(mention=mention, verified_head=verified_head):
+                with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value=schemas), \
+                     patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=github_read) as github:
+                    steps = replies if verified_head else replies[1:]
+                    self.run_sequence(steps + [self.result('partial')],
+                                      role={'mcpServers': {'github': {}}}, run_context={
+                                          'authorization': [pr_url], 'assignments': [mention]})
+                dispatched = [(call.args[1], call.args[2]) for call in github.call_args_list]
+                pr_calls = [('pull_request_read', pull), ('pull_request_read', {**pull, 'repo': 'popot-agents'})]
+                if not verified_head:
+                    self.assertEqual(dispatched, [('actions_list', actions),
+                        ('actions_list', {**actions, 'repo': 'popot-agents'})] * 2)
+                else:
+                    self.assertEqual(dispatched, [*pr_calls, ('actions_list', {**actions, 'repo': expected_repo}),
+                        ('actions_list', {**actions, 'repo': expected_repo})])
 
     def test_github_pr_retry_requires_read_method_not_found_and_unambiguous_scope(self):
         url = 'https://github.com/YauheniPo/popot-agents/pull/63'
@@ -332,7 +394,8 @@ class AgentReliabilityTests(unittest.TestCase):
                      'sessionId': 'a' * 16, 'role': 'qa_engineer',
                      'outcome': {'status': 'completed', 'evidence': ['report'], 'artifacts': [artifact]}}}}
         read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_child_artifact',
-            'arguments': json.dumps({'name': 'report.md', 'session_id': 'a' * 16})}}]}
+            'arguments': json.dumps({'artifact_name': 'report.md', 'source_session_id': 'a' * 16,
+                                     'offset': '0', 'limit': '100'})}}]}
         _, _, bodies = self.run_sequence([read, self.result()], state=state,
                                         role={'tools': ['read_tool_output']})
         functions = {s['function']['name']: s['function'] for s in bodies[0]['tools']}
@@ -345,6 +408,28 @@ class AgentReliabilityTests(unittest.TestCase):
         output = json.loads(bodies[1]['messages'][-1]['content'])
         self.assertEqual(output['content'], artifact['content'])
         self.assertEqual(output['sourceSessionId'], 'a' * 16)
+
+    def test_missing_export_does_not_end_the_turn_before_independent_checks(self):
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_child_artifact',
+            'arguments': json.dumps({'artifact_name': 'full_output', 'source_session_id': 'a' * 16,
+                                     'offset': '0', 'limit': '100'})}}]}
+        check = {'tool_calls': [{'id': 'check', 'function': {'name': 'calculate',
+                                                           'arguments': '{"expression":"1+1"}'}}]}
+        _, state, bodies = self.run_sequence([read, read, check, self.result('partial', remaining=['Check CI'])],
+                                            role={'tools': ['read_tool_output', 'calculate']})
+        output = json.loads(bodies[1]['messages'][-1]['content'])
+        self.assertTrue(output['isError'])
+        self.assertEqual(output['available_artifacts'], [])
+        self.assertIn('child report', output['next_step'])
+        self.assertEqual(bodies[-1]['messages'][-1]['content'], '2')
+        self.assertNotEqual(state['outcome'].get('reason'), 'output_read_loop')
+
+    def test_child_reader_rejects_conflicting_artifact_names(self):
+        read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_child_artifact',
+            'arguments': '{"name":"report.md","artifact_name":"another.md"}'}}]}
+        _, _, bodies = self.run_sequence([read, self.result('partial')], role={'tools': ['read_tool_output']})
+        output = json.loads(bodies[-1]['messages'][-1]['content'])
+        self.assertIn('Use only name', output['error'])
 
     def test_completed_copy_must_meet_requested_content_even_when_both_hashes_match(self):
         import hashlib

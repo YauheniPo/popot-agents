@@ -106,6 +106,29 @@ test('all excluded targets return without dispatch or waiting', async () => {
   assert.deepEqual(f.calls, []);
 });
 
+test('a combo skipped entirely by run cooldown reports the earliest retry time', async () => {
+  const f = fixture();
+  await f.dispatch();
+  f.advance(10000);
+  const failSecond = f.policy.wrap({...f.options, handleSingleModel: async () => new Response('{}', {status: 429})});
+  await failSecond.handleSingleModel({}, 'provider/second');
+  f.advance(45500);
+
+  const scoped = f.policy.wrap(f.options);
+  assert.equal(await scoped.isModelAvailable('provider/first'), false);
+  assert.equal(await scoped.isModelAvailable('provider/second'), false);
+  const unavailable = new Response('{}', {status: 503});
+  scoped.finishRoute?.(unavailable);
+  assert.equal(unavailable.headers.get('Retry-After'), '255');
+
+  const mixed = f.policy.wrap({...f.options, isModelAvailable: () => false});
+  assert.equal(await mixed.isModelAvailable('provider/first'), false);
+  assert.equal(await mixed.isModelAvailable('provider/other'), false);
+  const otherFailure = new Response('{}', {status: 503});
+  mixed.finishRoute?.(otherFailure);
+  assert.equal(otherFailure.headers.get('Retry-After'), null);
+});
+
 test('an already dispatched sibling can finish; calls after the error are blocked', async () => {
   const f = fixture();
   const pending = [];

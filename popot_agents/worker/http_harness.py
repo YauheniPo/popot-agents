@@ -41,7 +41,7 @@ from .delegation_policy import (available_roles, delegation_instructions,
 from .pr_publication import create_or_find
 from .verification import pr_requirements, readiness_observation
 from .verification import (observed_revision, acceptance_revision, requested_pull_request, published_pr_state,
-                           pr_read_repository_after_not_found, verified_roles, latest_verification,
+                           github_read_repository_correction, verified_roles, latest_verification,
                            unresolved_findings, verification_failed)
 from .turn_memory import TurnMemory, parse_summary
 from .final_result import RESULT_SCHEMA, evidence_transcript, parse_result, retained_receipts, without_format_repairs
@@ -491,6 +491,16 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     child_results = ChildResults(state if resuming else None)
 
     def read_child_artifact(arguments, **_options):
+        arguments = dict(arguments)
+        for alias, field in (('artifact_name', 'name'), ('source_session_id', 'session_id')):
+            if alias in arguments:
+                if field in arguments:
+                    raise ToolInputError(f'Use only {field} for this read, without {alias}.')
+                arguments[field] = arguments.pop(alias)
+        for field in ('offset', 'limit'):
+            value = arguments.get(field)
+            if isinstance(value, str) and re.fullmatch(r'[0-9]{1,12}', value):
+                arguments[field] = int(value)
         offset, limit = arguments.get('offset', 0), arguments.get('limit', RUNTIME['limits']['tool_output_chars'])
         if (set(arguments) - {'name', 'offset', 'limit', 'session_id'}
                 or not isinstance(arguments.get('name'), str)
@@ -498,10 +508,16 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 or type(limit) is not int or not 1 <= limit <= RUNTIME['limits']['tool_output_chars']):
             raise ToolInputError('read_child_artifact requires an exported name, optional session_id, '
                                  'a non-negative integer offset and a bounded positive integer limit.')
+        session_id = arguments.get('session_id')
         try:
-            source, artifact = child_results.artifact(arguments['name'], session_id=arguments.get('session_id'))
+            source, artifact = child_results.artifact(arguments['name'], session_id=session_id)
         except ValueError as exc:
-            raise ToolInputError(str(exc)) from None
+            available = [item for item in child_results.artifact_catalog()
+                         if session_id is None or item['session_id'] == session_id]
+            return json.dumps({'isError': True, 'error': str(exc), 'available_artifacts': available,
+                'next_step': ('Use the exact name and session_id from available_artifacts, or use the child report.'
+                              if available else 'No text artifacts were exported by the selected children. '
+                                               'Use the retained child report and continue independent work.')})
         content = artifact['content']
         return json.dumps({'sourceSessionId': source, 'name': artifact['name'], 'sha256': artifact['sha256'],
             'offset': offset, 'total_chars': len(content),
@@ -1897,6 +1913,11 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             if arguments.get('dataset_name', memory.dataset) != memory.dataset:
                                 raise ToolInputError('Memory is scoped to this task project: ' + memory.dataset)
                             arguments['dataset_name'] = memory.dataset
+                        if selected['server'] == 'github' and (repo := github_read_repository_correction(
+                                selected['native_name'], arguments, user_context, receipts=tool_evidence)):
+                            _trace('github_pr_read_repository_reused', call_id=call_id,
+                                   owner=arguments['owner'], repo=repo, tool=name)
+                            arguments = {**arguments, 'repo': repo}
                         while True:
                             mcp_request = (name, json.dumps(arguments, sort_keys=True))
                             if mcp_request in round_mcp_errors:
@@ -1921,7 +1942,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                     if (selected['server'] == 'github'
                                             and re.search(r'\b404\s+not found\b', str(exc), re.IGNORECASE)
                                             and tool_seconds() > 0
-                                            and (repo := pr_read_repository_after_not_found(
+                                            and (repo := github_read_repository_correction(
                                                 selected['native_name'], arguments, user_context))):
                                         _trace('github_pr_read_retry', call_id=call_id,
                                                owner=arguments['owner'], repo=repo, tool=name)

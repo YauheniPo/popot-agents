@@ -7,6 +7,9 @@ _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pul
                           re.IGNORECASE)
 _HTTPS_PULL_REQUEST = re.compile(r'(?<![\w./:@-])https://(?:www\.)?' + _PULL_REQUEST.pattern + r'(?![\w-])',
                                  re.IGNORECASE)
+_GITHUB_REPOSITORY_REFERENCE = re.compile(r'github\.com/([\w.-]+/[\w.-]+)', re.IGNORECASE)
+_GITHUB_REPOSITORY_READS = {'get_commit', 'actions_list', 'list_branches', 'get_code_scanning_alert',
+                            'list_code_scanning_alerts'}
 # Several requested pull requests: acceptance must not trust any pr_head receipt.
 COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 AMBIGUOUS = object()
@@ -94,32 +97,53 @@ def requested_pull_request(messages, *, https_only=False):
     return {'repository': f'{owner}/{repo}', 'pullRequest': number}
 
 
-def pr_read_repository_after_not_found(native_tool, arguments, messages):
-    """Find the repository named by a single PR link after a close misspelling."""
+def _mentions_other_repository(messages, expected):
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
+            continue
+        content = message.get('content')
+        if not isinstance(content, str):
+            continue
+        for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
+            reference = match[1].lower()
+            if reference == expected:
+                continue
+            # A bare link can end a sentence. Preserve dots inside explicit URL paths.
+            if (match.end() == len(content) or content[match.end()].isspace()) \
+                    and reference.rstrip('.') == expected:
+                continue
+            return True
+    return False
+
+
+def github_read_repository_correction(native_tool, arguments, messages, *, receipts=None):
+    """Resolve a close typo in a scoped read. Before dispatch, require an observed PR head."""
+    if native_tool != 'pull_request_read' and native_tool not in _GITHUB_REPOSITORY_READS:
+        return None
     target = requested_pull_request(messages, https_only=True)
     if not isinstance(target, dict):
         return None
     owner, repo = arguments.get('owner'), arguments.get('repo')
-    if native_tool == 'pull_request_read':
-        number = arguments.get('pullNumber')
-        if type(number) is not int or number != target['pullRequest'] or number <= 0:
-            return None
-    elif native_tool in {'get_commit', 'actions_list', 'list_branches', 'get_code_scanning_alert',
-                         'list_code_scanning_alerts'}:
-        # A repository-level read can legitimately target a second repository referenced in the task.
-        if any(repo.lower() != target['repository']
-               for message in messages if message.get('role') in {'user', 'assigning_agent'}
-               and isinstance(message.get('content'), str)
-               for repo in re.findall(r'github\.com/([\w.-]+/[\w.-]+)', message['content'], re.I)):
-            return None
-    else:
-        return None
     expected_owner, expected_repo = target['repository'].split('/')
     if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
             or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
             or expected_repo in {'.', '..'}):
         return None
     repo = repo.lower()
+    if repo == expected_repo:
+        return None
+    if receipts is not None and not any(
+            r.get('source') == 'tool_result' and r.get('tool') == 'mcp__github__pull_request_read'
+            and _observed_pr_head(r, r.get('revision')) and r.get('repository') == target['repository']
+            and r.get('pullRequest') == target['pullRequest'] for r in receipts):
+        return None
+    if native_tool == 'pull_request_read':
+        number = arguments.get('pullNumber')
+        if type(number) is not int or number != target['pullRequest'] or number <= 0:
+            return None
+    if (native_tool != 'pull_request_read' or receipts is not None) \
+            and _mentions_other_repository(messages, target['repository']):
+        return None
     if len(repo) != len(expected_repo):
         shorter, longer = sorted((repo, expected_repo), key=len)
         extra = len(longer) - len(shorter)

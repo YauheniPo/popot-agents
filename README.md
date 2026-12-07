@@ -234,7 +234,7 @@ The `omniroute_cloud` and `ollama_cloud` profiles use `reasoning_effort=max` and
 65536 output tokens, the verified maximum for the primary DeepSeek V4 Pro 0813.
 Other OmniRoute profiles and the direct `openrouter` profile disable reasoning
 and cap output at 8192 tokens. The direct OpenRouter
-model is pinned to `baidu/ernie-5.5-flash-preview:free`; roles using OmniRoute use explicit
+model is pinned to `particle-ai/particle-1:free`; roles using OmniRoute use explicit
 fallback combos instead of the random `openrouter/free` pool.
 The optional `nous` profile retains its provider-default reasoning setting,
 but Solar Mini 4 is excluded from AX combos after malformed tool arguments in
@@ -1058,8 +1058,8 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
 `OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
-OmniRoute tries OpenRouter ERNIE 5.5 Flash Preview first, then NVIDIA Nemotron 3.5
-Super VL and NVIDIA Nemotron 3.5 Lightning. Existing sessions use their saved
+OmniRoute tries NVIDIA Nemotron 3.5 Super VL first, then OpenRouter Particle 1
+and NVIDIA Nemotron 3.5 Lightning. Existing sessions use their saved
 profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
