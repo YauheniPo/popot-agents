@@ -117,10 +117,18 @@ def pr_read_repository_after_not_found(native_tool, arguments, messages):
     expected_owner, expected_repo = target['repository'].split('/')
     if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
             or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
-            or expected_repo in {'.', '..'}
-            or len(repo) != len(expected_repo)):
+            or expected_repo in {'.', '..'}):
         return None
-    differences = [(actual, expected) for actual, expected in zip(repo.lower(), expected_repo)
+    repo = repo.lower()
+    if len(repo) != len(expected_repo):
+        shorter, longer = sorted((repo, expected_repo), key=len)
+        extra = len(longer) - len(shorter)
+        start = next((i for i, (a, b) in enumerate(zip(shorter, longer)) if a != b), len(shorter))
+        prefix, repeated, suffix = longer[:start], longer[start:start + extra], longer[start + extra:]
+        if prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated)):
+            return expected_repo
+        return None
+    differences = [(actual, expected) for actual, expected in zip(repo, expected_repo)
                    if actual != expected]
     if len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]:
         return expected_repo

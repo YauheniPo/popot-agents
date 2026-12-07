@@ -353,7 +353,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/85 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqibe проблем
+https://github.com/YauheniPo/popot-agents/pull/85 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```

@@ -1172,6 +1172,9 @@ def observe_tool_result(name, arguments, output, call_id):
         if isinstance(argv, list) and all(isinstance(item,str) for item in argv):
             command = shlex.join(argv)
     if command:
+        directory = arguments.get('directory', arguments.get('workdir')) if name == 'bash' else None
+        if isinstance(directory, str) and directory:
+            command = f'cd -- {shlex.quote(directory)} && {command}'
         receipt['command'] = redact_text(command)[:512]
         receipt['commandTruncated'] = len(command) > 512
         receipt['commandSha256'] = hashlib.sha256(command.encode()).hexdigest()

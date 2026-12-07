@@ -109,6 +109,21 @@ class FinalResultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing required fields: evidence, remaining_work, errors'):
             parse_result(json.dumps(incomplete))
 
+    def test_final_repair_uses_runtime_evidence_for_a_partial_report(self):
+        report = json.loads(self.result('partial', remaining=['Recheck CI'])['content'])
+        report['evidence'] = [{'status': 'passed', 'claimed': 'unverified model JSON'}]
+        _, state, bodies = self.run_sequence([
+            {'tool_calls': [{'id': 'calc', 'function': {'name': 'calculate',
+                'arguments': '{"expression":"2+2"}'}}]},
+            {'content': 'not JSON'},
+            {'content': json.dumps(report)},
+        ])
+        self.assertEqual(len(bodies), 3)
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertIn('Recheck CI', state['outcome']['remaining_work'])
+        self.assertIn('Tool receipt calculate', '\n'.join(state['outcome']['evidence']))
+        self.assertNotIn('unverified model JSON', json.dumps(state['outcome']))
+
     def test_format_repair_constrains_required_fields_without_changing_work_requests(self):
         _, state, bodies = self.run_sequence([{'content': 'not JSON'}, self.result()])
         self.assertNotIn('response_format', bodies[0])
@@ -465,6 +480,22 @@ class FinalResultTests(unittest.TestCase):
         self.assertLess(len(json.dumps(transcript)), 2000)
         self.assertEqual(transcript[1]['content'], 'wrote test.py')
         self.assertEqual(transcript[0]['tool_calls'][0]['function']['name'], 'write_file')
+
+    def test_oversized_final_transcript_keeps_authority_and_ordered_receipts(self):
+        from popot_agents.worker.final_result import evidence_transcript
+        scope = {'role': 'user', 'content': 'Verify the exact SHA. Do not push.'}
+        messages = [{'role': 'system', 'content': 'old history ' * 5000}, scope]
+        for i in ('a', 'b'):
+            messages.extend([
+                {'role': 'assistant', 'tool_calls': [{'id': i, 'function': {'name': 'bash'}}]},
+                {'role': 'tool', 'tool_call_id': i, 'content': i * 10000},
+            ])
+        transcript = evidence_transcript(messages, context=[scope], budget_chars=4000)
+        text = json.dumps(transcript)
+        self.assertLessEqual(len(text), 4000)
+        self.assertIn(scope['content'], text)
+        self.assertEqual([item['call_id'] for item in transcript if 'call_id' in item], ['a', 'b'])
+        self.assertNotIn('old history', text)
 
     def test_format_repair_does_not_treat_invalid_answer_as_evidence(self):
         _, _, bodies = self.run_sequence([

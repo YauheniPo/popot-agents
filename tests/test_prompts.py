@@ -251,6 +251,13 @@ class PromptConfigTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     prompts.render_prompt(name)
 
+    def test_child_check_prompt_keeps_local_and_remote_verification_separate(self):
+        from popot_agents.prompts import render_prompt
+        prompt = render_prompt('workflow/child_checks', checks='[{"kind":"checks"},{"kind":"ci"}]')
+        self.assertIn('Report local test results separately from GitHub Actions.', prompt)
+        self.assertIn('A green quality gate does not prove a separate coverage threshold', prompt)
+        self.assertIn('[{"kind":"checks"},{"kind":"ci"}]', prompt)
+
     def test_migrated_text_matches_pre_migration_baseline(self):
         from popot_agents.prompts import render_prompt
         fixture = json.loads((Path(__file__).parent / 'fixtures/prompt_baseline.json').read_text())

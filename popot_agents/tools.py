@@ -88,6 +88,7 @@ TOOL_SCHEMAS.update({
     "bash": _tool("bash", "Run a bash command (at most 4000 characters) in the writable workspace. "
                   "For larger scripts use write_file, then invoke the saved script with a short command.",
                   {"command": {"type": "string", "maxLength": 4000},
+                   "directory": {"type": "string", "description": "Optional existing directory inside this worker's workspace."},
                    "timeout_ms": {"type": "integer", "minimum": 1,
                        "description": "Optional timeout in milliseconds; capped by the runtime command limit "
                                       "and remaining turn deadline."}}, ["command"]),
@@ -194,10 +195,10 @@ def _public_url(value: str, https_only: bool = False) -> str:
 
 def _run_command(command: list[str],
                  timeout: float = RUNTIME["timeouts"]["tool_command_seconds"],
-                 *, save_output: bool = False) -> str:
+                 *, save_output: bool = False, cwd: Path | None = None) -> str:
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace", newline="") as output:
         timed_out = False
-        options = {"cwd": WORKSPACE_ROOT, "env": safe_tool_env(),
+        options = {"cwd": WORKSPACE_ROOT if cwd is None else cwd, "env": safe_tool_env(),
                    "stdout": output, "stderr": subprocess.STDOUT,
                    "start_new_session": True}
         if os.geteuid() == 0:
@@ -375,10 +376,10 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                     check_cache[key] = report
         return stdout
     if name == "bash":
-        unexpected = set(arguments) - {'command', 'timeout_ms'}
+        unexpected = set(arguments) - {'command', 'timeout_ms', 'directory', 'workdir'}
         if unexpected:
             raise ToolInputError('bash received unexpected arguments: ' + ', '.join(sorted(unexpected))
-                                 + '. Use command and optional timeout_ms.')
+                                 + '. Use command and optional directory or timeout_ms.')
         if not isinstance(arguments.get('command'), str):
             raise ToolInputError('bash command must be a string.')
         if len(arguments['command']) > 4000:
@@ -394,9 +395,13 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 raise ToolInputError('bash timeout_ms must be a positive integer in milliseconds; '
                                      'legacy decimal strings of up to 12 digits are accepted.')
             timeout = min(requested_timeout, timeout * 1000) / 1000
+        directories = [workspace_path(arguments[key], allow_root=True)
+                       for key in ('directory', 'workdir') if key in arguments]
+        if directories and (len(set(directories)) != 1 or not directories[0].is_dir()):
+            raise ToolInputError('bash directory and workdir must identify the same existing workspace directory.')
         return _run_command(["bash", "--noprofile", "--norc", "-c", arguments["command"]],
                             timeout=min(timeout, timeout_seconds) if timeout_seconds is not None else timeout,
-                            save_output=True)
+                            save_output=True, **({'cwd': directories[0]} if directories else {}))
     if name in {"read_file", "read_tool_output"}:
         if name == 'read_tool_output' and 'session_id' in arguments:
             raise ToolInputError('.tool-results paths belong to the current worker only. '

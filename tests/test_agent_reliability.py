@@ -61,6 +61,17 @@ class AgentReliabilityTests(unittest.TestCase):
                 self.assertEqual([attempt.args[2] for attempt in github.call_args_list],
                                  [typo, {**typo, 'repo': 'popot-agents'}])
 
+    def test_scoped_github_read_repairs_a_missing_character_or_repeated_pair(self):
+        from popot_agents.worker.verification import pr_read_repository_after_not_found
+        messages = [{'role': 'user', 'content': 'Check https://github.com/YauheniPo/popot-agents/pull/85'}]
+        for repository, expected in (('popopot-agents', 'popot-agents'),
+                                     ('popo-agents', 'popot-agents'), ('popo-agnts', None),
+                                     ('popot-agents', None)):
+            with self.subTest(repository=repository):
+                arguments = {'owner': 'YauheniPo', 'repo': repository}
+                self.assertEqual(pr_read_repository_after_not_found('actions_list', arguments, messages), expected)
+                self.assertIsNone(pr_read_repository_after_not_found('actions_run_trigger', arguments, messages))
+
     def test_github_pr_retry_requires_read_method_not_found_and_unambiguous_scope(self):
         url = 'https://github.com/YauheniPo/popot-agents/pull/63'
         target = {'owner': 'YauheniPo', 'repo': 'potot-agents', 'pullNumber': 63, 'method': 'get'}
@@ -655,6 +666,44 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(delegate.call_count, 2)
         self.assertEqual(delegate.call_args.args[0]['session_id'], child_id)
         self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_repeated_denied_shell_gives_one_round_to_continue_the_existing_child(self):
+        from unittest.mock import Mock
+        child_id = 'a' * 16
+        denied = {'tool_calls': [{'id': 'denied', 'function': {
+            'name': 'bash', 'arguments': '{"command":"pwd"}'}}]}
+        continuation = self.delegate_call()
+        continuation['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'session_id': child_id, 'task': 'Verify the saved checkout'})
+        pending = {'sessionId': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                   'resumable': True, 'answer': 'Check remains', 'outcome': {
+                       'status': 'blocked', 'reason': 'non_retryable_tool_input',
+                       'evidence': [], 'remaining_work': ['check the current head'], 'errors': []}}
+        done = {'sessionId': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                'answer': 'Checked', 'outcome': {'status': 'completed', 'evidence': ['verified current head'],
+                                                 'remaining_work': [], 'errors': []}}
+        mixed = {'tool_calls': [*denied['tool_calls'], *continuation['tool_calls'],
+                                {**denied['tool_calls'][0], 'id': 'denied-again'}]}
+        for correction, recovers in ((continuation, True), (mixed, True),
+                                     (self.delegate_call(), False), (denied, False)):
+            with self.subTest(correction=correction, recovers=recovers):
+                delegate = Mock(side_effect=[json.dumps(pending), json.dumps(done)])
+                replies = [self.delegate_call(), denied, denied, correction]
+                if recovers:
+                    replies.append(self.result())
+                with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+                    _, state, bodies = self.run_sequence(replies, delegate=delegate)
+                self.assertEqual([tool['function']['name'] for tool in bodies[3]['tools']], ['delegate_task'])
+                self.assertIn(child_id, json.dumps(bodies[3]['messages']))
+                execute.assert_not_called()
+                if recovers:
+                    self.assertEqual(delegate.call_count, 2)
+                    self.assertEqual(delegate.call_args.args[0]['session_id'], child_id)
+                    self.assertEqual(state['outcome']['status'], 'completed')
+                else:
+                    delegate.assert_called_once()
+                    self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
+                    self.assertTrue(state['failed_delegations'][0][1]['resumable'])
 
     def test_unavailable_tool_repetition_keeps_bounded_guard_and_never_executes(self):
         denied = {'tool_calls': [{'id': 'denied', 'function': {
