@@ -46,6 +46,7 @@ class LiveProvisionTests(unittest.TestCase):
                    '-e', 'REQUIRE_API_KEY=true',
                    '-e', 'NODE_OPTIONS=--require=/tmp/omniroute-quota.cjs --import=/app/popot-run-cooldown.mjs',
                    '-e', 'POPOT_OMNIROUTE_RUN_COOLDOWN=1',
+                   '-e', 'POPOT_MODEL_ROUTE_SOCKET=/tmp/popot-route-fixture.sock',
                    '-v', str(ROOT / 'ax_local/tests/fixtures/omniroute-quota.cjs') + ':/tmp/omniroute-quota.cjs:ro',
                    '-v', str(ROOT / 'ax_local/omniroute_run_cooldown.mjs') + ':/app/popot-run-cooldown.mjs:ro',
                    '-v', str(ROOT / 'config/omniroute/settings.json') + ':/app/popot-omniroute-settings.json:ro',

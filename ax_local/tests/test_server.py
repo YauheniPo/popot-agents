@@ -276,7 +276,7 @@ class AxServerTests(unittest.TestCase):
             "AX_LOCAL_BASE_URL": "http://172.18.0.5:8004/v1",
             "AX_LOCAL_SESSION_BACKEND": "file",
         }
-        with patch.dict(os.environ, environment), patch("ax_local.api.server.create_server") as create:
+        with patch.dict(os.environ, environment, clear=True), patch("ax_local.api.server.create_server") as create:
             server = make_server()
         roles = create.call_args.kwargs["roles"]
         self.assertEqual(roles["backend_engineer"]["agent"], "omniroute_cloud")
@@ -392,6 +392,7 @@ class FakeServer:
     def __init__(self, delegation=None):
         self.provider_routes = {'a2a': SimpleNamespace(name='a2a')}
         self.model_routes = server_module.LiveModelRoutes()
+        self.store = SimpleNamespace(get=lambda _session_id: None)
         self.worker_managers = [SimpleNamespace(recover_workers=lambda: None,
                                                 worker_pool=None)]
         self.delegation = delegation
@@ -423,6 +424,20 @@ class ServerMainTests(unittest.TestCase):
     def test_main_wires_the_shared_pool_and_closes_it_after_sigterm(self):
         with tempfile.TemporaryDirectory() as temp:
             server, proxy, pool = FakeServer(Mock()), FakeProxy(), self.make_pool()
+            startup = []
+            start_pool = pool.start
+
+            def recover(name):
+                self.assertIs(server.worker_managers[0].worker_pool, pool)
+                startup.append(name)
+
+            def start_tracked_pool():
+                startup.append('pool')
+                start_pool()
+
+            server.delegation.recover_interrupted.side_effect = lambda: recover('delegation')
+            server.cron.recover_interrupted = lambda: recover('cron')
+            pool.start = start_tracked_pool
             a2a = Mock()
             with patch.object(server_module, 'ROOT', self.make_root(temp)), \
                  patch.object(server_module, 'load_dotenv'), \
@@ -440,6 +455,7 @@ class ServerMainTests(unittest.TestCase):
                 server_module.main()
                 self.assertEqual(os.environ['AX_LOCAL_BASE_URL'],
                                  f"http://127.0.0.1:{server_module.AX_CONFIG['proxy']['port']}/v1")
+            self.assertEqual(startup, ['delegation', 'cron', 'pool'])
             a2a.server_close.assert_called_once_with()
             self.assertEqual(pool.started, 1)
             self.assertEqual(pool.closed, 1)
@@ -544,3 +560,50 @@ class ServerMainFalsyPoolTests(unittest.TestCase):
             self.assertEqual(pool.started, 1)
             self.assertEqual(pool.closed, 0)
             self.assertEqual(server.cron.closed, 1)
+
+
+def test_model_route_listener_is_started_and_closed_with_ax(monkeypatch):
+    import pytest
+
+    for start_error in (None, OSError('socket permissions')):
+        server, proxy = FakeServer(), FakeProxy()
+        listener = Mock()
+        listener.start.side_effect = start_error
+        monkeypatch.setenv('POPOT_MODEL_ROUTE_SOCKET', '/tmp/fixture-routes/notify.sock')
+        with patch.object(server_module, 'make_server', return_value=server), \
+             patch.object(server_module, 'configure_ax_server_tunnel'), \
+             patch.object(server_module, 'start_proxy', return_value=proxy), \
+             patch.object(server_module, 'KubernetesWorkerPool'), \
+             patch.object(server_module, 'WorkerPoolController'), \
+             patch.object(server_module, 'RouteNotificationServer', return_value=listener) as factory:
+            if start_error:
+                with pytest.raises(OSError, match='socket permissions'):
+                    server_module._run_server('fixture', '127.0.0.1', '/tmp/config')
+                listener.shutdown.assert_not_called()
+            else:
+                server, pool, proxy, a2a, tracer = server_module._run_server(
+                    'fixture', '127.0.0.1', '/tmp/config')
+                server_module._close_server_components(server, pool, proxy, tracer, a2a)
+                listener.shutdown.assert_called_once()
+            factory.assert_called_once_with('/tmp/fixture-routes/notify.sock', server.model_routes)
+            listener.server_close.assert_called_once()
+
+
+def test_unknown_primary_profile_is_rejected(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv('AX_PRIMARY_PROFILE', 'fixture-unknown')
+    with pytest.raises(ValueError, match='Unknown AX_PRIMARY_PROFILE'):
+        server_module._select_profiles({}, {})
+
+
+def test_session_backend_factory_supports_postgres_and_validates_kind(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv('AX_LOCAL_SESSION_BACKEND', 'postgres')
+    with patch('popot_agents.orchestrator.postgres_session_store.PostgresSessionStore') as pg:
+        assert server_module._session_store() is pg.return_value
+        pg.assert_called_once_with()
+    monkeypatch.setenv('AX_LOCAL_SESSION_BACKEND', 'unsupported')
+    with pytest.raises(ValueError, match='must be postgres or file'):
+        server_module._session_store()

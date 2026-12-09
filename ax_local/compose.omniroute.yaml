@@ -4,7 +4,9 @@ services:
     environment:
       SSL_CERT_FILE: /run/popot-tls/ca-bundle.pem
       OMNIROUTE_CA_FILE: /run/popot-tls/ca-bundle.pem
+      POPOT_MODEL_ROUTE_SOCKET: /run/popot-routes/notify.sock
     volumes:
+      - model-routes:/run/popot-routes
       - type: volume
         source: omniroute-tls
         target: /run/popot-tls

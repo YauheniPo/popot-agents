@@ -274,3 +274,35 @@ class ArtifactBudgetTests(unittest.TestCase):
             with self.assertRaises(ArtifactError) as caught:
                 validate_artifacts(artifacts)
         self.assertEqual(caught.exception.code, 'total_byte_limit')
+
+
+def test_file_worker_returns_received_checkout(monkeypatch, capsys):
+    import io
+    import sys
+    from popot_agents import repository_handoff
+    from popot_agents.worker import file_worker
+
+    payload = {'revision': 'a' * 40, 'content': 'fixture'}
+    def receive(arguments):
+        assert arguments == payload
+        return '/workspace/checkout'
+    monkeypatch.setattr(sys, 'argv', ['file_worker', 'receive_repository'])
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr(repository_handoff, 'receive_repository', receive)
+    file_worker.main()
+    assert json.loads(capsys.readouterr().out) == '/workspace/checkout'
+
+
+def test_file_worker_reports_git_failure_separately(monkeypatch):
+    import subprocess
+    import pytest
+    from popot_agents.artifacts import ArtifactError
+    from popot_agents import repository_handoff
+    from popot_agents.worker import file_worker
+
+    def fail(*_args):
+        raise subprocess.CalledProcessError(1, ['git', 'bundle'])
+    monkeypatch.setattr(repository_handoff, 'export_repository', fail)
+    with pytest.raises(ArtifactError) as failure:
+        file_worker._export('export_repository', {'path': '.'})
+    assert failure.value.code == 'repository_git_failed'

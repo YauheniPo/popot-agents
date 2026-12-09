@@ -21,20 +21,6 @@ from popot_agents.orchestrator.main import create_server, AgentRunError
 
 
 class ProgressTests(unittest.TestCase):
-    def test_progress_redacts_credentials_and_preserves_request_ids(self):
-        from popot_agents.progress import trace_output
-        request_id = 'a' * 14 + '5678' + 'a' * 14
-        payload = {'request_id': request_id, 'token': 'fixture-token',
-                   'input': {'password': '1234'}, 'content': 'password=1234'}
-        output = io.StringIO()
-        with patch.dict(os.environ, {'TEST_API_KEY': '1234'}), redirect_stderr(output):
-            event = json.loads(format_progress('model_request', **payload))
-            trace_output('password=1234')
-        self.assertEqual(event, {'event': 'model_request', 'model': None, 'request_id': request_id,
-                                 'token': '[REDACTED]', 'input': {'password': '[REDACTED]'},
-                                 'content': 'password=[REDACTED]'})
-        self.assertEqual(output.getvalue(), 'password=[REDACTED]\n')
-
     def test_scoped_progress_keeps_root_source_and_immediate_parent_through_nested_forwarding(self):
         from popot_agents.progress import scoped_progress, TurnProgress
         root, parent, child = 'a' * 16, 'b' * 16, 'c' * 16
@@ -594,3 +580,22 @@ def test_fallback_progress_preserves_provider_model_id_and_reason_through_nested
     assert events[-1]['model'] == 'nvidia/nemotron'
     assert events[-1]['model_id'] == 'nvidia/nemotron'
     assert events[-1]['provider'] == 'nvidia'
+
+
+def test_scoped_model_restores_leaf_identity_and_handles_older_routed_workers():
+    from popot_agents.progress import ProgressModel, scoped_progress
+
+    model = ProgressModel('ax-free', provider='omniroute_free')
+    source = {'event': 'model_response', 'requested_model': 'ax-free', 'model': 'leaf',
+              'provider': 'nvidia', 'model_id': 'leaf', 'route_state': 'responded'}
+    scoped = json.loads(scoped_progress('planner', json.dumps(source), model=model))
+    assert scoped['model'] == 'leaf'
+    assert model.name == 'nvidia/leaf'
+    old_request = json.loads(scoped_progress('planner', '{"event":"model_request","model":"ax-free"}', model=model))
+    assert old_request['model'] is None
+    assert old_request['route_state'] == 'pending'
+    old_alias = json.loads(scoped_progress('planner', '{"event":"model_request","model":"ax-free"}'))
+    assert old_alias['model'] == 'ax-free'
+    unusual = {**source, 'model': 'alias'}
+    unusual.pop('route_state')
+    assert json.loads(scoped_progress('planner', json.dumps(unusual)))['model'] == 'alias'

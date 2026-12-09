@@ -59,7 +59,7 @@ def valid_target(name):
 def fallback_fields(index, reason):
     if index <= 1:
         return {}
-    known = isinstance(reason, str) and re.fullmatch(r'http_[45][0-9]{2}|timeout|aborted|upstream_error', reason)
+    known = isinstance(reason, str) and re.fullmatch(r'http_[45]\d{2}|timeout|aborted|upstream_error', reason, re.ASCII)
     return {'fallback_reason': reason if known else 'unknown'}
 
 
@@ -94,22 +94,27 @@ def select_worker_model(name):
         model.request(name)
 
 
+def _trace_model_route(model, headers, correlation):
+    attempts = headers.get('X-Popot-Route', '')
+    if not (model.routed and isinstance(attempts, str) and len(attempts) <= 3612):
+        return
+    offset = headers.get('X-Popot-Route-Index', '1')
+    first = int(offset) if isinstance(offset, str) and re.fullmatch(r'[1-9]\d{0,6}', offset, re.ASCII) else 1
+    targets = attempts.split(',')
+    reasons = headers.get('X-Popot-Route-Reasons', '').split(',')
+    for index, target in enumerate(targets, start=first):
+        if valid_target(target):
+            model.select(target)
+            reason = reasons[index-first] if len(reasons) == len(targets) else None
+            trace_event('model_route', model=target, route_index=index, **fallback_fields(index, reason), **correlation)
+    model.name = None  # Only the response header can confirm which target answered.
+
+
 def worker_model_response(headers, reported=None, **correlation):
     model = _worker_model.get()
     if model is None:
         return
-    attempts = (headers or {}).get('X-Popot-Route', '')
-    if model.routed and isinstance(attempts, str) and len(attempts) <= 3612:
-        offset = (headers or {}).get('X-Popot-Route-Index', '1')
-        first = int(offset) if isinstance(offset, str) and re.fullmatch(r'[1-9][0-9]{0,6}', offset) else 1
-        targets = attempts.split(',')
-        reasons = (headers or {}).get('X-Popot-Route-Reasons', '').split(',')
-        for index, target in enumerate(targets, start=first):
-            if valid_target(target):
-                model.select(target)
-                reason = reasons[index-first] if len(reasons) == len(targets) else None
-                trace_event('model_route', model=target, route_index=index, **fallback_fields(index, reason), **correlation)
-        model.name = None  # Only the response header can confirm which target answered.
+    _trace_model_route(model, headers or {}, correlation)
     model.response(headers, reported)
 
 
@@ -244,6 +249,22 @@ def is_progress_message(message):
     return isinstance(value, dict) and isinstance(value.get('event'), str) and bool(value['event'])
 
 
+def _attribute_scoped_model(value, model):
+    if 'requested_model' in value:
+        # A fresh gateway request can have no confirmed target yet.
+        model.requested = value['requested_model']
+        model.name = value.get('model')
+        if value.get('provider') and value.get('model_id') and value.get('route_state'):
+            model.name = f"{value['provider']}/{value['model_id']}"
+    elif model.routed and value['event'] == 'model_request':
+        # Retained workers from earlier releases only sent the requested alias.
+        model.request(model.requested)
+    elif value.get('model') and (not model.routed or valid_target(value['model'])):
+        model.select(value['model'])
+    if 'route_state' not in value:
+        value.update(model.fields())
+
+
 def scoped_progress(role, message, *, session_id=None, root_session_id=None, parent_session_id=None, model=None):
     if not is_progress_message(message):
         return None
@@ -257,19 +278,7 @@ def scoped_progress(role, message, *, session_id=None, root_session_id=None, par
         value['agent_session_id'] = session_id
         value['parent_session_id'] = parent_session_id
         if model is not None:
-            if 'requested_model' in value:
-                # A fresh gateway request can have no confirmed target yet.
-                model.requested = value['requested_model']
-                model.name = value.get('model')
-                if value.get('provider') and value.get('model_id') and value.get('route_state'):
-                    model.name = f"{value['provider']}/{value['model_id']}"
-            elif model.routed and value['event'] == 'model_request':
-                # Retained workers from earlier releases only sent the requested alias.
-                model.request(model.requested)
-            elif value.get('model') and (not model.routed or valid_target(value['model'])):
-                model.select(value['model'])
-            if 'route_state' not in value:
-                value.update(model.fields())
+            _attribute_scoped_model(value, model)
     value.setdefault('model', None)
     if value.get('requested_model') and 'route_state' not in value:
         value.update(_route_fields(value))

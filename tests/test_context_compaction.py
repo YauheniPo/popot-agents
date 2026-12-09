@@ -191,3 +191,19 @@ def test_archiving_keeps_plain_output_and_session_without_outcome():
         {'sessionId': 'pending', 'detail': 'x' * 3000})}]
     assert compact_tool_results(messages, save, budget_chars=500, recent_results=0) == 1
     assert json.loads(messages[0]['content'])['sessionId'] == 'pending'
+
+
+def test_model_output_without_child_local_paths_is_preserved_verbatim():
+    from popot_agents.worker.context import model_tool_output
+
+    original = '{ "outcome": { "status": "completed" } }'
+    assert model_tool_output(original, None) == original
+
+
+def test_model_output_rewrites_child_path_even_without_an_exported_artifact():
+    from popot_agents.worker.context import model_tool_output
+
+    payload = {'outcome': {'status': 'partial', 'evidence': ['read .tool-results/' + 'a' * 32 + '.txt']}}
+    answer = json.loads(model_tool_output(json.dumps(payload), None))
+    assert answer['outcome']['evidence'] == [
+        'read [child workspace output. Use read_child_artifact for exported files or verify at the source.]']

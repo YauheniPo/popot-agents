@@ -192,21 +192,28 @@ def existing_connections(before, providers, credentials, ids):
         if existing and existing['provider'] != ids[provider]:
             raise ProvisionError('Managed connection name belongs to another provider')
         if existing is None:
-            matches = [conn for conn in before['providerConnections']
-                       if conn.get('provider') == ids[provider] and hmac.compare_digest(
-                           str(conn.get('apiKey', '')).encode(), credentials[provider].encode())]
-            if len(matches) > 1:
-                raise ProvisionError('Several connections match a provider secret; select a unique name')
-            if matches:
-                existing = matches[0]
+            existing = _matching_connection(before['providerConnections'], ids[provider], credentials[provider])
+            if existing is not None:
                 item['name'] = existing['name']
-        if existing and 'node' in item:
-            data = existing.get('providerSpecificData') or {}
-            if (data.get('baseUrl') != item['node']['baseUrl']
-                    or data.get('chatPath') or data.get('modelsPath') or data.get('customHeaders')):
-                raise ProvisionError(f'Compatible connection {provider} has unexpected endpoint settings')
+        if existing and 'node' in item and not _connection_endpoint_matches(existing, item['node']):
+            raise ProvisionError(f'Compatible connection {provider} has unexpected endpoint settings')
         existing_providers[provider] = existing
     return existing_providers
+
+
+def _matching_connection(connections, provider_id, credential):
+    matches = [conn for conn in connections
+               if conn.get('provider') == provider_id and hmac.compare_digest(
+                   str(conn.get('apiKey', '')).encode(), credential.encode())]
+    if len(matches) > 1:
+        raise ProvisionError('Several connections match a provider secret; select a unique name')
+    return matches[0] if matches else None
+
+
+def _connection_endpoint_matches(connection, node):
+    data = connection.get('providerSpecificData') or {}
+    return (data.get('baseUrl') == node['baseUrl']
+            and not any(data.get(field) for field in ('chatPath', 'modelsPath', 'customHeaders')))
 
 
 def apply_settings(api, before, config):
@@ -408,9 +415,9 @@ def main():
     parser.add_argument('--evals-config', type=Path, default=ROOT / 'evals/config.json')
     args = parser.parse_args()
     try:
-        config, combos, models = _load_config(args)
+        config, combos, eval_models = _load_config(args)
         result = provision(Api(args.url), config, combos, os.environ,
-                           eval_models=models)
+                           eval_models=eval_models)
     except ProvisionError as exc:
         print(f'OmniRoute provisioning failed: {exc}', file=sys.stderr)
         return 1

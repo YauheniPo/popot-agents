@@ -283,6 +283,7 @@ def call_tool(config: dict, native_name: str, arguments: dict,
         budget = min(limit, timeout_seconds) if timeout_seconds is not None else limit
         return asyncio.run(_invoke_tool(config, native_name, arguments, budget))
     except MCPToolError as exc:
+        # Redact before truncation so a token cut in the middle cannot leak.
         raise type(exc)(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None
     except (TimeoutError, asyncio.TimeoutError):
         raise MCPTransportError("MCP tool call timed out; outcome is unknown") from None

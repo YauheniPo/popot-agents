@@ -125,6 +125,10 @@ def _trace_arguments(name: str, arguments: dict) -> dict:
     return {"argument_keys": sorted(arguments)}
 
 
+class _TurnDeadlineExceeded(RuntimeError):
+    pass
+
+
 class _FinalAnswerRequired(RuntimeError):
     pass
 
@@ -141,111 +145,140 @@ class _ChildRecoveryDenied(ToolInputError):
 
 
 class _ModelRequestError(RuntimeError):
-    def __init__(self, message, *, retryable, retry_after=None):
+    def __init__(self, message, *, retryable, retry_after=None, http_status=None):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+        self.http_status = http_status
+
+
+def _attempt_timeout(remaining_seconds, retry_deadline, failure):
+    try:
+        remaining = remaining_seconds() or 0
+    except _TurnDeadlineExceeded:
+        if failure.http_status is not None:
+            raise failure from None
+        raise
+    timeout = min(RUNTIME['timeouts']['model_request_seconds'], remaining)
+    if retry_deadline is not None:
+        timeout = min(timeout, retry_deadline - time.monotonic())
+    if timeout < RUNTIME['timeouts']['min_turn_seconds']:
+        raise failure
+    return timeout
+
+
+def _retry_after_seconds(exc):
+    if exc.code not in {429, 503} or not exc.headers:
+        return None
+    hint = exc.headers.get('Retry-After', '')
+    if not hint:
+        return None
+    try:
+        if hint.isascii() and hint.isdecimal():
+            return int(hint)
+        return max(0, parsedate_to_datetime(hint).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _model_transport_failure(exc, timeout, started_at, configured_attempts, event):
+    if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
+        elapsed = time.monotonic() - started_at
+        _trace('model_timeout', elapsed_seconds=round(elapsed, 1), timeout_seconds=round(timeout, 3), **event)
+        return _ModelRequestError(
+            f"model request timed out (round={event['round']}, socket timeout={timeout:.1f}s, "
+            f"elapsed={elapsed:.1f}s, attempt={event['attempt']}/{configured_attempts})", retryable=True)
+    _trace('model_transport_error', error_type=type(exc).__name__, **event)
+    return _ModelRequestError('model endpoint is unreachable',
+                              retryable=not isinstance(getattr(exc, 'reason', exc), ssl.SSLError))
+
+
+def _model_attempt(call, timeout, configured_attempts, messages, schemas, model, event):
+    started_at = time.monotonic()
+    request_id = uuid.uuid4().hex
+    # Correlation must survive the same redaction applied to trace events.
+    while redact_text(request_id) != request_id:
+        request_id = uuid.uuid4().hex
+    event = {**event, 'request_id': request_id}
+    call.add_header('X-Popot-Request-Id', request_id)
+    select_worker_model(model)
+    _trace('model_request', message_count=len(messages), timeout_seconds=round(timeout, 3),
+           available_tools=[schema['function']['name'] for schema in schemas], **event)
+    trace_output(f"LLM request started round={event['round']} attempt={event['attempt']}")
+    try:
+        with request.urlopen(call, timeout=timeout) as response:
+            result = json.load(response)
+            response_headers = getattr(response, 'headers', None)
+    except error.HTTPError as exc:
+        worker_model_response(exc.headers, **event)
+        status = exc.code
+        retry_after = _retry_after_seconds(exc)
+        exc.close()
+        _trace('model_http_error', status=status, **event)
+        return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
+            retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
+    except ConnectionResetError:
+        _trace('model_transport_error', error_type='ConnectionResetError', **event)
+        return None, _ModelRequestError('model connection reset before a complete response', retryable=True), True
+    except (TimeoutError, error.URLError, ConnectionError) as exc:
+        return None, _model_transport_failure(exc, timeout, started_at, configured_attempts, event), False
+    worker_model_response(response_headers, result.get('model'), **event)
+    trace_output(f'LLM response received after {time.monotonic() - started_at:.1f}s')
+    choices = result.get('choices') or []
+    message = (choices[0].get('message') or {}) if choices else {}
+    _trace('model_response', tool_calls=len(message.get('tool_calls') or []), **event)
+    return result, None, False
+
+
+def _remaining_retry_budget(remaining_seconds, failure):
+    if not failure.retryable:
+        raise failure
+    try:
+        return remaining_seconds() or 0
+    except (_TurnDeadlineExceeded, _FinalAnswerRequired) as exc:
+        if failure.retry_after or (isinstance(exc, _TurnDeadlineExceeded) and failure.http_status is not None):
+            raise failure from None
+        raise
+
+
+def _retry_pause(attempt, remaining, retry_deadline, failure):
+    available = min(remaining, retry_deadline - time.monotonic()) - RUNTIME['timeouts']['min_turn_seconds']
+    retry_after = failure.retry_after or 0
+    if available <= retry_after:
+        raise failure
+    delay = max(min(2 ** min(attempt, 4), 15), retry_after)
+    if delay >= available:
+        # Keep the last viable request window without retrying in a tight loop.
+        return retry_after, True
+    return delay, False
 
 
 def _model_request(call, *, round_number, messages, schemas, remaining_seconds, final=False, model=None):
     """Retry only completion generation; tools run after a complete response."""
-    configured_attempts = 1 + RUNTIME["model"]["request_retries"]
+    configured_attempts = 1 + RUNTIME['model']['request_retries']
     attempts = configured_attempts if final else max(2, configured_attempts)
     retry_deadline = None
     failure = _ModelRequestError('Insufficient model request budget', retryable=True)
     last_retry = False
-    for attempt in range(1, attempts + 1):
-        request_timeout = min(RUNTIME["timeouts"]["model_request_seconds"], remaining_seconds() or 0)
-        if retry_deadline is not None:
-            request_timeout = min(request_timeout, retry_deadline - time.monotonic())
-        if request_timeout < RUNTIME['timeouts']['min_turn_seconds']:
-            raise failure
-        started_at = time.monotonic()
-        request_id = uuid.uuid4().hex
-        # Correlation must survive the same redaction applied to trace events.
-        while redact_text(request_id) != request_id:
-            request_id = uuid.uuid4().hex
-        call.add_header('X-Popot-Request-Id', request_id)
-        select_worker_model(model)
-        _trace("model_request", round=round_number, attempt=attempt, message_count=len(messages),
-               request_id=request_id,
-               timeout_seconds=round(request_timeout, 3),
-               available_tools=[schema["function"]["name"] for schema in schemas])
-        trace_output(f"LLM request started round={round_number} attempt={attempt}")
-        retryable = reset = False
-        retry_after = None
-        try:
-            with request.urlopen(call, timeout=request_timeout) as response:
-                result = json.load(response)
-                response_headers = getattr(response, 'headers', None)
-        except error.HTTPError as exc:
-            worker_model_response(exc.headers, round=round_number, attempt=attempt, request_id=request_id)
-            code = exc.code
-            hint = exc.headers.get('Retry-After', '') if exc.headers else ''
-            if code in {429, 503} and hint:
-                try:
-                    retry_after = (int(hint) if hint.isascii() and hint.isdecimal() else
-                                   max(0, parsedate_to_datetime(hint).timestamp() - time.time()))
-                except (ValueError, TypeError, OverflowError):
-                    pass
-            exc.close()
-            error_message = f"model endpoint returned HTTP {code}"
-            retryable = code in {429, 502, 503, 504}
-            _trace("model_http_error", round=round_number, attempt=attempt, status=code, request_id=request_id)
-        except ConnectionResetError:
-            error_message = "model connection reset before a complete response"
-            retryable = reset = True
-            _trace("model_transport_error", round=round_number, attempt=attempt,
-                   error_type="ConnectionResetError", request_id=request_id)
-        except (TimeoutError, error.URLError, ConnectionError) as exc:
-            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
-                elapsed = time.monotonic() - started_at
-                _trace("model_timeout", round=round_number, attempt=attempt,
-                       elapsed_seconds=round(elapsed, 1), timeout_seconds=round(request_timeout, 3), request_id=request_id)
-                error_message = (f"model request timed out (round={round_number}, "
-                                 f"socket timeout={request_timeout:.1f}s, elapsed={elapsed:.1f}s, "
-                                 f"attempt={attempt}/{configured_attempts})")
-                retryable = True
-            else:
-                _trace('model_transport_error', round=round_number, attempt=attempt,
-                       request_id=request_id, error_type=type(exc).__name__)
-                error_message = "model endpoint is unreachable"
-                retryable = not isinstance(getattr(exc, 'reason', exc), ssl.SSLError)
-        else:
-            worker_model_response(response_headers, result.get('model'), round=round_number,
-                                  attempt=attempt, request_id=request_id)
-            trace_output(f"LLM response received after {time.monotonic() - started_at:.1f}s")
-            choices = result.get('choices') or []
-            message = (choices[0].get('message') or {}) if choices else {}
-            _trace('model_response', round=round_number, attempt=attempt, request_id=request_id,
-                   tool_calls=len(message.get('tool_calls') or []))
+    attempt = 1
+    while True:
+        timeout = _attempt_timeout(remaining_seconds, retry_deadline, failure)
+        result, failure, reset = _model_attempt(
+            call, timeout, configured_attempts, messages, schemas, model, {'round': round_number, 'attempt': attempt})
+        if failure is None:
             return result
-        failure = _ModelRequestError(error_message, retryable=retryable, retry_after=retry_after)
-        if not retryable:
-            raise failure
-        try:
-            remaining = remaining_seconds() or 0
-        except RuntimeError:
-            # A provider cooldown also applies to a request using the final-answer reserve.
-            if retry_after:
-                raise failure from None
-            raise
-        if last_retry or attempt >= (attempts if reset else configured_attempts):
+        remaining = _remaining_retry_budget(remaining_seconds, failure)
+        limit = attempts if reset else configured_attempts
+        if last_retry or attempt >= limit:
             raise failure
         if retry_deadline is None:
             retry_deadline = time.monotonic() + RUNTIME['model']['request_retry_window_seconds']
-        available = min(remaining, retry_deadline - time.monotonic()) - RUNTIME['timeouts']['min_turn_seconds']
-        if available <= (retry_after or 0):
-            raise failure
-        delay = max(min(2 ** min(attempt, 4), 15), retry_after or 0)
-        if delay >= available:
-            # Keep the last viable request window without retrying in a tight loop.
-            delay = retry_after or 0
-            last_retry = True
-        _trace("model_retry", round=round_number, next_attempt=attempt + 1,
-               reason=error_message, remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
+        delay, last_retry = _retry_pause(attempt, remaining, retry_deadline, failure)
+        _trace('model_retry', round=round_number, next_attempt=attempt + 1,
+               reason=str(failure), remaining_seconds=round(remaining, 3), delay_seconds=round(delay, 3))
         if delay:
             time.sleep(delay)
+        attempt += 1
 
 
 def _turn_budget(timeout_seconds: float | None) -> float:
@@ -356,7 +389,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     def remaining_seconds() -> float:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError("turn deadline exceeded")
+            raise _TurnDeadlineExceeded("turn deadline exceeded")
         return remaining
 
     def remaining_or_none() -> float | None:
@@ -811,9 +844,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         publication = published_pr_state([*tool_evidence, *child_results.observations()], pull_request)
         if assessment_stage and status == 'completed':
             revision = target = report['revision']
-        if publication and not pinned_revision and not publication[1]:
-            revision = None
-        if publication and not pinned_revision and not publication[2] and reason != 'child_pending':
+        published_checks = None
+        if publication and not pinned_revision:
+            _, published_head, checks = publication
+            if not published_head:
+                revision = None
+            if checks and checks['revision'] == target:
+                published_checks = checks
+        if publication and not pinned_revision and not published_checks and reason != 'child_pending':
             if status == 'completed':
                 status, reason = 'partial', 'publication_readback_missing'
             report = {**(report or {}), 'evidence': (report or {}).get('evidence', []),
@@ -823,6 +861,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                           'Use an authorized read-only specialist if needed.']}
             if report.get('verification_status') == 'passed':
                 report.pop('verification_status')
+        if published_checks and published_checks['status'] == 'failed' and reason != 'child_pending':
+            if status == 'completed':
+                status, reason = 'partial', 'publication_checks_failed'
+            report = {**(report or {}), 'verification_status': 'failed',
+                      'evidence': (report or {}).get('evidence', []),
+                      'errors': (report or {}).get('errors', []),
+                      'remaining_work': (report or {}).get('remaining_work', []) + [
+                          published_checks['summary']]}
         owner = (run_context or {}).get('root_session_id')
         root_assessment = not owner or owner == (run_context or {}).get('session_id')
         if requirements and root_assessment and not assessment_stage and claimed_completed:
@@ -945,10 +991,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             outcome['warnings'] = warnings
         if revision or target:
             outcome['revision'] = target or revision
-        if publication and publication[2] and not pinned_revision:
-            checks = publication[2]
-            outcome['evidence'].insert(0, f"Post-push PR head {checks['revision']}, check runs {checks['status']}. "
-                                       + checks.get('summary', ''))
+        if published_checks:
+            outcome['evidence'].insert(0, f"Post-push PR head {published_checks['revision']}, "
+                                       f"check runs {published_checks['status']}. " + published_checks['summary'])
         if (report or {}).get('verification_status') in {'passed', 'failed'}:
             outcome['verification_status'] = report['verification_status']
         if 'findings' in (report or {}):
@@ -1413,7 +1458,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             except (_FinalAnswerRequired, _ModelRequestError) as exc:
                 if isinstance(exc, _ModelRequestError):
                     rate_limited = str(exc) == 'model endpoint returned HTTP 429'
-                    if rate_limited or exc.retry_after:
+                    if rate_limited or exc.retry_after or remaining_or_none() is None:
                         model_failure = str(exc)
                         _trace('turn_partial', round=round_number, error=model_failure,
                                reason='model_rate_limited' if rate_limited else 'model_http_error')
@@ -1787,7 +1832,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                owner=arguments['owner'], repo=repo, tool=name)
                                         arguments = {**arguments, 'repo': repo}
                                         continue
-                                elif discovery_cache is not None:
+                                else:
                                     discovery_cache.invalidate(selected['server'])
                                 if selected['server'] != 'cognee':
                                     raise
@@ -1851,28 +1896,48 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         next_step = ('Correct the arguments or choose another permitted step. '
                                      'Inspect any partial effects before repeating a write. '
                                      'Do not claim success without verification.')
-                    output = json.dumps({
+                    error_payload: dict[str, object] = {
                         "isError": True, "error": str(exc),
-                        **({'code': exc.code} if missing_output else {}),
-                        **({'code':exc.code,'retryable':False} if getattr(exc,'retryable',None) is False else {}),
-                        **({'session_id': exc.session_id, 'executed': False, 'recoveries_used': exc.used,
-                            'recovery_limit': exc.limit} if recovery_denied else {}),
-                        **({'code': 'child_continuation_required', 'executed': False,
-                            'required_arguments': continuation_args} if continuation_args else {}),
-                        **({'code': 'child_replacement_required', 'executed': False,
-                            **({'required_arguments': replacements[0]} if len(replacements) == 1
-                               else {'replacement_candidates': replacements})} if replacements else {}),
-                        **({'code': 'pending_review_missing'} if pending_review_missing else {}),
-                        **({'outcome_unknown': True} if isinstance(exc, mcp_client.MCPTransportError) else {}),
-                        **({'code': 'tool_not_available', 'executed': False, 'available_tools': names,
-                            'unfinished_children': [{'role': child['role'],
-                                'session_id': child['session_id'],
-                                'pending': bool(child.get('pending')),
-                                'resumable': bool(child.get('resumable'))}
-                                for child in failed_delegations.values() if child.get('session_id')]}
-                           if unavailable_tool else {}),
-                        "next_step": next_step,
-                    }, ensure_ascii=False)
+                    }
+                    if missing_output:
+                        error_payload["code"] = exc.code
+                    if getattr(exc, "retryable", None) is False:
+                        error_payload["code"] = exc.code
+                        error_payload["retryable"] = False
+                    if recovery_denied:
+                        error_payload["code"] = exc.code
+                        error_payload["retryable"] = False
+                        error_payload["session_id"] = exc.session_id
+                        error_payload["executed"] = False
+                        error_payload["recoveries_used"] = exc.used
+                        error_payload["recovery_limit"] = exc.limit
+                    if continuation_args:
+                        error_payload["code"] = "child_continuation_required"
+                        error_payload["executed"] = False
+                        error_payload["required_arguments"] = continuation_args
+                    if replacements:
+                        error_payload["code"] = "child_replacement_required"
+                        error_payload["executed"] = False
+                        if len(replacements) == 1:
+                            error_payload["required_arguments"] = replacements[0]
+                        else:
+                            error_payload["replacement_candidates"] = replacements
+                    if pending_review_missing:
+                        error_payload["code"] = "pending_review_missing"
+                    if isinstance(exc, mcp_client.MCPTransportError):
+                        error_payload["outcome_unknown"] = True
+                    if unavailable_tool:
+                        error_payload["code"] = "tool_not_available"
+                        error_payload["executed"] = False
+                        error_payload["available_tools"] = names
+                        error_payload["unfinished_children"] = [
+                            {"role": child["role"], "session_id": child["session_id"],
+                             "pending": bool(child.get("pending")),
+                             "resumable": bool(child.get("resumable"))}
+                            for child in failed_delegations.values() if child.get("session_id")
+                        ]
+                    error_payload["next_step"] = next_step
+                    output = json.dumps(error_payload, ensure_ascii=False)
                     optional_mcp = name in mcp_tools and (mcp_tools[name]['server'] == 'cognee'
                         or mcp_servers[mcp_tools[name]['server']].get('optional', False))
                     if recovery_denied:

@@ -1,10 +1,13 @@
 """Deliver confirmed OmniRoute targets on the thread that owns the AX progress stream."""
 from collections import deque
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler
 import json
+from pathlib import Path
 import re
 import secrets
-from threading import Lock
+from socketserver import ThreadingUnixStreamServer
+from threading import Lock, Thread
 
 from popot_agents.progress import fallback_fields, valid_target
 
@@ -44,10 +47,7 @@ class RouteStream:
         rid = event.get('request_id')
         kind = event['event']
         if kind in {'model_request', 'memory_summary_request', 'harness2_started'}:
-            self.cycle_id = rid if kind == 'harness2_started' else None
-            self.request = {key: event[key] for key in ('request_id', 'round', 'attempt', 'requested_model')
-                            if key in event}
-            self.index, self.target = 0, None
+            self._start_request(event, rid, kind)
             self.emit(message)
             self.flush()
             return
@@ -66,6 +66,12 @@ class RouteStream:
         self.emit(message)
         if kind in {'harness2_completed', 'harness2_fallback'}:
             self.cycle_id, self.target, self.request = None, None, {}
+
+    def _start_request(self, event, rid, kind):
+        self.cycle_id = rid if kind == 'harness2_started' else None
+        self.request = {key: event[key] for key in ('request_id', 'round', 'attempt', 'requested_model')
+                        if key in event}
+        self.index, self.target = 0, None
 
 
 class LiveModelRoutes:
@@ -101,7 +107,7 @@ class LiveModelRoutes:
                 self.tickets.pop(ticket, None)
 
     def notify(self, ticket, sequence, target, reason=None):
-        if not valid_target(target) or not re.fullmatch(r'[1-9][0-9]{0,6}', sequence or ''):
+        if not valid_target(target) or not re.fullmatch(r'[1-9]\d{0,6}', sequence or '', re.ASCII):
             return False
         index = int(sequence)
         with self.lock:
@@ -114,3 +120,42 @@ class LiveModelRoutes:
             stream.pending.append((rid, index, target, cycle, requested, reason))
             self.tickets[ticket] = (stream, rid, index, cycle, requested)
             return True
+
+
+class _RouteNotificationHandler(BaseHTTPRequestHandler):
+    timeout = 2
+
+    def do_POST(self):
+        accepted = self.path == '/internal/model-route' and self.server.routes.notify(
+            self.headers.get('X-Popot-Route-Ticket'),
+            self.headers.get('X-Popot-Route-Index'),
+            self.headers.get('X-Popot-Model'),
+            self.headers.get('X-Popot-Route-Reason'))
+        self.send_response(204 if accepted else 404)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def log_message(self, *_):
+        # The ticket and route headers are private to the shared socket.
+        pass
+
+
+class RouteNotificationServer(ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path, routes):
+        self.path = Path(path)
+        self.routes = routes
+        if self.path.is_socket():
+            self.path.unlink()  # A previous API process may have exited abruptly.
+        super().__init__(str(self.path), _RouteNotificationHandler)
+
+    def start(self):
+        # The dedicated volume is shared only with the OmniRoute container.
+        self.path.chmod(0o666)
+        Thread(target=self.serve_forever, daemon=True).start()
+
+    def server_close(self):
+        super().server_close()
+        if self.path.is_socket():
+            self.path.unlink()

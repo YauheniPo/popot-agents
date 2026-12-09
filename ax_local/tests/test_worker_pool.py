@@ -76,6 +76,11 @@ class WorkerPoolTests(unittest.TestCase):
                           'popot-workers', 10, run=run, clock=lambda: self.tick, sleep=sleep)
         return new
 
+    def test_invalid_legacy_replica_count_leaves_original_pool_intact(self):
+        with self.assertRaisesRegex(ValueError, 'requires nonnegative replicas'):
+            self.migrate(replicas=-1)
+        self.assertFalse(any('delete' in args for args, _ in self.calls))
+
     def test_copies_spec_and_deletes_legacy_only_after_replacement_ready(self):
         new = self.migrate()
         self.assertEqual(new['spec'], pool()['spec'])

@@ -14,7 +14,7 @@ from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import is_progress_message, redact_text
 
 MAX_LOG_BODY_BYTES = RUNTIME["logging"]["mcp_body_max_bytes"]
-_PR_LINK = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/[0-9]+(?=$|[\s/#?)\]>,.!:])', re.I | re.ASCII)
+_PR_LINK = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/\d+(?=$|[\s/#?)\]>,.!:])', re.I | re.ASCII)
 SECRET_NAMES = {"authorization", "proxy-authorization", "cookie", "set-cookie",
                 "mcp-session-id", "x-api-key", "api_key", "apikey", "password",
                 "secret", "token", "access_token", "refresh_token"}
@@ -164,6 +164,12 @@ async def _tool_call(action):
         raise ToolError(redact_text(detail)) from None
 
 
+def _is_retained_root(row, role, agent):
+    return (not row.get('parentSessionId') and row.get('status') == 'suspended'
+            and (row.get('workflow') or {}).get('state') in {'blocked', 'failed', 'partial'}
+            and row.get('role') == role and (not agent or row.get('agent') == agent))
+
+
 class OrchestratorClient:
     def __init__(self, base_url: str,
                  timeout_seconds: int = RUNTIME["timeouts"]["mcp_upstream_seconds"]) -> None:
@@ -248,9 +254,7 @@ class OrchestratorClient:
             role = RUNTIME['mcp']['default_role']
         matches = []
         for row in self.list_chats()['chats']:
-            if (row.get('parentSessionId') or row.get('status') != 'suspended'
-                    or (row.get('workflow') or {}).get('state') not in {'blocked', 'failed', 'partial'}
-                    or row.get('role') != role or (agent and row.get('agent') != agent)):
+            if not _is_retained_root(row, role, agent):
                 continue
             chat = self.get_chat(row['sessionId'])
             if chat.get('status') != 'suspended':

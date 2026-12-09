@@ -58,3 +58,27 @@ def test_acceptance_preserves_receipt_order_and_child_attribution(status, source
                                           {**receipt, 'revision': 'b' * 40}], None) == 'b' * 40
     assert acceptance_revision(children, [{**receipt, 'observedAt': '2026-11-01T09:00:00Z'}]) == (
         expected * 40)
+
+
+def test_stale_published_head_cannot_override_new_implementation():
+    scope = {'repository': 'example/repo', 'pullRequest': 1}
+    published = {'revision': 'a' * 40, 'revisionSource': 'pr_head', 'status': 'observed',
+                 'observedAt': '2026-11-01T10:01:00Z', **scope}
+    push = {'kind': 'publication', 'source': 'tool_result', 'tool': 'bash', 'exitCode': 0,
+            'status': 'observed', 'observedAt': '2026-11-01T10:00:00Z', **scope}
+    implementation = {'role': 'backend_engineer', 'reportedAt': '2026-11-01T10:02:00Z',
+                      'outcome': {'status': 'completed', 'revision': 'b' * 40}}
+    assert acceptance_revision([implementation], [push, published], scope) == 'b' * 40
+    assert acceptance_revision([implementation], [push, {
+        **published, 'observedAt': '2026-11-01T10:03:00Z'}], scope) == 'a' * 40
+
+
+def test_publication_check_matching_ignores_scoped_non_ci_observations():
+    from popot_agents.worker.verification import published_pr_state
+
+    scope = {'repository': 'example/project', 'pullRequest': 1}
+    push = {**scope, 'source': 'tool_result', 'kind': 'publication', 'tool': 'bash',
+            'exitCode': 0, 'status': 'observed', 'observedAt': '2026-11-01T10:01:00Z'}
+    extra = {**scope, 'kind': 'revision', 'revisionSource': 'repository_content',
+             'revision': 'a' * 40, 'observedAt': '2026-11-01T10:02:00Z'}
+    assert published_pr_state([push, extra], scope) == (push, None, None)

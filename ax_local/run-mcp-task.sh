@@ -62,9 +62,13 @@ CURL_ARGS=(
   --data-binary @-
 )
 if [[ -z "$SESSION_ID" && -z "$REPLAY_ID" && "$NEW_SESSION" == false ]]; then
-  terminal=batch
-  if [[ -t 0 && -t 2 ]]; then terminal=interactive; fi
-  PAYLOAD="$(python3 "$SCRIPT_DIR/mcp_session_choice.py" "$terminal" curl "${CURL_ARGS[@]}" 3<&0 <<<"$PAYLOAD")"
+  LOOKUP="$(python3 "$SCRIPT_DIR/mcp_session_choice.py" lookup <<<"$PAYLOAD")"
+  if [[ -n "$LOOKUP" ]]; then
+    LOOKUP_RESPONSE="$(curl "${CURL_ARGS[@]}" <<<"$LOOKUP")"
+    terminal=batch
+    if [[ -t 0 && -t 2 ]]; then terminal=interactive; fi
+    PAYLOAD="$(python3 "$SCRIPT_DIR/mcp_session_choice.py" "$terminal" 3<&0 4<<<"$LOOKUP_RESPONSE" <<<"$PAYLOAD")"
+  fi
 fi
 python3 - curl "${CURL_ARGS[@]}" 3<<<"$PAYLOAD" <<'PY'
 import json
