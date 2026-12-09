@@ -21,7 +21,7 @@ def load_settings(path=None):
                 or url.scheme != 'https' or not url.hostname or url.username or url.password
                 or url.query or url.fragment
                 or not re.fullmatch(r'[A-Z][A-Z0-9_]*', item['api_key_env'])
-                or not item['models'] or not all(isinstance(m, str) and m for m in item['models'])
+                or not isinstance(item['models'], list) or not all(isinstance(m, str) and m for m in item['models'])
                 or len(set(item['models'])) != len(item['models'])
                 or not isinstance(item.get('extra_body', {}), dict)):
             raise ValueError('Invalid Phoenix provider configuration')

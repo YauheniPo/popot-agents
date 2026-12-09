@@ -39,7 +39,6 @@ class LiveProvisionTests(unittest.TestCase):
             'OMNIROUTE_INITIAL_PASSWORD': secrets.token_hex(24),
             'OMNIROUTE_API_KEY': 'sk-' + secrets.token_hex(24),
             'OPENROUTER_API_KEY': 'sk-test-' + secrets.token_hex(16),
-            'SOPHEA_API_KEY': 'sophea-test-' + secrets.token_hex(16),
             'NVIDIA_API_KEY': 'nvapi-test-' + secrets.token_hex(16),
             'OLLAMA_API_KEY': 'ollama-test-' + secrets.token_hex(16),
         }
@@ -193,10 +192,8 @@ class InnerProvisionTests(unittest.TestCase):
 
     def test_paid_monthly_quota_falls_through_to_free_combo(self):
         for prompt, expected in [('paid-available', 'PAID_OK'),
-                                 ('Verify quota fallback', 'SOPHEA_OK'),
-                                 ('sophea-unavailable live-route-probe', 'LOCAL_OK'),
-                                 ('sophea-unavailable', 'LOCAL_OK'),
-                                 ('local-unavailable', 'FREE_PRIMARY_OK'),
+                                 ('Verify quota fallback', 'FREE_PRIMARY_OK'),
+                                 ('free-primary-unavailable live-route-probe', 'FREE_SECONDARY_OK'),
                                  ('free-primary-unavailable', 'FREE_SECONDARY_OK')]:
             with self.subTest(prompt=prompt):
                 call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
@@ -209,7 +206,7 @@ class InnerProvisionTests(unittest.TestCase):
                 try:
                     with request.urlopen(call, timeout=30) as response:
                         result = json.load(response)
-                        target = {'PAID_OK': 'ollama-cloud/', 'SOPHEA_OK': 'sophea/', 'LOCAL_OK': 'ollama-local/',
+                        target = {'PAID_OK': 'ollama-cloud/',
                                   'FREE_PRIMARY_OK': 'nvidia/', 'FREE_SECONDARY_OK': 'openrouter/'}[expected]
                         self.assertTrue((response.headers.get('X-Popot-Model') or '').startswith(target),
                                         response.headers.get('X-Popot-Model'))
@@ -220,8 +217,9 @@ class InnerProvisionTests(unittest.TestCase):
                     self.fail('Disposable quota fallback failed: ' + detail)
                 content = result['choices'][0]['message']['content']
                 if 'live-route-probe' in prompt:
-                    self.assertEqual(json.loads(content), [['1', 'sophea/qwen4-max:free', 'initial'],
-                        ['2', 'ollama-local/inkling-2-mini:latest', 'http_429']])
+                    self.assertEqual(json.loads(content), [
+                        ['1', 'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b', 'initial'],
+                        ['2', 'openrouter/baidu/ernie-5.5-flash-preview:free', 'http_429']])
                 else:
                     self.assertEqual(content, expected)
 
@@ -260,7 +258,8 @@ class InnerProvisionTests(unittest.TestCase):
         after = api.request('GET', '/api/settings/export-json')
         for field in ('providerConnections', 'combos', 'apiKeys'):
             self.assertEqual([x['id'] for x in before[field]], [x['id'] for x in after[field]])
-        self.assertEqual(len(after['providerConnections']), len(config['providers']))
+        self.assertEqual(len(after['providerConnections']),
+                         sum(provider.get('enabled', True) for provider in config['providers'].values()))
         self.assertEqual(len(after['combos']), len(combos))
         self.assertEqual(len(after['apiKeys']), 1)
         key = after['apiKeys'][0]

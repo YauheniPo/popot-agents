@@ -21,7 +21,7 @@ bash "$(git rev-parse --show-toplevel)/evals/run-all.sh"
 **Сравнение моделей.** Прогоняет варианты из `x-evals.variants` на одинаковых сценариях.
 
 ```bash
-cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness2
+cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/models-before-harness4
 ```
 
 Параметры запуска и расположение отчётов описаны в разделе [Выполнение](#выполнение).
@@ -420,20 +420,18 @@ Runner проверяет запас слотов: `параллельные м�
 кейсами, а не мгновенное прерывание запроса. Частичный capture сохраняется.
 Сбой записи cancel marker явно указан в `cancel_errors`.
 
-Вариант `qwen4-max-xhigh` использует `sophea/qwen4-max:free` с
-`reasoning_effort=xhigh` и `max_tokens=8192`. Вариант `inkling-mini-local-high`
-вызывает `inkling-2-mini:latest` из Ollama на хосте с `reasoning_effort=high`
-и тем же лимитом токенов. Для первого в API-контейнере нужен `SOPHEA_API_KEY`,
-для второго — доступ к Ollama с установленной моделью. Baseline матрицы — `qwen4-max-xhigh`.
-Через OmniRoute матрица также проверяет NVIDIA Nemotron 3.5 Super VL на бесплатном
-endpoint NVIDIA для разработки и Baidu ERNIE 5.5 Flash Preview на бесплатном маршруте
-OpenRouter. Оба варианта используют тот же лимит в 8192 токена.
+В матрице три варианта с лимитом ответа 8192 токена:
+
+- `nemotron-3.5-super-vl` — эталон на NVIDIA Nemotron 3.5 Super VL.
+- `nemotron-3.5-lightning` — NVIDIA Nemotron 3.5 Lightning.
+- `ernie-5.5-flash-preview-free` — ERNIE 5.5 Flash Preview у OpenRouter.
+
+Каждый вариант закреплён за своим маршрутом OmniRoute.
 
 Runner берёт префикс до первого `/` из `variants[].model`. Если совместимый узел
 OmniRoute совпадает по префиксу и URL с прямым профилем AX, eval использует
-прямой профиль. Это сохраняет прямой маршрут теста Sophea при добавлении узла в комбо.
-Если у другого провайдера префикс есть в
-`config/omniroute/settings.json → providers`, запрос идёт через OmniRoute с полным
+прямой профиль. Для остальных включённых провайдеров с префиксом в
+`config/omniroute/settings.json → providers` запрос идёт через OmniRoute с полным
 именем модели. Для остальных префиксов runner выбирает профиль из `config/agents.json`,
 заменяя дефисы на подчёркивания (`ollama-local` → `ollama_local`), и передаёт
 этому профилю часть имени после первого `/`.
@@ -502,21 +500,14 @@ Phoenix ещё не начался или завершился ошибкой. �
 их число само по себе не устанавливает регрессию. Это наблюдаемые различия,
 не доказанная статистическая значимость; один кейс/повтор проверяет проводку.
 
-`objective_score` опирается на проверки runner. Для `judge_score` все варианты
-оценивает одна модель из `x-scoring`. Она получает рубрику, результаты проверок и
-ответ агента отдельным запросом. Её токены и trace учитываются отдельно.
+`objective_score` опирается на проверки runner. В `x-scoring.judge.model`
+задан NVIDIA Nemotron 3.5 Super VL как судья для всех вариантов. Он оценивает
+ответы по одной рубрике. Его токены и trace учитываются отдельно.
 
-Полный маршрут judge в текущем конфиге совпадает с моделью baseline.
-
-```json
-"judge": {"enabled": true, "model": "sophea/qwen4-max:free"}
-```
-
-Префикс выбирает запись из `x-providers` по полю `route`, а при его отсутствии по `provider`.
-Runtime получает ID провайдера Sophea в Phoenix и отправляет запрос с моделью
-`custom:<provider-id>:qwen4-max:free`. Модель должна присутствовать в конфиге и развёрнутом каталоге.
-Старые сохранённые пары `provider`/`model` остаются читаемыми. Новая модель judge
-меняет fingerprint; её оценки автоматически не смешиваются с оценками прежнего judge.
+Префикс выбирает запись из `x-providers` по полю `route` или `provider`.
+Модель должна быть в списке `models` и в развёрнутом каталоге Phoenix.
+Новая модель judge меняет fingerprint, поэтому её оценки не смешиваются
+с оценками прежнего judge.
 
 `self_score` берётся из проверенного `self-evaluation.json`: это самоотчёт,
 повышение уверенности не окрашивается как улучшение качества. Недостающая или
@@ -890,7 +881,8 @@ cd "$(git rev-parse --show-toplevel)" && bash evals/publish.sh reports/evals/mod
 имя подключения, endpoint, имя переменной ключа, `models` и необязательный
 `extra_body`. Список моделей управляется этим JSON; это выбранные модели проекта,
 а не автоматически загруженный полный каталог провайдера. Квоты и доступность
-проверяются при выполнении запроса; bootstrap не запускает платную генерацию.
+проверяются при выполнении запроса. У Sophea список `models` пока пуст, подключение
+сохранено для будущих моделей.
 
 `up.sh` ждёт готовности сервера и запускает одноразовый `phoenix-init`, который
 создаёт или обновляет подключения штатным GraphQL API и сверяет настройки и

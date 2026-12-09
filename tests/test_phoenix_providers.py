@@ -46,7 +46,9 @@ class PhoenixProviderTests(unittest.TestCase):
 
     def test_catalog_and_body_defaults_are_preserved_for_configured_providers(self):
         import tempfile
-        configured = [{**self.settings[0], 'route': 'custom-route', 'extra_body': {'tags': ['fixture-tag']}}]
+        configured = [{**self.settings[0], 'route': 'custom-route', 'extra_body': {'tags': ['fixture-tag']}},
+                      {'name': 'Sophea', 'provider': 'sophea', 'base_url': 'https://platform.sophea.ai/api/v1',
+                       'api_key_env': 'SOPHEA_API_KEY', 'models': []}]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
             path.write_text(json.dumps({'x-providers': configured}))
@@ -87,7 +89,7 @@ class PhoenixProviderTests(unittest.TestCase):
     def test_invalid_public_configuration_is_rejected(self):
         import tempfile
         for change in ({'base_url': 'https://user:secret@example.com/v1'},
-                       {'models': []}, {'models': ['same', 'same']},
+                       {'models': 'test/model'}, {'models': ['same', 'same']},
                        {'route': 'invalid/route'},
                        {'api_key_env': 'a secret value'}, {'extra_body': []}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:

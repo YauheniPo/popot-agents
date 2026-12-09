@@ -79,16 +79,17 @@ class ManagedConfigTests(unittest.TestCase):
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
         self.assertEqual(set(combos), {'ax-free', 'ax-ollama'})
         self.assertEqual([target['model'] for target in combos['ax-free']['models']], [
-            'sophea/qwen4-max:free',
-            'ollama-local/inkling-2-mini:latest',
-            'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b',
-            'openrouter/cohere/north-mini-code:free'])
+            'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b',
+            'openrouter/baidu/ernie-5.5-flash-preview:free',
+            'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b'])
         self.assertEqual([target['model'] for target in combos['ax-ollama']['models']
                           if target['kind'] == 'model'], [
             'ollama-cloud/deepseek-v4.1-flash:1017',
             'ollama-cloud/glm-5.3-flash',
             'ollama-cloud/deepseek-v4-pro:0813'])
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
+        self.assertIs(config['providers']['sophea']['enabled'], False)
+        self.assertIs(config['providers']['ollama-local']['enabled'], False)
         self.assertEqual(config['comboDefaults']['config'], {'maxRetries': 0, 'maxSetRetries': 0})
 
     def test_ollama_budget_is_separate_from_free_routes_and_provisions_idempotently(self):
@@ -103,18 +104,18 @@ class ManagedConfigTests(unittest.TestCase):
             if name.endswith('-free'):
                 self.assertNotIn('ollama-cloud', {target['providerId'] for target in combo['models']})
         environment = {item['apiKeyEnv']: 'test-' + provider
-                       for provider, item in config['providers'].items() if 'apiKeyEnv' in item}
+                       for provider, item in config['providers'].items()
+                       if item.get('enabled', True) and 'apiKeyEnv' in item}
         environment.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
         gateway = Gateway()
         provision(gateway, config, combos, environment)
         nodes = {node['prefix']: node for node in gateway.state['providerNodes']}
-        self.assertEqual(nodes['sophea']['baseUrl'], 'https://platform.sophea.ai/api/v1')
-        self.assertEqual(nodes['ollama-local']['baseUrl'], 'http://host.docker.internal:11434/v1')
+        self.assertNotIn('sophea', nodes)
+        self.assertNotIn('ollama-local', nodes)
         free = next(c for c in gateway.state['combos'] if c['name'] == 'ax-free')
         first = free['models'][0]
-        self.assertEqual(first['providerId'], nodes['sophea']['id'])
-        self.assertEqual(free['models'][1]['providerId'], nodes['ollama-local']['id'])
-        self.assertEqual(first['model'], 'sophea/qwen4-max:free')
+        self.assertEqual(first['providerId'], 'nvidia')
+        self.assertEqual(first['model'], combos['ax-free']['models'][0]['model'])
         self.assertIn(first['model'], gateway.state['apiKeys'][0]['allowedModels'])
         self.assertIn(first['connectionId'], gateway.state['apiKeys'][0]['allowedConnections'])
         ollama = next(c for c in gateway.state['providerConnections'] if c['provider'] == 'ollama-cloud')
@@ -133,11 +134,18 @@ class ManagedConfigTests(unittest.TestCase):
         writes = len(gateway.writes)
         provision(gateway, config, combos, environment)
         self.assertEqual(len(gateway.writes), writes)
-        sophea = next(c for c in gateway.state['providerConnections'] if c['id'] == first['connectionId'])
-        sophea.update(isActive=False, testStatus='unknown')
+        config['providers']['ollama-local']['enabled'] = True
+        combos['ax-free']['models'].append(
+            {'kind': 'model', 'providerId': 'ollama-local', 'model': 'ollama-local/example'})
         provision(gateway, config, combos, environment)
-        self.assertEqual(gateway.writes[writes:], [('POST', '/api/providers/' + sophea['id'] + '/test', {})])
-        self.assertTrue(sophea['isActive'])
+        node = next(n for n in gateway.state['providerNodes'] if n['prefix'] == 'ollama-local')
+        self.assertEqual(node['baseUrl'], 'http://host.docker.internal:11434/v1')
+        local = next(c for c in gateway.state['providerConnections'] if c['provider'] == node['id'])
+        local.update(isActive=False, testStatus='unknown')
+        writes = len(gateway.writes)
+        provision(gateway, config, combos, environment)
+        self.assertEqual(gateway.writes[writes:], [('POST', '/api/providers/' + local['id'] + '/test', {})])
+        self.assertTrue(local['isActive'])
 
     def test_cooldown_budget_leaves_time_for_model_fallback(self):
         root = Path(__file__).resolve().parents[2]
@@ -158,6 +166,9 @@ class ManagedConfigTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         config = json.loads((root / 'config/omniroute/settings.json').read_text())
         combos = json.loads((root / 'config/omniroute/combos.json').read_text())
+        config['providers']['sophea']['enabled'] = True
+        combos['ax-free']['models'].append(
+            {'kind': 'model', 'providerId': 'sophea', 'model': 'sophea/example-chat:free'})
         env = {item['apiKeyEnv']: 'test-' + name for name, item in config['providers'].items() if 'apiKeyEnv' in item}
         env.update(OMNIROUTE_INITIAL_PASSWORD='test-admin', OMNIROUTE_API_KEY='test-gateway')
         gateway = Gateway()

@@ -3,9 +3,9 @@
     "session_mode": "http",
     "environment": {
       "HARNESS_BASE_URL": "https://platform.sophea.ai/api/v1",
-      "HARNESS_API_KEY_ENV": "SOPHEA_API_KEY",
-      "HARNESS_MODEL": "qwen4-max:free"
+      "HARNESS_API_KEY_ENV": "SOPHEA_API_KEY"
     },
+    "model_env": "SOPHEA_MODEL",
     "model_parameters": {
       "max_tokens": 8192,
       "reasoning_effort": "high"

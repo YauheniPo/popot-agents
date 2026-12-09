@@ -10,21 +10,21 @@ class EvalScoringTests(unittest.TestCase):
         catalogs = patch('evals.phoenix_providers.load_settings', return_value=[
             {'name': 'Ollama Cloud', 'provider': 'ollama', 'route': 'ollama-cloud',
              'models': ['mistral-large-4', 'minimax-m3.1-flash']},
-            {'name': 'OpenRouter', 'provider': 'openrouter', 'models': ['cohere/north-mini-code:free']}])
+            {'name': 'OpenRouter', 'provider': 'openrouter', 'models': ['baidu/ernie-5.5-flash-preview:free']}])
         catalogs.start()
         self.addCleanup(catalogs.stop)
 
     def test_full_judge_route_resolves_to_native_phoenix_id_and_short_model(self):
         from evals.scoring import judge_model
         providers = {'Ollama Cloud': {'id': 'ollama-id', 'modelNames': ['mistral-large-4']},
-                     'OpenRouter': {'id': 'router-id', 'modelNames': ['cohere/north-mini-code:free']}}
+                     'OpenRouter': {'id': 'router-id', 'modelNames': ['baidu/ernie-5.5-flash-preview:free']}}
         self.assertEqual(judge_model({'model': 'ollama-cloud/mistral-large-4'}, providers),
                          'custom:ollama-id:mistral-large-4')
-        self.assertEqual(judge_model({'model': 'openrouter/cohere/north-mini-code:free'}, providers),
-                         'custom:router-id:cohere/north-mini-code:free')
+        self.assertEqual(judge_model({'model': 'openrouter/baidu/ernie-5.5-flash-preview:free'}, providers),
+                         'custom:router-id:baidu/ernie-5.5-flash-preview:free')
         # Retained legacy configs remain readable, including vendor/model IDs.
-        self.assertEqual(judge_model({'provider': 'OpenRouter', 'model': 'cohere/north-mini-code:free'}, providers),
-                         'custom:router-id:cohere/north-mini-code:free')
+        self.assertEqual(judge_model({'provider': 'OpenRouter', 'model': 'baidu/ernie-5.5-flash-preview:free'}, providers),
+                         'custom:router-id:baidu/ernie-5.5-flash-preview:free')
 
     def test_invalid_or_unavailable_judge_routes_are_rejected_before_completions(self):
         from evals.scoring import judge_model

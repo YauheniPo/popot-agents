@@ -5,6 +5,8 @@ from itertools import chain
 
 _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)',
                           re.IGNORECASE)
+_HTTPS_PULL_REQUEST = re.compile(r'(?<![\w./:@-])https://(?:www\.)?' + _PULL_REQUEST.pattern + r'(?![\w-])',
+                                 re.IGNORECASE)
 # Several requested pull requests: acceptance must not trust any pr_head receipt.
 COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 AMBIGUOUS = object()
@@ -73,22 +75,44 @@ def _fresh(receipt, reported):
     return reported is None or observed > reported
 
 
-def requested_pull_request(messages):
+def requested_pull_request(messages, *, https_only=False):
     """Find the PR identified by the user or the delegated assignment."""
     targets = set()
+    pattern = _HTTPS_PULL_REQUEST if https_only else _PULL_REQUEST
     for message in messages or ():
         if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
             continue
         content = message.get('content')
         if isinstance(content, str):
             targets.update((owner.lower(), repo.lower(), int(number))
-                           for owner, repo, number in _PULL_REQUEST.findall(content))
+                           for owner, repo, number in pattern.findall(content))
     if not targets:
         return None
     if len(targets) != 1:
         return AMBIGUOUS
     owner, repo, number = targets.pop()
     return {'repository': f'{owner}/{repo}', 'pullRequest': number}
+
+
+def pr_read_repository_after_not_found(arguments, messages):
+    """Find the repository named by a single PR link after a close misspelling."""
+    target = requested_pull_request(messages, https_only=True)
+    if not isinstance(target, dict):
+        return None
+    owner, repo = arguments.get('owner'), arguments.get('repo')
+    number = arguments.get('pullNumber')
+    expected_owner, expected_repo = target['repository'].split('/')
+    if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
+            or type(number) is not int or number <= 0 or number != target['pullRequest']
+            or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
+            or expected_repo in {'.', '..'}
+            or len(repo) != len(expected_repo)):
+        return None
+    differences = [(actual, expected) for actual, expected in zip(repo.lower(), expected_repo)
+                   if actual != expected]
+    if len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]:
+        return expected_repo
+    return None
 
 
 def observed_revision(report, receipts, target=None):

@@ -87,8 +87,8 @@ def _select_profiles(profiles, roles):
     local_model_env = profiles.get('ollama_local', {}).get('model_env')
     if local_model_env and os.getenv(local_model_env, '').strip():
         configured_profiles.add('ollama_local')
-    if os.getenv('SOPHEA_API_KEY') and 'sophea' in profiles:
-        configured_profiles.add('sophea')  # Saved sessions created before switching to ax-free.
+    if os.getenv('SOPHEA_API_KEY') and profile_model(profiles.get('sophea', {})):
+        configured_profiles.add('sophea')
     primary = os.getenv('AX_PRIMARY_PROFILE', '').strip()
     if primary:
         if primary not in profiles:

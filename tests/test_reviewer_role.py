@@ -174,6 +174,17 @@ class ReviewerRuntimeTests(unittest.TestCase):
             {**target, 'body': 'Finding', 'path': 'app.py', 'line': 4, 'side': 'RIGHT', 'subjectType': 'LINE'})])
         remote.assert_called_once()
 
+    def test_missing_pending_review_explains_how_to_reconcile_before_writing(self):
+        target = {'owner': 'owner', 'repo': 'repo', 'pullNumber': 80}
+        requests, remote = self.run_review([self.call('add_comment_to_pending_review',
+            {**target, 'body': 'Finding', 'path': 'app.py', 'line': 4, 'side': 'RIGHT', 'subjectType': 'LINE'})],
+            remote_effect=MCPToolError('No pending review found for the current user'))
+        remote.assert_called_once()
+        result = json.loads(requests[-1]['messages'][-1]['content'])
+        self.assertEqual(result['code'], 'pending_review_missing')
+        self.assertIn('get_reviews', result['next_step'])
+        self.assertIn('get_review_comments', result['next_step'])
+
     def test_old_conflict_checkpoint_does_not_disable_review_recovery(self):
         target = {'owner': 'owner', 'repo': 'repo', 'pullNumber': 80}
         state = {'messages': [{'role': 'user', 'content': 'Review PR'}],

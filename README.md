@@ -22,7 +22,7 @@ cd "$(git rev-parse --show-toplevel)" && (test -f .env || cp .env.example .env)
 ```
 
 Set `POPOT_DB_PASSWORD`, the OmniRoute dashboard password, gateway key and
-upstream keys in the root `.env`. The default combo uses `SOPHEA_API_KEY` for its first model. Then start AX:
+upstream keys in the root `.env`. The default combo starts with NVIDIA Nemotron 3.5 Lightning. Then start AX:
 
 ```bash
 bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
@@ -222,7 +222,7 @@ The `omniroute_cloud` and `ollama_cloud` profiles use `reasoning_effort=max` and
 65536 output tokens, the verified maximum for the primary DeepSeek V4 Pro 0813.
 Other OmniRoute profiles and the direct `openrouter` profile disable reasoning
 and cap output at 8192 tokens. The direct OpenRouter
-model is pinned to `cohere/north-mini-code:free`; roles using OmniRoute use explicit
+model is pinned to `baidu/ernie-5.5-flash-preview:free`; roles using OmniRoute use explicit
 fallback combos instead of the random `openrouter/free` pool.
 The optional `nous` profile retains its provider-default reasoning setting,
 but Solar Mini 4 is excluded from AX combos after malformed tool arguments in
@@ -341,7 +341,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/63 порезолвь все комменты и исправь по актуальным комментам и sonarqube test covearge 100% должен быть
+https://github.com/YauheniPo/popot-agents/pull/63 порезолвь все комменты и исправь по актуальным комментам
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
@@ -1046,12 +1046,12 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
 `OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
-OmniRoute tries Sophea Qwen4 Max Free first, then local Ollama Inkling 2 Mini, NVIDIA Nemotron and OpenRouter North Mini Code. Existing sessions
+OmniRoute tries NVIDIA Nemotron 3.5 Lightning first, then OpenRouter ERNIE 5.5 Flash Preview and NVIDIA Nemotron 3.5 Super VL. Existing sessions
 use their saved profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
 | --- | --- | --- |
-| `sophea` | Sophea chat API, `qwen4-max:free` | `SOPHEA_API_KEY` |
+| `sophea` | Optional Sophea chat API | `SOPHEA_API_KEY`, `SOPHEA_MODEL` |
 | `openrouter` | OpenRouter chat API | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` |
 | `omniroute_free` | Local OmniRoute gateway | `OMNIROUTE_API_KEY`, `OMNIROUTE_FREE_MODEL` |
 | `omniroute_cloud` | OmniRoute combo for code | `OMNIROUTE_API_KEY`, `OMNIROUTE_CLOUD_MODEL` |

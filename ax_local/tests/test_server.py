@@ -18,7 +18,7 @@ class AxServerTests(unittest.TestCase):
         environment = {
             'AX_LOCAL_WORKER_IMAGE': 'worker@sha256:' + 'a' * 64, 'AX_LOCAL_BASE_URL': 'http://proxy.test/v1',
             'AX_LOCAL_SESSION_BACKEND': 'file', 'AX_PRIMARY_PROFILE': 'sophea',
-            'SOPHEA_API_KEY': 'private-sophea-key',
+            'SOPHEA_API_KEY': 'private-sophea-key', 'SOPHEA_MODEL': 'example-chat:free',
             'HARNESS2_IMPROVER_PROFILE': 'sophea',
             'OMNIROUTE_CLOUD_MODEL': 'ax-ollama', 'OMNIROUTE_API_KEY': 'saved-session-key',
             'OLLAMA_LOCAL_MODEL': 'inkling-2-mini:latest',
@@ -42,7 +42,7 @@ class AxServerTests(unittest.TestCase):
         for token in (runner.proxy_token, runner.harness2_environment['HARNESS2_PROXY_TOKEN']):
             route = server.provider_routes[token]
             self.assertEqual((route.base_url, route.model, route.api_key),
-                             ('https://platform.sophea.ai/api/v1', 'qwen4-max:free', 'private-sophea-key'))
+                             ('https://platform.sophea.ai/api/v1', 'example-chat:free', 'private-sophea-key'))
         with patch.dict(os.environ, {**environment, 'COGNEE_API_URL': 'http://memory.test',
                                      'COGNEE_PASSWORD': 'memory-test-key'}, clear=True):
             manifest = runner.task_manifest('0123456789abcdef', roles['analyst'])
@@ -52,7 +52,7 @@ class AxServerTests(unittest.TestCase):
         with patch.dict(os.environ, environment, clear=True), self.assertRaisesRegex(ValueError, 'SOPHEA_API_KEY'):
             make_server()
 
-    def test_default_free_combo_for_new_roles_and_direct_runner_for_saved_sophea(self):
+    def test_default_free_combo_with_sophea_key_but_no_model(self):
         from popot_agents.orchestrator.main import load_dotenv
         environment = dict(AX_LOCAL_WORKER_IMAGE='worker@sha256:' + 'a' * 64, AX_LOCAL_BASE_URL='http://proxy.test/v1',
                            AX_LOCAL_SESSION_BACKEND='file', SOPHEA_API_KEY='old', OMNIROUTE_API_KEY='new')
@@ -64,7 +64,7 @@ class AxServerTests(unittest.TestCase):
         self.assertEqual({r['agent'] for r in create.call_args.kwargs['roles'].values()}, {'omniroute_free'})
         self.assertEqual(server.cron.roles['cron_demo']['agent'], 'omniroute_free')
         self.assertEqual(server.delegation.runners['omniroute_free'].model, 'ax-free')
-        self.assertEqual(runners['sophea'].model, 'qwen4-max:free')
+        self.assertNotIn('sophea', runners)
 
     def test_api_leaves_discovered_tunnel_under_cli_management(self):
         from ax_local.api.server import configure_ax_server_tunnel
@@ -105,10 +105,10 @@ class AxServerTests(unittest.TestCase):
             (None, None, 'openrouter/example:free'),
             (' ', ' ', 'openrouter/example:free'),
             ('omniroute_free', 'ax-free', 'ax-free'),
-            ('sophea', None, 'qwen4-max:free'),
+            ('sophea', None, 'example-chat:free'),
         ]:
             env = {'OMNIROUTE_FREE_MODEL': 'openrouter/example:free', 'OMNIROUTE_API_KEY': 'gateway',
-                   'SOPHEA_API_KEY': 'direct', 'AX_PRIMARY_PROFILE': 'omniroute_cloud'}
+                   'SOPHEA_API_KEY': 'direct', 'SOPHEA_MODEL': 'example-chat:free', 'AX_PRIMARY_PROFILE': 'omniroute_cloud'}
             if profile is not None:
                 env['HARNESS2_IMPROVER_PROFILE'] = profile
             if model is not None:

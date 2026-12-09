@@ -314,7 +314,8 @@ def provision(api, config, combos, environ, *, eval_models=()):
     config = copy.deepcopy(config)
     combos = {name: resolve_combo(name, combo, config.get('comboDefaults', {}))
               for name, combo in combos.items()}
-    providers = config['providers']
+    providers = {route: item for route, item in config['providers'].items()
+                 if item.get('enabled', True)}
     key_config = config['apiKey']
     password = secret(environ, 'OMNIROUTE_INITIAL_PASSWORD')
     gateway_key = secret(environ, key_config['keyEnv'])
@@ -372,9 +373,9 @@ def provision(api, config, combos, environ, *, eval_models=()):
 
 def gateway_eval_providers(providers, profiles):
     # A custom node mirroring an AX profile must preserve its pinned direct evals.
-    return {route for route, item in providers.items() if 'node' not in item or
-            item['node']['baseUrl'] != profiles.get(route.replace('-', '_'), {}).get(
-                'environment', {}).get('HARNESS_BASE_URL')}
+    return {route for route, item in providers.items() if item.get('enabled', True) and (
+            'node' not in item or item['node']['baseUrl'] != profiles.get(route.replace('-', '_'), {}).get(
+                'environment', {}).get('HARNESS_BASE_URL'))}
 
 
 def gateway_eval_models(document, providers):

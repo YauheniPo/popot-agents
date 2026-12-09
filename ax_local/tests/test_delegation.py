@@ -1281,6 +1281,22 @@ class DelegationTests(unittest.TestCase):
             self.assertEqual(failure['status'],'blocked')
             self.assertFalse(failure['pending'])
 
+    def test_turn_context_excludes_closed_child_sandboxes(self):
+        self.runner.callback = lambda *_: {'answer': 'Check the remote head', 'outcome': {
+            'status': 'blocked', 'evidence': ['push may have succeeded'], 'errors': [],
+            'remaining_work': ['verify the remote head']}}
+        with self.service.workflow(self.parent, time.monotonic() + 5, max_turns=4):
+            with self.service.turn(self.parent, 1):
+                child = self.send()
+            child_id = child['id']
+            self.wait_task_internal(child_id)
+            self.assertEqual(self.service.turn_context(self.parent)['available_child_sessions'], [child_id])
+            self.assertEqual(self.service.turn_context(child_id)['available_child_sessions'], [])
+            self.service.retained[child_id][0].close()
+            self.assertEqual(self.service.turn_context(self.parent)['available_child_sessions'], [])
+            self.assertEqual(self.store.get(child_id)['roleConfig']['_ax_delegation']['outcome']['evidence'],
+                             ['push may have succeeded'])
+
     def test_durable_recovery_validates_revision_and_records_resolution(self):
         for observed in ('a' * 40, 'b' * 40):
             with self.subTest(observed=observed):
