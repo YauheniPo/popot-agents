@@ -4,25 +4,24 @@
     "judge": {"enabled": true, "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"}
   },
   "x-evals": {
-    "baseline": "nemotron-3.5-lightning",
+    "baseline": "nemotron-3.5-super-vl",
     "parallel_models": 4,
     "variants": [
-      {"name": "nemotron-3.5-lightning", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 8192}},
-      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 8192}},
-      {"name": "particle-1-free", "model": "openrouter/particle-ai/particle-1:free", "parameters": {"max_tokens": 8192}},
-      {"name": "gemma-4-31b-free", "model": "openrouter/google/gemma-4-31b-it:free", "parameters": {"max_tokens": 8192}}
+      {"name": "nemotron-3.5-lightning", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 16384}},
+      {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 16384}},
+      {"name": "qwen4-local", "model": "ollama-local/qwen4:latest", "parameters": {"max_tokens": 16384}}
     ],
-    "repetitions": 2,
+    "repetitions": 1,
     "workflow": {
-      "total_seconds": 600,
-      "turn_seconds": 300,
+      "total_seconds": 1800,
+      "turn_seconds": 900,
       "max_turns": 4,
       "max_no_progress": 1,
-      "verification_reserve_seconds": 60,
+      "verification_reserve_seconds": 240,
       "max_child_recoveries": 1,
       "max_concurrent": 1
     },
-    "request_timeout_seconds": 660,
+    "request_timeout_seconds": 1920,
     "inspection_timeout_seconds": 30
   },
   "x-operator": {
