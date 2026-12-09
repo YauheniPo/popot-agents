@@ -59,7 +59,14 @@ def parse_summary(content) -> dict:
     content = content.strip()
     if content.startswith('```') and '\n' in content:
         content = content.split('\n', 1)[1].rsplit('```', 1)[0]
-    result = json.loads(content)
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError:
+        # Some providers omit or duplicate the final object brace after a complete array.
+        envelope = re.fullmatch(r'\{\s*"memories"\s*:\s*(\[.*\])\s*(?:}\s*})?', content.strip(), re.DOTALL)
+        if envelope is None:
+            raise
+        result = json.loads(envelope[1])
     if isinstance(result, list):
         result = {'memories': result}
     if not isinstance(result, dict) or not isinstance(result.get('memories'), list):

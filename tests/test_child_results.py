@@ -72,6 +72,35 @@ def test_exported_artifact_name_collision_requires_source_session():
         children.artifact('report.md', session_id='f' * 16)
 
 
+@pytest.mark.parametrize(('instruction', 'required'), [
+    ('Сохрани полученный файл без изменений в /workspace/artifacts/result.txt.', True),
+    ('Copy the child file byte-for-byte to `artifacts/result.txt`.', True),
+    ('Summarize the child report in artifacts/result.txt.', False),
+    ('Save the exact returned content as artifacts/renamed.txt.', False),
+    ('Do not copy the child file unchanged to artifacts/result.txt.', False),
+    ('Read the exact child report. Save a summary to artifacts/result.txt.', False),
+])
+def test_manual_copy_is_checked_only_for_an_explicit_unchanged_handoff(instruction, required):
+    child = report()
+    artifact = {'name': 'result.txt', 'content': 'child', 'sha256': hashlib.sha256(b'child').hexdigest()}
+    child['outcome']['artifacts'] = [artifact]
+    children = ChildResults({'completed_delegations': {SESSION: child}})
+    messages = [{'role': 'user', 'content': instruction}]
+    assert bool(list(children.handoff_errors(messages, {}))) == required
+    assert not list(children.handoff_errors(messages, {'result.txt': artifact}))
+
+
+def test_selected_child_copy_stays_bound_to_its_source_after_resume():
+    children = ChildResults()
+    sha = hashlib.sha256(b'copy').hexdigest()
+    children.copied_artifacts['file.txt'] = {'session_id': SESSION, 'sha256': sha}
+    restored = ChildResults(json.loads(json.dumps(children.snapshot())))
+    errors = dict(restored.handoff_errors([], {'file.txt': {'sha256': 'b' * 64}}))
+    assert SESSION in errors['file.txt']
+    assert sha in errors['file.txt']
+    assert not list(restored.handoff_errors([], {'file.txt': {'sha256': sha}}))
+
+
 @pytest.mark.parametrize('change', [{'sha256': '0' * 64}, {'content': 'tampered'},
                                   {'name': '../report.md'}])
 def test_invalid_exported_artifact_is_rejected(change):

@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -158,6 +159,9 @@ class Span:
         usage = response.get('usage')
         if not isinstance(usage, dict):
             return
+        cost = usage.get('cost')
+        if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+            self.data['attributes']['llm.cost.total'] = cost
         for source, target in [('prompt_tokens', 'prompt'), ('completion_tokens', 'completion'),
                                ('total_tokens', 'total')]:
             value = usage.get(source)

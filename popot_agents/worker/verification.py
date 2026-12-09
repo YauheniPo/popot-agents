@@ -94,16 +94,28 @@ def requested_pull_request(messages, *, https_only=False):
     return {'repository': f'{owner}/{repo}', 'pullRequest': number}
 
 
-def pr_read_repository_after_not_found(arguments, messages):
+def pr_read_repository_after_not_found(native_tool, arguments, messages):
     """Find the repository named by a single PR link after a close misspelling."""
     target = requested_pull_request(messages, https_only=True)
     if not isinstance(target, dict):
         return None
     owner, repo = arguments.get('owner'), arguments.get('repo')
-    number = arguments.get('pullNumber')
+    if native_tool == 'pull_request_read':
+        number = arguments.get('pullNumber')
+        if type(number) is not int or number != target['pullRequest'] or number <= 0:
+            return None
+    elif native_tool in {'get_commit', 'actions_list', 'list_branches', 'get_code_scanning_alert',
+                         'list_code_scanning_alerts'}:
+        # A repository-level read can legitimately target a second repository referenced in the task.
+        if any(repo.lower() != target['repository']
+               for message in messages if message.get('role') in {'user', 'assigning_agent'}
+               and isinstance(message.get('content'), str)
+               for repo in re.findall(r'github\.com/([\w.-]+/[\w.-]+)', message['content'], re.I)):
+            return None
+    else:
+        return None
     expected_owner, expected_repo = target['repository'].split('/')
     if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
-            or type(number) is not int or number <= 0 or number != target['pullRequest']
             or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
             or expected_repo in {'.', '..'}
             or len(repo) != len(expected_repo)):
@@ -122,6 +134,12 @@ def observed_revision(report, receipts, target=None):
     if requested:
         return requested if requested in observed else None
     return observed[-1] if observed else None
+
+
+def _current_pr_assessment(receipt):
+    return (receipt.get('revisionSource') == 'pr_assessment' and receipt.get('source') == 'tool_result'
+            and receipt.get('kind') == 'pr_readiness' and receipt.get('tool') == 'pr_readiness'
+            and receipt.get('status') in {'passed', 'failed'})
 
 
 def published_pr_state(receipts, target):
@@ -155,7 +173,13 @@ def _match_pr_checks(receipts):
     checks_by_sha = {}
     for r in receipts:
         sha = r.get('revision')
-        if _observed_pr_head(r, sha):
+        if _current_pr_assessment(r) and COMMIT_SHA.fullmatch(sha or ''):
+            head, unpinned_checks = r, None
+            if r['status'] == 'passed':
+                checks_by_sha[sha] = r
+            else:
+                checks_by_sha.pop(sha, None)
+        elif _observed_pr_head(r, sha):
             # Minimal GitHub MCP check runs omit head_sha. Two reads of the
             # same PR head bracket the query, including when a specialist did it.
             if unpinned_checks and head and head['revision'] == sha:
@@ -173,7 +197,7 @@ def _match_pr_checks(receipts):
 
 def acceptance_revision(children, receipts, target=None):
     children = list(children)
-    implementations = [c for c in children if c.get('role') in {'backend_engineer','frontend_engineer'}]
+    implementations = [c for c in children if c.get('stage') != 'pr_readiness' and c.get('role') in {'backend_engineer','frontend_engineer'}]
     # Reversing keeps the last report when timestamps tie, as the stable sort did.
     latest = max(reversed(implementations), key=lambda c:c.get('reportedAt',''), default={})
     revision = latest.get('outcome',{}).get('revision')
@@ -194,8 +218,9 @@ def acceptance_revision(children, receipts, target=None):
             return head['revision']
         return revision if not _fresh(push, reported) else None
     fresh = (r for r in receipts
-             if COMMIT_SHA.fullmatch(r.get('revision', '')) and r.get('revisionSource') == 'pr_head'
-             and r.get('status') not in {'failed','unknown'}
+             if COMMIT_SHA.fullmatch(r.get('revision', ''))
+             and (_current_pr_assessment(r) or
+                  r.get('revisionSource') == 'pr_head' and r.get('status') not in {'failed','unknown'})
              and _fresh(r, reported)
              and (target is None or (str(r.get('repository','')).lower() == target['repository']
                                      and r.get('pullRequest') == target['pullRequest'])))
@@ -207,7 +232,7 @@ def latest_verification(children, target):
     """A later verdict supersedes earlier verification of the same revision."""
     latest = {}
     for child in sorted(children, key=lambda c: _moment(c.get('reportedAt')) or _EPOCH):
-        if child.get('role') and (
+        if child.get('stage') != 'pr_readiness' and child.get('role') and (
                 target is None or child.get('outcome', {}).get('revision') == target):
             latest[child['role']] = child
     return list(latest.values())
@@ -219,3 +244,90 @@ def verified_roles(children, target, *, require_findings=False):
         and not verification_failed(c.get('outcome', {}))
         and (not require_findings or c.get('role') not in {'code_reviewer', 'qa_engineer'}
              or 'findings' in c.get('outcome', {}))}
+
+
+def merge_assessment(messages):
+    return any(re.search(r'(?:(?:can|may|should) (?:I|we)|safe to|read(?:y|iness) (?:for|to)) merge|'
+                         r'merge[- ]ready|prep(?:are)?\b.{0,35}\b(?:PR|pull request)\b.{0,20}for (?:review and )?merge|'
+                         r'(?:готов|подготов|можно|можешь).{0,45}(?:merge|мерж|мердж|слияни)|'
+                         r'(?:merge|мерж|мердж).{0,16}(?:нажимать|нажать)', m['content'], re.I)
+               for m in messages or [] if m.get('role') in {'user', 'assigning_agent'}
+               and isinstance(m.get('content'), str))
+
+
+def _coverage_target(text):
+    pattern = r'(?:покрыти[еяю]|cov[ea]rage)[^\n%\d]{0,36}(\d{1,3}(?:[.,]\d+)?)\s*%'
+    match = re.search(pattern, text, re.I) or re.search(r'(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:покрыти|cov[ea]rage)', text, re.I)
+    if match:
+        percent = float(match[1].replace(',', '.'))
+        if percent <= 100:
+            patch = re.search(r'\bpatch\b|new code|changed (?:code|lines)|измен[её]нн|ново(?:го|м) код', text, re.I)
+            return ('patch' if patch else 'project', percent)
+    return None
+
+
+def requested_coverage(messages):
+    """An explicit numeric coverage target on a PR needs a scoped evidence receipt."""
+    for msg in reversed(messages or []):
+        text = msg.get('content') if msg.get('role') in {'user', 'assigning_agent'} else None
+        if not isinstance(text, str):
+            continue
+        target = _coverage_target(text)
+        if target:
+            return target
+    return None
+
+
+def requires_issue_check(messages):
+    pattern = (r'\b(?:no|zero|0|без|ноль|не должно быть|не было)\s+(?:никаких\s+)?'
+               r'(?:(?:failures?|падени[а-яё]*|ошибок)\s+(?:и|and)\s+)?'
+               r'(?:(?:open|unresolved|открытых)\s+)?(?:issues?\b|замечани[йя])')
+    return any(re.search(pattern, m['content'], re.I) for m in messages
+               if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
+
+
+def pr_requirements(messages):
+    """Freeze the user's acceptance criteria independently of specialist assignments."""
+    users = [m for m in messages if m.get('role') == 'user' and isinstance(m.get('content'), str)]
+    target = requested_pull_request(users)
+    if not isinstance(target, dict) or not merge_assessment(users):
+        return None
+    coverage = requested_coverage(users)
+    invalid_threshold = any(re.search(r'(?:покрыти|cov[ea]rage).*?\d\s*%|\d\s*%\s*(?:покрыти|cov[ea]rage)',
+                                      m['content'], re.I) for m in users)
+    scope, minimum = coverage or ('unspecified' if invalid_threshold else 'none', 0)
+    repair = False
+    for message in users:
+        text = message['content']
+        if re.search(r"\b(?:do not|don't|never) (?:change|fix|edit)|\bне (?:исправляй|меняй|правь|вноси)", text, re.I):
+            repair = False
+        elif re.search(r'\b(?:prepare|подготовь(?:те)?)\b.{0,75}(?:merge|мердж|мерж|слияни)|'
+                       r'\b(?:исправь(?:те)?|почини(?:те)?)\b|\bfix (?:the |any |all )?(?:failures?|issues?|checks?|tests?|coverage)\b',
+                       text, re.I):
+            repair = True
+    return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
+            'issues': requires_issue_check(users), 'repair': repair}
+
+
+def readiness_observation(receipts, target, head, requirement, *, issues=False):
+    if not isinstance(target, dict):
+        return None
+    scoped = [r for r in receipts if r.get('kind') == 'pr_readiness' and r.get('source') == 'tool_result'
+              and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']]
+    if not scoped:
+        return None
+    latest = max(scoped, key=lambda r: r.get('observedAt', ''))
+    checked_at = _moment(latest.get('observedAt'))
+    if not checked_at or any(r.get('kind') == 'publication' and r.get('source') == 'tool_result'
+            and (not r.get('repository') or (r.get('repository') == target['repository']
+                                             and r.get('pullRequest') == target['pullRequest']))
+            and _fresh(r, checked_at) for r in receipts):
+        return None
+    if head and latest.get('revision') != head:
+        return None
+    if issues and latest.get('issuesChecked') is not True:
+        return None
+    if requirement and (latest.get('coverageScope') != requirement[0]
+                        or latest.get('minimumCoverage', -1) < requirement[1]):
+        return None
+    return latest

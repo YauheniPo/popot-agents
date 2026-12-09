@@ -406,6 +406,34 @@ class DelegationTests(unittest.TestCase):
             self.assertEqual(resumed_task['status']['state'], 'TASK_STATE_COMPLETED')
             self.assertEqual(resumed_task['metadata']['outcome']['status'], 'completed')
 
+    def test_active_pr_assessment_reuses_worker_and_retry_after_completion(self):
+        finish = threading.Event()
+        self.runner.callback = lambda chat, task: finish.wait(3)
+        def submit(message, text, revision):
+            return self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': {
+                'messageId': message, 'role': 'ROLE_USER', 'parts': [{'text': text}],
+                'metadata': {'stage': 'pr_readiness', 'revision': revision}}})['task']
+        requirements = {'repository': 'team/repo', 'pullRequest': 74, 'coverage_scope': 'project',
+                        'minimum_coverage': 100, 'issues': True, 'repair': True}
+        metadata = {'run_id': 'run', 'pr_requirements': requirements}
+        with self.service.workflow(self.parent, time.monotonic() + 10, max_turns=4, metadata=metadata), self.service.turn(self.parent, 5):
+            with self.assertRaisesRegex(A2AError, 'role with pr_readiness'):
+                submit('one', 'Assess CI', 'a' * 40)
+            self.roles['backend_engineer']['tools'].append('pr_readiness')
+            try:
+                first = submit('one', 'Assess CI', 'a' * 40)
+                self.assertTrue(self.runner.entered.wait(1))
+                self.assertEqual(self.service.turn_context(first['id'])['stage'], 'pr_readiness')
+                self.assertEqual(submit('two', 'Inspect the PR head', 'a' * 40)['id'], first['id'])
+                self.assertNotEqual(submit('three', 'Inspect the updated PR', 'b' * 40)['id'], first['id'])
+                self.assertIsNone(metadata['publication_owner'])
+            finally:
+                finish.set()
+            result = self.wait_task(first['id'])
+            self.assertEqual(result['metadata']['stage'], 'pr_readiness')
+            self.assertEqual(submit('two', 'Inspect the PR head', 'a' * 40)['id'], first['id'])
+            self.assertEqual(self.service.grants[self.parent].run.calls, 2)
+
     def test_child_revision_observations_reach_task_and_durable_parent(self):
         with self.service.workflow(self.parent, time.monotonic() + 5, max_turns=4,
                 metadata={'run_id': 'current-run'}):

@@ -1,0 +1,488 @@
+"""Acceptance depends on fresh independent observations of the same PR head."""
+import json
+from unittest.mock import patch
+
+import pytest
+
+from popot_agents import pr_readiness as pr
+from popot_agents.work_evidence import evidence_event, observe_tool_result
+from popot_agents.worker.verification import readiness_observation, requested_coverage
+
+
+SHA = 'a' * 40
+GG = {'name': 'GitGuardian Security Checks', 'app': {'slug': 'gitguardian'}, 'head_sha': SHA}
+
+
+@pytest.fixture
+def remote(monkeypatch):
+    current = {'head': {'sha': SHA}, 'state': 'open', 'mergeable_state': 'clean', 'mergeable': True, 'draft': False}
+    states = {'pr': current, 'next': current, 'combined': {'total_count': 0}, 'threads': 0, 'issues': 0,
+              'runs': [dict(GG, conclusion='success'), {'name': 'CI', 'head_sha': SHA, 'conclusion': 'success'}]}
+    reads = []
+    def github(endpoint, body=None):
+        if endpoint.endswith('/pulls/74'):
+            reads.append(endpoint)
+            return states['pr'] if len(reads) % 2 else states['next']
+        if 'check-runs' in endpoint:
+            return {'check_runs': states['runs']}
+        if 'status?' in endpoint:
+            return states['combined']
+        if 'code-scanning/analyses' in endpoint:
+            return states.get('analyses', [{'commit_sha': SHA}])
+        if 'code-scanning' in endpoint:
+            return []
+        assert endpoint == 'graphql'
+        return {'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [{'isResolved': False}]
+               * states['threads'], 'pageInfo': {'hasNextPage': False}}}}}}
+    def api(host, path):
+        if 'codecov' in host:
+            return {'commitid': SHA, 'head_commit': SHA,
+                    'totals': {'hits': 87, 'lines': 100, 'patch': {'hits': 10, 'lines': 10}}}
+        if 'project_pull_requests/list' in path:
+            return {'pullRequests': [{'key': '74', 'commit': {'sha': SHA}}]}
+        return {'total': states['issues']}
+    monkeypatch.setattr(pr, 'github', github)
+    monkeypatch.setattr(pr, 'api', api)
+    return states
+
+
+def check(scope='patch'):
+    return pr.readiness('team/repo', 74, 'team_repo', scope, 100)
+
+
+def test_scope_state_and_head_are_independent(remote):
+    report = check()
+    assert report['ready']
+    assert report['criteria']['coverage_patch']['value']['lines'] == 10
+    assert check('project')['criteria']['coverage_project']['state'] == 'failed'
+    remote['threads'] = remote['issues'] = 1
+    remote['combined'] = {'total_count': 1, 'state': 'failure'}
+    report = check()
+    assert {k for k, v in report['criteria'].items() if v['state'] == 'failed'} == {
+        'open_review_threads', 'sonar_open_issues', 'ci'}
+    remote['next'] = {**remote['pr'], 'head': {'sha': 'b' * 40}}
+    assert not check()['current']
+
+
+@pytest.mark.parametrize('fields', [{'state': 'closed'}, {'draft': True}, {'mergeable_state': 'blocked'},
+                                     {'mergeable': False}, {'mergeable_state': 'unknown'}])
+def test_cannot_merge_closed_draft_blocked_or_unconfirmed(remote, fields):
+    remote['pr'].update(fields)
+    assert not check()['ready']
+
+
+def test_incident_requires_exact_provider_disposition(monkeypatch):
+    run = dict(GG, conclusion='neutral', output={'title': '1 secret uncovered!',
+               'text': 'https://dashboard.gitguardian.com/workspace/10/incidents/42?occurrence=9'})
+    monkeypatch.delenv('GITGUARDIAN_API_KEY', raising=False)
+    assert pr.security_result([run]) is False
+    monkeypatch.setenv('GITGUARDIAN_API_KEY', 'test')
+    with patch.object(pr, 'api', return_value={'id': 42, 'status': 'IGNORED', 'ignore_reason': 'false_positive'}):
+        assert pr.security_result([run]) is True
+    with patch.object(pr, 'api', return_value={'id': 42, 'status': 'TRIGGERED'}):
+        assert pr.security_result([run]) is False
+    assert pr.security_result([]) is None
+
+
+def test_coordinator_receipt_survives_worker_boundary(remote):
+    scope = requested_coverage([{'role': 'user', 'content': 'Prepare PR with 100% coverage on changed lines'}])
+    result = check()
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'call')
+    saved = evidence_event(json.dumps({'event': 'work_evidence', 'receipt': receipt}))
+    target = {'repository': 'team/repo', 'pullRequest': 74}
+    assert readiness_observation([saved], target, SHA, scope)['status'] == 'passed'
+    assert readiness_observation([saved], target, 'b' * 40, scope) is None
+    assert readiness_observation([saved], target, SHA, ('project', 100)) is None
+
+
+def test_latest_push_invalidates_unscoped_readiness_and_child_result(remote):
+    from ax_local.api.delegation import _revision_observations
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(check()), 'read')
+    push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                               'exit_code=0\n   aaaaaa..bbbbbb  HEAD -> topic', 'push')
+    record = {'sessionId': 'child', 'roleConfig': {'_ax_delegation': {'run_id': 'run'},
+              '_work_evidence': [{**r, 'runId': 'run'} for r in (receipt, push)]}}
+    observations = _revision_observations(record)
+    assert [r['kind'] for r in observations] == ['pr_readiness', 'publication']
+    assert readiness_observation(observations, {'repository': 'team/repo', 'pullRequest': 74}, None, None) is None
+
+
+@pytest.mark.parametrize('question', ['Can I merge this PR?', 'Is it safe to merge this?', 'Можно нажимать merge?',
+                                      'Подготовь PR к ревью и к merge'])
+def test_merge_assessment_language(question):
+    from popot_agents.worker.verification import merge_assessment
+    assert merge_assessment([{'role': 'user', 'content': question}])
+
+
+def test_unverified_positive_merge_claim_is_rejected_by_real_harness():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    _, state, _ = helper.run_sequence([helper.result()], run_context={'authorization': [
+        'Can I merge https://github.com/team/repo/pull/74? Coverage must be 100%.']})
+    assert state['outcome']['status'] == 'partial'
+    assert state['outcome']['reason'] == 'publication_checks_unverified'
+
+
+def test_basic_assessment_uses_only_available_github_checks(remote):
+    remote['runs'] = [remote['runs'][1]]
+    result = pr.readiness('team/repo', 74, '', 'none', 0)
+    assert result['ready']
+    assert set(result['criteria']) == {'ci', 'mergeable', 'open_review_threads'}
+
+
+def test_stale_provider_or_unavailable_coverage_cannot_pass(remote, monkeypatch):
+    monkeypatch.setattr(pr, 'api', lambda *args: {'commitid': 'old', 'pullRequests': [], 'head_commit': 'old'})
+    result = check('project')
+    assert result['criteria']['coverage_project']['state'] == 'unknown'
+    assert result['criteria']['sonar_open_issues']['state'] == 'unknown'
+    assert pr.coverage('team/repo', 74, SHA, 'patch', 'project') is None
+    remote['runs'][0]['head_sha'] = 'old'
+    with pytest.raises(RuntimeError, match='revision'):
+        check()
+
+
+def test_sonar_fallback_has_own_denominator(monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError('rate limit')
+    monkeypatch.setattr(pr, 'api', unavailable)
+    def measures(lines, missing):
+        return {'component': {'measures': [{'metric': k, 'periods': [{'value': str(v)}]} for k, v in [
+            ('new_lines_to_cover', lines), ('new_uncovered_lines', missing),
+            ('new_conditions_to_cover', 2), ('new_uncovered_conditions', 1)]]}}
+    for metrics, expected in [(None, None), (measures(2, 6), None), (measures(2, 0), 75)]:
+        monkeypatch.setattr(pr, 'sonar_read', lambda *args: metrics)
+        data = pr.coverage('team/repo', 74, SHA, 'patch', 'project')
+        assert (data and data['percent']) == expected
+
+
+def test_github_pagination_and_review_cursor(monkeypatch):
+    monkeypatch.setattr(pr, 'github', lambda url: list(range(100)) if url.endswith('page=1') else ['last'])
+    assert len(pr.pages('repos/a/b/pulls?per_page=100')) == 101
+    with patch.object(pr, 'github', return_value={}):
+        with pytest.raises(ValueError):
+            pr.pages('x?y')
+    with patch.object(pr, 'github', return_value=[0] * 100):
+        with pytest.raises(RuntimeError):
+            pr.pages('x?y')
+    def result(again):
+        return {'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [{'isResolved': False}],
+                'pageInfo': {'hasNextPage': again, 'endCursor': 'p'}}}}}}
+    with patch.object(pr, 'github', side_effect=[result(True), result(False)]):
+        assert pr.remaining_threads('team/repo', 74) == 2
+    with patch.object(pr, 'github', return_value=result(True)):
+        with pytest.raises(ValueError):
+            pr.remaining_threads('team/repo', 74)
+
+
+def test_live_connection_closes_after_success_or_error(monkeypatch):
+    from unittest.mock import Mock
+    conn = Mock()
+    monkeypatch.setattr(pr, 'HTTPSConnection', lambda host, timeout: conn)
+    monkeypatch.setenv('GH_TOKEN', 'testing')
+    response = conn.getresponse.return_value
+    response.status = 200
+    response.read.return_value = b'{"ok":true}'
+    assert pr.github('graphql', {'query': 'query{}'}) == {'ok': True}
+    assert conn.request.call_args.args[:2] == ('POST', '/graphql')
+    response.status = 403
+    with pytest.raises(RuntimeError, match='403'):
+        pr.github('repos/team/repo')
+    assert conn.close.call_count == 2
+
+
+@pytest.mark.parametrize('arguments', [
+    ['../a', '3', '--coverage-scope', 'none'], ['a/b', '0', '--coverage-scope', 'none'],
+    ['a/b', '3', '--coverage-scope', 'invalid'], ['a/b', '3', '--coverage-scope', 'none', '--minimum-coverage', '101']])
+def test_cli_rejects_invalid_targets_before_network(monkeypatch, arguments):
+    monkeypatch.setattr('sys.argv', ['check', *arguments])
+    with pytest.raises(SystemExit):
+        pr.main()
+
+
+def test_cli_returns_negative_assessment_as_json(remote, monkeypatch, capsys):
+    from types import SimpleNamespace
+    monkeypatch.delenv('GH_TOKEN', raising=False)
+    monkeypatch.setattr(pr.subprocess, 'run', lambda *args, **kw: SimpleNamespace(stdout='test'))
+    monkeypatch.setattr('sys.argv', ['pr_readiness', 'team/repo', '74', '--coverage-scope', 'project',
+                                     '--sonar-project', 'team_repo'])
+    assert pr.main() == 1
+    assert json.loads(capsys.readouterr().out)['criteria']['coverage_project']['value']['percent'] == 87
+
+
+@pytest.mark.parametrize('number,response', [(1, {'id': 812}), (2, {'id':42,'status':'RESOLVED'})])
+def test_security_requires_all_linked_incidents(monkeypatch, number, response):
+    monkeypatch.setenv('GITGUARDIAN_API_KEY','testing')
+    run = dict(GG, conclusion='neutral', output={'title': f'{number} secrets uncovered',
+               'text':'https://dashboard.gitguardian.com/workspace/12/incidents/42'})
+    with patch.object(pr, 'api', return_value=response):
+        assert pr.security_result([run]) is not True
+
+
+def test_native_tool_uses_role_context_and_bounded_timeout(monkeypatch):
+    from types import SimpleNamespace
+    from popot_agents import tools
+    args = {'repository': 'team/repo', 'number': 74, 'sonar_project': 'team_repo', 'coverage_scope': 'patch',
+            'minimum_coverage': 100}
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {})
+    with pytest.raises(tools.ToolInputError):
+        tools.execute_tool('pr_readiness', args, ['pr_readiness'], timeout_seconds=5)
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test', 'UNRELATED': 'x'})
+    def execute(command, **options):
+        assert 'UNRELATED' not in options['env']
+        assert options['timeout'] == 5
+        assert command[1:3] == ['-m','popot_agents.pr_readiness']
+        return SimpleNamespace(returncode=0, stdout='{"ready":true}')
+    monkeypatch.setattr(tools.subprocess, 'run', execute)
+    assert json.loads(tools.execute_tool('pr_readiness', args, ['pr_readiness'], timeout_seconds=5))['ready']
+    for body in ['not json', '{}']:
+        monkeypatch.setattr(tools.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=2, stdout=body))
+        with pytest.raises(tools.ToolExecutionError):
+            tools.execute_tool('pr_readiness', args, ['pr_readiness'])
+
+
+def test_only_confirmed_scans_can_establish_zero_alerts(remote, monkeypatch):
+    remote['analyses'] = [{'commit_sha':'old'}]
+    assert check()['criteria']['code_scanning_alerts']['state'] == 'unknown'
+    remote['combined'] = {'total_count': 1, 'state': 'pending'}
+    assert check()['criteria']['ci']['state'] == 'unknown'
+    remote['runs'] = []
+    remote['combined'] = {'total_count': 1, 'state': 'success'}
+    assert check()['criteria']['ci']['state'] == 'passed'
+    monkeypatch.setattr(pr, 'remaining_threads', lambda *args: (_ for _ in ()).throw(RuntimeError('unavailable')))
+    assert check()['criteria']['open_review_threads']['state'] == 'unknown'
+
+
+def test_assessment_only_accepts_valid_scoped_receipts(remote):
+    from popot_agents.worker.verification import requires_issue_check
+    assert requires_issue_check([{'role': 'user', 'content': 'не должно быть открытых issues'}])
+    assert not requires_issue_check([{'role':'system', 'content':'no issues'}])
+    assert requested_coverage([{'role':'user', 'content':'coverage 101%'}, {'role':'system'}]) is None
+    assert requested_coverage([]) is None
+    assert readiness_observation([], None, None, None) is None
+    report = pr.readiness('team/repo', 74, '', 'none', 0)
+    args = {'repository':'team/repo', 'number':74, 'coverage_scope':'none'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(report), 'call')
+    target = {'repository':'team/repo', 'pullRequest':74}
+    assert readiness_observation([receipt], target, SHA, None, issues=True) is None
+    assert observe_tool_result('pr_readiness', {**args, 'repository':'other/repo'}, json.dumps(report), 'call') is None
+    bad = {**receipt, 'coverageScope': 'invalid'}
+    restored = evidence_event(json.dumps({'event':'work_evidence','receipt':bad}))
+    assert 'coverageScope' not in restored
+
+
+def test_current_passed_readiness_can_finish_in_harness_without_push(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    args = {'repository':'team/repo', 'number':74, 'coverage_scope':'patch'}
+    call = {'tool_calls': [{'id':'assessment', 'function': {'name':'pr_readiness', 'arguments':json.dumps(args)}}]}
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(check())):
+        _, state, _ = helper.run_sequence([call, helper.result()], role={'tools':['pr_readiness']}, run_context={
+            'authorization':['Can I merge https://github.com/team/repo/pull/74 with 100% coverage on changed lines?']})
+    assert state['outcome']['status'] == 'completed'
+
+
+def test_cli_entry_point_with_existing_credentials(remote, monkeypatch, capsys):
+    import runpy
+    monkeypatch.setenv('GH_TOKEN', 'test')
+    monkeypatch.setattr('sys.argv', ['pr_readiness', 'team/repo','74','--coverage-scope','none'])
+    with patch('http.client.HTTPSConnection') as https:
+        def request(method, path, **kwargs):
+            if path == '/graphql':
+                data = {'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [], 'pageInfo': {'hasNextPage':False}}}}}}
+            elif '/check-runs' in path:
+                data = {'check_runs':remote['runs']}
+            elif '/status?' in path:
+                data = remote['combined']
+            else:
+                data = remote['pr']
+            https.return_value.getresponse.return_value.read.return_value = json.dumps(data).encode()
+        https.return_value.getresponse.return_value.status = 200
+        https.return_value.request.side_effect = request
+        with pytest.warns(RuntimeWarning, match='found in sys.modules'), pytest.raises(SystemExit) as exit_code:
+            runpy.run_module('popot_agents.pr_readiness', run_name='__main__')
+        assert exit_code.value.code == 0
+    assert json.loads(capsys.readouterr().out)['ready']
+
+
+def test_failed_and_partial_check_pages_do_not_prove_readiness():
+    from popot_agents.pr_checks import ci_result
+    assert ci_result([])[0] == 'observed'
+    report = {'check_runs': [{'conclusion':'success'}], 'total_count': 2}
+    receipt = observe_tool_result('bash', {'command':'gh pr checks 74'}, 'exit_code=0\n' + json.dumps(report), 'ci')
+    assert receipt['status'] == 'observed'
+    assert requested_coverage([{'role':'user','content':'Can I merge this?'}]) is None
+
+
+def test_local_cli_authentication_does_not_export_secrets_to_other_tasks(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.delenv('GH_TOKEN', raising=False)
+    monkeypatch.setattr(pr.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout='local-session'))
+    with patch.object(pr,'api',return_value={}) as http:
+        pr.github('repos/team/repo')
+        assert http.call_args.args[2] == {'Authorization':'Bearer local-session'}
+    assert 'GH_TOKEN' not in pr.os.environ
+
+
+def test_github_only_repository_can_merge_without_configured_ci(remote):
+    remote['runs'] = []
+    report = pr.readiness('team/repo', 74, '', 'none', 0)
+    assert report['ready']
+    assert report['criteria']['ci']['state'] == 'not_configured'
+    assert not check()['ready']
+
+
+def test_explicit_coverage_only_works_with_codecov(remote):
+    remote['runs'] = [remote['runs'][1]]
+    result = pr.readiness('team/repo', 74, '', 'patch', 100)
+    assert result['ready']
+    assert set(result['criteria']) == {'ci', 'mergeable', 'open_review_threads', 'coverage_patch'}
+    with patch.object(pr, 'api', side_effect=RuntimeError('rate limit')):
+        assert pr.coverage('team/repo', 74, SHA, 'patch', '') is None
+
+
+def test_old_or_malformed_observations_cannot_unlock_readiness():
+    from ax_local.api.delegation import _revision_observations
+    event = {'event': 'work_evidence', 'receipt': {'kind':'pr_readiness','status':'passed','source':'tool_result',
+        'callId':'c','tool':'pr_readiness','observedAt':'now','summary':'criteria','coverageScope':'none',
+        'minimumCoverage':0, 'repository':'bad scope','pullRequest':0}}
+    assert 'repository' not in evidence_event(json.dumps(event))
+    event['receipt'].update(kind='ci', tool='bash')
+    assert 'revisionSource' not in evidence_event(json.dumps(event))
+    event['receipt']['kind'] = 'invalid'
+    assert evidence_event(json.dumps(event)) is None
+    event['receipt'].update(kind='pr_readiness', runId='run', observedAt=None)
+    assert _revision_observations({'sessionId':'child','roleConfig':{
+        '_ax_delegation':{'run_id':'run'}, '_work_evidence':[event['receipt']]}}) == []
+
+
+def test_receipt_requires_all_requested_security_criteria(remote):
+    result = check()
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch', 'sonar_project': 'project'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'read')
+    assert receipt['status'] == 'passed'
+    del result['criteria']['gitguardian']
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'read')
+    assert receipt['status'] == 'failed'
+
+
+def test_current_assessment_satisfies_branch_post_push_readback(remote):
+    from popot_agents.worker.verification import acceptance_revision, published_pr_state
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    target = {'repository': 'team/repo', 'pullRequest': 74}
+    push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                               'exit_code=0\n   aaaaaa..bbbbbb  HEAD -> topic', 'push')
+    assessed = observe_tool_result('pr_readiness', args, json.dumps(check()), 'read')
+    assert acceptance_revision([], [assessed], target) == SHA
+    assert published_pr_state([push, assessed], target) == (push, assessed, assessed)
+    failed = {**assessed, 'status': 'failed', 'revision': 'b' * 40, 'observedAt': '2099-01-01T00:00:00Z'}
+    assert acceptance_revision([], [assessed, failed], target) == failed['revision']
+    assert published_pr_state([push, assessed, failed], target) == (push, failed, None)
+
+
+INCIDENT = ('https://github.com/team/repo/pull/74 подготовь в merge чтобы не было никаких '
+            'паденияй и issues и covarage 100%')
+
+
+def test_run_preserves_merge_requirements_from_original_request():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    policy = {'total_seconds': 60}
+    run = WorkflowRun(policy, INCIDENT)
+    expected = {'repository': 'team/repo', 'pullRequest': 74, 'coverage_scope': 'project',
+                'minimum_coverage': 100, 'issues': True, 'repair': True}
+    assert run.meta['pr_requirements'] == expected
+    assert WorkflowRun(policy, 'Continue', previous=run.meta).meta['pr_requirements'] == expected
+
+
+def test_read_only_follow_up_revokes_repair_intent():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    run = WorkflowRun({'total_seconds': 60}, INCIDENT)
+    run.set_authorization([INCIDENT, 'Только проверь, ничего не исправляй'])
+    assert not run.meta['pr_requirements']['repair']
+    assert run.meta['pr_requirements']['minimum_coverage'] == 100
+    run.set_authorization(['Can I merge this fix? https://github.com/team/repo/pull/74'])
+    assert not run.meta['pr_requirements']['repair']
+
+
+def test_rephrased_assessment_uses_pending_session_after_checkpoint():
+    from unittest.mock import Mock
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    sid = 'a' * 16
+    delegate = Mock(return_value=json.dumps({'sessionId': sid, 'role': 'qa_engineer',
+        'pending': True, 'state': 'TASK_STATE_WORKING'}))
+    def assess(text):
+        return {'tool_calls': [{'id': 'assess', 'function': {'name': 'delegate_task',
+            'arguments': json.dumps({'role': 'qa_engineer', 'stage': 'pr_readiness', 'task': text})}}]}
+    wait = {'tool_calls': [{'id': 'wait', 'function': {'name': 'await_tasks',
+        'arguments': json.dumps({'session_ids': [sid]})}}]}
+    ctx = {'run_id': 'run', 'authorization': [INCIDENT]}
+    _, state, _ = helper.run_sequence([assess('Check coverage and CI'), wait], delegate=delegate, run_context=ctx)
+    _, state, bodies = helper.run_sequence([assess('Read the PR head and verify all checks'), wait],
+                                            delegate=delegate, state=state, run_context=ctx)
+    assert delegate.call_count == 1
+    assert 'pr_readiness' in delegate.call_args.args[0]['task']
+    assert state['await_tasks']['session_ids'] == [sid]
+    result = next(json.loads(m['content']) for m in reversed(bodies[-1]['messages'])
+                  if m.get('tool_call_id') == 'assess')
+    assert result['pending'] and result['sessionId'] == sid
+
+
+def test_original_request_cannot_finish_with_basic_assessment(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    args = {'repository': 'team/repo', 'number': 74, 'sonar_project': '',
+            'coverage_scope': 'none', 'minimum_coverage': 0}
+    call = {'tool_calls': [{'id': 'read', 'function': {'name': 'pr_readiness', 'arguments': json.dumps(args)}}]}
+    basic = pr.readiness('team/repo', 74, '', 'none', 0)
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(basic)):
+        _, state, _ = helper.run_sequence([call, helper.result()], role={'tools': ['pr_readiness']},
+                                          run_context={'authorization': [INCIDENT]})
+    assert state['outcome']['status'] == 'partial'
+
+
+@pytest.mark.parametrize('measured,expected', [(99.99, 'failed'), (None, 'unknown'), (100, 'passed')])
+def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, measured, expected):
+    from ax_local.api.delegation import _revision_observations
+    from popot_agents.worker.verification import verified_roles
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    ctx = {'run_id': 'run', 'authorization': [INCIDENT], 'session_id': 'child',
+           'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': SHA}
+    measurement = {'percent': measured} if measured is not None else None
+    with patch.object(pr, 'coverage', return_value=measurement):
+        report = check('project')
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(report)):
+        _, child, bodies = helper.run_sequence([], role={'name': 'qa_engineer', 'tools': ['pr_readiness']},
+                                               run_context=ctx)
+    assert not bodies
+    assert child['outcome']['reason'] == 'pr_assessed'
+    receipts = _revision_observations({'sessionId': 'child', 'roleConfig': {
+        '_ax_delegation': {'run_id': 'run'}, '_work_evidence': child['tool_evidence']}})
+    assert len(receipts) == 1 and receipts[0]['sourceSessionId'] == 'child'
+    assert f'coverage_project={expected}' in receipts[0]['summary']
+    completed = {'sessionId': 'child', 'role': 'qa_engineer', 'stage': 'pr_readiness',
+                 'observations': receipts, 'outcome': child['outcome']}
+    assert not verified_roles([completed], SHA)
+    _, parent, _ = helper.run_sequence([helper.result()], state={'run_id': 'run', 'messages': [{'role': 'user', 'content': INCIDENT}],
+                           'outcome': {'status': 'partial'}, 'completed_delegations': {'child': completed}},
+                    run_context={'run_id': 'run', 'authorization': [INCIDENT], 'session_id': 'parent', 'root_session_id': 'parent'})
+    assert parent['outcome']['status'] == ('completed' if expected == 'passed' else 'partial')
+    if expected != 'passed':
+        assert f'coverage_project={expected}' in ' '.join(parent['outcome']['remaining_work'])
+
+
+@pytest.mark.parametrize('content,expected', [('sonar.projectKey=team_repo', 'passed'), ('# unset', 'unknown')])
+def test_discovers_issue_project_at_verified_pr_head(remote, monkeypatch, content, expected):
+    import base64
+    read = pr.github
+    def github(endpoint, body=None):
+        if '/contents/' in endpoint:
+            assert endpoint == f'repos/team/repo/contents/sonar-project.properties?ref={SHA}'
+            return {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(content.encode()).decode()}
+        return read(endpoint, body)
+    monkeypatch.setattr(pr, 'github', github)
+    result = pr.readiness('team/repo', 74, '', 'patch', 100, discover_sonar_project=True)
+    assert result['criteria']['sonar_open_issues']['state'] == expected
+    assert result['ready'] == (expected == 'passed')
