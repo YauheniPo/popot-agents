@@ -1681,7 +1681,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                owner=arguments['owner'], repo=repo, pullNumber=arguments['pullNumber'])
                                         arguments = {**arguments, 'repo': repo}
                                         continue
-                                elif discovery_cache is not None:
+                                else:
                                     discovery_cache.invalidate(selected['server'])
                                 if selected['server'] != 'cognee':
                                     raise
