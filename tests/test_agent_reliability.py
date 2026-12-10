@@ -883,6 +883,63 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'tool_loop_detected')
         self.assertEqual(state['outcome']['status'], 'blocked')
 
+    def test_unchanged_read_rounds_return_evidence_instead_of_spending_the_turn(self):
+        reads = [{'tool_calls': [{'id': f'read-{i}', 'function': {'name': 'read_file',
+                   'arguments': '{"path":"settings.py"}'}}]} for i in range(5)]
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value='same file') as read:
+            answer, state, bodies = self.run_sequence(
+                [*reads[:4], self.result('partial', 'Inspected settings.', ['Edit settings and run tests.'])],
+                role={'tools': ['read_file']})
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['reason'], 'repeated_read_loop')
+        self.assertIn('Edit settings and run tests.', state['outcome']['remaining_work'])
+        self.assertIn('same results', answer)
+
+    def test_repeated_reads_do_not_stop_after_a_write_or_new_evidence(self):
+        def read(index):
+            return {'tool_calls': [{'id': f'read-{index}', 'function': {'name': 'read_file',
+                     'arguments': '{"path":"settings.py"}'}}]}
+
+        replies = [read(0), read(1), read(2), self.write_call(0), read(3), read(4), read(5),
+                   read(6), self.result()]
+        with patch('popot_agents.worker.http_harness.execute_tool', side_effect=[
+                'before', 'before', 'before', 'wrote', 'before', 'before', 'before', 'after']):
+            _, state, bodies = self.run_sequence(replies, role={'tools': ['read_file', 'write_file']})
+        self.assertTrue(all(body.get('tool_choice') != 'none' for body in bodies))
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_alternating_pr_and_git_head_reads_stop_on_the_same_revision(self):
+        name = 'mcp__github__pull_request_read'
+        schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        sha = 'a' * 40
+        def call(index, tool, args):
+            return {'tool_calls': [{'id': f'check-{index}', 'function': {
+                'name': tool, 'arguments': json.dumps(args)}}]}
+
+        pr = {'owner': 'team', 'repo': 'project', 'pullNumber': 74, 'method': 'get'}
+        replies = [call(0, name, pr), call(1, 'bash', {'command': 'cd checkout && git rev-parse HEAD'}),
+                   call(2, name, pr), call(3, 'bash', {'command': 'git -C checkout rev-parse --verify HEAD'}),
+                   call(4, name, pr),
+                   self.result('partial', 'HEAD unchanged.', ['Inspect the uncovered lines.'])]
+        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.http_harness.mcp_client.call_tool',
+                   return_value=json.dumps({'number': 74, 'head': {'sha': sha}})), \
+             patch('popot_agents.worker.http_harness.execute_tool', return_value=f'exit_code=0\n{sha}\n'):
+            _, state, bodies = self.run_sequence(replies, role={'tools': ['bash'], 'mcpServers': {'github': {}}})
+        self.assertEqual(bodies[-1]['tool_choice'], 'none')
+        self.assertEqual(state['outcome']['reason'], 'repeated_read_loop')
+
+    def test_bash_inspection_detection_preserves_commands_with_side_effects(self):
+        from popot_agents.worker.http_harness import _shell_inspection_key
+
+        for command in ('git rev-parse HEAD > snapshot', 'git rev-parse HEAD && git add example.py',
+                        'git rev-parse HEAD; python fix.py', 'git -c core.pager=custom rev-parse HEAD',
+                        'git rev-parse $(touch example.py)', 'git status && git diff --ext-diff'):
+            with self.subTest(command=command):
+                self.assertIsNone(_shell_inspection_key({'command': command}))
+
     def test_coordinator_file_loop_limit_resets_after_actual_inspection(self):
         read = {'tool_calls': [{'id': 'inspect', 'function': {
             'name': 'read_file', 'arguments': '{"path":"requirements.md"}'}}]}
@@ -1357,6 +1414,24 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertIn('Target revision: '+'a'*40, handed['task'])
         self.assertIn('good-check', handed['task'])
         self.assertNotIn('WRONG_REV_CHECK', handed['task'])
+
+    def test_verification_handoff_reuses_the_current_clean_checkout_without_a_pr(self):
+        from unittest.mock import Mock
+        revision = 'a' * 40
+        command = 'git rev-parse HEAD; python3 -m unittest'
+        bash = {'tool_calls': [{'id': 'checked', 'function': {'name': 'bash',
+                'arguments': json.dumps({'command': command})}}]}
+        delegate = Mock(return_value=json.dumps({'sessionId': 'c' * 16, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_COMPLETED', 'answer': 'Verified', 'outcome': {
+                'status': 'completed', 'evidence': ['checked'], 'revision': revision,
+                'errors': [], 'remaining_work': []}}))
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value=(
+                f'exit_code=0\n{revision}\nDIRTY=0\nRan 7 tests in 1s\nOK')):
+            self.run_sequence([bash, self.delegate_call(), self.result()], delegate=delegate, role={'tools': ['bash']})
+        handed = delegate.call_args.args[0]
+        self.assertEqual(handed['_scope_revision'], revision)
+        self.assertIn('Matching tool-observed checks', handed['task'])
+        self.assertIn('"callId": "checked"', handed['task'])
 
     def test_partial_parent_result_finishes_without_forcing_another_child_run(self):
         from unittest.mock import Mock

@@ -283,7 +283,7 @@ class AxServerTests(unittest.TestCase):
         self.assertIn("bash", roles["backend_engineer"]["tools"])
         self.assertEqual(set(create.call_args.args[0]), {"omniroute_free", "omniroute_cloud", "omniroute_ops"})
         self.assertNotIn("allowed_roles", server.delegation.policy)
-        self.assertEqual(roles["backend_engineer"]["allowed_roles"], ["qa_engineer", "analyst", "code_reviewer", "security_engineer"])
+        self.assertEqual(roles["backend_engineer"]["allowed_roles"], ["qa_engineer", "analyst", "code_reviewer"])
         env = server.delegation.worker_environment("0123456789abcdef", roles["backend_engineer"])
         self.assertEqual(env['AX_DELEGATION_URL'],
                          f"http://172.18.0.5:{server_module.AX_CONFIG['delegation']['port']}")

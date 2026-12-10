@@ -27,17 +27,16 @@
 
 В `.env.example` заданы `AX_PRIMARY_PROFILE=omniroute_free` и `OMNIROUTE_FREE_MODEL=ax-free`.
 Все новые сессии, делегирования и задачи cron используют это комбо. Порядок
-маршрутов — NVIDIA Nemotron 3.5 Super VL, OpenRouter Particle 1,
-NVIDIA Nemotron 3.5 Lightning.
+маршрутов — Sophea Qwen4 35B A3B, NVIDIA Nemotron 3.5 Super VL,
+OpenRouter Particle 1, NVIDIA Nemotron 3.5 Lightning.
 Пустое значение `AX_PRIMARY_PROFILE` возвращает выбор профиля по полю `agent` роли.
 Сохранённые чаты продолжают использовать прежний профиль, пока настроены его
 модель и ключ.
 
-Интеграция Sophea доступна как опциональный прямой профиль. Для новой модели
-задайте `SOPHEA_MODEL` и `SOPHEA_API_KEY` в `.env`. Чтобы добавить её в OmniRoute,
-включите `providers.sophea.enabled` в `config/omniroute/settings.json` и добавьте
-маршрут `sophea/<model>` в нужное комбо. Каталог Phoenix настраивается отдельно
-в `evals/config.json → x-providers`.
+Для первого маршрута `ax-free` и варианта evals нужен `SOPHEA_API_KEY` в `.env`.
+Модель `sophea/qwen4-35b-a3b:free` закреплена в конфигурациях комбо и матрицы.
+Чтобы также использовать отдельный профиль `sophea` в AX, задайте `SOPHEA_MODEL`.
+Каталог Phoenix настраивается в `evals/config.json → x-providers`.
 
 По умолчанию оптимизатор Harness² использует профиль `omniroute_free` и берёт
 модель из `OMNIROUTE_FREE_MODEL`. `HARNESS2_IMPROVER_MODEL` переопределяет модель

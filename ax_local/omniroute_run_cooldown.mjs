@@ -110,6 +110,17 @@ function withTargetHeader(response, model) {
   }
 }
 
+function compatibleTargetParameters(options) {
+  return {...options, handleSingleModel: (body, model, target) => {
+    if (model === 'sophea/qwen4-35b-a3b:free' && Object.hasOwn(body, 'reasoning_effort')) {
+      // Copy the body so subsequent fallback targets keep their reasoning settings.
+      body = {...body};
+      delete body.reasoning_effort;
+    }
+    return options.handleSingleModel(body, model, target);
+  }};
+}
+
 // Capture the leaf targets actually dispatched by this invocation. The native
 // response headers sometimes use an internal provider ID instead of its public alias.
 export function traceTargets(options, socketPath = process.env.POPOT_MODEL_ROUTE_SOCKET) {
@@ -181,7 +192,7 @@ export function installRunCooldown(seconds, root = '/app/.build/next/server/chun
     modules.add(pathToFileURL(realpathSync(path)).href);
   }
   if (!modules.size) throw new Error('Unsupported OmniRoute: combo dispatch module not found');
-  globalThis.__popotRunCooldown = options => policy.wrap(traceTargets(options));
+  globalThis.__popotRunCooldown = options => policy.wrap(traceTargets(compatibleTargetParameters(options)));
   return registerHooks({load(url, context, next) {
     const result = next(url, context);
     if (!modules.has(url)) return result;

@@ -405,6 +405,28 @@ def test_run_preserves_explicit_new_coverage_and_zero_issues():
         'minimum_coverage': 100, 'issues': True, 'repair': True}
 
 
+def test_prepare_pr_with_acceptance_criteria_without_saying_merge():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+
+    task = ('https://github.com/YauheniPo/popot-agents/pull/90 подготовь чтобы не было никаких '
+            'падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем')
+    run = WorkflowRun({'total_seconds': 60}, task)
+    assert run.meta['pr_requirements'] == {
+        'repository': 'yauhenipo/popot-agents', 'pullRequest': 90, 'coverage_scope': 'patch',
+        'minimum_coverage': 100, 'issues': True, 'repair': True}
+    run.set_authorization([task, 'Только проверь, ничего не исправляй'])
+    assert run.meta['pr_requirements']['repair'] is False
+
+
+@pytest.mark.parametrize('instruction', ['подготовь описание изменений',
+    'подготовь отчёт по требованиям: 100% покрытия нового кода и issues 0'])
+def test_pr_description_or_summary_is_not_a_readiness_request(instruction):
+    from popot_agents.worker.verification import pr_requirements
+
+    task = f'https://github.com/team/repo/pull/74 {instruction}'
+    assert pr_requirements([{'role': 'user', 'content': task}]) is None
+
+
 def test_read_only_follow_up_revokes_repair_intent():
     from popot_agents.orchestrator.workflow import WorkflowRun
     run = WorkflowRun({'total_seconds': 60}, INCIDENT)

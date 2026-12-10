@@ -694,7 +694,7 @@ Compose API/MCP. Уже запущенные контейнеры Compose при
 после следующего перезапуска кластера нужно снова выполнить `up.sh`.
 
 Для новых сессий, A2A и cron `AX_PRIMARY_PROFILE=omniroute_free` выбирает
-комбо `OMNIROUTE_FREE_MODEL=ax-free`. Его первая модель — NVIDIA Nemotron 3.5 Super VL.
+комбо `OMNIROUTE_FREE_MODEL=ax-free`. Его первая модель — Sophea Qwen4 35B A3B.
 При пустом `AX_PRIMARY_PROFILE` действует поле `agent` в `config/roles/`.
 Адрес провайдера и параметры запросов берутся из `config/agents.json`. Все профили
 делят одну очередь с общим лимитом `max_workers`.
@@ -792,12 +792,13 @@ workflow. При выборе профилей OmniRoute порядок целе
 
 | Комбо | Роли | Порядок моделей |
 | --- | --- | --- |
-| `ax-free` | Все роли по умолчанию, Holmes, Harness² | NVIDIA Nemotron 3.5 Super VL → OpenRouter Particle 1 `:free` → NVIDIA Nemotron 3.5 Lightning |
+| `ax-free` | Все роли по умолчанию, Holmes, Harness² | Sophea Qwen4 35B A3B `:free` → NVIDIA Nemotron 3.5 Super VL → OpenRouter Particle 1 `:free` → NVIDIA Nemotron 3.5 Lightning |
 | `ax-ollama` | При пустом `AX_PRIMARY_PROFILE` — `planner`, `backend_engineer`, `frontend_engineer`, `code_reviewer`, `security_engineer`, `qa_engineer`, `project_operator` | DeepSeek V4.1 Flash 1017 → GLM 5.3 Flash → DeepSeek V4 Pro 0813 → `ax-free` |
 
-Первая модель в `ax-free` — `nvidia/nemotron-3.5-super-vl-120b-a12b` у NVIDIA,
-далее `particle-ai/particle-1:free` у OpenRouter и
-`nvidia/nemotron-3.5-lightning-30b-a3b` у NVIDIA. Отдельных комбо для кода,
+Первый маршрут `sophea/qwen4-35b-a3b:free` использует `SOPHEA_API_KEY`
+из корневого `.env`. Шлюз убирает `reasoning_effort` только при отправке запроса
+этой модели. При прямом запросе из AX то же делает прокси.
+Отдельных комбо для кода,
 операций и Harness² больше нет: используются только два маршрута выше.
 Комбо и fallback-цепочки заданы в `config/omniroute/combos.json`, настройки,
 cooldown, circuit breaker и ссылки на секреты — в `config/omniroute/settings.json`.
@@ -1825,6 +1826,25 @@ Runtime прикладывает совпадающие успешные check r
 прикладываются для повторного использования. Артефакты родителя локальны его
 sandbox: передавайте читаемые CI-ссылки или необходимые данные.
 
+Для задачи без PR, если ревизия не указана, делегирование reviewer или QA
+использует последний подтверждённый чистый checkout исполнителя. После правок
+снова подтвердите HEAD и чистоту дерева. Неопубликованный коммит можно
+передать через `repository_path`. Reviewer или QA получит проверенный Git bundle
+в собственный sandbox.
+
+`backend_engineer` передаёт результаты QA и reviewer. При конкретной находке
+или отдельном запросе проверку `security_engineer` координирует планировщик.
+У security-проверки есть отдельные пределы: 24 раунда инструментов за ход,
+до четырёх ходов и до 30 минут на задачу в пределах оставшегося времени workflow.
+После трёх последовательных раундов чтения с прежними результатами агент
+завершает текущий ход с собранными доказательствами. Счётчик учитывает и
+чередование чтения PR с простыми командами `git` в `bash`. Новый результат
+или команда, меняющая состояние, позволяет продолжить работу.
+
+Запрос «подготовь PR» с явными критериями CI, покрытия или issues включает
+проверку готовности даже без слова `merge`. Исправления и публикация по-прежнему
+следуют разрешениям пользователя и настройкам роли.
+
 Дополнительный контекст передаётся явно в `task`: требования, текст, JSON или
 патч. HTTP harness автоматически добавляет исходные запросы пользователя,
 последний ответ родителя как непроверенный контекст и политику публикации.
@@ -2203,7 +2223,7 @@ Holmes использует OpenAI-совместимый endpoint шлюза н
 Ключ передаётся через stdin в Kubernetes Secret, в аргументы команд и ConfigMap
 не попадает. Платные/автоматические маршруты ограничены разрешениями этого ключа.
 Holmes использует fallback комбо из `HOLMES_MODEL`; по умолчанию это маршрут
-оператора `ax-free` с NVIDIA Nemotron 3.5 Super VL первой.
+оператора `ax-free` с Sophea Qwen4 35B A3B первой.
 Runner отключает thinking и задаёт выходной бюджет 8192 токена.
 
 ServiceAccount `ax-diagnostics/holmes` получает только `get/list/watch` для

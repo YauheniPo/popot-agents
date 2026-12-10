@@ -353,7 +353,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/85 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
+https://github.com/YauheniPo/popot-agents/pull/90 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
@@ -1058,9 +1058,9 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
 `OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
-OmniRoute tries NVIDIA Nemotron 3.5 Super VL first, then OpenRouter Particle 1
-and NVIDIA Nemotron 3.5 Lightning. Existing sessions use their saved
-profiles while those profiles are configured.
+OmniRoute tries Sophea Qwen4 35B A3B first, followed by NVIDIA Nemotron 3.5 Super VL,
+OpenRouter Particle 1 and NVIDIA Nemotron 3.5 Lightning. Existing sessions use
+their saved profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
 | --- | --- | --- |

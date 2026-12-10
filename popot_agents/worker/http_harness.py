@@ -6,6 +6,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import ssl
 import sys
 import shutil
@@ -55,6 +56,62 @@ _URL_TRAILING = '>)]}*`,;!.\'"}<>'
 # Guidance must leave the model request its minimum plus room for the request handshake.
 _GUIDANCE_HANDSHAKE_SECONDS = 1.0
 _MAX_COORDINATOR_WRITE_ROUNDS = 8
+_MAX_UNCHANGED_READ_ROUNDS = 3
+_INSPECTION_TOOLS = {
+    'read_file', 'read_tool_output', 'read_child_artifact',
+    'mcp__git__git_status', 'mcp__git__git_diff_unstaged',
+    'mcp__github__get_commit', 'mcp__github__get_file_contents',
+    'mcp__github__get_code_scanning_alert', 'mcp__github__list_code_scanning_alerts',
+    'mcp__github__list_dependabot_alerts', 'mcp__github__list_secret_scanning_alerts',
+    'mcp__sonarqube__search_security_hotspots', 'mcp__sonarqube__search_sonar_issues_in_projects',
+}
+_GIT_INSPECTIONS = {
+    'branch': {'--show-current'},
+    'rev-parse': {'--verify', '--quiet', '-q', 'HEAD', '--show-toplevel'},
+    'status': {'-s', '-sb', '--short', '--branch', '--porcelain', '--porcelain=v1', '--porcelain=v2',
+               '-uno', '-uall', '--untracked-files=no', '--untracked-files=all'},
+    'diff': {'--stat', '--shortstat', '--name-only', '--name-status', '--cached', '--staged', '--no-ext-diff', 'HEAD'},
+}
+
+
+def _shell_inspection_key(arguments):
+    """Recognize simple Git inspections without treating opaque shell work as a read."""
+    command = arguments.get('command')
+    directory = arguments.get('directory', '.')
+    if not isinstance(command, str) or not isinstance(directory, str) or re.search(r'[|<>$`\\&()]', command.replace('&&', '')):
+        return None
+    steps = []
+    for source in re.split(r'&&|;|\n', command):
+        try:
+            words = shlex.split(source, comments=True)
+        except ValueError:
+            return None
+        if not words:
+            continue
+        if words[0] == 'cd' and len(words) == 2 and not words[1].startswith(('-', '~')):
+            directory = posixpath.join(directory, words[1])
+            continue
+        if words[0] != 'git':
+            return None
+        checkout = directory
+        if words[1:2] == ['-C'] and len(words) >= 4:
+            checkout = posixpath.join(checkout, words[2])
+            words = [words[0], *words[3:]]
+        if len(words) < 2 or words[1] not in _GIT_INSPECTIONS or not set(words[2:]) <= _GIT_INSPECTIONS[words[1]]:
+            return None
+        operation = tuple(words[1:])
+        if words[1] == 'rev-parse' and 'HEAD' in words and '--show-toplevel' not in words:
+            operation = ('rev-parse', 'HEAD')
+        steps.append((posixpath.normpath(checkout), operation))
+    return ('bash_git_inspection', tuple(steps)) if steps else None
+
+
+def _inspection_key(name, arguments):
+    if name == 'bash':
+        return _shell_inspection_key(arguments)
+    if name in _INSPECTION_TOOLS or name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get':
+        return name, json.dumps(arguments, sort_keys=True)
+    return None
 
 
 def _mentions_github_url(messages) -> bool:
@@ -673,6 +730,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     incomplete_results = 0
     coordinator_write_rounds = 0
     tool_loop_detected = False
+    read_results = {}
+    unchanged_read_rounds = 0
     output_read_loop = None
     rejected_final_formats = set()
     check_cache = {}
@@ -1298,6 +1357,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if tool_loop_detected:
             status = ('Partial result: coordinator repeated file writes without inspecting or delegating work. '
                       'Saved files are retained; writing a script does not execute it.')
+        elif unchanged_read_rounds >= _MAX_UNCHANGED_READ_ROUNDS:
+            status = 'Partial result: repeated reads returned the same results. Continue from the saved evidence.'
         elif blocked_child:
             status = 'Partial result: a delegated task is blocked; resolve its reported precondition.'
         elif output_read_loop:
@@ -1315,6 +1376,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                       'External actions may have persisted; inspect their results before retrying.')
         reason = 'work_budget_exhausted'
         for flag, candidate in ((tool_loop_detected, 'tool_loop_detected'),
+                                (unchanged_read_rounds >= _MAX_UNCHANGED_READ_ROUNDS, 'repeated_read_loop'),
                                 (blocked_child, 'delegated_task_blocked'),
                                 (output_read_loop, 'output_read_loop'),
                                 (recoverable, 'child_recovery_required'),
@@ -1362,6 +1424,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if review_progress and review_progress.due and not final:
             request_messages = [*request_messages, {'role': 'system', 'content':
                 render_prompt('review/checkpoint_request')}]
+        if unchanged_read_rounds == _MAX_UNCHANGED_READ_ROUNDS - 1 and not final:
+            request_messages = [*request_messages, {'role': 'system', 'content':
+                'Recent inspections repeated earlier results. Use the existing evidence for the next '
+                'implementation or verification step, inspect a distinct missing fact, or return your findings.'}]
         if final:
             # End the tool conversation. Some providers keep emitting calls from
             # its history even with tool_choice=none; retain that history as data.
@@ -1371,6 +1437,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 final_instructions += ('\nThe coordinator repeated file writes without inspecting or delegating work. '
                     'Writing a script does not execute it; saving an answer does not send it. '
                     'Return the result directly, preserving unverified work and child blockers.')
+            if unchanged_read_rounds >= _MAX_UNCHANGED_READ_ROUNDS:
+                final_instructions += ('\nRepeated inspections returned no new evidence. Report verified findings '
+                                       'and the concrete remaining action, if any.')
             if output_read_loop:
                 final_instructions += '\n' + render_prompt('reporting/output_read_failure')
             if invalid_results or repairing_checkpoint:
@@ -1537,6 +1606,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                    'with enough time to run tools.']})
         forced_final = bool(invalid_results or repairing_checkpoint or delegated_work_finished or tool_loop_detected
                             or output_read_loop or review_progress and review_progress.finished
+                            or unchanged_read_rounds >= _MAX_UNCHANGED_READ_ROUNDS
                             or round_number > max_tool_rounds or budget_final)
         try:
             try:
@@ -1603,6 +1673,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             repeated_recovery_denial = False
             unavailable_blocker = None
             correction_dispatched = False
+            round_reads = []
             for tool_call in calls:
                 if remaining_or_none() is None:
                     _trace('turn_partial', reason='turn_deadline_exhausted',
@@ -1838,7 +1909,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                                      previous['session_id'] + '; do not create a replacement sandbox')
                             task_text = arguments['task']
                             if revision is None and arguments.get('role') in {'code_reviewer', 'qa_engineer'}:
-                                revision = current_revision()
+                                if requested_pull_request(user_context) is None:
+                                    revision = last_clean_checkout(messages, tool_evidence)
+                                revision = revision or current_revision()
                             if assessment_key:
                                 task_text += ('\nRead the current PR head with pr_readiness using these acceptance criteria: '
                                               + json.dumps(requirements, ensure_ascii=False)
@@ -2156,6 +2229,19 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 if receipt:
                     record_receipt(receipt)
                 memory.observe(call_id, name, arguments, model_output)
+                if key := _inspection_key(name, arguments):
+                    round_reads.append((key, hashlib.sha256(output.encode()).digest()))
+            if len(round_reads) == len(calls):
+                unchanged = all(read_results.get(key) == digest for key, digest in round_reads)
+                unchanged_read_rounds = unchanged_read_rounds + 1 if unchanged else 0
+                read_results.update(round_reads)
+            else:
+                unchanged_read_rounds = 0
+                read_results.clear()
+            if unchanged_read_rounds >= _MAX_UNCHANGED_READ_ROUNDS:
+                _trace('tool_loop_detected', reason='unchanged_reads', rounds=unchanged_read_rounds)
+                if any(value.get('pending') for value in failed_delegations.values()):
+                    return wait_for_children()
             if role_config.get('_workflow_coordinator') and 'bash' not in allowed and all(
                     call.get('function', {}).get('name') == 'write_file' for call in calls):
                 coordinator_write_rounds += 1

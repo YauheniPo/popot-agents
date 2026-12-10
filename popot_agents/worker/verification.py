@@ -320,11 +320,21 @@ def requires_issue_check(messages):
                if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
 
 
+def _prepares_pr_checks(message):
+    text = _HTTPS_PULL_REQUEST.sub('', message['content'])
+    prepare = re.search(r'\b(?:prepare|подготовь(?:те)?)\b\s*,?\s*(?:(?:the|this|этот)\s+)?'
+                        r'(?:PR|pull request|пул[л]?[- ]реквест|so that|чтобы)\b', text, re.I)
+    return bool(prepare and (
+        _coverage_target(text) or requires_issue_check([message])
+        or re.search(r'\b(?:green|passing)\s+(?:ci|checks)\b|(?:без|не было)\s+(?:никаких\s+)?'
+                     r'(?:падени[а-яё]*|ошибок)\s+(?:в\s+)?CI\b', text, re.I)))
+
+
 def pr_requirements(messages):
     """Freeze the user's acceptance criteria independently of specialist assignments."""
     users = [m for m in messages if m.get('role') == 'user' and isinstance(m.get('content'), str)]
     target = requested_pull_request(users)
-    if not isinstance(target, dict) or not merge_assessment(users):
+    if not isinstance(target, dict) or not (merge_assessment(users) or any(map(_prepares_pr_checks, users))):
         return None
     coverage = requested_coverage(users)
     invalid_threshold = any(re.search(r'(?:покрыти|cov[ea]rage).*?\d\s*%|\d\s*%\s*(?:покрыти|cov[ea]rage)',
@@ -335,9 +345,10 @@ def pr_requirements(messages):
         text = message['content']
         if re.search(r"\b(?:do not|don't|never) (?:change|fix|edit)|\bне (?:исправляй|меняй|правь|вноси)", text, re.I):
             repair = False
-        elif re.search(r'\b(?:prepare|подготовь(?:те)?)\b.{0,75}(?:merge|мердж|мерж|слияни)|'
-                       r'\b(?:исправь(?:те)?|почини(?:те)?)\b|\bfix (?:the |any |all )?(?:failures?|issues?|checks?|tests?|coverage)\b',
-                       text, re.I):
+        elif _prepares_pr_checks(message) or re.search(
+                r'\b(?:prepare|подготовь(?:те)?)\b.{0,75}(?:merge|мердж|мерж|слияни)|'
+                r'\b(?:исправь(?:те)?|почини(?:те)?)\b|\bfix (?:the |any |all )?(?:failures?|issues?|checks?|tests?|coverage)\b',
+                text, re.I):
             repair = True
     return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
             'issues': requires_issue_check(users), 'repair': repair}

@@ -4,9 +4,10 @@
     "judge": {"enabled": true, "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"}
   },
   "x-evals": {
-    "baseline": "nemotron-3.5-super-vl",
+    "baseline": "qwen4-35b-a3b-sophea",
     "parallel_models": 4,
     "variants": [
+      {"name": "qwen4-35b-a3b-sophea", "model": "sophea/qwen4-35b-a3b:free", "parameters": {"max_tokens": 16384}},
       {"name": "nemotron-3.5-lightning", "model": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "parameters": {"max_tokens": 16384}},
       {"name": "nemotron-3.5-super-vl", "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "parameters": {"max_tokens": 16384}},
       {"name": "qwen4-local", "model": "ollama-local/qwen4:latest", "parameters": {"max_tokens": 16384}}
@@ -41,7 +42,7 @@
     {
       "name": "Sophea", "provider": "sophea",
       "base_url": "https://platform.sophea.ai/api/v1", "api_key_env": "SOPHEA_API_KEY",
-      "models": []
+      "models": ["qwen4-35b-a3b:free"]
     },
     {
       "name": "OpenRouter", "provider": "openrouter",

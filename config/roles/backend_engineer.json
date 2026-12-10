@@ -35,8 +35,7 @@
   "allowed_roles": [
     "qa_engineer",
     "analyst",
-    "code_reviewer",
-    "security_engineer"
+    "code_reviewer"
   ],
   "mcpServers": {
     "fetch": {

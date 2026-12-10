@@ -137,9 +137,9 @@ class ProjectLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
             env_file = fixture / '.env'
-            env_file.write_text('COGNEE_PASSWORD=layout-test\nPHOENIX_SECRET=layout-test\n'
-                                'PHOENIX_ADMIN_SECRET=layout-test\n'
-                                'PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD=layout-test\n')
+            fixture_environment = ('COGNEE_PASSWORD', 'PHOENIX_SECRET', 'PHOENIX_ADMIN_SECRET',
+                                   'PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD')
+            env_file.write_text(''.join(f'{key}=layout-test\n' for key in fixture_environment))
             for name in ('memory', 'evals'):
                 with self.subTest(service=name):
                     folder = fixture / name
@@ -161,7 +161,7 @@ class ProjectLayoutTests(unittest.TestCase):
                         ['bash', str(root / 'compose.sh'), '--env-file', str(env_file),
                          '-f', str(folder / 'compose.yaml'), 'config', '--format', 'json'],
                         cwd=directory, env={key: value for key, value in os.environ.items()
-                                            if not key.startswith('COMPOSE_')},
+                                            if not key.startswith('COMPOSE_') and key not in fixture_environment},
                         text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     actual = json.loads(result.stdout)['services'][service_name]

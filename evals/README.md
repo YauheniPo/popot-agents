@@ -422,8 +422,10 @@ Runner проверяет запас слотов: `параллельные м�
 
 У всех вариантов матрицы одинаковый лимит ответа в 16384 токена.
 
+- `qwen4-35b-a3b-sophea` — эталон матрицы и первый маршрут `ax-free`. В evals
+  используется прямая модель `qwen4-35b-a3b:free` с `SOPHEA_API_KEY`.
 - `nemotron-3.5-lightning` — последний маршрут `ax-free`.
-- `nemotron-3.5-super-vl` — эталон матрицы и первый маршрут `ax-free`.
+- `nemotron-3.5-super-vl` — первый резервный маршрут `ax-free`.
 - `qwen4-local` — локальный тег `qwen4:latest` через прямой профиль `ollama_local`.
   Для запуска тег должен быть установлен в Ollama на хосте, доступной AX API
   через `http://host.docker.internal:11434/v1`.
@@ -467,6 +469,7 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output report
 
 ```bash
 cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output reports/evals/qwen4-local-comparison \
+  --baseline nemotron-3.5-super-vl \
   --variant nemotron-3.5-lightning --variant nemotron-3.5-super-vl --variant qwen4-local
 ```
 
@@ -902,8 +905,7 @@ cd "$(git rev-parse --show-toplevel)" && bash evals/publish.sh reports/evals/mod
 имя подключения, endpoint, имя переменной ключа, `models` и необязательный
 `extra_body`. Список моделей управляется этим JSON; это выбранные модели проекта,
 а не автоматически загруженный полный каталог провайдера. Квоты и доступность
-проверяются при выполнении запроса. У Sophea список `models` пока пуст, подключение
-сохранено для будущих моделей.
+проверяются при выполнении запроса. В каталоге Sophea указана `qwen4-35b-a3b:free`.
 
 `up.sh` ждёт готовности сервера и запускает одноразовый `phoenix-init`, который
 создаёт или обновляет подключения штатным GraphQL API и сверяет настройки и

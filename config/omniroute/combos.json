@@ -1,7 +1,12 @@
 {
   "ax-free": {
-    "description": "Shared free route: NVIDIA Nemotron 3.5 Super VL, OpenRouter Particle 1, then NVIDIA Nemotron 3.5 Lightning.",
+    "description": "Shared free route: Sophea Qwen4 35B A3B, NVIDIA Nemotron 3.5 Super VL, OpenRouter Particle 1, then NVIDIA Nemotron 3.5 Lightning.",
     "models": [
+      {
+        "kind": "model",
+        "providerId": "sophea",
+        "model": "sophea/qwen4-35b-a3b:free"
+      },
       {
         "kind": "model",
         "providerId": "nvidia",

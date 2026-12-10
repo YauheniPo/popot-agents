@@ -296,6 +296,18 @@ class ProviderProxyTests(unittest.TestCase):
                 call = make_upstream_request(selected, json.dumps(payload).encode())
                 self.assertEqual(json.loads(call.data), {**payload, 'reasoning_effort': 'xhigh' if effort == 'max' else effort})
 
+    def test_sophea_qwen4_35b_omits_unsupported_reasoning_control(self):
+        from ax_local.api.provider_proxy import Provider
+        cases = [('sophea', 'qwen4-35b-a3b:free', 'https://platform.sophea.ai/api/v1'),
+                 ('omniroute_free', 'sophea/qwen4-35b-a3b:free', 'https://omniroute:20128/v1')]
+        for profile, model, url in cases:
+            with self.subTest(profile=profile):
+                selected = Provider(profile, model, url, 'test-key')
+                body = {'model': model, 'messages': [], 'max_tokens': 8192, 'tools': [{'type': 'function'}]}
+                call = make_upstream_request(selected, json.dumps({**body, 'reasoning_effort': 'high',
+                    'response_format': {'type': 'json_object'}}).encode())
+                self.assertEqual(json.loads(call.data), body)
+
     def test_other_http_providers_use_their_own_endpoints_and_keys(self):
         for name, key_name, endpoint in (
             ("nous", "NOUS_API_KEY", "https://inference-api.nousresearch.com/v1"),

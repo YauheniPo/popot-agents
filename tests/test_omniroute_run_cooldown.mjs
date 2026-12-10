@@ -258,6 +258,21 @@ test('cooldown wraps only pinned gateway chunks and keeps requests without run h
     handleSingleModel: async () => new Response(null, {status: 503})});
   assert.equal((await scoped.handleSingleModel({}, 'provider/first')).status, 503);
   assert.equal(scoped.isModelAvailable('provider/first'), false);
+
+  const sophea = 'sophea/qwen4-35b-a3b:free';
+  const body = {reasoning_effort: 'high', max_tokens: 8192, tools: []};
+  const target = {connectionId: 'connection'};
+  const dispatch = t.mock.fn(async () => new Response(null, {status: 200}));
+  const compatible = globalThis.__popotRunCooldown({handleSingleModel: dispatch});
+  await compatible.handleSingleModel(body, sophea, target);
+  await compatible.handleSingleModel(body, 'sophea/qwen4-max:free', target);
+  await compatible.handleSingleModel(body, 'nvidia/backup', target);
+  assert.deepEqual(dispatch.mock.calls.map(call => call.arguments), [
+    [{max_tokens: 8192, tools: []}, sophea, target],
+    [body, 'sophea/qwen4-max:free', target],
+    [body, 'nvidia/backup', target],
+  ]);
+  assert.equal(body.reasoning_effort, 'high');
 });
 
 test('route trace leaves unrecognized models alone and bounds displayed attempts', async () => {
