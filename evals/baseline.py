@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from evals import save
 from evals.settings import direct_profile, gateway_providers, load_config, positive_count
 from popot_agents.artifacts import validate_artifacts
+from popot_agents.tools import expand_local_tools
 from ax_local.api.phoenix import Span
 from popot_agents.telemetry import VERSION, PAYLOAD_LIMIT
 
@@ -145,12 +146,16 @@ def summarize(results):
             'elapsed_seconds': sum(r['elapsed_seconds'] for r in results)}
 
 
-def frozen_config(roles, profiles, model, image):
+def frozen_config(roles, profiles, model, image, *, tool_mode='configured'):
+    if tool_mode == 'all-local':
+        roles = {name: {**role, 'tools': expand_local_tools(role)} for name, role in roles.items()}
     paths = [ROOT / 'pyproject.toml', ROOT / 'ax_local/config.json',
              ROOT / 'memory/config.json',
              *sorted((ROOT / 'config').rglob('*.json')),
              *sorted((ROOT / 'config/prompts').rglob('*.md')),
              *sorted((ROOT / 'popot_agents').rglob('*.py')),
+             *sorted((ROOT / 'popot_agents/worker/pi').glob('*.mjs')),
+             *sorted((ROOT / 'popot_agents/worker/pi').glob('package*.json')),
              *sorted((ROOT / 'ax_local/api').glob('*.py')),
              *sorted((ROOT / 'ax_local/worker').glob('*.py')),
              *sorted((ROOT / 'skills').rglob('*.md'))]
@@ -159,7 +164,8 @@ def frozen_config(roles, profiles, model, image):
     for path in [*sorted(evaluator.glob('*.py')), evaluator / 'config.json', evaluator / 'cases.json',
                  evaluator / 'rating-policy.json']:
         hashes['evals/' + path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return {'harness': 'popot-http', 'worker_image': image, 'primary_model': model, 'memory_mode': 'disabled',
+    return {'harness': 'popot-ax', 'worker_image': image, 'primary_model': model, 'memory_mode': 'disabled',
+            'tool_mode': tool_mode,
             'telemetry_version': VERSION, 'payload_limit_bytes': PAYLOAD_LIMIT,
             'evals': SETTINGS,
             'profiles': {k: {'model_parameters': v.get('model_parameters', {})} for k, v in profiles.items()},
@@ -168,7 +174,7 @@ def frozen_config(roles, profiles, model, image):
                       f"{SETTINGS['workflow']['total_seconds']}s workflow, {SETTINGS['workflow']['turn_seconds']}s turn. Production configuration unchanged."}
 
 
-def start_server(directory, model, *, parameters=None):
+def start_server(directory, model, *, parameters=None, tool_mode='configured', worker_image=None):
     from ax_local.config import AX_CONFIG
     from ax_local.api.ax_runner import AxAgentRunner
     from ax_local.api.delegation import start_a2a_server
@@ -193,7 +199,8 @@ def start_server(directory, model, *, parameters=None):
         checked = validate_model_parameters(parameters)
         profiles = {name: {**profile, 'model_parameters': checked} for name, profile in profiles.items()}
     roles = load_roles(ROOT / 'config/roles', {k: AgentProfile(**v) for k, v in profiles.items()})
-    image = Path(os.getenv('AX_LOCAL_WORKER_IMAGE_FILE', str(ROOT / 'ax_local/.local/worker-image'))).read_text().strip()
+    image = worker_image or Path(os.getenv(
+        'AX_LOCAL_WORKER_IMAGE_FILE', str(ROOT / 'ax_local/.local/worker-image'))).read_text().strip()
     routes, runners = {}, {}
     queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
     pool = WorkerPoolController(KubernetesWorkerPool(AX_CONFIG['context'], AX_CONFIG['atespace'],
@@ -206,7 +213,8 @@ def start_server(directory, model, *, parameters=None):
         routes[token] = selected
         runners[name] = AxAgentRunner(image=image, model=selected.model, base_url='http://' + host,
             context=AX_CONFIG['context'], proxy_token=token, model_parameters=profiles[name].get('model_parameters'),
-            upstream_host=upstream_host, worker_queue=queue, model_provider=selected.name)
+            upstream_host=upstream_host, worker_queue=queue, model_provider=selected.name,
+            tool_mode=tool_mode == 'configured')
         runners[name].worker_pool = pool
     proxy = start_proxy(routes, host=host, port=0,
                         tracer=ModelCapture(directory / 'model-spans.jsonl', route if profile else None))
@@ -243,7 +251,7 @@ def start_server(directory, model, *, parameters=None):
     a2a = start_a2a_server(server.delegation, host, 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, proxy, a2a, frozen_config(roles, profiles, model, image)
+    return server, proxy, a2a, frozen_config(roles, profiles, model, image, tool_mode=tool_mode)
 
 
 def call(server, path, payload, events, trace_file):
@@ -321,6 +329,9 @@ def main():
     parser.add_argument('--repetitions', type=positive_count, default=SETTINGS['repetitions'])
     parser.add_argument('--repetition-start', type=positive_count, default=1)
     parser.add_argument('--case', action='append')
+    parser.add_argument('--tool-mode', choices=('configured', 'all-local'), default='configured',
+                        help='Use role tool lists or expose all local tools permitted for each evaluation role')
+    parser.add_argument('--worker-image', help='Test a candidate worker image pinned by digest')
     parser.add_argument('--source-revision', default='unknown')
     parser.add_argument('--parameters', type=json.loads, default=baseline['parameters'],
                         help='Exact model parameters for every evaluation role; defaults to the baseline variant')
@@ -330,6 +341,8 @@ def main():
     parser.add_argument('--matrix-parallelism', type=int, default=1, choices=range(1, 6))
     parser.add_argument('--cancel-file', type=Path, help='Stop after the current case when this marker exists')
     args = parser.parse_args()
+    if args.worker_image and not re.fullmatch(r'[^@\s]+@sha256:[a-f0-9]{64}', args.worker_image):
+        parser.error('--worker-image must specify a sha256 digest')
     from popot_agents.runtime_config import validate_model_parameters
     args.parameters = validate_model_parameters(args.parameters)
     args.output.mkdir(parents=True, exist_ok=False)
@@ -338,7 +351,8 @@ def main():
         cases = [c for c in cases if c['id'] in args.case]
         if len(cases) != len(set(args.case)):
             raise ValueError('Unknown case')
-    server, proxy, a2a, config = start_server(args.output, args.model, parameters=args.parameters)
+    server, proxy, a2a, config = start_server(args.output, args.model, parameters=args.parameters,
+                                             tool_mode=args.tool_mode, worker_image=args.worker_image)
     from evals import scoring
     from evals.metrics import measure, publish_report
     grading = scoring.settings()
@@ -349,8 +363,8 @@ def main():
     config['scoring'] = grading
     from evals.names import experiment_name
     config['run_id'] = args.run_id or args.output.name
-    config['experiment_name'] = args.experiment or experiment_name(
-        args.model, args.parameters, 'evals', config['run_id'])
+    variant = 'evals' if args.tool_mode == 'configured' else 'evals-all-local'
+    config['experiment_name'] = args.experiment or experiment_name(args.model, args.parameters, variant, config['run_id'])
     config['monitoring_enabled'] = args.monitor
     config['source_revision'] = args.source_revision
     config['evals'] = {**config['evals'], 'repetitions': args.repetitions,

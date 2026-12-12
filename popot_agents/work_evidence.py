@@ -12,6 +12,62 @@ from popot_agents.progress import redact_text
 MAX_RECEIPTS = 16
 
 
+_SHELL_OUTPUT_TRAILER = re.compile(
+    r'\nFull output: (\.tool-results/[a-f0-9]{32}\.txt)\nRead with read_tool_output path=\1 offset=0 limit=\d+\.\Z')
+
+
+def comparable_tool_output(name, content):
+    """Ignore the per-call archive path only when the complete shell output is visible."""
+    if name == 'bash' and isinstance(content, str) and content.startswith('exit_code='):
+        return _SHELL_OUTPUT_TRAILER.sub('', content)
+    return content
+
+
+def tool_progress_receipt(content, operation=None):
+    """Fingerprint the observed tool result before the harness archives it."""
+    content = comparable_tool_output((operation or {}).get('name'), content)
+    try:
+        value = json.loads(content)
+    except (ValueError, TypeError):
+        value = {}
+    if isinstance(value, dict) and any(value.get(key) for key in ('outcome_unknown', 'pending')):
+        return None
+    failed = (isinstance(value, dict) and any(value.get(key) for key in ('isError', 'error'))
+              or isinstance(content, str) and content.startswith('exit_code=')
+              and not content.startswith('exit_code=0\n'))
+    if failed:
+        # A new failure can advance diagnosis; retrying the same failure cannot.
+        return 'failure', hashlib.sha256(str(content).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps([operation, content], sort_keys=True).encode()).hexdigest()
+    return 'receipt', digest
+
+
+def pr_progress_keys(receipts):
+    """Stable observations across turns, child sessions and repeated PR polling."""
+    keys = set()
+    for receipt in receipts:
+        if receipt.get('source') != 'tool_result' or receipt.get('outcomeUnknown'):
+            continue
+        kind = receipt.get('kind')
+        revision = receipt.get('revision')
+        if kind == 'revision' and revision:
+            value = ['revision', revision]
+        elif kind in {'checks', 'ci', 'publication', 'commit', 'pr_readiness', 'sonar_issues'}:
+            summary = receipt.get('summary', '')
+            if kind == 'checks':
+                summary = re.sub(r'\b\d+(?:\.\d+)?\s*(?:seconds?|s)\b', '<duration>', summary)
+            value = [kind, revision, receipt.get('repository'), receipt.get('pullRequest'),
+                     receipt.get('status'), summary, receipt.get('exitCode')]
+            if kind == 'checks':
+                value.append(receipt.get('commandSha256'))
+            if kind in {'commit', 'publication'}:
+                value.append(receipt.get('outputSha256'))
+        else:
+            continue
+        keys.add(hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest())
+    return keys
+
+
 def child_resolution(previous, child, revision=None, *, require_evidence=True):
     """Record acceptance of this failed subtask, never another child's success."""
     outcome = child.get('outcome') or {}
@@ -1025,6 +1081,9 @@ def observe_tool_result(name, arguments, output, call_id):
             revision = loaded[2].lower()
             content_reference = loaded[1].lower()
             kind, summary = 'revision', 'GitHub file content loaded at immutable revision; PR head is separate.'
+    if name == 'prepare_pr_checkout' and re.fullmatch(_SHA, data.get('local_head_at_setup', '')):
+        revision = data['local_head_at_setup']
+        kind, summary = 'revision', 'Local checkout HEAD verified during PR preparation.'
     if name == 'git_clone':
         # Native git_clone verifies HEAD before emitting this receipt. Do not
         # infer a revision from requested arguments or arbitrary clone logs.
@@ -1034,6 +1093,16 @@ def observe_tool_result(name, arguments, output, call_id):
         if clone and isinstance(requested, str) and clone[1].lower() == requested.lower():
             revision = clone[1].lower()
             exit_code, kind, summary = 0, 'revision', 'Git clone HEAD verified against the requested commit.'
+    if name == 'mcp__sonarqube__search_sonar_issues_in_projects' and not error and isinstance(data.get('issues'), list):
+        issues = sorted((issue['key'], str(issue.get('status', '')), str(issue.get('severity', '')))
+                        for issue in data['issues'] if isinstance(issue, dict) and isinstance(issue.get('key'), str))
+        if len(issues) == len(data['issues']):
+            paging = data.get('paging')
+            total = paging.get('total') if isinstance(paging, dict) else data.get('total')
+            if type(total) is not int:
+                total = len(issues)
+            digest = hashlib.sha256(json.dumps(issues).encode()).hexdigest()
+            kind, summary = 'sonar_issues', f'Sonar issues: total={total}, page={digest}'
     if name == 'pr_readiness' and not error:
         criteria = data.get('criteria', {})
         scope = arguments.get('coverage_scope')
@@ -1229,7 +1298,7 @@ def evidence_event(message):
     value = event.get('receipt') if isinstance(event, dict) and event.get('event') == 'work_evidence' else None
     if not isinstance(value, dict) or value.get('source') != 'tool_result':
         return None
-    if value.get('kind') not in {'commit','publication','revision','checks','ci','blocker','pr_readiness'} or value.get('status') not in {'observed','passed','failed','unknown'}:
+    if value.get('kind') not in {'commit','publication','revision','checks','ci','blocker','pr_readiness','sonar_issues'} or value.get('status') not in {'observed','passed','failed','unknown'}:
         return None
     result = {}
     for key, size in (('callId',128),('tool',160),('kind',32),('status',32),('source',32),

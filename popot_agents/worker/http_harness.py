@@ -12,6 +12,7 @@ import sys
 import shutil
 import time
 import uuid
+from collections.abc import Generator
 from copy import deepcopy
 from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
@@ -27,10 +28,11 @@ from popot_agents.telemetry import payload_attributes, safe_value, sensitive_val
 from popot_agents.tools import (
     TOOL_SCHEMAS, READ_CHILD_ARTIFACT_SCHEMA, COPY_CHILD_ARTIFACT_SCHEMA, SavedToolOutputUnavailable, ToolExecutionError,
     ToolInputError, execute_tool, save_tool_output, safe_tool_env, export_artifacts, read_repository_context,
+    prepare_pr_checkout, pr_tree_digest, same_clone_origin,
 )
 from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, artifact_error_message, validate_artifacts
 from popot_agents.repository_handoff import bundle_from_artifacts
-from popot_agents.work_evidence import executed_commands, observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head, last_clean_checkout
+from popot_agents.work_evidence import pr_progress_keys, comparable_tool_output, executed_commands, observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head, last_clean_checkout
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
 from popot_agents.workflow_config import final_answer_reserve, repository_handoff_reserve, role_policy, tool_round_threshold
 from .context import (HISTORY_BUDGET_CHARS, compact_history, compact_tool_results, upsert_context,
@@ -47,6 +49,7 @@ from .verification import (observed_revision, acceptance_revision, requested_pul
 from .turn_memory import TurnMemory, parse_summary
 from .final_result import RESULT_SCHEMA, evidence_transcript, parse_result, retained_receipts, without_format_repairs
 from .review_progress import ReviewProgress, NAME as REVIEW_CHECKPOINT, SCHEMA as REVIEW_SCHEMA
+from .pi_harness import ModelReply, ModelRequest, run_pi
 
 
 _GITHUB_HOSTS = {'github.com', 'www.github.com'}
@@ -77,7 +80,7 @@ _GIT_INSPECTIONS = {
 def _shell_inspection_key(arguments):
     """Recognize simple Git inspections without treating opaque shell work as a read."""
     command = arguments.get('command')
-    directory = arguments.get('directory', '.')
+    directory = arguments.get('directory', arguments.get('workdir', '.'))
     if not isinstance(command, str) or not isinstance(directory, str) or re.search(r'[|<>$`\\&()]', command.replace('&&', '')):
         return None
     steps = []
@@ -213,6 +216,12 @@ class _ModelRequestError(RuntimeError):
         self.http_status = http_status
 
 
+class _ProviderDnsBlocked(_ModelRequestError):
+    def __init__(self):
+        super().__init__('Provider hostname could not be resolved after the recovery attempt',
+                         retryable=False, http_status=502)
+
+
 def _attempt_timeout(remaining_seconds, retry_deadline, failure):
     try:
         remaining = remaining_seconds() or 0
@@ -240,6 +249,42 @@ def _retry_after_seconds(exc):
         return max(0, parsedate_to_datetime(hint).timestamp() - time.time())
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def _request_memory_summary(call, model, dataset, attempt, deadline):
+    """Retry transient generation failures once, sharing one deadline across attempts."""
+    for transport_attempt in (1, 2):
+        timeout = min(MEMORY['timeouts']['memory_summary_seconds'], deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError('Memory summary deadline exceeded')
+        request_id = uuid.uuid4().hex
+        call.add_header('X-Popot-Request-Id', request_id)
+        select_worker_model(model)
+        _trace('memory_summary_request', attempt=attempt, transport_attempt=transport_attempt, request_id=request_id)
+        try:
+            with request.urlopen(call, timeout=timeout) as response:
+                extraction = json.load(response)
+                if isinstance(extraction, dict):
+                    worker_model_response(getattr(response, 'headers', None), extraction.get('model'),
+                                          request_id=request_id)
+                return extraction
+        except (OSError, IncompleteRead) as exc:
+            delay = 0.5
+            if isinstance(exc, error.HTTPError):
+                reason = f'http_{exc.code}'
+                delay = max(delay, _retry_after_seconds(exc) or 0)
+                exc.close()
+                if (exc.headers or {}).get('X-Popot-DNS') == 'blocked' or exc.code not in {429, 502, 503, 504}:
+                    raise
+            elif isinstance(getattr(exc, 'reason', exc), (ConnectionResetError, TimeoutError, IncompleteRead)):
+                cause = getattr(exc, 'reason', exc)
+                reason = 'connection_reset' if isinstance(cause, ConnectionResetError) else type(cause).__name__
+            else:
+                raise
+            if transport_attempt == 2 or deadline - time.monotonic() - delay < RUNTIME['timeouts']['min_turn_seconds']:
+                raise
+            _trace('memory_summary_retry', dataset=dataset, reason=reason, delay_seconds=delay)
+            time.sleep(delay)
 
 
 def _model_transport_failure(exc, timeout, started_at, configured_attempts, event):
@@ -280,6 +325,8 @@ def _model_attempt(call, timeout, configured_attempts, messages, schemas, model,
         retry_after = _retry_after_seconds(exc)
         exc.close()
         _trace('model_http_error', status=status, **event)
+        if (exc.headers or {}).get('X-Popot-DNS') == 'blocked':
+            return None, _ProviderDnsBlocked(), False
         return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
             retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
     except ConnectionResetError:
@@ -382,13 +429,13 @@ def _checkpoint_matches_run(state, run_context):
 @worker_model_scope()
 def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
              *, extra_tools: dict | None = None, timeout_seconds: float | None = None,
-             state: dict | None = None, discovery_cache=None, run_context=None) -> str:
+             state: dict | None = None, discovery_cache=None, run_context=None, use_pi: bool = False) -> str:
     turn_timeout = _turn_budget(timeout_seconds)
     messages = [{'role': 'user', 'content': task}] if isinstance(task, str) else list(task)
     memory_context = _memory_messages(messages, run_context)
     role_config = prepare_role_config(role_config)
     deadline = None
-    if timeout_seconds is not None or role_config.get('harness2', {}).get('enabled'):
+    if use_pi or timeout_seconds is not None or role_config.get('harness2', {}).get('enabled'):
         deadline = time.monotonic() + turn_timeout
     # Login and session creation can each consume one request before the model runs.
     memory = TurnMemory(role_config, memory_context, session_request_limit=turn_timeout / 4)
@@ -400,9 +447,18 @@ def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             from .harness2 import refine_role
             role_config = refine_role(messages, role_config, deadline=deadline,
                                       tool_names=list(extra_tools or {}))
-        answer = _run_http(task, role_config, extra_tools=extra_tools, memory=memory,
-                           deadline=deadline, turn_timeout=turn_timeout, state=state, discovery_cache=discovery_cache,
-                           run_context=run_context)
+        steps = _run_http(task, role_config, extra_tools=extra_tools, memory=memory,
+                          deadline=deadline, turn_timeout=turn_timeout, state=state, discovery_cache=discovery_cache,
+                          run_context=run_context, use_pi=use_pi)
+        if use_pi:
+            answer = run_pi(steps, deadline)
+        else:
+            try:
+                next(steps)
+            except StopIteration as completed:
+                answer = completed.value
+            else:
+                raise RuntimeError('HTTP harness unexpectedly requested Pi scheduling')
         success = memory.run_complete
         return answer
     except Exception as exc:
@@ -415,7 +471,8 @@ def run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
 
 def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
              *, extra_tools: dict | None = None, memory=None, deadline=None, turn_timeout=None,
-             state: dict | None = None, discovery_cache=None, run_context=None) -> str:
+             state: dict | None = None, discovery_cache=None, run_context=None,
+             use_pi: bool = False) -> Generator[ModelRequest | ModelReply | str, None, str]:
     base_url = os.environ.get("HARNESS_BASE_URL", "").rstrip("/")
     model = os.environ.get("HARNESS_MODEL", "")
     if not base_url.startswith(("http://", "https://")) or not model:
@@ -448,6 +505,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                'tools': (role_config or {}).get('tools', []),
                'permissions': (role_config or {}).get('permissions', {}),
                'coordination': (role_config or {}).get('coordination', {}),
+               'engine': 'pi' if use_pi else 'http',
                'turn_timeout_seconds': turn_timeout, 'runtime': RUNTIME,
                'resuming': bool(state), 'run_id': (run_context or {}).get('run_id')}))
 
@@ -474,6 +532,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     recovery_limit = role_policy(role_config, stored=True)['max_child_recoveries']
     resuming = bool(_checkpoint_matches_run(state, run_context) and
                     state.get('outcome', {}).get('status') in {'partial', 'blocked', 'failed'})
+    # Older checkpoints may contain unpublished work in a manually chosen checkout.
+    auto_checkout = resuming and state.get('auto_pr_checkout') is True
+    checkout = None
     repairing_checkpoint = bool(resuming and state.get('outcome', {}).get('reason') == 'invalid_final_result')
     included_intervention_ids = set(state.get('included_intervention_ids', [])) if resuming else set()
     delivered_intervention_ids = set(state.get('intervention_ids', [])) if resuming else set()
@@ -623,6 +684,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     child_recoveries = dict(state.get('child_recoveries', {})) if resuming else {}
     resolved_delegations = child_results.resolved
     tool_evidence = list(state.get('tool_evidence', [])) if resuming else []
+    pr_observations = set(state.get('pr_observations', [])) if resuming else set()
     saved_artifacts = {a['name']: a for a in state.get('outcome', {}).get('artifacts', [])} if resuming else {}
     delegated_work_finished = False
     schemas.extend(item["schema"] for item in extra_tools.values())
@@ -689,6 +751,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     chat_id = os.environ.get('HARNESS_CHAT_ID','')
     if len(chat_id)==16 and all(c in '0123456789abcdef' for c in chat_id):
         headers['X-Popot-Session-Id'] = chat_id
+        headers['X-Popot-Root-Session-Id'] = chat_id
+        headers['X-Popot-Run-Id'] = (run_context or {}).get('run_id') or uuid.uuid4().hex
     if (run_context or {}).get('run_id'):
         headers['X-Popot-Run-Id'] = run_context['run_id']
     if (run_context or {}).get('root_session_id'):
@@ -726,6 +790,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
     structural_blocker = None
     correction_blocker = None
     correction_children = {}
+    correction_field = 'session_id'
+    delegation_retry_role = None
     requested_wait = None
     incomplete_results = 0
     coordinator_write_rounds = 0
@@ -741,6 +807,19 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return {**{sid: child.get('role') for sid, child in completed_delegations.items()},
                 **{child['session_id']: child.get('role') for child in failed_delegations.values()
                    if isinstance(child.get('session_id'), str)}}
+
+    def delegation_sessions():
+        return {**{sid: child['role'] for sid, child in completed_delegations.items()
+                   if child.get('stage') != 'pr_readiness' and can_delegate_child(child)},
+                **{child['session_id']: child['role'] for child in failed_delegations.values()
+                   if isinstance(child.get('session_id'), str) and child.get('resumable')
+                   and not child.get('pending') and not child.get('continuation_unavailable')
+                   and can_delegate_child(child)}}
+
+    def replacement_sessions():
+        return {child['session_id']: child['role'] for child in failed_delegations.values()
+                if isinstance(child.get('session_id'), str) and not child.get('resumable')
+                and not child.get('pending') and can_delegate_child(child)}
 
     def work_seconds():
         budget = remaining_seconds() - final_reserve
@@ -790,32 +869,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         summary_body.update(reasoning_effort='none', temperature=0)
                     summary_call = request.Request(f"{base_url}/chat/completions",
                         data=json.dumps(summary_body).encode(), headers=headers, method="POST")
-                    # A summary request may be repeated after a reset; never repeat a memory write or task.
-                    summary_deadline = time.monotonic() + min(
-                        MEMORY["timeouts"]["memory_summary_seconds"],
-                        budget - MEMORY["timeouts"]["memory_capture_margin_seconds"])
-                    transport_attempt = 0
-                    while True:
-                        summary_id = uuid.uuid4().hex
-                        summary_call.add_header('X-Popot-Request-Id', summary_id)
-                        select_worker_model(model)
-                        _trace('memory_summary_request', attempt=attempt + 1, request_id=summary_id)
-                        try:
-                            with request.urlopen(summary_call,
-                                    timeout=max(.1, summary_deadline - time.monotonic())) as response:
-                                extraction = json.load(response)
-                                if isinstance(extraction, dict):
-                                    worker_model_response(getattr(response, 'headers', None), extraction.get('model'),
-                                                          request_id=summary_id)
-                            break
-                        except ConnectionResetError:
-                            remaining = summary_deadline - time.monotonic()
-                            if transport_attempt or remaining < 2:
-                                raise
-                            _trace('memory_summary_retry', dataset=memory.dataset,
-                                   reason='connection_reset')
-                            time.sleep(min(.5, remaining / 4))
-                            transport_attempt = 1
+                    summary_deadline = deadline - MEMORY['timeouts']['memory_capture_margin_seconds']
+                    extraction = _request_memory_summary(summary_call, model, memory.dataset, attempt + 1,
+                                                         summary_deadline)
                     memory.record_usage(extraction)
                     retry_reason = 'invalid_summary_shape'
                     try:
@@ -845,7 +901,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 memory.save(summary, task_status=status)
             except Exception as exc:
                 memory.capture_failed(exc, phase=phase)
-                _trace('memory_capture_failed', dataset=memory.dataset, phase=phase, error_type=type(exc).__name__)
+                _trace('memory_capture_failed', dataset=memory.dataset, phase=phase, error_type=type(exc).__name__,
+                       **({'http_status': exc.code} if isinstance(exc, error.HTTPError) else {}))
 
     def scoped_assessment(receipts, target):
         if not requirements:
@@ -872,6 +929,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             scope = requested_pull_request(user_context)
             if isinstance(scope, dict):
                 receipt.update(scope)
+        if requirements and requirements.get('repair'):
+            pr_observations.update(pr_progress_keys([receipt]))
         tool_evidence[:] = retain_evidence(tool_evidence, receipt)
         _trace('work_evidence', receipt={k:v for k,v in receipt.items() if k != 'command'})
 
@@ -1096,12 +1155,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if resolved_delegations:
             outcome['resolved_delegations'] = resolved_delegations
         try:
-            checkout = export_revision = None
+            checkout_head = export_revision = None
             if repository_handoff and reason != 'child_pending':
                 if status != 'completed':
                     # An unfinished implementation can be ahead of the published PR.
-                    checkout = latest_checkout_head(tool_evidence)
-                export_revision = checkout or outcome.get('revision')
+                    checkout_head = latest_checkout_head(tool_evidence)
+                export_revision = checkout_head or outcome.get('revision')
             repository_export = {'repository_revision': export_revision} if export_revision else {}
             if export_revision and isinstance(pull_request, dict):
                 # A push from a shallow clone may leave no remote-tracking branch for the PR.
@@ -1118,10 +1177,10 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     raise
                 outcome.setdefault('warnings', []).append(str(exc))
                 exported = export_artifacts(timeout_seconds=max(0, export_deadline - time.monotonic()))
-            if checkout and checkout != outcome.get('revision'):
+            if checkout_head and checkout_head != outcome.get('revision'):
                 try:
-                    if bundle_from_artifacts(exported, checkout):
-                        outcome['revision'] = checkout
+                    if bundle_from_artifacts(exported, checkout_head):
+                        outcome['revision'] = checkout_head
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ArtifactError('repository_handoff') from exc
             current = {a['name']: a for a in validate_artifacts(exported)}
@@ -1183,6 +1242,17 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                           'outcome': outcome}
             if status == 'completed':
                 checkpoint['completed_delegations'] = {}
+            if requirements and requirements.get('repair'):
+                checkpoint.update(pr_repair=True, pr_observations=sorted(pr_observations |
+                    pr_progress_keys(child_results.observations())))
+                if checkout and status == 'partial':
+                    digest = pr_tree_digest(checkout['directory'], remaining_or_none())
+                    if digest:
+                        checkpoint['pr_tree'] = digest
+                    elif resuming and state.get('pr_tree'):
+                        checkpoint['pr_tree'] = state['pr_tree']
+            if auto_checkout:
+                checkpoint['auto_pr_checkout'] = True
             if run_id:
                 checkpoint['run_id'] = run_id
             if requested_wait:
@@ -1390,14 +1460,39 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return save_result(status + ('\n\n' + answer.strip() if answer else ''),
                            'blocked' if blocked_child or rate_limited or tool_loop_detected or output_read_loop else 'partial', reason, report)
 
+    def interrupted_pi(detail):
+        _trace('turn_partial', reason='pi_interrupted', error=detail)
+        # Complete the assistant/tool exchange for providers that reject a
+        # checkpoint with missing tool results. Existing results stay intact.
+        completed_calls = set()
+        for item in reversed(messages):
+            if item.get('role') == 'tool':
+                completed_calls.add(item.get('tool_call_id'))
+                continue
+            for call in item.get('tool_calls') or []:
+                call_id = call.get('id') if isinstance(call, dict) else None
+                if isinstance(call_id, str) and call_id not in completed_calls:
+                    messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': json.dumps({
+                        'isError': True, 'executed': False, 'error': 'Pi stopped before dispatching this tool.'})})
+            break
+        report = {'evidence': report_receipts() if state is not None else [], 'errors': [detail],
+                  'remaining_work': ['Resume from the saved evidence and reconcile prior effects before repeating writes.']}
+        if any(value.get('pending') for value in failed_delegations.values()):
+            return wait_for_children(report=report)
+        return save_result(detail, 'partial', 'pi_interrupted', report)
+
     def include_interventions():
-        nonlocal requirements
+        nonlocal requirements, checkout
         for item in _pending_interventions():
             if item['id'] not in included_intervention_ids:
                 messages.append({'role': 'user', 'content': item['message']})
                 user_context.append({'role': 'user', 'content': item['message']})
                 user_updates[item['id']] = item['message']
                 requirements = pr_requirements(user_context)
+                if checkout and (not requirements or not requirements.get('repair')
+                                 or requirements['repository'] != checkout['repository']
+                                 or requirements['pullRequest'] != checkout['pull_request']):
+                    checkout = None
                 included_intervention_ids.add(item['id'])
                 _trace('intervention_included', intervention_id=item['id'])
     def completion(round_number, final):
@@ -1419,6 +1514,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                    budget_chars=RUNTIME['model']['context_tool_budget_chars'],
                    history_budget_chars=HISTORY_BUDGET_CHARS)
         request_messages = without_past_reasoning(messages) if sophea_qwen and not final else messages
+        if checkout and not final:
+            request_messages = [*request_messages, {'role': 'system', 'content':
+                render_prompt('tools/pr_checkout', checkout=json.dumps(checkout))}]
         if review_progress and review_progress.snapshot and not final:
             request_messages = [*request_messages, {'role': 'system', 'content': review_progress.focus()}]
         if review_progress and review_progress.due and not final:
@@ -1477,12 +1575,17 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             request_messages = [*request_messages, {'role': 'user', 'content':
                 render_prompt('workflow/child_checks', checks=json.dumps(brief, ensure_ascii=False))}]
         if correction_children and not final:
+            action = ('Resume an existing child with concrete instructions for the remaining work.'
+                      if correction_field == 'session_id' else
+                      'Explicitly replace one non-resumable child. Use the retained evidence and require the '
+                      'replacement to verify previous effects before performing only the remaining work.')
             request_messages = [*request_messages, {'role': 'system', 'content':
-                'Resume one of these existing child sessions with delegate_task and concrete instructions '
-                'for the remaining work. Copy the session_id and matching role. Preserve user authorization '
-                'and reconcile any previous external effects. Available session_id to role mapping: '
+                action + f' Call delegate_task with the matching role and {correction_field}. '
+                'Preserve user authorization and reconcile any previous external effects. Available ID to role mapping: '
                 + json.dumps(correction_children)}]
-        body = {"model": model, "messages": request_messages, **model_parameters}
+        wire_messages = [{k: v for k, v in msg.items() if k != '_ax_progress_receipt'}
+                         if '_ax_progress_receipt' in msg else msg for msg in request_messages]
+        body = {"model": model, "messages": wire_messages, **model_parameters}
         if sophea_qwen and body.get('reasoning_effort') in {'high', 'xhigh', 'max'}:
             if final or (role_config.get('_ax_role') == 'planner' and body['reasoning_effort'] == 'high'):
                 body['reasoning_effort'] = 'low'
@@ -1504,14 +1607,26 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             if schema['function']['name'] == 'delegate_task':
                 parameters = schema['function']['parameters']
                 properties = parameters['properties']
-                sessions = sorted(correction_children or child_sessions())
                 if correction_children:
                     properties['role']['enum'] = sorted(set(correction_children.values()))
-                    parameters['required'].append('session_id')
-                if sessions and 'session_id' in properties:
-                    properties['session_id']['enum'] = sessions
+                    parameters['required'].append(correction_field)
+                    candidates_by_field = {correction_field: correction_children}
                 else:
-                    properties.pop('session_id', None)
+                    if delegation_retry_role:
+                        properties['role']['enum'] = [delegation_retry_role]
+                    candidates_by_field = {'session_id': delegation_sessions(),
+                                           'replaces_session_id': replacement_sessions()}
+                for field in ('session_id', 'replaces_session_id'):
+                    candidates = candidates_by_field.get(field, {})
+                    sessions = {sid: role for sid, role in candidates.items() if role in properties['role']['enum']}
+                    if sessions and field in properties:
+                        properties[field]['enum'] = sorted(sessions)
+                        properties[field]['description'] = (
+                            properties[field].get('description', '') +
+                            ' Use an ID for the matching role. Session ID to role: ' +
+                            json.dumps(sessions, sort_keys=True))
+                    else:
+                        properties.pop(field, None)
                 dependencies = sorted(sid for sid, child in completed_delegations.items()
                     if (child.get('outcome') or {}).get('status') == 'completed')
                 if dependencies and 'depends_on' in properties:
@@ -1583,6 +1698,25 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         return save_result(detail, 'partial', 'pr_assessment_unavailable', {
             'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
 
+    permissions = role_config.get('permissions', {})
+    can_prepare_checkout = (repository_handoff and (not resuming or auto_checkout) and 'git_clone' in allowed
+                            and permissions.get('internet') is True and permissions.get('workspace') == 'persistent'
+                            and not repairing_checkpoint)
+    if can_prepare_checkout:
+        include_interventions()
+    if can_prepare_checkout and requirements and requirements.get('repair'):
+        auto_checkout = True
+        try:
+            checkout = prepare_pr_checkout(requirements['repository'], requirements['pullRequest'],
+                                           (run_context or {}).get('target_revision'), tool_seconds())
+            _trace('pr_checkout_ready', **checkout)
+            record_receipt(observe_tool_result('prepare_pr_checkout', {}, json.dumps(checkout), turn_id))
+        except (ToolInputError, ToolExecutionError, OSError) as exc:
+            detail = redact_text(str(exc))
+            _trace('pr_checkout_unavailable', error=detail)
+            return save_result(detail, 'blocked', 'pr_checkout_unavailable', {
+                'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
+
     max_tool_rounds = role_config.get('max_tool_rounds', RUNTIME['model']['default_max_tool_rounds'])
     submission_budget = 10 if run_context is not None else 60
     for round_number in range(1, max_tool_rounds + 3):
@@ -1608,10 +1742,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             or output_read_loop or review_progress and review_progress.finished
                             or unchanged_read_rounds >= _MAX_UNCHANGED_READ_ROUNDS
                             or round_number > max_tool_rounds or budget_final)
+        if use_pi:
+            yield ModelRequest(interrupted_pi)
         try:
             try:
                 result = completion(round_number, forced_final)
             except (_FinalAnswerRequired, _ModelRequestError) as exc:
+                if isinstance(exc, _ProviderDnsBlocked):
+                    raise
                 if isinstance(exc, _ModelRequestError):
                     rate_limited = str(exc) == 'model endpoint returned HTTP 429'
                     if rate_limited or exc.retry_after or remaining_or_none() is None:
@@ -1625,6 +1763,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     _trace('model_final_fallback', round=round_number, reason=model_failure)
                 forced_final = True
                 result = completion(round_number, True)
+        except _ProviderDnsBlocked as exc:
+            detail = str(exc)
+            _trace('turn_blocked', reason='provider_dns_unavailable')
+            return save_result(detail, 'blocked', 'provider_dns_unavailable', {
+                'evidence': report_receipts() if state is not None else [], 'errors': [detail],
+                'remaining_work': ['Restore provider DNS and resume from the saved checkpoint.']})
         except RuntimeError as exc:
             deadline_exhausted = 'deadline exceeded' in str(exc)
             retryable_final_failure = forced_final and (
@@ -1638,6 +1782,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                        **({'error': model_failure} if isinstance(exc, _ModelRequestError) else {}))
                 return partial_answer()
             raise
+        delegation_retry_role = None
         memory.record_usage(result)
         if time.monotonic() >= deadline:
             _trace('turn_partial', reason='turn_deadline_exhausted', round=round_number)
@@ -1658,6 +1803,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if calls and forced_final:
             _trace('turn_partial', reason='final_model_requested_tools', round=round_number)
             return partial_answer()
+        if use_pi:
+            yield ModelReply(len(calls))
         if calls:
             if review_progress:
                 review_progress.rounds += 1
@@ -1679,18 +1826,24 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     _trace('turn_partial', reason='turn_deadline_exhausted',
                            round=round_number)
                     return partial_answer()
-                if output_read_loop and isinstance(tool_call, dict) and isinstance(tool_call.get('id'), str):
-                    messages.append({'role': 'tool', 'tool_call_id': tool_call['id'], 'content': json.dumps({
-                        'isError': True, 'executed': False,
-                        'error': 'Tools stopped after repeated output-read errors; return the final report.'})})
-                    _trace('tool_skipped', round=round_number, call_id=tool_call['id'], reason='output_read_loop')
-                    continue
-                if correction_dispatched and isinstance(tool_call, dict) and isinstance(tool_call.get('id'), str):
-                    messages.append({'role': 'tool', 'tool_call_id': tool_call['id'], 'content': json.dumps({
-                        'isError': True, 'executed': False,
-                        'error': 'This correction round already submitted one child continuation.'})})
-                    _trace('tool_skipped', round=round_number, call_id=tool_call['id'], reason='child_continuation_submitted')
-                    continue
+                if isinstance(tool_call, dict) and isinstance(tool_call.get('id'), str):
+                    skip_reason = skip_detail = None
+                    if use_pi and result['choices'][0].get('finish_reason') == 'length':
+                        skip_reason = 'truncated_arguments'
+                        skip_detail = 'The response hit the token limit. Reissue the tool call with complete arguments.'
+                    elif output_read_loop:
+                        skip_reason = 'output_read_loop'
+                        skip_detail = 'Tools stopped after repeated output-read errors; return the final report.'
+                    elif correction_dispatched:
+                        skip_reason = 'child_continuation_submitted'
+                        skip_detail = 'This correction round already submitted one child continuation.'
+                    if skip_reason:
+                        skipped = json.dumps({'isError': True, 'executed': False, 'error': skip_detail})
+                        messages.append({'role': 'tool', 'tool_call_id': tool_call['id'], 'content': skipped})
+                        _trace('tool_skipped', round=round_number, call_id=tool_call['id'], reason=skip_reason)
+                        if use_pi:
+                            yield skipped
+                        continue
                 name = None
                 arguments = {}
                 delegation_key = None
@@ -1699,6 +1852,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 delegation_scope = 'subtask'
                 continuation_args = None
                 replacements = []
+                invalid_child_session = False
                 review_action = None
                 unavailable_tool = False
                 tool_started_at = time.monotonic()
@@ -1722,12 +1876,21 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         raise ToolInputError("tool arguments must be valid JSON encoding an object") from exc
                     if not isinstance(arguments, dict):
                         raise ToolInputError("tool arguments must be an object")
+                    if checkout and name == 'bash' and not {'directory', 'workdir'} & arguments.keys():
+                        arguments['directory'] = checkout['directory']
+                    if (checkout and name == 'git_clone' and 'commit_sha' not in arguments
+                            and arguments.get('directory') != checkout['directory']
+                            and isinstance(arguments.get('url'), str)
+                            and same_clone_origin(arguments['url'], 'https://github.com/' + checkout['repository'])):
+                        arguments['commit_sha'] = checkout['pr_head_at_setup']
                     if correction_children:
-                        session = arguments.get('session_id')
-                        if (name != 'delegate_task' or not isinstance(session, str)
+                        session = arguments.get(correction_field)
+                        if (name != 'delegate_task' or correction_dispatched or not isinstance(session, str)
                                 or session not in correction_children or arguments.get('role') != correction_children[session]
-                                or 'replaces_session_id' in arguments or arguments.get('stage', 'subtask') != 'subtask'):
-                            raise ToolInputError('Use this correction round to resume one listed child with its existing session_id.')
+                                or any(field in arguments and field != correction_field
+                                       for field in ('session_id', 'replaces_session_id'))
+                                or arguments.get('stage', 'subtask') != 'subtask'):
+                            raise ToolInputError(f'Use this correction round to delegate once with a listed {correction_field}.')
                     check_publication_owner(name, arguments, run_context)
                     if checkpoint_checks and name == 'bash' and any(
                             full_pytest(command) for command in executed_commands(arguments.get('command'))):
@@ -1829,6 +1992,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             session_id = arguments.get('session_id')
                             if 'session_id' in arguments and (not isinstance(session_id, str)
                                     or child_sessions().get(session_id) != arguments['role']):
+                                invalid_child_session = True
+                                delegation_retry_role = arguments['role']
+                                eligible_replacements = replacement_sessions()
+                                replacements = [{'role': child['role'], 'replaces_session_id': child['session_id']}
+                                    for child in failed_delegations.values()
+                                    if child.get('role') == delegation_retry_role
+                                    and child.get('continuation_unavailable')
+                                    and child.get('session_id') in eligible_replacements]
                                 raise ToolInputError('session_id must identify a known direct child of the selected role. '
                                     'Copy its returned sessionId. Omit session_id entirely for a new task.')
                             continued_key = next((key for key, value in failed_delegations.items()
@@ -2102,7 +2273,11 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                                      'cannot proceed, return the saved evidence and blocker.')
                     elif replacements:
                         next_step = ('Read saved child evidence and check prior external effects. If replacement is needed, '
-                                     'select the matching role and replaces_session_id and delegate only the remaining work.')
+                                     'select the matching role and replaces_session_id and delegate only the remaining work. '
+                                     'Omit session_id when creating the replacement.')
+                    elif invalid_child_session:
+                        next_step = ('Use only a session_id listed for the chosen role. For a new task, omit session_id. '
+                                     'For a failed child whose sandbox is unavailable, choose a listed replaces_session_id.')
                     elif pending_review_missing:
                         next_step = ('Read get_reviews and get_review_comments for this PR before writing again. '
                                      'For a new finding, create or verify a pending draft on the current PR head '
@@ -2134,6 +2309,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                         error_payload["code"] = "child_continuation_required"
                         error_payload["executed"] = False
                         error_payload["required_arguments"] = continuation_args
+                    if invalid_child_session:
+                        error_payload["code"] = "invalid_child_session"
+                        error_payload["executed"] = False
                     if replacements:
                         error_payload["code"] = "child_replacement_required"
                         error_payload["executed"] = False
@@ -2230,7 +2408,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     record_receipt(receipt)
                 memory.observe(call_id, name, arguments, model_output)
                 if key := _inspection_key(name, arguments):
-                    round_reads.append((key, hashlib.sha256(output.encode()).digest()))
+                    round_reads.append((key, hashlib.sha256(comparable_tool_output(name, output).encode()).digest()))
+                if use_pi:
+                    yield model_output
             if len(round_reads) == len(calls):
                 unchanged = all(read_results.get(key) == digest for key, digest in round_reads)
                 unchanged_read_rounds = unchanged_read_rounds + 1 if unchanged else 0
@@ -2269,9 +2449,13 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     correction_children = {child['session_id']: child['role'] for child in failed_delegations.values()
                         if child.get('session_id') and child.get('resumable') and not child.get('continuation_unavailable')
                         and can_delegate_child(child)}
+                    if not correction_children:
+                        correction_children = replacement_sessions()
+                        correction_field = 'replaces_session_id'
                     if correction_children:
                         correction_blocker = unavailable_blocker
-                        _trace('tool_permission_recovery', round=round_number, child_sessions=sorted(correction_children))
+                        _trace('tool_permission_recovery', round=round_number, child_sessions=sorted(correction_children),
+                               session_field=correction_field)
                         continue
                 return blocked_tool_input(blocker)
             continue

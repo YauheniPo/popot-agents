@@ -31,6 +31,30 @@ class DiscoveryRetryTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_probe_uses_the_mcp_https_transport_after_resolving_dns(self):
+        async def run():
+            with patch.object(asyncio.get_running_loop(), 'getaddrinfo', new=AsyncMock(return_value=[])), \
+                    patch.object(asyncio, 'open_connection', side_effect=OSError('direct egress is unavailable')), \
+                    patch.object(mcp_client, '_discover_one', new=AsyncMock(return_value={'read': {}})):
+                return await mcp_client.probe_github(REMOTE)
+        result = asyncio.run(run())
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['tool_count'], 1)
+
+    def test_probe_attributes_dns_timeout_and_http_denial_without_private_text(self):
+        async def sample(dns_failure=None):
+            request = self.httpx.Request('POST', REMOTE['url'])
+            status = self.httpx.HTTPStatusError('test-secret', request=request,
+                                                response=self.httpx.Response(403, request=request))
+            with patch.object(asyncio.get_running_loop(), 'getaddrinfo', new=AsyncMock(side_effect=dns_failure)), \
+                    patch.object(mcp_client, '_discover_one', new=AsyncMock(side_effect=status)):
+                return await mcp_client.probe_github(REMOTE)
+        dns = asyncio.run(sample(TimeoutError('test-secret')))
+        self.assertEqual((dns['stage'], dns['reason']), ('dns', 'dns_timeout'))
+        denied = asyncio.run(sample())
+        self.assertEqual(denied['reason'], 'http_403')
+        self.assertNotIn('test-secret', str([dns, denied]))
+
     def test_optional_cognee_outage_does_not_hide_required_tools(self):
         async def discover(alias, config):
             if alias == 'cognee': raise RuntimeError('memory is offline')
@@ -96,6 +120,10 @@ class DiscoveryRetryTests(unittest.TestCase):
         self.assertEqual(sleep.await_count, 2)
         self.assertNotIn('test-secret', str(raised.exception))
         self.assertEqual(self.events[-1][0], 'mcp_discovery_failed')
+        fields = self.events[-1][1]
+        self.assertEqual((fields['reason'], fields['attempt']), ('connect_error', 3))
+        self.assertIn('elapsed_seconds', fields)
+        self.assertIn('stage', fields)
 
     def test_config_controls_attempt_limit_and_linear_backoff(self):
         for attempts in (1, 2, 4):

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 class SessionApiTests(unittest.TestCase):
     def test_first_project_session_creates_owned_dataset_before_recording(self):
-        app = SimpleNamespace(post=lambda _path: lambda handler: handler)
+        app = SimpleNamespace(post=lambda _path: lambda handler: handler, get=lambda _path: lambda handler: handler)
         manager = SimpleNamespace(add_agent_trace_step=AsyncMock())
         get_datasets = AsyncMock(return_value=[])
         create_dataset = AsyncMock(return_value=SimpleNamespace(id='project-id'))

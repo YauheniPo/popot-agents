@@ -409,6 +409,7 @@ class AxRunnerTests(unittest.TestCase):
             model="test-model",
             base_url="http://host.docker.internal:11434/v1",
             context="kind-popot-ax",
+            tool_mode=True,
         )
 
     def test_task_uses_existing_harness_without_credential_values(self):
@@ -425,6 +426,33 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual(env["HARNESS_SESSION_MODE"], "http")
         self.assertEqual(json.loads(env["HARNESS_ROLE_JSON"])["tools"], ["calculate"])
         self.assertNotIn("OPENROUTER_API_KEY", json.dumps(manifest))
+
+    def test_global_tool_mode_applies_to_saved_roles_within_their_permissions(self):
+        stored_role = {"tools": ["calculate"], "permissions": {"workspace": "persistent"},
+                       "mcpServers": {"git": {"tools": ["git_status"]}}}
+        with patch.dict(AX_CONFIG, {"tool_mode": False}):
+            runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url)
+        manifest = runner.task_manifest("0123456789abcdef", stored_role)
+        env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+        worker_role = json.loads(env["HARNESS_ROLE_JSON"])
+        self.assertIn("utc_time", worker_role["tools"])
+        self.assertIn("write_file", worker_role["tools"])
+        self.assertNotIn("bash", worker_role["tools"])
+        self.assertNotIn("git_clone", worker_role["tools"])
+        self.assertEqual(worker_role["permissions"], stored_role["permissions"])
+        self.assertEqual(worker_role["mcpServers"], stored_role["mcpServers"])
+        self.assertEqual(stored_role["tools"], ["calculate"])
+
+    def test_evals_and_harness2_probes_can_use_configured_tools_in_expanded_mode(self):
+        with patch.dict(AX_CONFIG, {"tool_mode": False}):
+            probe_runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url)
+            eval_runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url,
+                                        tool_mode=True)
+        role = {"tools": ["calculate"], "permissions": {"workspace": "persistent"}}
+        for runner, config in ((probe_runner, {**role, "_ax_harness2_probe": True}), (eval_runner, role)):
+            manifest = runner.task_manifest("0123456789abcdef", config)
+            env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+            self.assertEqual(json.loads(env["HARNESS_ROLE_JSON"])["tools"], ["calculate"])
 
     def test_only_tool_roles_request_privilege_drop_capabilities(self):
         for config in ({"tools": ["bash"]}, {"tools": ["write_file"]},

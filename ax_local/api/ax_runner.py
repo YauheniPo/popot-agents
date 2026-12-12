@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError
 from popot_agents.role_env import selected_role_env
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
+from popot_agents.tools import expand_local_tools
 from popot_agents.workflow_config import worker_turn_seconds
 from popot_agents.progress import is_progress_message, emit_progress, progress_observer, redact_text, format_progress
 from ax_local.config import AX_CONFIG
@@ -51,7 +52,8 @@ class AxAgentRunner:
                  context: str = AX_CONFIG["context"],
                  proxy_token: str | None = None, model_parameters: dict | None = None,
                  worker_queue: WorkerQueue | None = None,
-                 upstream_host: str | None = None, model_provider: str | None = None) -> None:
+                 upstream_host: str | None = None, model_provider: str | None = None,
+                 tool_mode: bool | None = None) -> None:
         if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", image):
             raise ValueError("AX worker image must be pinned by sha256 digest")
         if not context.startswith("kind-") or not re.fullmatch(r"[a-z0-9-]+", context):
@@ -66,6 +68,7 @@ class AxAgentRunner:
         self.upstream_host = upstream_host
         self.context = context
         self.snapshot_mode = AX_CONFIG['snapshot_mode']
+        self.tool_mode = AX_CONFIG['tool_mode'] if tool_mode is None else tool_mode
         self.proxy_token = proxy_token
         self.model_parameters = validate_model_parameters(
             {} if model_parameters is None else model_parameters, 'model_parameters')
@@ -118,6 +121,8 @@ class AxAgentRunner:
         if not re.fullmatch(SESSION_ID_RE, chat_id):
             raise ValueError("invalid session ID")
         role_config = role_config or {}
+        if self.tool_mode is False and not role_config.get('_ax_harness2_probe'):
+            role_config = {**role_config, 'tools': expand_local_tools(role_config)}
         # Server bookkeeping can exceed AX's 32 KiB per-env-value limit. The
         # worker receives its task/checkpoint over the control socket instead.
         worker_role = {key: value for key, value in role_config.items()
@@ -917,6 +922,12 @@ class AxChat:
         except OSError:
             self.probe_issue = "AX ssh OS error"
             return False
+
+    def probe_github(self):
+        result = self.runner.remote(self.container_name, {'action': 'probe_github'}, timeout=30)
+        if type(result.get('ok')) is not bool:
+            raise AgentRunError('GitHub MCP probe returned no result')
+        return result
 
     def get_checkpoint(self) -> dict:
         return json.loads(json.dumps(self._checkpoint))

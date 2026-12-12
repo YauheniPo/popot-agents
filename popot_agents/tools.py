@@ -5,6 +5,7 @@ import json
 import operator
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from popot_agents.runtime_config import RUNTIME
+from popot_agents.progress import trace_event
 from popot_agents.role_env import validate_role_env_names, selected_role_env
 
 WORKSPACE_ROOT = Path(os.getenv("TOOL_WORKSPACE_ROOT", "/workspace"))
@@ -131,6 +133,18 @@ TOOL_SCHEMAS['read_tool_output'] = _tool(
     {**TOOL_SCHEMAS['read_file']['function']['parameters']['properties'],
      'path': {'type': 'string', 'pattern': r'^\.tool-results/[a-f0-9]{32}\.txt$'}}, ['path'])
 
+
+def expand_local_tools(role):
+    """Expand the local tool list within the role's sandbox permissions."""
+    permissions = role.get('permissions', {})
+    local = set(TOOL_SCHEMAS) - {'git_clone', 'download_file', 'pr_readiness'}
+    if permissions.get('workspace') != 'persistent':
+        local &= {'calculate', 'utc_time'}
+    if permissions.get('shell') is not True:
+        local -= {'bash', 'run_checks'}
+    return sorted(set(role.get('tools', [])) | local)
+
+
 READ_CHILD_ARTIFACT_SCHEMA = _tool(
     'read_child_artifact', 'Read an exported text artifact already received from a direct child. '
     'Use its returned name and optional source session_id; this does not read child files or internal logs.',
@@ -232,7 +246,7 @@ def _run_command(command: list[str],
     return f"exit_code={process.returncode}\n{snippet}"
 
 
-def _same_clone_origin(origin: str, url: str) -> bool:
+def same_clone_origin(origin: str, url: str) -> bool:
     if origin == url:
         return True
     pattern = r'https://github\.com/([a-z0-9-]+/[a-z0-9_.-]+)'
@@ -242,7 +256,7 @@ def _same_clone_origin(origin: str, url: str) -> bool:
                 and stored[1].lower().removesuffix('.git') == requested[1].lower().removesuffix('.git'))
 
 
-def _existing_checkout(destination: Path, url: str, commit: str | None, deadline: float) -> str:
+def _checkout_head(destination: Path, url: str, deadline: float) -> str:
     def read_git(*args):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -254,16 +268,120 @@ def _existing_checkout(destination: Path, url: str, commit: str | None, deadline
     if not destination.is_dir() or read_git('rev-parse', '--show-toplevel') != str(destination):
         raise ToolInputError('Clone destination already exists and is not the root of a Git checkout.'
                              + use_another_directory)
-    if not _same_clone_origin(read_git('config', '--local', '--get-all', 'remote.origin.url'), url):
+    if not same_clone_origin(read_git('config', '--local', '--get-all', 'remote.origin.url'), url):
         raise ToolInputError('Clone destination already exists with a different origin.' + use_another_directory)
     head = read_git('rev-parse', '--verify', 'HEAD')
     if not re.fullmatch(r'[a-f0-9]{40}', head):
         raise ToolInputError('Clone destination already exists without a verified HEAD.' + use_another_directory)
+    return head
+
+
+def _existing_checkout(destination: Path, url: str, commit: str | None, deadline: float) -> str:
+    head = _checkout_head(destination, url, deadline)
     if commit and head != commit:
         raise ToolInputError(f'Clone destination already exists with a different HEAD ({head}).'
-                             + use_another_directory)
+                             ' Choose a different directory name or inspect the existing checkout.')
     actual = f'verified_commit={head}' if commit else f'local_head={head} (not fetched)'
     return f'reused checkout at {destination}\n{actual}\nexit_code=0\n{head}\n'
+
+
+def pr_tree_digest(directory, remaining):
+    """Hash tracked changes and nonignored new files as the tool user; never export contents."""
+    if not remaining:
+        return None
+    script = r'''
+set -eo pipefail
+{
+    git rev-parse HEAD
+    git diff --binary --no-ext-diff --no-textconv HEAD --
+    git ls-files --others --exclude-standard -z | while IFS= read -r -d '' path; do
+        printf '%s\0' "$path"
+        if [[ -L "$path" ]]; then readlink "./$path"
+        elif [[ -f "$path" ]]; then git hash-object --no-filters -- "$path"
+        fi
+    done
+} | git hash-object --stdin
+'''
+    try:
+        output = _run_command(['bash', '-c', script], min(5, remaining), cwd=workspace_path(directory))
+    except (OSError, ToolInputError, ToolExecutionError) as exc:
+        trace_event('pr_tree_unavailable', reason=type(exc).__name__)
+        return None
+    match = re.fullmatch(r'exit_code=0\n([a-f0-9]{40,64})\s*', output)
+    if not match:
+        trace_event('pr_tree_unavailable', reason='git_failed')
+        return None
+    return match[1]
+
+
+def prepare_pr_checkout(repository: str, number: int, assigned: str | None, timeout: float) -> dict:
+    """Prepare a repair worker's checkout, preserving its unpublished work on resume."""
+    if (not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', repository)
+            or repository.split('/')[1] in {'.', '..'} or type(number) is not int or number < 1):
+        raise ToolInputError('Invalid GitHub PR repository or number.')
+    if assigned is not None and (not isinstance(assigned, str) or not re.fullmatch(r'[a-fA-F0-9]{40}', assigned)):
+        raise ToolInputError('Assigned PR revision must be a full commit SHA.')
+    url = _public_url(f'https://github.com/{repository}.git', https_only=True)
+    ref = f'refs/pull/{number}/head'
+    directory = f'pr-{number}.' + repository.lower().replace('/', '.')
+    destination = workspace_path(directory)
+    deadline = time.monotonic() + min(timeout, RUNTIME['timeouts']['git_clone_seconds'])
+
+    exists = destination.exists()
+    worktree = destination if exists else workspace_path('pr-checkout-' + uuid.uuid4().hex)
+    try:
+        base, head = _prepare_pr_tree(worktree, url, ref, assigned, deadline, exists)
+        if not exists:
+            worktree.rename(destination)
+    finally:
+        if not exists and worktree.exists():
+            shutil.rmtree(worktree)
+    return {'directory': directory, 'repository': repository, 'pull_request': number,
+            'pr_head_at_setup': base, 'local_head_at_setup': head}
+
+
+def _prepare_pr_tree(path, url, ref, assigned, deadline, exists):
+    def git(*args, allow_missing=False):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolExecutionError('PR checkout timed out.')
+        result = _run_command(['git', *args], timeout=remaining, cwd=path if path.exists() else None)
+        status, _, output = result.partition('\n')
+        if allow_missing and status == 'exit_code=1':
+            return None
+        if status != 'exit_code=0':
+            raise ToolExecutionError(f'Could not prepare {ref} ({status}): {output.strip()}')
+        return output.strip()
+
+    if exists:
+        head = _checkout_head(path, url, deadline)
+    else:
+        git('init', '--quiet', str(path))
+        git('remote', 'add', 'origin', url)
+        head = None
+
+    fetched_ref = 'refs/ax/pr-head'
+    git('fetch', '--depth=1', '--no-tags', '--no-write-fetch-head', url, f'+{ref}:{fetched_ref}')
+    base = git('rev-parse', '--verify', fetched_ref)
+    if not re.fullmatch(r'[a-f0-9]{40}', base):
+        raise ToolExecutionError(f'Could not verify {ref}.')
+    has_local_commits = bool(head and head != base and
+                             git('merge-base', '--is-ancestor', base, head, allow_missing=True) is not None)
+    if assigned and assigned.lower() != base and not (has_local_commits and assigned.lower() == head):
+        raise ToolExecutionError(f'Assigned revision {assigned} differs from PR head {base}. Refresh the assignment.')
+    if has_local_commits:
+        return base, head  # Continue from local commits based on the verified PR.
+    if head != base:
+        if head and (git('rev-parse', '--verify', '--quiet', CLONE_BASE_REF, allow_missing=True) != head
+                     or git('symbolic-ref', '--quiet', 'HEAD', allow_missing=True)
+                     or git('status', '--porcelain')):
+            raise ToolExecutionError(f'Reconcile the existing worktree at {head} with PR head {base}.')
+        git('checkout', '--quiet', '--no-overwrite-ignore', '--detach', base)
+        head = git('rev-parse', '--verify', 'HEAD')
+        if head != base:
+            raise ToolExecutionError(f'Checkout HEAD {head} differs from PR head {base}.')
+    git('update-ref', CLONE_BASE_REF, base)
+    return base, head
 
 
 def _file_action(action: str, arguments: dict, timeout_seconds: float | None = None,
@@ -431,8 +549,10 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             timeout = min(requested_timeout, timeout * 1000) / 1000
         directories = [workspace_path(arguments[key], allow_root=True)
                        for key in ('directory', 'workdir') if key in arguments]
-        if directories and (len(set(directories)) != 1 or not directories[0].is_dir()):
-            raise ToolInputError('bash directory and workdir must identify the same existing workspace directory.')
+        if len(set(directories)) > 1:
+            raise ToolInputError('bash directory and workdir refer to different workspace directories.')
+        if directories and not directories[0].is_dir():
+            raise ToolInputError(f'bash working directory does not exist: {directories[0].relative_to(WORKSPACE_ROOT.resolve())}')
         return _run_command(["bash", "--noprofile", "--norc", "-c", arguments["command"]],
                             timeout=min(timeout, timeout_seconds) if timeout_seconds is not None else timeout,
                             save_output=True, **({'cwd': directories[0]} if directories else {}))

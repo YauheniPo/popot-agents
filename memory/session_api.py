@@ -3,19 +3,26 @@
 Upstream exposes session traces over HTTP, but lifecycle completion and external
 model usage only through Python. Extend its app without changing vendor files.
 """
+import asyncio
+import os
 from typing import Literal
-
-from fastapi import Depends
-from pydantic import BaseModel, ConfigDict, Field
 
 from cognee.api.client import app
 from cognee.infrastructure.session.get_session_manager import get_session_manager
 from cognee.modules.data.methods import create_authorized_dataset, get_datasets_by_name
 from cognee.modules.session_lifecycle.metrics import (
-    SessionStatus, accumulate_usage, ensure_and_touch_session, get_session_row, mark_ended,
+    SessionStatus,
+    accumulate_usage,
+    ensure_and_touch_session,
+    get_session_row,
+    mark_ended,
 )
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
+from fastapi import Depends
+from pydantic import BaseModel, ConfigDict, Field
+
+_AUTHENTICATED_USER = Depends(get_authenticated_user)
 
 
 class ToolStep(BaseModel):
@@ -48,7 +55,7 @@ class SessionEvent(BaseModel):
 
 
 @app.post('/api/v1/popot/session')
-async def session_event(payload: SessionEvent, user: User = Depends(get_authenticated_user)):
+async def session_event(payload: SessionEvent, user: User = _AUTHENTICATED_USER):
     row = await get_session_row(session_id=payload.session_id, user_id=user.id)
     if row is not None and row.status in ('completed', 'failed'):
         return {'status': row.status, 'session_id': payload.session_id}
@@ -100,3 +107,22 @@ async def session_event(payload: SessionEvent, user: User = Depends(get_authenti
         await mark_ended(session_id=payload.session_id, user_id=user.id,
                          status=SessionStatus(payload.status))
     return {'status': payload.status, 'session_id': payload.session_id}
+
+
+@app.get('/api/v1/popot/sessions/{session_id}/provider-diagnostics')
+async def session_provider_diagnostics(session_id: str, user: User = _AUTHENTICATED_USER):
+    from fastapi import HTTPException
+    from provider_diagnostics import provider_diagnostics
+
+    # AX uses the local Cognee service user. Other tenants may choose their own
+    # session identifiers and cannot use them to inspect an AX trace.
+    if user.email != 'default_user@example.com':
+        raise HTTPException(404, 'AX session not found')
+    row = await get_session_row(session_id=session_id, user_id=user.id)
+    if row is None:
+        raise HTTPException(404, 'AX session not found')
+    try:
+        return await asyncio.to_thread(provider_diagnostics, session_id, row.started_at,
+                                       row.ended_at or row.last_activity_at, os.getenv('PHOENIX_API_KEY'))
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(503, 'Provider diagnostics unavailable') from exc

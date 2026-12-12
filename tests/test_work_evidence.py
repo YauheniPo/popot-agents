@@ -8,6 +8,16 @@ from popot_agents.tools import TOOL_SCHEMAS
 
 
 class WorkEvidenceTests(unittest.TestCase):
+    def test_sonar_issue_progress_ignores_order_and_tracks_replaced_issue_keys(self):
+        from popot_agents.work_evidence import observe_tool_result, pr_progress_keys
+
+        def observe(keys):
+            output = json.dumps({'paging': {'total': len(keys)}, 'issues': [{'key': key} for key in keys]})
+            receipt = observe_tool_result('mcp__sonarqube__search_sonar_issues_in_projects', {}, output, 'poll')
+            return pr_progress_keys([receipt])
+        self.assertEqual(observe(['one', 'two']), observe(['two', 'one']))
+        self.assertNotEqual(observe(['one', 'two']), observe(['one', 'three']))
+
     def test_masked_pytest_failure_stays_visible_in_check_receipts(self):
         from popot_agents.work_evidence import observe_tool_result, reusable_checks
         sha = 'b' * 40

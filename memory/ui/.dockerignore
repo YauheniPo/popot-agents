@@ -2,5 +2,7 @@
 !Dockerfile
 !linkedKnowledge.ts
 !knowledgeLabels.ts
+!sessionDiagnostics.ts
 !KnowledgePanel.tsx
 !apply-overlay.py
+!ProviderDiagnostics.tsx

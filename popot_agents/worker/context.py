@@ -3,6 +3,8 @@ import json
 import re
 import hashlib
 
+from popot_agents.work_evidence import tool_progress_receipt
+
 
 REPOSITORY_HANDOFF_PREFIX = 'Native repository handoff: '
 _HANDOFF_LINE = re.compile(r'^' + re.escape(REPOSITORY_HANDOFF_PREFIX) + r'[^\n]*(?:\n|$)', re.MULTILINE)
@@ -204,6 +206,8 @@ def compact_tool_results(messages, save_output, *, budget_chars, recent_results,
             outputArtifact=save_output(original), preview=original[:128]+'\n…\n'+original[-128:],
             notice='Saved tool observation, not completion evidence. Read the full artifact with read_tool_output before relying on omitted details.')
         replacement = json.dumps(result, ensure_ascii=False)
+        # Checkpoint metadata stays outside the model-controlled result envelope.
+        message['_ax_progress_receipt'] = tool_progress_receipt(original, call.get('function'))
         message['content'] = replacement
         total -= len(original)-len(replacement)
         changed += 1

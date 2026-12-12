@@ -75,6 +75,10 @@ class _RootExecution:
         workflow = self.workflow
         if workflow is None:
             return None
+        if result := workflow.dependency_stop():
+            self.config = {**(self.config or {}), '_workflow': workflow.meta}
+            self.save(self.record.messages)
+            return result
         if workflow.remaining() < RUNTIME['timeouts']['min_turn_seconds'] or (
                 workflow.meta['turns'] >= workflow.policy['max_turns'] and not workflow.meta.get('awaiting_children')):
             result = workflow.stop({'answer': 'Autonomous workflow time budget exhausted',

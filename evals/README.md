@@ -1,4 +1,4 @@
-# Baseline HTTP harness
+# Baseline AX
 
 Опциональные живые прогоны AX с настоящей моделью. Runner и оценщик находятся
 отдельно от runtime: они не меняют рабочие роли, основной API или harness.
@@ -25,6 +25,22 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output report
 ```
 
 Параметры запуска и расположение отчётов описаны в разделе [Выполнение](#выполнение).
+
+**Сравнение списков инструментов.** `--tool-mode configured` использует список
+роли. `--tool-mode all-local` добавляет все локальные инструменты, допустимые
+разрешениями роли в sandbox. Настройки MCP, делегирования и внешнего доступа
+берутся из того же снимка роли. Используйте один набор сценариев, модель,
+параметры и образ в обоих прогонах.
+
+```bash
+bash evals/run-all.sh pi-configured --tool-mode configured --repetitions 1
+bash evals/run-all.sh pi-all-local --tool-mode all-local --repetitions 1
+python3 -m evals.compare reports/evals/pi-configured/baseline reports/evals/pi-all-local/baseline
+```
+
+`--worker-image <repository>@sha256:<digest>` позволяет проверить сборку Pi
+в обоих прогонах до переключения основного API. Отчёт и Phoenix сохраняют
+выбранный режим, а фактический движок виден в событии `harness_started`.
 
 ## Настройки
 

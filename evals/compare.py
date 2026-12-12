@@ -9,6 +9,7 @@ from evals.metrics import METRICS, aggregate, numeric
 
 def parameters(config):
     return {'model': config.get('primary_model'), 'harness': config.get('harness'),
+            'tool_mode': config.get('tool_mode', 'configured'),
             'model_parameters': config.get('profiles'),
             'workflow': config.get('evals', config.get('baseline', {})).get('workflow'),
             'parallel_models': config.get('evals', {}).get('parallel_models', 1),

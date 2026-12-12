@@ -16,6 +16,20 @@ class AxConfigTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assert_invalid(settings, 'snapshot_mode')
 
+    def test_tool_mode_defaults_to_true_for_existing_configs(self):
+        settings = load_ax_config()
+        settings.pop('tool_mode', None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text(json.dumps(settings))
+            self.assertIs(load_ax_config(path)['tool_mode'], True)
+            for mode in (False, True):
+                path.write_text(json.dumps({**settings, 'tool_mode': mode}))
+                self.assertIs(load_ax_config(path)['tool_mode'], mode)
+        for value in (0, 1, None, 'configured', 'all-local'):
+            with self.subTest(value=value):
+                self.assert_invalid({**settings, 'tool_mode': value}, 'tool_mode')
+
     def assert_invalid(self, settings, field):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'

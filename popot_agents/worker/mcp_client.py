@@ -7,12 +7,65 @@ from copy import deepcopy
 import os
 import sys
 import time
+import socket
+import ssl
+from contextvars import ContextVar
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.progress import trace_event
 from popot_agents.tools import MAX_TOOL_OUTPUT, preserve_tool_output, safe_tool_env
+
+
+_discovery_state = ContextVar('mcp_discovery_state', default=None)
+
+
+def _stage(name):
+    state = _discovery_state.get()
+    if state is not None:
+        state['stage'] = name
+
+
+async def _response_received(_response):
+    state = _discovery_state.get()
+    if state is not None and state['stage'] == 'https':
+        state['stage'] = 'initialize'
+
+
+class CatalogMismatch(RuntimeError):
+    """The role requires tools missing from the negotiated catalog."""
+
+
+def _discovery_reason(exc, stage):
+    """Classify exception chains without copying server messages into telemetry."""
+    visited, pending = set(), [exc]
+    reason = 'discovery_error'
+    while pending:
+        error = pending.pop()
+        if id(error) in visited:
+            continue
+        visited.add(id(error))
+        if isinstance(error, CatalogMismatch):
+            return 'catalog_mismatch'
+        if isinstance(error, socket.gaierror):
+            return 'dns_error'
+        if isinstance(error, ssl.SSLError):
+            return 'tls_error'
+        status = getattr(getattr(error, 'response', None), 'status_code', None)
+        if isinstance(status, int) and 100 <= status <= 599:
+            return f'http_{status}'
+        code = {'ConnectTimeout': 'connect_timeout', 'ConnectError': 'connect_error',
+                'ReadTimeout': 'read_timeout', 'RemoteProtocolError': 'protocol_error'}.get(type(error).__name__)
+        if code:
+            reason = code
+        elif isinstance(error, TimeoutError) and reason == 'discovery_error':
+            reason = {'dns': 'dns_timeout', 'https': 'connect_timeout'}.get(stage, 'deadline_exceeded')
+        pending.extend(getattr(error, 'exceptions', ()))
+        if error.__cause__ or error.__context__:
+            pending.append(error.__cause__ or error.__context__)
+    return reason
 
 
 class MCPToolError(RuntimeError):
@@ -53,7 +106,7 @@ async def _streams(config: dict):
         import httpx2
         from mcp.client.streamable_http import streamable_http_client
 
-        async with (httpx2.AsyncClient(headers=headers,
+        async with (httpx2.AsyncClient(headers=headers, event_hooks={'response': [_response_received]},
                                       follow_redirects=False,
                                       # Outer discovery/tool deadlines still apply.
                                       timeout=httpx2.Timeout(RUNTIME['timeouts']['mcp_http_seconds'],
@@ -73,7 +126,8 @@ def _error_text(config: dict, exc: Exception) -> str:
         children = getattr(error, "exceptions", ())
         if children:
             return "; ".join(details(child) for child in children)
-        return f"{type(error).__name__}: {error}"
+        name = 'RuntimeError' if isinstance(error, CatalogMismatch) else type(error).__name__
+        return f"{name}: {error}"
 
     text = details(exc)
     token = _bearer_token(config)
@@ -85,7 +139,9 @@ async def _discover_one(alias: str, config: dict) -> dict:
     from mcp import Client
 
     # The SDK negotiates modern MCP and falls back for older tool servers.
+    _stage('https' if config.get('url', '').startswith('https://') else 'initialize')
     async with Client(_streams(config)) as client:
+        _stage('tools/list')
         listed, cursors = {}, set()
         cursor = None
         while True:
@@ -99,7 +155,8 @@ async def _discover_one(alias: str, config: dict) -> dict:
             cursors.add(cursor)
     missing = set(config["tools"]) - listed.keys()
     if missing:
-        raise RuntimeError(f"MCP server {alias} does not expose: {', '.join(sorted(missing))}")
+        # The public error prefix is consumed by older delegation services.
+        raise CatalogMismatch(f"MCP server {alias} does not expose: {', '.join(sorted(missing))}")
     result = {}
     for native_name in config["tools"]:
         tool = listed[native_name]
@@ -133,6 +190,9 @@ async def _discover_with_retry(alias: str, config: dict) -> dict:
     policy = RUNTIME['mcp']
     started = time.monotonic()
     for attempt in range(1, policy['discovery_attempts'] + 1):
+        state = _discovery_state.get()
+        if state is not None:
+            state.update(attempt=attempt, stage='initialize')
         trace_event('mcp_discovery_started', server=alias, attempt=attempt)
         try:
             result = await _discover_one(alias, config)
@@ -141,7 +201,9 @@ async def _discover_with_retry(alias: str, config: dict) -> dict:
                 raise
             delay = policy['discovery_backoff_seconds'] * attempt
             trace_event('mcp_discovery_retry', server=alias, attempt=attempt,
-                        delay_seconds=delay, error=_error_text(config, exc))
+                        delay_seconds=delay, stage=(state or {}).get('stage', 'initialize'),
+                        elapsed_seconds=round(time.monotonic() - started, 3),
+                        reason=_discovery_reason(exc, (state or {}).get('stage')), error=_error_text(config, exc))
             # Only handshake/list_tools are replayed. Sleep and connection
             # cleanup share the caller's existing discovery deadline.
             await asyncio.sleep(delay)
@@ -183,6 +245,9 @@ def discover_tools(servers: dict, *, timeout_seconds: float | None = None,
                 cache.warnings.append(_optional_warning(alias))
                 trace_event('mcp_optional_unavailable', server=alias, cached=True)
             continue
+        state = {'stage': 'initialize', 'attempt': 0}
+        token = _discovery_state.set(state)
+        started = time.monotonic()
         try:
             timeout = RUNTIME["timeouts"]["mcp_discovery_seconds"]
             if alias == 'cognee':
@@ -200,15 +265,45 @@ def discover_tools(servers: dict, *, timeout_seconds: float | None = None,
             if optional:
                 _optional_failure(alias, key, cache)
                 continue
-            trace_event('mcp_discovery_failed', server=alias, reason='deadline_exceeded')
+            trace_event('mcp_discovery_failed', server=alias, reason='deadline_exceeded',
+                        elapsed_seconds=round(time.monotonic() - started, 3), **state)
             raise RuntimeError(f"MCP server {alias} timed out during discovery") from exc
         except Exception as exc:
             if optional:
                 _optional_failure(alias, key, cache)
                 continue
-            trace_event('mcp_discovery_failed', server=alias, error=_error_text(config, exc))
+            trace_event('mcp_discovery_failed', server=alias, error=_error_text(config, exc),
+                        reason=_discovery_reason(exc, state['stage']),
+                        elapsed_seconds=round(time.monotonic() - started, 3), **state)
             raise RuntimeError(f"MCP server {alias} failed during discovery: {_error_text(config, exc)}") from None
+        finally:
+            _discovery_state.reset(token)
     return discovered
+
+
+async def probe_github(config, *, timeout=20):
+    """One bounded, read-only probe using the role's own endpoint, token and allowlist."""
+    state = {'stage': 'dns', 'attempt': 1}
+    token = _discovery_state.set(state)
+    started = time.monotonic()
+
+    async def probe():
+        url = urlsplit(config['url'])
+        if url.scheme != 'https' or not url.hostname:
+            raise ValueError('Expected GitHub HTTPS transport')
+        port = url.port or 443
+        await asyncio.get_running_loop().getaddrinfo(url.hostname, port, type=socket.SOCK_STREAM)
+        # Observe TLS on the SDK connection, including its proxy and trust settings.
+        return await _discover_one('github', config)
+
+    try:
+        tools = await asyncio.wait_for(probe(), timeout)
+        result = {'ok': True, 'reason': 'ok', 'tool_count': len(tools)}
+    except Exception as exc:
+        result = {'ok': False, 'reason': _discovery_reason(exc, state['stage'])}
+    finally:
+        _discovery_state.reset(token)
+    return {**result, **state, 'elapsed_seconds': round(time.monotonic() - started, 3)}
 
 
 def _optional_warning(alias):

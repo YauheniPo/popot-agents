@@ -1,5 +1,7 @@
 """Provision the resource-only Grafana dashboard for the local cluster."""
 
+from itertools import count
+
 
 def dashboard() -> dict:
     ns = 'namespace=~"$namespace",pod=~"$pod"'
@@ -12,11 +14,12 @@ def dashboard() -> dict:
     active = f'(time() - popot_sandbox_process_sampled_at_seconds{{{process}}} < 20)'
     pid = 'role,task,pid,process,process_start'
     panels = []
+    panel_ids = count(1)
 
     def panel(title, expression, unit, legend, description='', *, width=12):
         index = len(panels)
         panels.append({
-            'id': index + 1, 'title': title, 'type': 'timeseries',
+            'id': next(panel_ids), 'title': title, 'type': 'timeseries',
             'description': description,
             'datasource': {'type': 'prometheus', 'uid': 'popot-prometheus'},
             'gridPos': {'x': 0 if width == 24 else (index % 2) * 12,
@@ -70,8 +73,7 @@ def dashboard() -> dict:
           'short', '{{pod}} / {{container}}')
     panel('Role CPU (%)', f'sum by(role)(100 * rate(popot_sandbox_process_cpu_seconds_total{{{process}}}[$__rate_interval]) and on({pid}) {active})',
           'percent', '{{role}}', 'Sum of process CPU for the selected tasks. 100% = one CPU core.')
-    panel('Role process RSS (sum)', f'sum by(role)(popot_sandbox_process_memory_bytes{{{process}}} and on({pid}) {active})',
-          'bytes', '{{role}}', 'Sum of process RSS, including shared pages more than once; this is not unique sandbox or pod memory.')
+    next(panel_ids)  # Keep existing links to panels after the removed role RSS panel.
     panel('Active tasks by role', f'count by(role)(count by(role,task)({active}))',
           'short', '{{role}}', 'Active sampled sandboxes, not the shared warm worker pods. Role filters apply to sandbox panels; pod/container panels show infrastructure totals.')
     panel('Tasks by role in selected period', f'count by(role)(count by(role,task)(max_over_time(popot_sandbox_process_sampled_at_seconds{{{process}}}[$__range])))',

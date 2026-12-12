@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from popot_agents.worker.verification import pr_requirements
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import redact_text
+from popot_agents.work_evidence import pr_progress_keys, tool_progress_receipt
 
 
 from popot_agents.workflow_config import POLICY, validate_policy, role_policy
@@ -71,6 +72,10 @@ class WorkflowRun:
         self.meta.update(state='running', phase='executing', turns=self.meta['turns'] + increment)
 
     def record(self, result, checkpoint, *, yield_for_verification=False):
+        if stopped := self.dependency_stop():
+            if isinstance(checkpoint, dict):
+                self.meta['checkpoint'] = checkpoint
+            return stopped
         outcome = result.get('outcome')
         invalid = _outcome_rejection(outcome)
         if invalid:
@@ -114,7 +119,18 @@ class WorkflowRun:
 
     def _advance_or_stop(self, result, checkpoint, outcome):
         """Continue the run unless progress, time or the turn budget ran out."""
-        material = _progress_material(checkpoint, outcome, self.meta['authorization'])
+        if checkpoint.get('pr_repair') or (self.meta.get('pr_requirements') or {}).get('repair'):
+            prior = self.meta.get('observed_tools', {})
+            keys = set(prior.get('tool_receipts', [])) | pr_progress_keys(checkpoint.get('tool_evidence', []))
+            keys.update(checkpoint.get('pr_observations', []))
+            material = {'tool_receipts': sorted(keys), 'failed_observations': [],
+                        'tree': checkpoint.get('pr_tree'), 'authorization': self.meta['authorization'],
+                        'completed_children': sorted(checkpoint.get('completed_delegations', {}))}
+        else:
+            material = _progress_material(checkpoint, outcome, self.meta['authorization'],
+                                          self.meta.get('observed_tools'))
+        # Compaction can remove entire tool exchanges between coordinator turns.
+        self.meta['observed_tools'] = {key: material[key] for key in ('tool_receipts', 'failed_observations')}
         fingerprint = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
         self.meta['no_progress'] = self.meta['no_progress'] + 1 if fingerprint == self.meta.get('fingerprint') else 0
         self.meta['fingerprint'] = fingerprint
@@ -126,6 +142,26 @@ class WorkflowRun:
             return self.stop(result, 'workflow_turn_limit')
         self.meta.update(state='running', phase='checkpoint')
         return None
+
+    def dependency_stop(self):
+        if child := self.meta.get('providerDnsBlock'):
+            self.meta.update(awaiting_children=False, waiting_for=None)
+            detail = f'Provider DNS recovery failed in child session {child}'
+            prior = self.meta.get('outcome') or {}
+            return self.stop({'answer': detail, 'outcome': {**prior, 'errors': [*prior.get('errors', []), detail],
+                'remaining_work': ['Restore provider DNS and resume from the saved checkpoint.']}},
+                'provider_dns_unavailable')
+        if block := self.meta.get('discoveryBlock'):
+            return self.stop_discovery(block)
+        return None
+
+    def stop_discovery(self, block):
+        detail = f"{block['role']} failed discovery on {block['server']} in sessions " + ', '.join(block['sessions'])
+        prior = self.meta.get('outcome') or {}
+        self.meta.update(awaiting_children=False, waiting_for=None)
+        return self.stop({'answer': detail, 'outcome': {**prior, 'errors': [*prior.get('errors', []), detail],
+            'remaining_work': ['Restore the MCP connection and reconcile saved child work before resuming.']}},
+            'repeated_mcp_discovery_failure')
 
     def stop(self, result, reason):
         prior = result.get('outcome')
@@ -300,10 +336,13 @@ def _pending_child_reports(checkpoint):
     return any(value.get('pending') for _, value in checkpoint.get('failed_delegations', []))
 
 
-def _progress_material(checkpoint, outcome, authorization):
+def _progress_material(checkpoint, outcome, authorization, observed=None):
     """Material that decides whether this checkpoint made new progress."""
     material = {key: sorted(outcome[key]) for key in ('evidence', 'remaining_work', 'errors')}
-    receipts, failures, used_tools = set(), set(), False
+    observed = observed or {}
+    receipts = set(observed.get('tool_receipts', ()))
+    failures = set(observed.get('failed_observations', ()))
+    used_tools = bool(receipts or failures)
     messages = checkpoint.get('messages', [])
     calls = {call.get('id'): call.get('function', {}) for item in messages
              if isinstance(item, dict) and item.get('role') == 'assistant'
@@ -333,21 +372,10 @@ def _progress_material(checkpoint, outcome, authorization):
 
 def _tool_message_receipt(item, operation=None):
     """`(kind, digest)` for a tool message, or None when it proves no work."""
-    content = item.get('content', '')
-    try:
-        value = json.loads(content)
-    except (ValueError, TypeError):
-        value = {}
-    if isinstance(value, dict) and any(value.get(key) for key in ('outcome_unknown', 'pending')):
-        return None
-    failed = (isinstance(value, dict) and any(value.get(key) for key in ('isError', 'error'))
-              or isinstance(content, str) and content.startswith('exit_code=')
-              and not content.startswith('exit_code=0\n'))
-    if failed:
-        # A new failure can advance diagnosis; retrying the same failure cannot.
-        return 'failure', hashlib.sha256(str(content).encode()).hexdigest()
-    digest = hashlib.sha256(json.dumps([operation, content], sort_keys=True).encode()).hexdigest()
-    return 'receipt', digest
+    if '_ax_progress_receipt' in item:
+        saved = item['_ax_progress_receipt']
+        return tuple(saved) if saved is not None else None
+    return tool_progress_receipt(item.get('content', ''), operation)
 
 
 def _turn_prefix(workflow):

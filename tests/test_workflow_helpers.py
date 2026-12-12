@@ -60,9 +60,39 @@ class ToolMessageReceiptTests(unittest.TestCase):
         kind, _ = _tool_message_receipt({'tool_call_id': 'c1', 'content': 'exit_code=0\nok\n'})
         self.assertEqual(kind, 'receipt')
 
+    def test_shell_archive_name_is_ignored_only_when_full_output_is_visible(self):
+        def receipt(name, content, archive_id, offset=0):
+            path = '.tool-results/' + archive_id * 32 + '.txt'
+            trailer = f'\nFull output: {path}\nRead with read_tool_output path={path} offset={offset} limit=48000.'
+            return _tool_message_receipt({'content': content + trailer}, {'name': name})
+
+        for status in (0, 1):
+            content = f'exit_code={status}\nsource'
+            self.assertEqual(receipt('bash', content, 'a'), receipt('bash', content, 'b'))
+            self.assertNotEqual(receipt('bash', content, 'a'), receipt('bash', content + ' changed', 'a'))
+        self.assertNotEqual(receipt('bash', content, 'a', 48000), receipt('bash', content, 'b', 48000))
+        self.assertNotEqual(receipt('read_file', content, 'a'), receipt('read_file', content, 'b'))
+
     def test_plain_message_is_a_receipt(self):
         kind, _ = _tool_message_receipt({'tool_call_id': 'c2', 'content': 'plain output'})
         self.assertEqual(kind, 'receipt')
+
+
+class PRProgressTests(unittest.TestCase):
+    def test_pr_repair_stops_on_repeated_reads_but_advances_on_changes(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        from tests.test_workflow import POLICY, result
+        workflow = WorkflowRun({**POLICY, 'max_turns': 10},
+                               'Prepare this PR for green CI https://github.com/example/repo/pull/90')
+        outcome = result('partial', remaining=['fix checks'])
+        for index, tree in enumerate(('before', 'before', 'edited', 'edited', 'edited')):
+            workflow.begin()
+            checkpoint = {'messages': [{'role': 'tool', 'content': f'poll timestamp {index}'}],
+                          'tool_evidence': [], 'pr_tree': tree}
+            terminal = workflow.record(outcome, checkpoint)
+            if index < 4:
+                self.assertIsNone(terminal)
+        self.assertEqual(terminal['outcome']['reason'], 'workflow_no_progress')
 
 
 class ProgressMaterialTests(unittest.TestCase):
@@ -77,6 +107,34 @@ class ProgressMaterialTests(unittest.TestCase):
         material = _progress_material(checkpoint, outcome, 'authorized task')
         self.assertEqual(material['tool_receipts'], [])
         self.assertEqual(material['authorization'], 'authorized task')
+
+    def test_archiving_an_unchanged_tool_response_is_not_workflow_progress(self):
+        from popot_agents.worker.context import compact_tool_results
+
+        outcome = {'evidence': [], 'remaining_work': ['check PR'], 'errors': []}
+        for output in ('a' * 4000, 'exit_code=1\n' + 'b' * 4000):
+            messages = [{'role': 'assistant', 'tool_calls': [{'id': 'a', 'function': {
+                'name': 'bash', 'arguments': '{"command":"git status"}'}}]},
+                {'role': 'tool', 'tool_call_id': 'a', 'content': output}]
+            before = _progress_material({'messages': messages}, outcome, [])
+            compact_tool_results(messages, lambda _: 'archive-id', budget_chars=2000, recent_results=0)
+            self.assertNotEqual(messages[-1]['content'], output)
+            self.assertEqual(_progress_material({'messages': messages}, outcome, []), before)
+
+    def test_saved_progress_metadata_stays_out_of_resumed_provider_requests(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        helper = AgentReliabilityTests()
+        state = {'messages': [{'role': 'system', 'content': 'Check results'},
+            {'role': 'user', 'content': 'Read source'},
+            {'role': 'assistant', 'tool_calls': [{'id': 'a', 'function': {
+                'name': 'read_file', 'arguments': '{"path":"source.py"}'}}]},
+            {'role': 'tool', 'tool_call_id': 'a', 'content': 'archived output',
+             '_ax_progress_receipt': ['receipt', 'd' * 64]}], 'outcome': {'status': 'partial'}}
+        _, _, bodies = helper.run_sequence([helper.result()], state=state)
+        message = next(m for m in bodies[0]['messages'] if m.get('tool_call_id') == 'a')
+        self.assertEqual(message['content'], 'archived output')
+        self.assertNotIn('_ax_progress_receipt', message)
 
     def test_completed_delegations_replace_text_material(self):
         checkpoint = {'completed_delegations': {'s1': {'role': 'backend_engineer'}}}

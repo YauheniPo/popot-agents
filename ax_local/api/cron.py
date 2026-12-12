@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import threading
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from popot_agents.orchestrator.cron import cron_matches, validate_cron
-from popot_agents.progress import observe_progress
+from popot_agents.progress import observe_progress, trace_event
 
 
 class CronScheduler:
     def __init__(self, roles: dict, runners: dict, store):
         self.entries = [(role, index, entry) for role, config in roles.items()
                         for index, entry in enumerate(config.get("cron", []))]
+        github = roles.get('backend_engineer', {}).get('mcpServers', {}).get('github')
+        if os.getenv('AX_GITHUB_MCP_PROBE_ENABLED') == 'true' and github and 'url' in github:
+            self.entries.append(('backend_engineer', -1, {'schedule': '*/5 * * * *', 'task': 'GitHub MCP probe'}))
+        self.probe_failures = 0
         self.roles, self.runners, self.store = roles, runners, store
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
@@ -31,9 +36,14 @@ class CronScheduler:
             return session_id in self.active_sessions
 
     def recover_interrupted(self) -> None:
+        latest_probe = ''
         for saved in self.store.list_chats():
             config = saved.get("roleConfig") or {}
             meta = config.get("_ax_cron")
+            if (meta and meta.get('probe') == 'github' and 'consecutive_failures' in meta
+                    and meta['scheduled_at'] > latest_probe):
+                latest_probe = meta['scheduled_at']
+                self.probe_failures = meta['consecutive_failures']
             if meta and meta.get("state") in {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}:
                 # AX Task deletion does not require the former provider profile.
                 next(iter(self.runners.values())).close_session(saved["sessionId"])
@@ -74,6 +84,13 @@ class CronScheduler:
                 config["_ax_cron"] = {"schedule_index": index, "expression": entry["schedule"],
                                       "scheduled_at": minute.isoformat(),
                                       "state": "TASK_STATE_SUBMITTED"}
+                if index == -1:
+                    github = config['mcpServers']['github']
+                    config = {'agent': config['agent'], '_ax_role': role, '_disable_delegation': True,
+                              'tools': [], 'permissions': {'internet': True}, 'mcpServers': {'github': github},
+                              'env_names': [name for name in config.get('env_names', [])
+                                            if name == github.get('bearer_token_env')],
+                              '_ax_cron': {**config['_ax_cron'], 'probe': 'github'}}
                 try:
                     self.store.save(session_id, config["agent"], [], role, config)
                     self.active.add(key)
@@ -109,12 +126,19 @@ class CronScheduler:
                 self.chats[key] = chat
             if self.stop_event.is_set():
                 raise RuntimeError("scheduler stopped")
-            stage = "worker_message"
-            answer = chat.send(task)["answer"]
-            messages = [{"role": "user", "content": task},
-                        {"role": "assistant", "content": answer}]
-            config["_ax_cron"]["state"] = "TASK_STATE_COMPLETED"
+            if config['_ax_cron'].get('probe'):
+                stage = 'worker_probe'
+                probe = chat.probe_github()
+                self._record_probe(config['_ax_cron'], probe)
+            else:
+                stage = "worker_message"
+                answer = chat.send(task)["answer"]
+                messages = [{"role": "user", "content": task},
+                            {"role": "assistant", "content": answer}]
+                config["_ax_cron"]["state"] = "TASK_STATE_COMPLETED"
         except Exception as exc:
+            if config['_ax_cron'].get('probe') and not self.stop_event.is_set():
+                self._record_probe(config['_ax_cron'], {'ok': False, 'stage': stage, 'reason': 'worker_unavailable'})
             config["_ax_cron"].update(state="TASK_STATE_FAILED", stage=stage,
                                        error=type(exc).__name__)
         finally:
@@ -136,6 +160,17 @@ class CronScheduler:
                     self.active.discard(key)
                     self.active_sessions.discard(session_id)
                     self.jobs.discard(threading.current_thread())
+
+    def _record_probe(self, meta, probe):
+        previous = self.probe_failures
+        self.probe_failures = 0 if probe['ok'] else previous + 1
+        fields = {**probe, 'server': 'github', 'consecutive_failures': self.probe_failures}
+        meta.update(**fields, state='TASK_STATE_COMPLETED' if probe['ok'] else 'TASK_STATE_FAILED')
+        trace_event('mcp_probe_result', **fields)
+        if self.probe_failures == 2:
+            trace_event('mcp_probe_alert', **fields)
+        elif previous >= 2 and probe['ok']:
+            trace_event('mcp_probe_recovered', **fields)
 
     def wait_for_jobs(self) -> None:
         while True:

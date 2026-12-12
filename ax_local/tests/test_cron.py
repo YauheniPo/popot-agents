@@ -46,6 +46,42 @@ class FakeRunner:
 
 
 class CronTests(unittest.TestCase):
+    def test_github_connection_alone_does_not_schedule_a_worker(self):
+        runner = FakeRunner()
+        roles = {'backend_engineer': {'agent': 'test', 'mcpServers': {
+            'github': {'url': 'https://example.test/mcp'}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(directory)
+            with patch.dict('os.environ', {}, clear=True):
+                scheduler = CronScheduler(roles, {'test': runner}, store)
+            scheduler.run_due(datetime(2026, 12, 12, 10, 5, tzinfo=timezone.utc))
+            scheduler.wait_for_jobs()
+            self.assertEqual(runner.calls, [])
+            self.assertEqual(store.list_chats(), [])
+
+    def test_github_probe_alerts_after_two_failures_and_recovers_without_model_calls(self):
+        runner = FakeRunner()
+        roles = {'backend_engineer': {'agent': 'test', 'env_names': ['TOKEN'],
+                 'mcpServers': {'github': {'url': 'https://example.test/mcp', 'bearer_token_env': 'TOKEN',
+                                            'tools': ['get_commit']}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(directory)
+            with patch.dict('os.environ', AX_GITHUB_MCP_PROBE_ENABLED='true'):
+                scheduler = CronScheduler(roles, {'test': runner}, store)
+            failed = {'ok': False, 'reason': 'dns_timeout', 'stage': 'dns', 'elapsed_seconds': 1, 'attempt': 1}
+            healthy = {**failed, 'ok': True, 'reason': 'ok', 'stage': 'tools/list'}
+            with patch.object(FakeChat, 'probe_github', create=True, side_effect=[failed, failed, healthy]), \
+                    patch.object(FakeChat, 'send', side_effect=AssertionError('unexpected model call')), \
+                    redirect_stderr(io.StringIO()) as events:
+                for minute in (0, 5, 10):
+                    scheduler.run_due(datetime(2026, 12, 12, 10, minute, tzinfo=timezone.utc))
+                    scheduler.wait_for_jobs()
+                scheduler.close()
+            states = [c['roleConfig']['_ax_cron'] for c in store.list_chats()]
+            self.assertEqual(sorted(s['consecutive_failures'] for s in states), [0, 1, 2])
+            self.assertEqual(events.getvalue().count('"event": "mcp_probe_alert"'), 1)
+            self.assertIn('"event": "mcp_probe_recovered"', events.getvalue())
+
     def test_each_scheduled_role_uses_its_own_profile(self):
         runners = {name: FakeRunner() for name in ('openrouter', 'ollama_local')}
         roles = {name + '_role': {

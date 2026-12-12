@@ -668,7 +668,7 @@ class OperatorRoleTests(unittest.TestCase):
         self.assertEqual(agents['omniroute_ops']['model_parameters'],
                          agents['omniroute_cloud']['model_parameters'])
         self.assertEqual(combos['ax-free']['models'][0]['model'],
-                         'sophea/qwen4-35b-a3b:free')
+                         'openrouter/meta/muse-ember-1.1:free')
         self.assertEqual(roles['chat']['agent'],'omniroute_free')
 
 

@@ -67,8 +67,9 @@ class EntrypointTests(unittest.TestCase):
         def chmod_directory(fd, mode):
             modes[directories[fd]] = mode
 
-        def start_harness():
+        def start_harness(*, extra_tools, use_pi):
             # O_RDONLY | O_DIRECTORY traversal also needs directory read access.
+            self.assertTrue(use_pi)
             self.assertEqual(modes["/"] & 0o555, 0o555)
             self.assertEqual(modes["/"] & 0o022, 0)
             self.assertEqual(modes["/workspace"], 0o700)
@@ -104,7 +105,7 @@ class EntrypointTests(unittest.TestCase):
              patch("ax_local.worker.entrypoint.make_tools", return_value=tools), \
              patch("ax_local.worker.entrypoint.serve") as serve:
             main()
-        serve.assert_called_once_with(extra_tools=tools)
+        serve.assert_called_once_with(extra_tools=tools, use_pi=True)
 
     def test_workspace_setup_fails_closed_without_required_capabilities(self):
         with patch.dict(os.environ, {"POPOT_TOOLS_UID": "10001"}), \

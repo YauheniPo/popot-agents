@@ -80,10 +80,7 @@ def main() -> None:
     tools = make_tools()
     tools.update(make_project_tools())
     with ProcessMetrics.from_env():
-        if tools:
-            serve(extra_tools=tools)
-        else:
-            serve()
+        serve(extra_tools=tools, use_pi=True)
 
 
 if __name__ == "__main__":

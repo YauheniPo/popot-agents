@@ -139,7 +139,9 @@ class TurnMemory:
         try:
             outcome = self.outcome or {}
             errors = [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
-            failed = (outcome.get('status') == 'failed' or bool(errors)
+            checkpoint = (outcome.get('status') == 'partial'
+                          and outcome.get('reason') in {'work_budget_exhausted', 'child_pending'})
+            failed = (outcome.get('status') in {'failed', 'blocked'} or (bool(errors) and not checkpoint)
                       or not success and not outcome)
             self.client.timeout = min(MEMORY["timeouts"]["memory_session_finish_seconds"], self.session_request_limit)
             self.client.session_event({'session_id': self.session_id,
@@ -158,9 +160,11 @@ class TurnMemory:
 
     def capture_failed(self, exc, *, phase='summary'):
         self.warnings.append('Memory capture failed; main task result is unchanged.')
-        if len(self.tools) < MEMORY['trace_tool_limit']:
-            self.tools.append({'name': 'memory.capture', 'status': 'error', 'output_chars': 0,
-                               'error_type': type(exc).__name__, 'phase': phase})
+        # The terminal memory failure must remain visible even after a long tool loop.
+        if len(self.tools) >= MEMORY['trace_tool_limit']:
+            self.tools.pop()
+        self.tools.append({'name': 'memory.capture', 'status': 'error', 'output_chars': 0,
+                           'error_type': type(exc).__name__, 'phase': phase})
 
     def context(self, seconds: float) -> str:
         if not self.enabled or seconds < MEMORY["timeouts"]["memory_recall_min_seconds"]:

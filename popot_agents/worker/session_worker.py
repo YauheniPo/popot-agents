@@ -1,5 +1,6 @@
 """One long-lived conversation process inside one Docker chat container."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import time
 from .agent_worker import run_harness
 from .context import REPOSITORY_HANDOFF_PREFIX
 from .http_harness import run_http
-from .mcp_client import DiscoveryCache
+from .mcp_client import DiscoveryCache, probe_github
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, worker_model_scope
 from popot_agents.skills import prepare_role_config
@@ -90,14 +91,18 @@ def answer_with_cli(messages: list[dict[str, str]], instructions: str = "", *,
             run_harness(prompt, timeout_seconds=timeout_seconds))
 
 
-def serve(*, extra_tools: dict | None = None) -> None:
+def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
     role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")))
     base_instructions = role_config.get('instructions', '')
     harness_state = {}
     discovery_cache = DiscoveryCache()
-    if os.getenv("HARNESS_SESSION_MODE") == "http":
-        answer = lambda messages, **options: run_http(messages, role_config, extra_tools=extra_tools,
-                                                      state=harness_state, discovery_cache=discovery_cache, **options)
+    http_mode = use_pi or os.getenv("HARNESS_SESSION_MODE") == "http"
+    if http_mode:
+        def answer(messages, **options):
+            if use_pi:
+                options['use_pi'] = True
+            return run_http(messages, role_config, extra_tools=extra_tools,
+                            state=harness_state, discovery_cache=discovery_cache, **options)
     else:
         answer = lambda messages, **options: answer_with_cli(messages, role_config.get("instructions", ""), **options)
     conversation = Conversation(answer)
@@ -113,6 +118,8 @@ def serve(*, extra_tools: dict | None = None) -> None:
                     raise ValueError("JSON object is required")
                 if payload.get("action") == "ping":
                     result = {"status": "ok"}
+                elif payload.get('action') == 'probe_github':
+                    result = asyncio.run(probe_github(role_config['mcpServers']['github']))
                 elif payload.get("action") == "message":
                     request_id = payload.get('request_id')
                     if 'request_id' in payload and (
@@ -158,7 +165,7 @@ def serve(*, extra_tools: dict | None = None) -> None:
                                           prompt_sha256=role_config.get("_skills_prompt_sha256", ""))
                         result = {"answer": conversation.ask(payload.get("message"),
                                   timeout_seconds=turn_timeout,
-                                  run_context=payload.get('run_context') if os.getenv('HARNESS_SESSION_MODE') == 'http' else None)}
+                                  run_context=payload.get('run_context') if http_mode else None)}
                         if payload.get('result_details') is True:
                             result['outcome'] = harness_state.get('outcome', {
                                 'status': 'completed', 'reason': 'answer_returned'})
@@ -207,7 +214,7 @@ def serve(*, extra_tools: dict | None = None) -> None:
                 pass  # The response remains available to a reconnecting client.
 
     with socketserver.UnixStreamServer(SOCKET_PATH, Handler) as server:
-        _trace("worker_ready", session_mode=os.getenv("HARNESS_SESSION_MODE", "cli"))
+        _trace("worker_ready", session_mode="pi" if use_pi else "http" if http_mode else "cli")
         server.serve_forever()
 
 

@@ -214,12 +214,33 @@ class TurnMemoryTests(unittest.TestCase):
             self.assertNotIn('private output', json.dumps(event))
             self.assertNotIn('private task', json.dumps(event))
 
-    def test_partial_model_failure_remains_failed_with_redacted_reason(self):
+    def test_saved_checkpoint_keeps_open_findings_without_failing_the_turn(self):
         client = Mock()
         with patch.dict(os.environ, ENV, clear=True):
             memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
             memory.start_session()
             memory.outcome = {'status': 'partial', 'reason': 'work_budget_exhausted',
+                              'errors': ['Patch coverage is below target.']}
+            memory.finish_session(False)
+        event = client.session_event.call_args.args[0]
+        self.assertEqual(event['status'], 'completed')
+        self.assertEqual(event['outcome'], 'partial')
+        self.assertEqual(event['errors'], memory.outcome['errors'])
+
+    def test_blocked_task_is_visible_even_without_error_prose(self):
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+            memory.start_session()
+            memory.outcome = {'status': 'blocked', 'reason': 'agent_reported', 'errors': []}
+            memory.finish_session(False)
+        self.assertEqual(memory.client.session_event.call_args.args[0]['status'], 'failed')
+
+    def test_partial_model_failure_remains_failed_with_redacted_reason(self):
+        client = Mock()
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            memory.start_session()
+            memory.outcome = {'status': 'partial', 'reason': 'model_request_failed',
                               'errors': ['model timeout private-password']}
             memory.finish_session(False)
         event = client.session_event.call_args.args[0]
@@ -472,7 +493,70 @@ class TurnMemoryTests(unittest.TestCase):
                 client.remember.assert_not_called()
                 events = [call.args[0] for call in trace.call_args_list]
                 self.assertIn('memory_skipped' if exhausted else 'memory_capture_failed', events)
-                self.assertEqual(model.call_count, 1 if exhausted else 2)
+                self.assertEqual(model.call_count, 1 if exhausted else 3)
+
+    def test_summary_retries_only_transient_provider_failures_before_saving_once(self):
+        from urllib.error import HTTPError, URLError
+
+        for exc, recover in [(HTTPError('http://model', 503, 'unavailable', {}, None), True),
+                             (URLError(TimeoutError()), True), (TimeoutError(), True),
+                             (HTTPError('http://model', 429, 'busy', {'Retry-After': '300'}, None), False),
+                             (HTTPError('http://model', 401, 'unauthorized', {}, None), False)]:
+            with self.subTest(error=str(exc)), patch.dict(os.environ, ENV, clear=True):
+                client = Mock()
+                client.recall.return_value = []
+                def reply(content):
+                    return io.BytesIO(json.dumps({'choices': [{'message': {'content': content}}]}).encode())
+                responses = [reply('Task result'), exc, reply(json.dumps({'memories': [{
+                    'kind': 'constraint', 'text': 'Review requested', 'source': 'user', 'quote': 'Review'}]}))]
+                with patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.worker.http_harness._trace') as trace, \
+                     patch('popot_agents.worker.http_harness.time.sleep'), \
+                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=responses) as endpoint:
+                    self.assertEqual(run_http(TASK, ROLE), 'Task result')
+                self.assertEqual(endpoint.call_count, 3 if recover else 2)
+                self.assertEqual(client.remember.call_count, int(recover))
+                if not recover:
+                    step = client.session_event.call_args.args[0]['tools'][-1]
+                    failure = next(c.kwargs for c in trace.call_args_list if c.args[0] == 'memory_capture_failed')
+                    self.assertEqual(failure['http_status'], exc.code)
+                    self.assertEqual(step['phase'], 'summary')
+
+    def test_full_tool_journal_still_records_capture_failure(self):
+        with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, trace_tool_limit=2):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+            memory.tools = [{'name': 'cognee.recall', 'status': 'success'}, {'name': 'bash', 'status': 'success'}]
+            memory.capture_failed(TimeoutError())
+        self.assertEqual([s['name'] for s in memory.tools], ['cognee.recall', 'memory.capture'])
+        self.assertEqual(memory.tools[-1]['phase'], 'summary')
+
+    def test_summary_timeout_retry_preserves_turn_deadline(self):
+        from urllib.request import Request
+        from popot_agents.worker.http_harness import _request_memory_summary
+
+        for deadline, expected in ((550, [240, 240]), (245, [240, 4.5]), (12, [12])):
+            clock = [0.0]
+            timeouts = []
+            def request_summary(_request, *, timeout):
+                timeouts.append(timeout)
+                if len(timeouts) == 1:
+                    clock[0] += timeout
+                    raise TimeoutError()
+                return io.BytesIO(b'{}')
+            def sleep(seconds):
+                clock[0] += seconds
+            with self.subTest(deadline=deadline), patch.dict(MEMORY['timeouts'], memory_summary_seconds=240), \
+                 patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: clock[0]), \
+                 patch('popot_agents.worker.http_harness.time.sleep', side_effect=sleep), \
+                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=request_summary):
+                call = Request('http://model/v1/chat/completions')
+                if len(expected) == 1:
+                    with self.assertRaises(TimeoutError):
+                        _request_memory_summary(call, 'test-model', 'test-project', 1, deadline)
+                else:
+                    self.assertEqual(_request_memory_summary(call, 'test-model', 'test-project', 1, deadline), {})
+                self.assertEqual(timeouts, expected)
 
     def test_summary_connection_reset_retries_once_without_repeating_memory_write(self):
         client = Mock()
@@ -497,7 +581,8 @@ class TurnMemoryTests(unittest.TestCase):
             self.assertEqual(run_http(TASK, ROLE, state={}), 'Review complete')
         self.assertEqual(len(calls), 3)
         client.remember.assert_called_once()
-        self.assertEqual([call.args[0] for call in trace.call_args_list].count('memory_summary_retry'), 1)
+        retries = [call.kwargs['reason'] for call in trace.call_args_list if call.args[0] == 'memory_summary_retry']
+        self.assertEqual(retries, ['connection_reset'])
 
     def test_summary_connection_reset_on_retry_is_raised_without_further_attempts(self):
         client = Mock()

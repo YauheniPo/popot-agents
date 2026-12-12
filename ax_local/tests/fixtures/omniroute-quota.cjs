@@ -51,7 +51,8 @@ globalThis.fetch = async function (input, init) {
   if (prompt.includes('run-cooldown-primary-failure') && body.model === 'deepseek-v4.1-flash:1017') {
     return Response.json({error: 'temporary provider failure'}, {status: 503});
   }
-  const primary = ['platform.sophea.ai', 'integrate.api.nvidia.com'].includes(url.hostname);
+  const primary = url.hostname === 'openrouter.ai' &&
+    body.model === 'meta/muse-ember-1.1:free';
   if ((paid && !prompt.includes('paid-available')) || (primary && prompt.includes('free-primary-unavailable'))) {
     return new Response(JSON.stringify({ error: 'you have reached your monthly usage limit' }), {
       status: 429, headers: { 'Content-Type': 'application/json' },

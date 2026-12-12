@@ -32,3 +32,27 @@ replace(layer, 'import { useBrainGraph }', 'import { useMemo } from "react";\nim
 replace(layer, '    return { data: data ?? null, isLoading, error: error ?? null };',
         '    const labeled = useMemo(() => data ? knowledgeLabels(data) : null, [data]);\n'
         '    return { data: labeled, isLoading, error: error ?? null };')
+
+sessions = source / 'src/app/(app)/sessions/page.tsx'
+for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx'):
+    shutil.copyfile(overlay / name, sessions.parent / name)
+replace(sessions, 'import { TrackPageView }',
+        'import ProviderDiagnostics from "./ProviderDiagnostics";\nimport { sessionDiagnostics } from "./sessionDiagnostics";\nimport { TrackPageView }')
+replace(sessions, 'Agent runs that wrote to your memory',
+        'Session status tracks each agent turn. Open an AX turn for its outcome and memory health.')
+replace(sessions, '  const dur = durationSeconds(detail);',
+        '  const diagnostics = sessionDiagnostics(detail.traces ?? []);\n  const dur = durationSeconds(detail);')
+replace(sessions, '          {detail.last_model &&', '''          {detail.session_id.startsWith("popot-") && <>
+            <MetaRow label="AX outcome" value={diagnostics?.outcome ?? "Not recorded"} />
+            {diagnostics?.reason && <MetaRow label="Reason" value={diagnostics.reason} />}
+            {!!diagnostics?.taskErrors.length && <details>
+              <summary>AX errors ({diagnostics.taskErrors.length})</summary>
+              <ul>{diagnostics.taskErrors.map((error, i) => <li key={i}>{error}</li>)}</ul>
+            </details>}
+            {(detail.status === "failed" || diagnostics?.outcome === "blocked") &&
+              <ProviderDiagnostics key={detail.session_id} sessionId={detail.session_id} refreshNonce={refreshNonce}
+                unknown502={diagnostics?.taskErrors.some(e => /HTTP 502\\b/.test(e)) ?? false} />}
+            <MetaRow label="Memory" value={diagnostics?.memory ?? "Not recorded"} />
+            {!!diagnostics?.errors.length && <MetaRow label="Memory errors" value={diagnostics.errors.join(", ")} />}
+          </>}
+          {detail.last_model &&''')

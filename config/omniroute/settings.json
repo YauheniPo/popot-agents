@@ -79,7 +79,7 @@
       "apiKeyEnv": "OLLAMA_API_KEY"
     },
     "sophea": {
-      "enabled": true,
+      "enabled": false,
       "name": "popot-ax-sophea",
       "apiKeyEnv": "SOPHEA_API_KEY",
       "node": {

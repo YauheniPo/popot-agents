@@ -58,6 +58,7 @@ Available delegation capability:
 | `harness2/improver` | `comparison` |
 | `harness2/selection` | `subject` |
 | `tools/repository_context` | `context` |
+| [`tools/pr_checkout`](tools/pr_checkout.md) | `checkout` — путь и SHA на момент подготовки PR |
 
 Остальные файлы не содержат параметров. Отсутствующий или пустой файл, пропущенный
 параметр и лишний аргумент вызывают явную ошибку; встроенной запасной копии текста нет.
