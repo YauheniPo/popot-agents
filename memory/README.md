@@ -132,11 +132,15 @@ All conversational roles have these tools (the scheduled `cron_demo` does not):
 - `mcp__cognee__memory_status(dataset_name)` checks ingestion/indexing progress.
 
 The HTTP runtime automatically recalls relevant sources before each task and
-injects them as untrusted historical context. After a successful answer it makes
-one extra model request to select up to five durable decisions, constraints,
-facts, fixes or check results. Facts/fixes/checks require an exact quote from an
-observed tool output; user statements may support decisions/constraints only.
-The runtime saves that compact record with date, model and repository references
+injects them as untrusted historical context. When capture is eligible, the
+existing summary request asks the configured model to select up to five
+decisions, constraints, facts, fixes, checks, reusable failures or project rules.
+User statements may support decisions and constraints only. Other kinds require
+a quote from a primary tool observation. For structured errors and nonzero
+shell exits the extractor gets a short error identifier and can only retain
+a failure. The prompt asks for an observed check for a fix and a source path
+for a rule. The quote check alone cannot establish that the check was adequate.
+The runtime saves that compact record with date, role, model and repository references
 through `remember`, starting indexing in the background. Raw conversations and
 tool logs are not persisted. Known credentials are redacted before extraction;
 items containing redactions are rejected. This does not make notes infallible:
@@ -165,11 +169,53 @@ mode for one query. All modes keep the same project and review scope.
   to documents in the requested dataset. Graph results require an AX record
   whose reconstructed text matches the stored content hash. Other documents
   can still appear in passage search.
-- **HYBRID** (default) runs both searches concurrently, filters each through
-  Memory Health and merges identical trimmed text. Each channel contributes
+- **HYBRID** (default) runs passage, graph and lexical BM25 searches concurrently.
+  BM25 can find exact tool names, error codes and symbols. Memory Health checks
+  every result before identical trimmed text is merged. Each channel contributes
   `1 / (1 + rank)` once per text with ranks starting at 1. Passage order breaks
-  ties. A hit found by both channels carries the passage metadata. The
-  original passage score in the inspector is not the combined rank.
+  ties unless the multilingual pass runs. The inspector retains the original
+  passage score separately from the combined rank.
+
+Hybrid recall also consults the dataset's Global Context Index and Truth
+Subspace for up to two seconds inside the deadline. A matching document gets
+a 1.15 multiplier. Where Cognee has coordinates for the chunk and the current
+centroid epoch, lesson similarity adjusts its score. Both indexes can only
+reorder eligible hits. They cannot add text or declare a claim verified.
+Missing indexes and timeouts leave the base search usable.
+
+All modes give a 1.25 multiplier to full AX records from the requesting
+role or containing a shared rule, constraint or decision. Automatic recall
+passes the role. Other roles still have access within the project. Queries
+with ISO dates, today, yesterday or the last N days (English or Russian)
+prefer records saved in that UTC range (1.6 inside, 0.6 outside). Undated
+records stay neutral. This uses the recording date, which can differ from
+the event date. Manual calls without a role retain the shared rule boost.
+
+For hybrid queries containing letters outside ASCII, FastEmbed also ranks the
+eligible candidates locally with `AX_MULTILINGUAL_MODEL`. It adds one reciprocal
+rank per candidate and breaks ties in multilingual order. The pass runs when
+at least two candidates survive and gets at most two seconds within the search
+deadline. A busy or unavailable model leaves the original ranking intact.
+The model downloads on first startup into the FastEmbed cache. Remove the
+setting and recreate Cognee to disable this pass. The primary vector index
+is unchanged. This pass cannot recover a missing candidate.
+
+All modes apply ratings before the final top-k cutoff. Open **Sessions →
+Project memory → Memory Inspector** and expand a selected result after the
+turn ends. **Helpful** and **Unhelpful** replace your rating for this turn.
+**Undo rating** clears it. Only full passages included in a model request
+can be rated while the inspection is available. The local review database
+keeps ratings and observed outcomes keyed by owner, dataset, text hash and
+turn. Text changes start a new history. Counts of completed or blocked turns
+are observational. Only explicit ratings change the learned weight.
+An ID in a response preview indicates a mention and cannot establish causality.
+
+With H positive and U negative ratings, the relevance multiplier is
+`2 ** ((H - U) / (H + U + 0.5))`. With no net preference, a verified or
+source-corrected full document gets a 1.6 multiplier. Other passages keep
+their original score. Ratings cannot restore excluded evidence. Grafana
+shows current votes under **Passage ratings in Sessions** and timing and
+fallback errors under the **multilingual** channel.
 
 Searches have a 12-second ceiling within the remaining request budget.
 Hybrid uses the surviving results if one channel times out, fails or
@@ -177,10 +223,11 @@ returns no eligible evidence. When all requested searches fail, AX records
 the failure and continues without project memory. The existing per-record
 and total context limits still apply. In **Sessions → Project memory →
 Memory Inspector**, check the requested mode, fallback and source
-(`chunks`, `graph` or `both`) before inspecting the model requests.
+before inspecting the model requests. `both` means chunks and graph, `all`
+means all three, and `lexical` identifies BM25 alone or in a pair.
 
 The [memory dashboard](http://127.0.0.1:3002/d/popot-memory/agent-memory-quality)
-shows both channels for manual and automatic searches. Comparisons by mode
+shows the retrieval channels for manual and automatic searches. Comparisons by mode
 use finished AX turns with automatic recall in the last hour. Tokens and
 repeated error messages refer to the whole turn. A mode with no observations
 has no average. A hit or successful turn alone cannot establish causal benefit.
@@ -347,7 +394,26 @@ Other clients that enable improvement on upload can incur additional calls.
 
 A provider can receive trace metadata including tool names, status, counts,
 project, outcome and scrubbed errors. AX does not include raw command output
-in the tool journal. Raw trace persistence and global graph stages are disabled.
+in the tool journal. Raw trace persistence and preference inference are disabled.
+
+With automatic improvement enabled, the Cognee health job refreshes document
+indexes and rebuilds Truth Subspace from project lessons on startup and every
+six hours. These stages use local embeddings. Per-turn feedback does not
+trigger a global rebuild. Grafana shows completed, skipped and failed builds
+in **Project memory index builds · last 24 hours**. A dataset without lesson
+anchors skips the truth adjustment.
+
+### Code context
+
+AX workers with repository guidance use a separate, local code graph when
+a task or delegated assignment mentions matching identifiers. For one checkout
+the worker reads committed Python symbols, imports and direct calls, plus
+JavaScript and TypeScript symbols and imports. It examines up to 128 files,
+2 MB of blobs and 160 KB per file. The model receives up to eight matching
+file summaries, cached for the current turn at that commit. No source files
+are uploaded for indexing. Verify pending edits and missing links locally.
+
+### Feedback limits
 
 The background run has a 90-second timeout and one distillation batch.
 The local Cognee adapter makes one attempt per structured request and

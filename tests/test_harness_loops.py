@@ -134,7 +134,7 @@ class HttpRecoveryLoopTests(unittest.TestCase):
              patch('popot_agents.worker.http_harness.TurnMemory') as memory_class, \
              redirect_stderr(io.StringIO()):
             memory = memory_class.return_value
-            memory.context.return_value = None
+            memory.context.return_value = ''
             memory.enabled = False
             memory.run_complete = True
             answer = run_http('task', {'tools': ['write_file'], 'max_tool_rounds': 1})

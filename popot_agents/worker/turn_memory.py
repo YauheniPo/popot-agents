@@ -131,7 +131,7 @@ def pack_recall(result):
             chunk['provenance'] = record
         score = item.get('score')
         entry = {'rank': rank, 'id': chunk_id, 'chars': len(text), 'decision': 'selected', 'warnings': []}
-        if item.get('retrieval') in ('chunks', 'graph', 'both'):
+        if item.get('retrieval') in ('chunks', 'graph', 'both', 'lexical', 'chunks+lexical', 'graph+lexical', 'all'):
             entry['retrieval'] = item['retrieval']
         _review_flags(text, record, entry, assignments)
         if type(score) in (float, int) and math.isfinite(score):
@@ -176,7 +176,7 @@ class TurnMemory:
         chat_id = os.getenv('HARNESS_CHAT_ID', '')
         chat_id = chat_id if re.fullmatch(r'[0-9a-f]{16}', chat_id) else 'standalone'
         self.session_id = 'popot-' + chat_id + '-' + uuid.uuid4().hex[:16]
-        self.role = role.get('name', 'agent')
+        self.role = role.get('_ax_role') or role.get('name', 'agent')
         if not isinstance(self.role, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', self.role):
             self.role = 'agent'
         self.tools = []
@@ -308,7 +308,7 @@ class TurnMemory:
             self.client.timeout = seconds
             result = self.client.recall(query, self.dataset,
                                        top_k=MEMORY["recall_top_k"], timeout_seconds=seconds,
-                                       mode=inspection['mode'], details=True)
+                                       mode=inspection['mode'], details=True, role=self.role)
             if isinstance(result, dict) and 'hits' in result:
                 inspection['fallback'] = result.get('fallback')
                 result = result['hits']
@@ -342,22 +342,32 @@ class TurnMemory:
         if not self.enabled:
             return
         is_error = False
+        error_code = None
         try:
-            is_error = bool(json.loads(output).get('isError'))
+            parsed = json.loads(output)
+            is_error = bool(parsed.get('isError'))
+            error_code = parsed.get('code')
         except (ValueError, AttributeError, TypeError):
             pass
+        if name == 'bash' and (failed := re.match(r'exit_code=(-?[1-9]\d{0,3})(?:\n|$)', output)):
+            is_error = True
+            error_code = 'exit_code_' + failed[1].replace('-', 'signal_')
         if len(self.tools) < MEMORY["trace_tool_limit"]:
             self.tools.append({'name': name[:200], 'status': 'error' if is_error else 'success',
                                'output_chars': len(output)})
         if name == 'mcp__cognee__recall':
             self.memory_progress(tool_read='failed' if is_error else 'returned')
-        if name.startswith('mcp__cognee__') or is_error:
+        if name.startswith('mcp__cognee__'):
             return
+        if is_error:
+            if not isinstance(error_code, str) or not re.fullmatch(r'[a-z][a-z0-9_]{2,62}', error_code):
+                return
+            output = f'{name[:100]} failed with {error_code}'
         self.evidence[call_id] = scrub(output)[:RUNTIME["limits"]["tool_evidence_chars"]]
         inspection = arguments.get('kind') if name == 'project_inspect' else None
         self.evidence_sources[call_id] = {
             'tool': name[:200], 'observed_at': datetime.now(timezone.utc).isoformat(),
-            'source_type': 'analysis' if inspection == 'holmes' else 'observation',
+            'source_type': 'analysis' if inspection == 'holmes' else 'error' if is_error else 'observation',
         }
         if isinstance(inspection, str):
             self.evidence_sources[call_id]['inspection_kind'] = inspection[:64]
@@ -371,7 +381,8 @@ class TurnMemory:
             {'role': 'system', 'content':
              render_prompt('memory/extract', max_memories=MEMORY["max_memories"])},
             {'role': 'user', 'content': json.dumps({
-                'project': self.dataset, 'task_status': task_status, 'task': self.task, 'answer': scrub(answer)[:MEMORY["answer_chars"]],
+                'project': self.dataset, 'agent_role': self.role, 'task_status': task_status,
+                'task': self.task, 'answer': scrub(answer)[:MEMORY["answer_chars"]],
                 'evidence': self.evidence, 'evidence_sources': self.evidence_sources}, ensure_ascii=False)},
         ]
 
@@ -385,14 +396,14 @@ class TurnMemory:
                 continue
             kind, source = item.get('kind'), item.get('source')
             text, quote = item.get('text'), item.get('quote')
-            if (kind not in {'decision', 'constraint', 'fact', 'fix', 'check'}
+            if (kind not in {'decision', 'constraint', 'fact', 'fix', 'check', 'failure', 'rule'}
                     or not isinstance(source, str) or source not in self.evidence or not isinstance(text, str)
                     or not text.strip() or len(text) > MEMORY["text_chars"] or not isinstance(quote, str)
                     or not quote.strip() or len(quote) > MEMORY["quote_chars"] or quote not in self.evidence[source]
                     or (source == 'user' and kind not in {'decision', 'constraint'})):
                 continue
             provenance = self.evidence_sources[source]
-            if provenance['source_type'] == 'analysis':
+            if provenance['source_type'] == 'analysis' or (provenance['source_type'] == 'error' and kind != 'failure'):
                 continue
             clean_text, clean_quote = scrub(text), scrub(quote)
             if '[REDACTED]' in clean_text or '[REDACTED]' in clean_quote:
@@ -404,7 +415,7 @@ class TurnMemory:
                 re.findall(r'https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+'
                            r'(?:[/?#][^\s)\\\]"<>`*]*)?', self.task)))
             record = {'project': self.dataset, 'task_status': task_status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-                      'agent_model': os.getenv('HARNESS_MODEL', ''), 'references': references,
+                      'agent_role': self.role, 'agent_model': os.getenv('HARNESS_MODEL', ''), 'references': references,
                       'trust': 'agent-derived historical notes; verify current sources', 'memories': accepted}
             self.memory_progress(write='saving', notes=[{'kind': item['kind'], 'text': item['text']}
                                                         for item in accepted])

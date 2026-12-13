@@ -9,9 +9,9 @@ class MemoryMetrics:
     def __init__(self):
         self.counts = Counter()
         for metric, label, values in [
-            ('selected', 'source', ['chunks', 'graph', 'both']),
+            ('selected', 'source', ['chunks', 'graph', 'both', 'lexical', 'chunks+lexical', 'graph+lexical', 'all']),
             ('fallback', 'reason', ['graph_timeout', 'chunks_timeout', 'graph_empty', 'chunks_empty',
-                                    'graph_error', 'chunks_error']),
+                                    'graph_error', 'chunks_error', 'lexical_error', 'lexical_timeout']),
             ('recalls', 'status', ['useful', 'empty', 'warming_up', 'failed']),
             ('records', 'decision', ['selected', 'context_limit', 'record_limit', 'duplicate']),
             ('requests', 'context', ['included', 'absent']),
@@ -25,7 +25,10 @@ class MemoryMetrics:
         for mode in MODES:
             for name in ('turns', 'included', 'completed', 'failed', 'tokens', 'repeats', 'seconds', 'timed'):
                 self.counts[f'mode_{name}_total{{mode="{mode}"}}'] = 0
-        for channel in ('chunks', 'graph'):
+        for stage in ('global_context_index', 'build_truth_subspace'):
+            for status in ('completed', 'already_completed', 'skipped', 'errored'):
+                self.counts[f'index_build_total{{stage="{stage}",status="{status}"}}'] = 0
+        for channel in ('chunks', 'graph', 'lexical', 'index', 'multilingual'):
             for name in ('requests', 'seconds', 'nonempty', 'errors'):
                 self.counts[f'channel_{name}_total{{channel="{channel}"}}'] = 0
         self.bounds = (0.1, 0.5, 1, 2, 5, 10, 20, 40, '+Inf')

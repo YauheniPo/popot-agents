@@ -120,7 +120,12 @@ async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: Use
                 key = f'popot-memory:{user.id}:{dataset_id}:{payload.session_id}'
                 raw = await get_cache_engine().get_value(key)
                 if raw:
-                    metrics.turn(payload, MemoryProgress.model_validate_json(raw).model_dump())
+                    snapshot = MemoryProgress.model_validate_json(raw).model_dump()
+                    metrics.turn(payload, snapshot)
+                    if snapshot['inspection']:
+                        from health_api import store
+                        store.observe_turn(str(user.id), str(dataset_id), payload.session_id,
+                                           snapshot['inspection'], payload.outcome or payload.status)
             except Exception as exc:
                 logging.getLogger(__name__).warning('Memory metrics unavailable (%s)', type(exc).__name__)
     return {'status': payload.status, 'session_id': payload.session_id}
@@ -235,7 +240,7 @@ async def approve_workflow_publication(session_id: str, run_id: str, operation: 
 
 class MemoryNote(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    kind: Literal['decision', 'constraint', 'fact', 'fix', 'check']
+    kind: Literal['decision', 'constraint', 'fact', 'fix', 'check', 'failure', 'rule']
     text: str = Field(min_length=1, max_length=1600)
 
 
@@ -243,7 +248,7 @@ class RecallResult(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     id: str = Field(pattern=r'^(?:[a-f0-9-]{36}|[a-f0-9]{64})$')
     rank: int = Field(ge=1, le=20)
-    retrieval: Literal['graph', 'chunks', 'both'] | None = None
+    retrieval: Literal['graph', 'chunks', 'both', 'lexical', 'chunks+lexical', 'graph+lexical', 'all'] | None = None
     chars: int = Field(ge=0)
     score: float | None = None
     decision: Literal['selected', 'record_limit', 'context_limit', 'duplicate']
@@ -268,7 +273,7 @@ class MemoryInspection(BaseModel):
     query: str = Field(max_length=4000)
     mode: Literal['CHUNKS', 'GRAPH_COMPLETION', 'HYBRID'] | None = None
     fallback: Literal['graph_timeout', 'chunks_timeout', 'graph_empty', 'chunks_empty',
-                      'graph_error', 'chunks_error'] | None = None
+                      'graph_error', 'chunks_error', 'lexical_error', 'lexical_timeout'] | None = None
     elapsed_ms: int | None = Field(default=None, ge=0)
     context_chars: int = Field(ge=0)
     attempts: int = Field(ge=0)
@@ -340,6 +345,35 @@ async def _document_status(user, dataset_id, notes):
     return {}
 
 
+class PassageRating(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    rank: int = Field(ge=1, le=20)
+    id: str = Field(max_length=64)
+    vote: Literal['helpful', 'unhelpful', 'clear']
+
+
+@app.post('/api/v1/popot/sessions/{session_id}/memory/rating')
+async def rate_passage(session_id: str, payload: PassageRating, request: Request, user: User = _AUTHENTICATED_USER):
+    from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+    from fastapi import HTTPException
+    from health import reviewable
+    from health_api import store
+
+    if not await asyncio.to_thread(_local_dashboard, request):
+        raise HTTPException(404, 'Unknown turn')
+    row, key = await _memory_owner(session_id, user)
+    raw = await get_cache_engine().get_value(key)
+    if not row.ended_at or not raw:
+        raise HTTPException(409, 'Turn still running or inspection expired')
+    info = MemoryProgress.model_validate_json(raw).model_dump()['inspection']
+    for item in reviewable(info):
+        if (item['rank'], item['id']) == (payload.rank, payload.id):
+            scope = (str(user.id), str(row.dataset_id), session_id)
+            store.rate(*scope, item['text'], payload.vote)
+            return store.ratings(*scope, [item['text']])[item['text']]
+    raise HTTPException(404, 'Passage unavailable')
+
+
 @app.get('/api/v1/popot/sessions/{session_id}/memory')
 async def memory_progress(session_id: str, request: Request, user: User = _AUTHENTICATED_USER):
     from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
@@ -363,6 +397,16 @@ async def memory_progress(session_id: str, request: Request, user: User = _AUTHE
     if raw:
         snapshot = MemoryProgress.model_validate_json(raw)
         data.update(snapshot.model_dump())
+        if row.ended_at and data['inspection']:
+            from health import reviewable
+            from health_api import store
+            info = data['inspection']
+            items = reviewable(info)
+            ratings = store.ratings(str(user.id), str(row.dataset_id), session_id, [r['text'] for r in items])
+            for item in items:
+                item['rating'] = ratings[item['text']]
+                item['mentioned'] = any(call['included'] and item['id'] in call['response']
+                                        for call in info['requests'])
         if snapshot.notes and snapshot.write == 'accepted':
             data.update(await _document_status(user, row.dataset_id, snapshot.notes))
     return JSONResponse(data, headers={'Cache-Control': 'no-store'})

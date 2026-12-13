@@ -1,7 +1,12 @@
 """Rank only attributable, policy-filtered sources. Never pass a vendor prompt to AX."""
 import asyncio
+import hashlib
 import logging
+import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
+from threading import Lock
 
 
 def graph_sources(results, dataset, documents):
@@ -35,9 +40,71 @@ async def _search(channel, fetch, timeout):
         return [], error, time.monotonic() - start
 
 
-async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None):
+class MultilingualRanker:
+    """Run one local batch at a time, even if a waiting caller times out."""
+    def __init__(self):
+        self.model = None
+        self.lock = Lock()
+
+    def load(self):
+        from fastembed import TextEmbedding
+        self.model = TextEmbedding(os.environ['AX_MULTILINGUAL_MODEL'], threads=2,
+                                   cache_dir=os.environ['FASTEMBED_CACHE_PATH'],
+                                   local_files_only=os.getenv('HF_HUB_OFFLINE') == '1')
+
+    def rank(self, query, texts):
+        if self.model is None or not self.lock.acquire(blocking=False):
+            raise RuntimeError('Multilingual model unavailable or busy')
+        try:
+            question, *vectors = self.model.embed([query[:4000], *(text[:4000] for text in texts)], batch_size=8)
+            similarity = {text: float(question @ vector) for text, vector in zip(texts, vectors, strict=True)}
+            return sorted(texts, key=similarity.get, reverse=True)
+        finally:
+            self.lock.release()
+
+
+def _time_window(query, now):
+    dates = re.findall(r'\b\d{4}-\d{2}-\d{2}\b', query)
+    if dates:
+        start, end = sorted((dates[0], dates[-1]))
+        return start, end
+    today = now.date()
+    if re.search(r'\b(yesterday|вчера)\b', query, re.IGNORECASE):
+        day = (today - timedelta(days=1)).isoformat()
+        return day, day
+    if re.search(r'\b(today|сегодня)\b', query, re.IGNORECASE):
+        return today.isoformat(), today.isoformat()
+    match = re.search(r'\b(?:last|past|последни[ех])\s+(\d{1,3})\s+(?:days?|дн[яе]й?|день)\b', query, re.IGNORECASE)
+    if match and int(match[1]):
+        return (today - timedelta(days=int(match[1])-1)).isoformat(), today.isoformat()
+    return None
+
+
+def context_factor(record, role, query, now):
+    """Prefer role experience, share rules, and use recording time only for dated queries."""
+    kinds = {m.get('kind') for m in record.get('memories') or [] if isinstance(m, dict)
+             and isinstance(m.get('kind'), str)}
+    shared = bool(kinds & {'rule', 'decision', 'constraint'})
+    factor = 1.25 if shared or (role and record.get('agent_role') == role) else 1
+    window = _time_window(query, now)
+    if window:
+        try:
+            stamp = datetime.fromisoformat(str(record.get('recorded_at', '')).replace('Z', '+00:00'))
+        except ValueError:
+            return factor
+        if stamp.tzinfo:
+            day = stamp.astimezone(timezone.utc).date().isoformat()
+            factor *= 1.6 if window[0] <= day <= window[1] else 0.6
+    return factor
+
+
+async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,
+                   rerank=None, lexical=None, adjust=None):
+    deadline = time.monotonic() + timeout
     channels = {'CHUNKS': [('chunks', chunks)], 'GRAPH_COMPLETION': [('graph', graph)],
                 'HYBRID': [('chunks', chunks), ('graph', graph)]}[mode]
+    if mode == 'HYBRID' and lexical:
+        channels.append(('lexical', lexical))
     results = await asyncio.gather(*(_search(name, fetch, timeout) for name, fetch in channels))
     # Reciprocal rank fusion. The short lists have incompatible raw scores.
     # Preserve chunk order on ties and count each text only once per channel.
@@ -55,17 +122,38 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, obser
                 continue
             seen.add(text)
             if text in candidates:
-                candidates[text]['retrieval'] = 'both'
+                previous = candidates[text]['retrieval']
+                candidates[text]['retrieval'] = ('both' if name == 'graph' else
+                                                  'all' if previous == 'both' else previous + '+lexical')
             else:
                 candidates[text] = {**hit, 'retrieval': name}
             scores[text] = scores.get(text, 0) + 1 / (1 + len(seen))
         if observe:
             observe(name, elapsed, len(seen), bool(error))
-        if mode == 'HYBRID' and not seen and (error or not fallback):
+        if mode == 'HYBRID' and not seen and (error or (name != 'lexical' and not fallback)):
             fallback = error or name + '_empty'
     if all(error for _, error, _ in results):
         raise RuntimeError('No memory search completed')
-    ranked = sorted(candidates, key=scores.get, reverse=True)
+    if adjust and scores:
+        factors, error, elapsed = await _search('index', lambda: adjust(candidates),
+                                                min(2, deadline - time.monotonic()))
+        if observe:
+            observe('index', elapsed, len(factors), bool(error))
+        if not error:
+            for text in scores:
+                scores[text] *= factors.get(text, 1)
+    if rerank and len(scores) > 1:
+        order, error, elapsed = await _search('multilingual', lambda: rerank(list(scores)),
+                                               min(2, deadline - time.monotonic()))
+        if observe:
+            observe('multilingual', elapsed, len(order), bool(error))
+        if not error:
+            # Use the multilingual order to break ties with the original channels.
+            scores = {text: scores[text] + 1 / (1 + rank) for rank, text in enumerate(order, 1)}
+    if weights:
+        for text in scores:
+            scores[text] *= weights.get(hashlib.sha256(text.encode()).hexdigest(), 1)
+    ranked = sorted(scores, key=scores.get, reverse=True)
     selected = [candidates[key] for key in ranked[:limit]]
     if not selected and warming:
         selected.append(warming)

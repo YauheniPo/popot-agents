@@ -55,7 +55,8 @@ async def _run_feedback(key, user, dataset_id, session_id):
         from cognee.api.v1.improve import improve
 
         async with asyncio.timeout(_TIMEOUT):
-            result = await improve(dataset=dataset_id, user=user, session_ids=[session_id], review_conflicts=False)
+            result = await improve(dataset=dataset_id, user=user, session_ids=[session_id],
+                                   review_conflicts=False, build_global_context_index=False)
         failed = next((stage for stage in result.stages if stage.status == 'errored'), None)
         extraction = result.stage('extract_agent_context')
         if failed or result.status == 'errored':

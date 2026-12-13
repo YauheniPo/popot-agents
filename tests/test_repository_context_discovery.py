@@ -173,3 +173,36 @@ class RunContextValidationTests(unittest.TestCase):
     def test_run_context_with_a_bare_string_scope_is_rejected(self):
         with self.assertRaises(ValueError):
             http_harness.run_http('task', run_context={'authorization': 'user text'})
+
+
+def test_revision_graph_maps_python_calls_and_js_imports_without_reading_worktree(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_worker, 'WORKSPACE_ROOT', tmp_path)
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=tmp_path, text=True).strip()
+
+    git('init', '-q')
+    (tmp_path / 'helpers.py').write_text('def render_box(): pass')
+    (tmp_path / 'view.py').write_text('from helpers import render_box\ndef draw(): render_box()')
+    (tmp_path / 'ui.ts').write_text('import { paint } from "./canvas";')
+    (tmp_path / 'canvas.ts').write_text('export const paint = () => 1;')
+    git('add', '.')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'Fixture')
+    (tmp_path / 'helpers.py').write_text('def uncommitted(): pass')
+    result = file_worker.repository_context(focus=['render_box', 'ui'])
+    graph = result['code_graph']
+    assert graph['revision'] == git('rev-parse', 'HEAD')
+    assert 'uncommitted' not in str(graph)
+    assert 'helpers.py' in str(graph) and 'view.py' in str(graph)
+    assert 'canvas' in str(graph)
+    assert 'render_box' in str(graph)
+    assert 'draw' in str(graph)
+    monkeypatch.setattr(tools, 'WORKSPACE_ROOT', tmp_path)
+    request = {'focus': ['render_box', 'ui']}
+    assert json.loads(tools.read_repository_context(graph=request))['code_graph'] == graph
+    assert request['previous'] == graph
+    assert file_worker.repository_context(focus=['render_box', 'ui'], previous=graph)['code_graph'] == graph
+    git('add', 'helpers.py')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'New revision')
+    updated = file_worker.repository_context(focus=['helpers'], previous=graph)['code_graph']
+    assert updated['revision'] != graph['revision']
+    assert 'uncommitted' in str(updated)

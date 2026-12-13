@@ -65,7 +65,8 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.improve.assert_not_awaited()
         task, *args = self.tasks.add_task.call_args.args
         await task(*args)
-        self.improve.assert_awaited_once_with(dataset='project', user=self.user, session_ids=['turn'], review_conflicts=False)
+        self.improve.assert_awaited_once_with(dataset='project', user=self.user, session_ids=['turn'],
+                                             review_conflicts=False, build_global_context_index=False)
         self.assertEqual(self.status(), {'state': 'completed', 'lessons': 2, 'documents': 1})
 
     async def test_failed_stage_and_transport_error_are_reported_without_private_details(self):

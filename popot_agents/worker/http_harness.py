@@ -1618,6 +1618,14 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     checkout = None
                 included_intervention_ids.add(item['id'])
                 _trace('intervention_included', intervention_id=item['id'])
+    # Pass only bounded identifiers to the unprivileged repository reader.
+    assignments = (run_context or {}).get('assignments', [])
+    graph_task = memory.task if isinstance(memory.task, str) else ''
+    if assignments:
+        graph_task = assignments[-1][:4000] + ' ' + graph_task
+    focus = re.findall(r'\b[a-zA-Z_]\w{2,79}\b', graph_task)
+    graph = {'focus': list(dict.fromkeys(focus))[:64]} if focus else None
+
     def completion(round_number, final):
         include_interventions()
         tool_names = {c.get('id'): c.get('function', {}).get('name')
@@ -1677,7 +1685,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if {'read_file', 'bash'} & set(allowed):
             guidance_timeout = guidance_seconds()
             if guidance_timeout > 0:
-                context = read_repository_context(timeout_seconds=guidance_timeout)
+                context = read_repository_context(timeout_seconds=guidance_timeout,
+                                                  graph=graph if guidance_timeout >= 2 else None)
                 if context:
                     request_messages.append({'role': 'system', 'content':
                         render_prompt('tools/repository_context', context=context)})

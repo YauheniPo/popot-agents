@@ -2,12 +2,51 @@
 
 import { useEffect, useState } from "react";
 import { useCogniInstance } from "@/modules/tenant/TenantProvider";
-import { feedbackLabel, loopLabel, memoryActivity, type MemorySnapshot, type sessionDiagnostics } from "./sessionDiagnostics";
+import { feedbackLabel, loopLabel, memoryActivity, type MemorySnapshot, type PassageRating, type sessionDiagnostics } from "./sessionDiagnostics";
 
 const decisions = { selected:"Selected", duplicate:"Duplicate", record_limit:"Record too large",
   context_limit:"Context budget exceeded" };
 
-function Inspector({ info }: { info: NonNullable<MemorySnapshot["inspection"]> }) {
+function Rating({ sessionId, rank, id, initial }: {
+  sessionId: string; rank: number; id: string; initial: PassageRating;
+}) {
+  const { cogniInstance } = useCogniInstance();
+  const [rating, setRating] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  async function rate(vote: string) {
+    if (!cogniInstance || busy) return;
+    setBusy(true);
+    setError(false);
+    try {
+      const path = "/v1/popot/sessions/" + encodeURIComponent(sessionId) + "/memory/rating";
+      const response = await cogniInstance.fetch(path, {method:"POST",
+        headers:{"Content-Type":"application/json"}, body:JSON.stringify({id, rank, vote})});
+      if (!response.ok) throw new Error();
+      setRating(await response.json());
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <div style={{marginBlock:8}}>
+    {!!Object.keys(rating.outcomes).length && <div>
+      Turns sent this passage · {Object.entries(rating.outcomes).map(([outcome, count]) => outcome + " " + count).join(" · ")}
+    </div>}
+    Did this passage help this turn? Ratings affect future searches in this project.
+    <div style={{display:"flex", gap:8, marginTop:4}}>
+      {(["helpful", "unhelpful"] as const).map(v =>
+        <button key={v} disabled={busy} aria-pressed={rating.vote === v}
+          style={{border:"1px solid currentColor", borderRadius:6, padding:"3px 8px"}}
+          onClick={() => void rate(v)}>{rating.vote === v && "✓ "}{v === "helpful" ? "Helpful" : "Unhelpful"} · {rating[v]}</button>)}
+      {rating.vote && <button disabled={busy} onClick={() => void rate("clear")}>Undo rating</button>}
+    </div>
+    {error && <span role="alert">Rating unconfirmed. Refresh the session.</span>}
+  </div>;
+}
+
+function Inspector({ info, sessionId }: { info: NonNullable<MemorySnapshot["inspection"]>; sessionId: string }) {
   return <details>
     <summary>Memory Inspector · automatic recall</summary>
     <div style={{padding:10, background:"#9285dc12", borderRadius:8}}>
@@ -24,6 +63,8 @@ function Inspector({ info }: { info: NonNullable<MemorySnapshot["inspection"]> }
         {r.source && <div>Source · {r.source}</div>}
         {r.recorded_at && <div>Recorded · {r.recorded_at}</div>}
         <code>{r.id}</code>
+        {r.mentioned && <div>Passage ID found in a model response preview</div>}
+        {r.rating && <Rating key={sessionId + r.id} sessionId={sessionId} rank={r.rank} id={r.id} initial={r.rating} />}
       </details>)}
       <div style={{marginBlock:8}}><strong>Model requests</strong> · {info.attempts}</div>
       {info.attempts > info.requests.length && <div>Showing the first and latest attempts.</div>}
@@ -88,7 +129,7 @@ export default function MemoryActivity({ sessionId, history, refreshNonce }: {
       <div>Automatic feedback · <strong>{snapshot?.active ? "Waiting for turn end" : feedbackLabel(snapshot?.feedback)}</strong></div>
       {offline && <div>Live status unavailable · showing last recorded result</div>}
     </div>
-    {snapshot?.inspection && <Inspector info={snapshot.inspection} />}
+    {snapshot?.inspection && <Inspector info={snapshot.inspection} sessionId={sessionId} />}
     {!notes.length && history?.memoryWrite.includes("accepted") && <div>Note details unavailable for this turn.</div>}
     {!!notes.length && <details>
       <summary style={{cursor:"pointer"}}>{snapshot?.document ? "Stored notes" : "Notes submitted for storage"} ({notes.length})</summary>

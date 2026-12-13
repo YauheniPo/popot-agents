@@ -308,7 +308,7 @@ def test_workflow_routes_require_dashboard_origin_and_owned_turn(monkeypatch):
         _restore_modules(original)
 
 
-def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch):
+def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from starlette.exceptions import HTTPException
@@ -348,6 +348,22 @@ def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch):
         with pytest.raises(HTTPException) as closed:
             asyncio.run(api.report_memory(sid, event, user))
         assert closed.value.status_code == 409
+        from memory import health
+        store = health.HealthStore(tmp_path / 'ratings.db')
+        monkeypatch.setitem(sys.modules, 'health', health)
+        monkeypatch.setitem(sys.modules, 'health_api', SimpleNamespace(store=store))
+        api._local_dashboard = Mock(return_value=False)
+        vote = api.PassageRating(id='b' * 64, rank=1, vote='helpful')
+        event.inspection.results[0].text = 'Test the cache!'
+        cache.get_value = AsyncMock(return_value=event.model_dump_json())
+        with pytest.raises(HTTPException):
+            asyncio.run(api.rate_passage(sid, vote, None, user))
+        api._local_dashboard.return_value = True
+        with pytest.raises(HTTPException):
+            asyncio.run(api.rate_passage(sid, vote.model_copy(update={'rank': 2}), None, user))
+        result = asyncio.run(api.rate_passage(sid, vote, None, user))
+        assert result['helpful'] == 1
+        assert result['vote'] == 'helpful'
         with pytest.raises(ValueError):
             api.MemoryProgress(read='empty', chunks=0, write='saving',
                                notes=[{'kind': 'check', 'text': 'x', 'evidence_quote': 'private'}])

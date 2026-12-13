@@ -1124,3 +1124,34 @@ class TurnMemoryTests(unittest.TestCase):
                     self.assertTrue(all('unavailable' in error for error in errors))
                     self.assertFalse(any('repository URL' in error for error in errors))
                     self.assertIn('dataset_name=popot-agents', calls[0]['messages'][0]['content'])
+
+
+def test_ax_role_and_observed_failures_reach_project_memory_without_raw_error_logs():
+    client = Mock()
+    client.recall.return_value = []
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory({**ROLE, '_ax_role':'designer'}, [{'role':'user','content':'[project: alpha] layout'}],
+                            client=client)
+        memory.context(10)
+        memory.observe('call','render',{},json.dumps({'isError':True,'code':'bad_font','error':'private detail'}))
+        memory.observe('guide','read_file',{},'GUIDE.md specifies SVG exports')
+        memory.save({'memories': [
+            {'kind':'fix','source':'call','text':'bad fix','quote':'bad_font'},
+            {'kind':'rule','source':'user','text':'invented','quote':'layout'},
+            {'kind':'rule','source':'guide','text':'Export SVG under GUIDE.md','quote':'SVG exports'},
+            {'kind':'failure','source':'call','text':'render failed with bad_font','quote':'bad_font'}]})
+    assert client.recall.call_args.kwargs['role'] == 'designer'
+    assert 'private detail' not in str(memory.summary_messages('blocked'))
+    record = json.loads(client.remember.call_args.args[0])
+    assert record['agent_role'] == 'designer'
+    assert [m['kind'] for m in record['memories']] == ['rule','failure']
+
+
+def test_nonzero_shell_exit_cannot_be_saved_as_a_fix():
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        memory.observe('probe', 'bash', {}, 'exit_code=2\nprivate diagnostic details')
+        assert memory.save({'memories': [{'kind': 'fix', 'source': 'probe', 'text': 'resolved',
+                                         'quote': 'exit_code=2'}]}) == 0
+        assert 'private diagnostic' not in str(memory.summary_messages('blocked'))
+        assert memory.tools[-1]['status'] == 'error'

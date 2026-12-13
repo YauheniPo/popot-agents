@@ -1,14 +1,15 @@
 """Measure ranked synthetic recall in an isolated Cognee and optionally run four model calls."""
 import argparse
-from contextlib import contextmanager
 import http.client
 import json
 import os
-from pathlib import Path
 import secrets
-from statistics import median
 import subprocess
 import time
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from statistics import median
 from urllib import request
 
 from popot_agents.prompts import render_prompt
@@ -16,8 +17,8 @@ from popot_agents.runtime_config import RECALL_MODES
 from popot_agents.worker.cognee_memory import CogneeMemory
 from popot_agents.worker.turn_memory import pack_recall
 
-
 ROOT = Path(__file__).resolve().parents[1]
+WEEKLY_DIR = Path.home() / '.local/state/popot-agents/memory-ab'
 MODEL = 'deepseek-v4.1-flash:1017'
 CASES = (
     ('What is the Nimbus orchid sensor calibration code?',
@@ -133,7 +134,7 @@ def ollama(messages):
 
 
 @contextmanager
-def isolated_cognee():
+def isolated_cognee(*, multilingual=False):
     """Only share the existing model cache, read-only. Never mount project memory."""
     config = json.loads((ROOT / 'memory/config.json').read_text())['services']['cognee']
     image = subprocess.check_output(['docker', 'inspect', '-f', '{{.Config.Image}}',
@@ -144,6 +145,8 @@ def isolated_cognee():
     args = ['docker', 'run', '--rm', '-d', '--tmpfs', '/cognee-storage:rw,mode=1777',
             '--add-host', 'cognee-web:127.0.0.1', '-p', '127.0.0.1::8000',
             '--mount', 'type=volume,source=popot-memory_cognee-system,volume-subpath=model-cache,target=/fixture-cache,readonly']
+    if multilingual:
+        env['EMBEDDING_MODEL'] = env.pop('AX_MULTILINGUAL_MODEL')
     for name in env:
         args.extend(['-e', name])
     for folder, target in [('memory', 'popot-sync'), ('.github/workflows', 'project-workflows'),
@@ -168,11 +171,92 @@ def isolated_cognee():
         subprocess.run(['docker', 'stop', '-t', '10', cid], check=True, stdout=subprocess.DEVNULL)
 
 
+def weekly(directory, week, recall, answer):
+    """Reserve this week's four synthetic calls before any request, even on failure."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (week + '.json')
+    try:
+        with path.open('x') as out:
+            json.dump({'status': 'reserved'}, out)
+    except FileExistsError:
+        return None
+    calls = 0
+
+    def bounded(messages):
+        nonlocal calls
+        if calls >= 4:
+            raise RuntimeError('Weekly request budget exhausted')
+        calls += 1
+        return answer(messages)
+
+    try:
+        report = evaluate(recall, bounded)
+        delta = sum((1 if r['memory'] else -1) for r in report['runs'] if r['correct'])
+        report.update(status='completed', accuracy_delta=delta / len(CASES), week=week)
+    except Exception as exc:
+        path.write_text(json.dumps({'status': 'failed', 'calls': calls, 'error': type(exc).__name__}))
+        raise
+    path.write_text(json.dumps(report, indent=2))
+    return report
+
+
+def compare_embeddings():
+    translations = (
+        'Как откалибровать датчик орхидей Nimbus, какой нужен код?',
+        'По какой линии отправлять бумаги в архив Solace?',
+        'Через какую очередь Atlas повторяет доставку вебхуков после сбоя?',
+        'Какая задача восстанавливает базу Zephyr из резервной копии?',
+        'Which check verifies database migrations in Quartz?',
+        'Как называется автономный тест диспетчера событий Atlas?',
+    )
+    cases = {'en': [], 'ru': []}
+    for (query, fact, _), translation in zip(COMPARISON_CASES, translations, strict=True):
+        english, russian = (query, translation) if query.isascii() else (translation, query)
+        cases['en'].append((english, fact))
+        cases['ru'].append((russian, fact))
+    negatives = ('Nimbus orchid sensor replacement part number is LEAF-9431.',
+                 'The Solace paper archive backup job is PEAR-8754.',
+                 'Atlas restores its database with job STAR-4392.',
+                 'Zephyr checks migration files in test NIGHT-8493.',
+                 'Quartz archives completed jobs in queue PLUM-7302.')
+    report = {}
+    for multilingual in (False, True):
+        with isolated_cognee(multilingual=multilingual) as client:
+            for text in [*DISTRACTORS, *negatives, *(row[1] for row in COMPARISON_CASES)]:
+                client.remember(text, 'synthetic-eval', run_in_background=False)
+            rows = {}
+            for lang, questions in cases.items():
+                ranks = []
+                for query, fact in questions:
+                    hits = client.recall(query, 'synthetic-eval', top_k=3, mode='CHUNKS')
+                    texts = [h['text'].strip() for h in hits]
+                    ranks.append(texts.index(fact) + 1 if fact in texts else 0)
+                rows[lang] = {'ranks': ranks, 'recall@3': sum(map(bool, ranks)) / len(ranks),
+                              'mrr': sum(1 / r for r in ranks if r) / len(ranks)}
+            report['multilingual' if multilingual else 'configured'] = rows
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compare', action='store_true', help='Compare chunks, graph and hybrid on six cases')
+    parser.add_argument('--embeddings', action='store_true', help='Compare local embeddings on paired English and Russian queries')
     parser.add_argument('--paid', action='store_true', help='Allow four synthetic Ollama Cloud requests')
+    parser.add_argument('--weekly', action='store_true', help='Run one paired paid evaluation per ISO week')
     args = parser.parse_args()
+    if args.weekly:
+        if not args.paid or args.compare or args.embeddings:
+            parser.error('Use --weekly only with --paid')
+        week = date.today().strftime('%G-W%V')
+        directory = WEEKLY_DIR
+        if (directory / (week + '.json')).exists():
+            print('Already reserved', week)
+            return
+    if args.embeddings:
+        if args.paid or args.compare:
+            parser.error('--embeddings runs separately without paid requests')
+        print(json.dumps(compare_embeddings(), indent=2))
+        return
     if args.paid:
         from popot_agents.orchestrator.main import load_dotenv
         load_dotenv(ROOT / '.env')
@@ -182,6 +266,12 @@ def main():
         cases = COMPARISON_CASES if args.compare else CASES
         for text in [*(row[1] for row in cases), *DISTRACTORS]:
             client.remember(text, 'synthetic-eval', run_in_background=False)
+        if args.weekly:
+            from popot_agents.runtime_config import MEMORY
+            mode = MEMORY['recall_mode']
+            report = weekly(directory, week, lambda q: client.recall(q, 'synthetic-eval', top_k=3, mode=mode), ollama)
+            print(json.dumps(report, indent=2))
+            return
         if args.compare:
             print(json.dumps(compare(client, ollama if args.paid else None), indent=2))
             return

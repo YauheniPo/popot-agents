@@ -144,12 +144,16 @@ export function feedbackLabel(feedback?: Feedback) {
   return (labels[state] ?? "Unconfirmed") + (stage ? " · " + stage : "");
 }
 
+export type PassageRating = {helpful: number; unhelpful: number; vote: "helpful"|"unhelpful"|null;
+  outcomes: Record<string, number>};
+
 export type MemorySnapshot = {
   inspection?: {
     mode?: string; fallback?: string | null;
     query: string; elapsed_ms?: number; context_chars: number; attempts: number; with_memory: number;
     results: {rank: number; id: string; retrieval?: string; decision: "selected"|"duplicate"|"record_limit"|"context_limit";
-      text: string; chars: number; score?: number; recorded_at?: string; source?: string; warnings?: string[]}[];
+      text: string; chars: number; score?: number; recorded_at?: string; source?: string; warnings?: string[];
+      mentioned?: boolean; rating?: PassageRating}[];
     requests: {id: string; included: boolean; elapsed_ms: number; response: string; tools: string[]; error: string}[];
   };
   feedback?: Feedback;

@@ -2,6 +2,7 @@
 import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
 from importlib import import_module
 import hashlib
 import json
@@ -27,7 +28,7 @@ from cognee.modules.users.methods import get_authenticated_user, get_default_use
 from cognee.modules.users.models import User
 
 from health import HealthStore
-from retrieval import graph_sources, retrieve
+from retrieval import MultilingualRanker, context_factor, graph_sources, retrieve
 from session_api import _local_dashboard, metrics
 
 
@@ -42,6 +43,14 @@ stats = Counter()
 last_scan = 0
 owner_id = None
 graph_nodes = None
+ranker = MultilingualRanker()
+
+
+async def load_ranker():
+    try:
+        await asyncio.to_thread(ranker.load)
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        logger.warning('Multilingual ranking unavailable (%s)', type(exc).__name__)
 
 
 def source_settings():
@@ -188,6 +197,8 @@ async def scheduled_scan():
     queue = []
     for report in reports:
         key = report['dataset']
+        if os.getenv('IMPROVE_AUTO_ENABLED') == 'true':
+            await refresh_indexes(user, UUID(key))
         disputed = any(i['status'] == 'disputed' and i['action'] == 'scan' for i in report['items'])
         version = store.pending(owner_id, key, disputed)
         if version:
@@ -214,6 +225,34 @@ async def scheduled_scan():
         stats[status] += 1
 
 
+async def refresh_indexes(user, dataset):
+    """Rebuild from the whole project. A turn's own lessons must not displace earlier turns."""
+    from cognee.api.v1.improve import improve
+    from cognee.exceptions import CogneeApiError
+    from cognee.modules.truth_subspace.build import build_truth_subspace
+
+    disabled = set(os.getenv('IMPROVE_STAGES_DISABLED', '').split(','))
+    for stage in ('global_context_index', 'build_truth_subspace'):
+        if stage in disabled:
+            continue
+        try:
+            async with asyncio.timeout(90):
+                if stage == 'global_context_index':
+                    result = await improve(dataset=dataset, user=user, session_ids=[], review_conflicts=False,
+                                           build_global_context_index=True)
+                    outcome = result.stage(stage)
+                    status = outcome.status if outcome else 'skipped'
+                else:
+                    result = await build_truth_subspace(dataset=dataset, session_ids=None, user=user)
+                    status = result['status']
+                    if status == 'completed' and not result.get('anchors'):
+                        status = 'skipped'
+        except (CogneeApiError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning('Memory index %s failed (%s)', stage, type(exc).__name__)
+            status = 'errored'
+        metrics.add(f'index_build_total{{stage="{stage}",status="{status}"}}')
+
+
 async def periodic():
     while True:
         try:
@@ -235,6 +274,7 @@ def health_metrics():
 class Search(BaseModel):
     model_config = ConfigDict(extra='forbid')
     query: str = Field(min_length=1, max_length=100000)
+    role: str | None = Field(default=None, pattern=r'^[a-zA-Z0-9_-]{1,64}$')
     datasets: list[str] = Field(min_length=1, max_length=1)
     search_type: Literal['CHUNKS', 'GRAPH_COMPLETION', 'HYBRID']
     top_k: int = Field(ge=1, le=20)
@@ -258,6 +298,8 @@ def install(app):
     async def lifespan_with_review(application):
         async with lifespan(application) as context:
             tasks = [asyncio.create_task(periodic()), asyncio.create_task(inventory_loop())]
+            if os.getenv('AX_MULTILINGUAL_MODEL'):
+                tasks.append(asyncio.create_task(load_ranker()))
             try:
                 yield context
             finally:
@@ -276,11 +318,17 @@ def install(app):
         if not ds:
             raise HTTPException(404, 'Unknown project')
         sources = {}
-        await scan_dataset(user, ds, sources=sources if payload.search_type != 'CHUNKS' else None)
-        params = dict(query_text=payload.query, dataset_ids=[ds.id], user=user, top_k=payload.top_k + 12)
+        await scan_dataset(user, ds, sources=sources)
+        params = {'query_text': payload.query, 'dataset_ids': [ds.id], 'user': user, 'top_k': payload.top_k + 12}
+        now = datetime.now(timezone.utc)
+        weights = store.weights(str(user.id), str(ds.id))
+        for source in sources.values():
+            record = source['raw']['external_metadata']['popot_memory']['record']
+            digest = hashlib.sha256(source['text'].encode()).hexdigest()
+            weights[digest] = weights.get(digest, 1) * context_factor(record, payload.role, payload.query, now)
 
-        async def chunks():
-            hits = jsonable_encoder(await recall(query_type=SearchType.CHUNKS, **params))
+        async def chunks(kind=SearchType.CHUNKS):
+            hits = jsonable_encoder(await recall(query_type=kind, **params))
             return [hit for hit in hits if hit.get('dataset_id') == str(ds.id)
                     or hit.get('status') == 'memory_warming_up']
 
@@ -297,9 +345,23 @@ def install(app):
         remaining = payload.budget_seconds - (time.monotonic() - started)
         if remaining <= 0:
             raise HTTPException(504, 'Memory search deadline exhausted')
+        multilingual = (payload.search_type == 'HYBRID' and os.getenv('AX_MULTILINGUAL_MODEL')
+                        and any(c.isalpha() and not c.isascii() for c in payload.query))
+
+        async def rerank(texts):
+            return await asyncio.to_thread(ranker.rank, payload.query, texts)
+
+        async def adjust(candidates):
+            from index_weights import index_factors
+            return await index_factors(ds, payload.query, candidates)
+
         try:
             result = await retrieve(payload.search_type, payload.top_k, chunks, graph, allowed,
-                                    timeout=min(remaining * 0.9, 12), observe=metrics.channel)
+                                    timeout=min(remaining * 0.9, 12), observe=metrics.channel,
+                                    rerank=rerank if multilingual else None,
+                                    lexical=lambda: chunks(SearchType.CHUNKS_LEXICAL),
+                                    adjust=adjust if payload.search_type == 'HYBRID' else None,
+                                    weights=weights)
         except RuntimeError as exc:
             raise HTTPException(503, 'Memory search unavailable') from exc
         return result if payload.details else result['hits']

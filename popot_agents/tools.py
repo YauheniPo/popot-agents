@@ -405,13 +405,16 @@ def _file_action(action: str, arguments: dict, timeout_seconds: float | None = N
     return completed.stdout.decode('utf-8')
 
 
-def read_repository_context(timeout_seconds=None):
+def read_repository_context(timeout_seconds=None, *, graph=None):
     if not WORKSPACE_ROOT.is_dir():
         return ''
     # Guidance is auxiliary: a slow or broken checkout must never fail the turn.
     try:
-        context = _file_action('repository_context', {}, timeout_seconds)
-        return context if json.loads(context) else ''
+        context = _file_action('repository_context', graph or {}, timeout_seconds)
+        result = json.loads(context)
+        if graph and 'code_graph' in result:
+            graph['previous'] = result['code_graph']
+        return context if result else ''
     except (OSError, ValueError, subprocess.TimeoutExpired, ToolExecutionError):
         return ''
 

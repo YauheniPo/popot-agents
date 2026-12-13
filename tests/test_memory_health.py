@@ -133,7 +133,7 @@ def test_isolated_cognee_blocks_disputes_and_returns_only_current_settings():
             assert 'Python 0.1' not in str(hits) and 'CACHE_MODE' not in str(hits)
             assert hits[0]['raw']['external_metadata']['popot_memory']['record']['trust'] == 'source-corrected'
             if mode == 'HYBRID':
-                assert hits[0]['retrieval'] == 'both'
+                assert hits[0]['retrieval'] == 'all'
 
 
 def test_inventory_distinguishes_replacements_from_unrelated_writes(tmp_path):

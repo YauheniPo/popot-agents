@@ -102,3 +102,36 @@ def test_compare_uses_same_synthetic_corpus_and_excludes_metadata_from_answers()
     assert 'private note' not in str(calls)
     assert [row['correct'] for row in result['runs']] == [False, True, True, True]
     assert all(m['recall@3'] == 1 for m in result['modes'].values())
+
+
+def test_weekly_comparison_reserves_budget_before_first_call_and_keeps_failures(tmp_path):
+    import json
+
+    import pytest
+
+    from evals.memory_quality import CASES, weekly
+
+    calls = []
+
+    def answer(messages):
+        calls.append(messages)
+        return {'answer': next((code for query, _, code in CASES if query == messages[-1]['content']), '')
+                if len(messages) == 3 else 'UNKNOWN'}
+
+    def recall(query):
+        return [{'text': next(f for q, f, _ in CASES if q == query)}]
+
+    def timeout(messages):
+        raise TimeoutError
+
+    first = weekly(tmp_path, '2026-W50', recall, answer)
+    assert first['accuracy_delta'] == 1
+    assert len(calls) == 4
+    assert weekly(tmp_path, '2026-W50', recall, answer) is None
+    assert len(calls) == 4
+    assert json.loads((tmp_path / '2026-W50.json').read_text()) == first
+    with pytest.raises(TimeoutError):
+        weekly(tmp_path, '2026-W51', recall, timeout)
+    assert weekly(tmp_path, '2026-W51', recall, answer) is None
+    assert len(calls) == 4
+    assert json.loads((tmp_path / '2026-W51.json').read_text())['status'] == 'failed'

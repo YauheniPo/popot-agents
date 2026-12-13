@@ -84,7 +84,7 @@ def dashboard():
 
     requests = channel('requests')
     panel('Searches by channel · last hour', 'round(' + requests + ')', legend='{{channel}}',
-          description='Includes MCP and automatic recall. A hybrid query runs both channels.')
+          description='Includes MCP and automatic recall. Multilingual reorders eligible hybrid results.')
     panel('Channel latency · average', channel('seconds') + ' / (' + requests + ' > 0)', 's', '{{channel}}')
     panel('Searches returning eligible sources', channel('nonempty') + ' / (' + requests + ' > 0)',
           'percentunit', '{{channel}}', 'After review filtering and before merging and context limits.')
@@ -92,7 +92,7 @@ def dashboard():
     panel('Recall modes · automatic searches per hour', 'round(' + by_mode('turns') + ')', legend='{{mode}}',
           description='Terminal turns in the last hour by requested mode. Hybrid includes degraded searches.')
     panel('Selected sources · last hour', 'round(sum by(source) (increase(popot_memory_selected_total[1h])))',
-          legend='{{source}}', description='Both means the same text was found by passage and graph search.')
+          legend='{{source}}', description='Both means passage and graph search. All includes lexical BM25 as well.')
     panel('Turns with context sent to the model', per_turn('included'), 'percentunit', '{{mode}}',
           'At least one request included selected evidence. This does not prove reliance on it.')
     panel('Average recall latency', by_mode('seconds') + ' / (' + by_mode('timed') + ' > 0)', 's', '{{mode}}')
@@ -107,6 +107,12 @@ def dashboard():
           'Observed completion rate by requested mode over one hour. Workloads are not randomized.')
     panel('Inventory failures · last hour', 'round(sum(increase(popot_health_inventory_errors_total[1h])))',
           legend='Failures')
+    panel('Passage ratings in Sessions', 'sum by(vote) (popot_memory_ratings)', legend='{{vote}}',
+          description='One current rating per turn and passage. Undo removes a rating.')
+    panel('Project memory index builds · last 24 hours',
+          'round(sum by(stage,status) (increase(popot_memory_index_build_total[24h])))',
+          legend='{{stage}} · {{status}}',
+          description='Background refreshes across projects. Skipped can mean no lessons yet.')
     for item in panels[inventory_start:]:
         item['options'] = {'legend': {'displayMode': 'table', 'placement': 'bottom', 'calcs': ['lastNotNull']},
                            'tooltip': {'mode': 'multi', 'sort': 'desc'}}

@@ -10,6 +10,19 @@ import time
 
 
 HELD = {'stale', 'disputed', 'archived'}
+
+
+def reviewable(info):
+    if not info or not info['with_memory']:
+        return []
+    return [r for r in info['results'] if r['decision'] == 'selected' and r.get('text')
+            and len(r['text']) == r['chars']]
+
+
+def _digest(text):
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
 ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})')
 
 
@@ -78,6 +91,12 @@ class HealthStore:
         self.path = path
         with self.db() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS ratings (
+                    owner TEXT, dataset TEXT, digest TEXT, turn TEXT, vote TEXT,
+                    PRIMARY KEY(owner,dataset,digest,turn));
+                CREATE TABLE IF NOT EXISTS exposures (
+                    owner TEXT, dataset TEXT, digest TEXT, turn TEXT, outcome TEXT,
+                    PRIMARY KEY(owner,dataset,digest,turn));
                 CREATE TABLE IF NOT EXISTS reviews (
                     owner TEXT, dataset TEXT, revision INTEGER, status TEXT, at INTEGER,
                     PRIMARY KEY(owner,dataset));
@@ -174,6 +193,51 @@ class HealthStore:
                 raise ValueError('Unknown action')
             self._append(db, owner, dataset, doc, row['signature'], status, reason, replacement, action)
 
+    def observe_turn(self, owner, dataset, turn, info, outcome):
+        # A failed task can still have used correct information. Count exposures
+        # separately and never turn the overall outcome into a passage rating.
+        with self.db() as db:
+            db.executemany('INSERT OR IGNORE INTO exposures VALUES(?,?,?,?,?)',
+                           [(owner, dataset, _digest(item['text']), turn, outcome) for item in reviewable(info)])
+
+    def rate(self, owner, dataset, turn, text, vote):
+        key = (owner, dataset, _digest(text), turn)
+        with self.db() as db:
+            if vote == 'clear':
+                db.execute('DELETE FROM ratings WHERE owner=? AND dataset=? AND digest=? AND turn=?', key)
+            elif vote in ('helpful', 'unhelpful'):
+                db.execute('INSERT OR REPLACE INTO ratings VALUES(?,?,?,?,?)', (*key, vote))
+            else:
+                raise ValueError('Unknown rating')
+
+    def ratings(self, owner, dataset, turn, texts):
+        result = {}
+        with self.db() as db:
+            for text in texts:
+                row = db.execute("""SELECT count(*) FILTER(WHERE vote='helpful') helpful,
+                    count(*) FILTER(WHERE vote='unhelpful') unhelpful,
+                    max(CASE WHEN turn=? THEN vote END) vote FROM ratings
+                    WHERE owner=? AND dataset=? AND digest=?""", (turn, owner, dataset, _digest(text)))
+                result[text] = dict(row.fetchone())
+                result[text]['outcomes'] = dict(db.execute(
+                    'SELECT outcome, count(*) FROM exposures WHERE owner=? AND dataset=? AND digest=? GROUP BY outcome',
+                    (owner, dataset, _digest(text))))
+        return result
+
+    def weights(self, owner, dataset):
+        with self.db() as db:
+            rows = db.execute("""SELECT digest, count(*) n,
+                sum(CASE WHEN vote='helpful' THEN 1 ELSE -1 END) balance FROM ratings
+                WHERE owner=? AND dataset=? GROUP BY digest""", (owner, dataset))
+            # One vote moves close neighbours. Even unanimous reviews cannot
+            # double or halve relevance, and never bypass the document filter.
+            factors = {r['digest']: 2 ** (r['balance'] / (r['n'] + 0.5)) for r in rows if r['balance']}
+            for row in self._current(db, owner, dataset).values():
+                if row['status'] in ('verified', 'corrected'):
+                    key = _digest(row['replacement']) if row['replacement'] else row['signature'].split('.')[0]
+                    factors.setdefault(key, 1.6)
+        return factors
+
     def filter(self, owner, dataset, hits):
         with self.db() as db:
             rows = self._current(db, owner, dataset)
@@ -249,7 +313,9 @@ class HealthStore:
             corrections = db.execute("SELECT count(*) FROM events WHERE owner=? AND action='scan' "
                                      "AND status='corrected'", (owner,)).fetchone()[0]
             inventory = self.inventory_metrics(db, owner)
-        return inventory + f'popot_health_corrections_total {corrections}\n' + ''.join(
+            votes = dict(db.execute('SELECT vote, count(*) FROM ratings WHERE owner=? GROUP BY vote', (owner,)))
+        ratings = ''.join(f'popot_memory_ratings{{vote="{v}"}} {votes.get(v,0)}\n' for v in ('helpful','unhelpful'))
+        return ratings + inventory + f'popot_health_corrections_total {corrections}\n' + ''.join(
             f'popot_health_documents{{status="{s}"}} {current.get(s,0)}\n'
             f'popot_health_decisions_total{{status="{s}"}} {changes.get(s,0)}\n'
             for s in ('active','verified','stale','disputed','archived','corrected'))
