@@ -261,9 +261,11 @@ def test_coverage_threshold_detection_is_line_scoped_and_linear():
         assert _mentions_coverage_threshold(accepted), accepted
     for rejected in ('покрытие тестами', 'покрытие\n100%', 'coverage and latency'):
         assert not _mentions_coverage_threshold(rejected), rejected
-    # A user-supplied run of the marker must not drive quadratic backtracking.
+    # User-supplied runs of the marker or of digits must not drive
+    # polynomial regex backtracking.
     started = time.monotonic()
     assert not _mentions_coverage_threshold('покрыти' * 20000)
+    assert not _mentions_coverage_threshold('покрытие ' + '9' * 20000)
     assert time.monotonic() - started < 5
 
 

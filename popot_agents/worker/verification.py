@@ -287,7 +287,7 @@ def requires_issue_check(messages):
 
 
 _COVERAGE_MARKER = re.compile(r'(?:покрыти|cov[ea]rage)', re.IGNORECASE)
-_PERCENT = re.compile(r'\d+\s?%')
+_PERCENT = re.compile(r'\d{1,4}\s?%')
 
 
 def _mentions_coverage_threshold(text):
