@@ -18,7 +18,7 @@
       "memory_recall_seconds": 40,
       "memory_session_start_seconds": 15,
       "memory_session_finish_seconds": 5,
-      "memory_summary_seconds": 120,
+      "memory_summary_seconds": 240,
       "memory_capture_min_seconds": 15,
       "memory_capture_margin_seconds": 5,
       "memory_recall_min_seconds": 1,

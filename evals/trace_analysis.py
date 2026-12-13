@@ -161,6 +161,54 @@ def _findings(spans):
     return findings
 
 
+def workflow_usage(spans):
+    """Reported charges per observed model attempt, including delegated work."""
+    def counters():
+        return {'requests': 0, 'tokens_known': 0, 'cost_usd_known': 0.0,
+                'unknown_token_requests': 0, 'unpriced_requests': 0}
+
+    total = counters()
+    roles = defaultdict(counters)
+    session_roles = {}
+    for span in spans:
+        attrs = attributes(span)
+        if span['span_kind'] == 'AGENT' and attrs.get('popot.agent_session_id'):
+            session_roles[attrs['popot.agent_session_id']] = attrs.get('popot.role') or span.get('name')
+
+    for span in spans:
+        if span['span_kind'] != 'LLM':
+            continue
+        attrs = attributes(span)
+        tokens = attrs.get('llm.token_count.total')
+        if tokens is None:
+            parts = [attrs.get('llm.token_count.' + side) for side in ('prompt', 'completion')]
+            if all(type(value) is int and value >= 0 for value in parts):
+                tokens = sum(parts)
+        cost = attrs.get('llm.cost.total')
+        if cost is None and not attrs.get('popot.output.truncated'):
+            # Legacy snapshots can carry the provider receipt only in the response.
+            response = decoded(attrs.get('output.value'))
+            usage = response.get('usage') if isinstance(response, dict) else None
+            cost = usage.get('cost') if isinstance(usage, dict) else None
+        role = attrs.get('popot.role') or session_roles.get(attrs.get('popot.agent_session_id'))
+        if not isinstance(role, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', role):
+            role = 'unknown'
+        attempts = attrs.get('baseline.gateway_attempts')
+        attempts = attempts if type(attempts) is int and attempts > 0 else 1
+        for count in (total, roles[role]):
+            count['requests'] += attempts
+            if type(tokens) is int and tokens >= 0:
+                count['tokens_known'] += tokens
+            else:
+                count['unknown_token_requests'] += attempts
+            if number(cost):
+                count['cost_usd_known'] += cost
+                count['unpriced_requests'] += attempts - 1
+            else:
+                count['unpriced_requests'] += attempts
+    return {**total, 'by_role': dict(roles)}
+
+
 def _metrics(spans, observation):
     from evals.runtime import duration, timestamp
 
@@ -246,7 +294,7 @@ def _workflow(key, spans, provenance, rules):
            'models': models, 'roles': sorted({attributes(s)['popot.role'] for s in agents if attributes(s).get('popot.role')}),
            'task_fingerprint': task, 'case_ids': case_ids, 'environment': config, 'parameters': parameters,
            'comparison_key': digest({'task': task, **config}) if task and all(config.values()) else None,
-           'metrics': measured, **observation,
+           'metrics': measured, 'usage': workflow_usage(spans), **observation,
            'findings': _findings(spans),
            'telemetry_complete': bool(observation['structural_complete'] and observation['events_complete']
                                       and complete_payloads and number(measured['total_tokens']))}

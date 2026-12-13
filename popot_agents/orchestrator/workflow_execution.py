@@ -108,8 +108,8 @@ class _RootExecution:
         intervention_ids = result.get('interventionIds', [])
         terminal = result
         if workflow:
-            workflow.meta['authorization'] = include_interventions(workflow.meta['authorization'],
-                self.server.store.recent_interventions(self.session_id), intervention_ids)
+            workflow.set_authorization(include_interventions(workflow.meta['authorization'],
+                self.server.store.recent_interventions(self.session_id), intervention_ids))
             self.stage = 'record_result'
             checkpoint = record.worker.get_checkpoint() if hasattr(record.worker, 'get_checkpoint') else None
             yield_for_verification = _at_implementation_boundary(self.implementation_remaining())

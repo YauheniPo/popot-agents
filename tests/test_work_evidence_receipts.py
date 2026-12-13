@@ -130,3 +130,14 @@ def test_evidence_without_publication_keeps_latest_receipts_at_capacity():
     old = [{**scope, 'callId': str(i)} for i in range(MAX_RECEIPTS)]
     new = {**scope, 'callId': 'latest'}
     assert retain_evidence(old, new) == old[1:] + [new]
+
+
+def test_neutral_secret_finding_cannot_certify_pr_and_skipped_docs_can():
+    payload = {'check_runs': [{'name': 'docs', 'conclusion': 'skipped'},
+        {'name': 'GitGuardian Security Checks', 'conclusion': 'neutral',
+         'app': {'slug': 'gitguardian'}, 'output': {'title': '1 secret uncovered!'}}]}
+    assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'failed'
+    payload['check_runs'][1]['output'] = {}
+    assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'observed'
+    payload['check_runs'][1].update(conclusion='success', output={'title': 'No secrets detected'})
+    assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'passed'

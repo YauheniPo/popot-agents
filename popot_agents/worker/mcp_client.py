@@ -260,18 +260,32 @@ async def _call_one(config: dict, native_name: str, arguments: dict) -> str:
     return preserve_tool_output(output)
 
 
+async def _invoke_tool(config, native_name, arguments, budget):
+    deadline = time.monotonic() + budget
+    read = (config.get('url', '').startswith('https://api.githubcopilot.com/mcp/')
+            and (native_name == 'list_pull_requests' or native_name == 'pull_request_read'
+                 and arguments.get('method') in {'get', 'get_check_runs', 'get_status'}))
+    try:
+        return await asyncio.wait_for(_call_one(config, native_name, arguments), budget)
+    except Exception as exc:
+        if not isinstance(exc, (OSError, MCPTransportError)) and not _retryable_discovery_error(exc):
+            raise
+        remaining = deadline - time.monotonic()
+        if not read or remaining <= 0:
+            raise
+        return await asyncio.wait_for(_call_one(config, native_name, arguments), remaining)
+
+
 def call_tool(config: dict, native_name: str, arguments: dict,
               *, timeout_seconds: float | None = None) -> str:
     try:
-        timeout = RUNTIME["timeouts"]["mcp_tool_seconds"]
-        if timeout_seconds is not None:
-            timeout = min(timeout, timeout_seconds)
-        return asyncio.run(asyncio.wait_for(
-            _call_one(config, native_name, arguments), timeout))
+        limit = RUNTIME["timeouts"]["mcp_tool_seconds"]
+        budget = min(limit, timeout_seconds) if timeout_seconds is not None else limit
+        return asyncio.run(_invoke_tool(config, native_name, arguments, budget))
     except MCPToolError as exc:
         # Redact before truncation so a token cut in the middle cannot leak.
-        raise MCPToolError(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None
-    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise type(exc)(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None
+    except (TimeoutError, asyncio.TimeoutError):
         raise MCPTransportError("MCP tool call timed out; outcome is unknown") from None
     except Exception as exc:
         raise MCPTransportError(f"MCP tool {native_name} failed: {_error_text(config, exc)}") from None

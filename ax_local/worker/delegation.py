@@ -110,6 +110,7 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
     started = time.monotonic()
     arguments = dict(arguments) if isinstance(arguments, dict) else arguments
     scope_assignment = arguments.pop('_scope_assignment', None) if isinstance(arguments, dict) else None
+    assessment = arguments.pop('_pr_assessment', False) if isinstance(arguments, dict) else False
     revision = arguments.pop('_scope_revision', None) if isinstance(arguments, dict) else None
     if not isinstance(arguments, dict) or not {'role', 'task'} <= set(arguments) \
             or set(arguments) - {'role', 'task', 'session_id', 'depends_on', 'repository_path'} \
@@ -137,6 +138,7 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
         raise TimeoutError('Repository handoff exhausted delegation budget; no child submitted')
     invocation = DelegationRequest(arguments, url, token, poll_interval, probe, remaining, call_id)
     invocation.scope_assignment, invocation.revision = scope_assignment, revision
+    invocation.pr_assessment = assessment
     invocation.repository_bundle = bundle
     return asyncio.run(invocation.execute())
 
@@ -144,6 +146,8 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
 def delegated_result(task, role, probe):
     result = {"sessionId": task.id, "role": role, "state": types.TaskState.Name(task.status.state)}
     metadata = MessageToDict(task).get('metadata', {})
+    if metadata.get('stage') == 'pr_readiness':
+        result['stage'] = 'pr_readiness'
     if isinstance(metadata.get('observations'), list):
         result['observations'] = metadata['observations']
     if isinstance(metadata.get('reportedAt'), str):
@@ -195,6 +199,7 @@ class DelegationRequest:
         self.task_id = None
         self.progress_seq = 0
         self.scope_assignment = self.revision = None
+        self.pr_assessment = False
         self.repository_bundle = None
 
     def forward_task_progress(self, task):
@@ -227,6 +232,8 @@ class DelegationRequest:
             configuration=types.SendMessageConfiguration(return_immediately=True))
         if self.scope_assignment is not None:
             params.message.metadata.update({'scope_assignment':self.scope_assignment})
+        if self.pr_assessment:
+            params.message.metadata.update({'stage': 'pr_readiness'})
         if self.revision is not None:
             params.message.metadata.update({'revision':self.revision})
         if self.repository_bundle is not None:

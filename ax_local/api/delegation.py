@@ -39,23 +39,27 @@ TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
 SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
-
 COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 
 
 def _publication_observation_fields(r, fields):
     push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
             and r.get('status') == 'observed' and r.get('exitCode') == 0)
+    revision = r.get('revision')
+    valid_revision = isinstance(revision, str) and COMMIT_SHA.fullmatch(revision)
     head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
-            and r.get('status') == 'observed' and COMMIT_SHA.fullmatch(r.get('revision', '')))
+            and r.get('status') == 'observed')
+    readiness = (r.get('kind') == 'pr_readiness' and r.get('tool') == 'pr_readiness'
+                 and r.get('status') in {'passed', 'failed'})
     checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
               and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
-              and ('revision' not in r or COMMIT_SHA.fullmatch(r['revision'])))
-    scoped = (re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
+              and ('revision' not in r or valid_revision))
+    repository = r.get('repository')
+    scoped = (isinstance(repository, str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository)
               and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
     if push or scoped and checks:
         return fields | {'exitCode', 'summary'}
-    if scoped and head:
+    if scoped and valid_revision and (head or readiness):
         return fields
     return None
 
@@ -64,7 +68,8 @@ def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
-              'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool'}
+              'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool', 'coverageScope',
+              'minimumCoverage', 'issuesChecked', 'summary'}
     observations = []
     for r in config.get('_work_evidence', []):
         if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
@@ -367,6 +372,8 @@ class DelegationService:
                 'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),
+                **({'pr_requirements': run.metadata['pr_requirements']} if 'pr_requirements' in run.metadata else {}),
+                **({'stage': 'pr_readiness'} if meta.get('pr_assessment') else {}),
                 'assignments':meta.get('scope_assignments', []),
                 'target_revision':meta.get('revision'),
                 'can_delegate':not grant.config.get('_disable_delegation') and turns <= limit,
@@ -388,7 +395,7 @@ class DelegationService:
             meta = (saved.get('roleConfig') or {}).get('_ax_delegation', {})
             outcome = meta.get('outcome', {})
             if (saved.get('role') in {'code_reviewer', 'qa_engineer'}
-                    and meta.get('run_id') == run_id and meta.get('parent_session_id') == owner
+                    and not meta.get('pr_assessment') and meta.get('run_id') == run_id and meta.get('parent_session_id') == owner
                     and meta.get('state') == 'TASK_STATE_COMPLETED' and outcome.get('status') == 'completed'
                     and any(isinstance(item, str) and item.strip() for item in outcome.get('evidence', []))):
                 return True
@@ -530,6 +537,8 @@ class DelegationService:
                        'outcome':meta.get('outcome', {'status':'failed','reason':'missing outcome'}),
                        'resumable':bool(meta.get('resumable') and sid in self.retained),
                        'answer':meta.get('answer',''), 'truncated':False}
+            if meta.get('pr_assessment'):
+                receipt['stage'] = 'pr_readiness'
             receipt['observations'] = _revision_observations(saved)
             if meta.get('outcomeRecordedAt'):
                 receipt['reportedAt'] = meta['outcomeRecordedAt']
@@ -977,9 +986,15 @@ class DelegationService:
             raise A2AError('depends_on must contain unique direct child session IDs')
         if dependencies and (not grant.run.persistent or is_probe):
             raise A2AError('dependencies require a durable workflow')
+        assessment = None
+        if extra.get('stage') == 'pr_readiness':
+            requirements = grant.run.metadata.get('pr_requirements')
+            if not requirements or is_probe or 'pr_readiness' not in self.roles[role].get('tools', []):
+                raise A2AError('Select a role with pr_readiness for the requested PR assessment')
+            assessment = {**requirements, 'revision': revision}
         fingerprint = hashlib.sha256((role + '\n' + (session_id or '') + '\n' + task +
             (json.dumps(probe, sort_keys=True) if is_probe else '') + assignment + (revision or '') +
-            (repository_bundle['sha256'] if repository_bundle else '') + json.dumps(sorted(dependencies))).encode()).hexdigest()
+            (repository_bundle['sha256'] if repository_bundle else '') + json.dumps(sorted(dependencies)) + ('pr_readiness' if assessment else '')).encode()).hexdigest()
         with self.lock:
             self._authorized(token, role)
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
@@ -995,6 +1010,17 @@ class DelegationService:
             verification_owner = (grant.config.get('_ax_delegation') or {}).get('verification_owner') or grant.run.metadata.get('verification_owner')
             if role in {'code_reviewer', 'qa_engineer'} and verification_owner and verification_owner != grant.session_id:
                 raise A2AError('Review and QA belong to verification owner ' + verification_owner)
+            if assessment and grant.run.persistent and not session_id and not dependencies and not repository_bundle:
+                for job in self.jobs.values():
+                    meta = job.config['_ax_delegation']
+                    if (job.run is grant.run and meta['parent_session_id'] == grant.session_id
+                            and meta.get('pr_assessment') == assessment and not meta.get('depends_on')
+                            and job.config.get('_ax_role') == role and not meta.get('repository_bundle')):
+                        with job.lock:
+                            if meta['state'] in ACTIVE:
+                                meta['attempts'][message_id] = fingerprint
+                                self._save(job, meta['state'])
+                                return self._task(self.store.get(job.session_id))
             self._check_submission_limits(grant, role, is_probe)
             for sid in dependencies:
                 dependency = self.store.get(sid)
@@ -1049,6 +1075,10 @@ class DelegationService:
             config['_ax_delegation']['durable'] = durable
             if grant.run.metadata.get('request_id'):
                 config['_ax_delegation']['root_call_id'] = grant.run.metadata['request_id']
+            if assessment:
+                config['_ax_delegation']['pr_assessment'] = assessment
+            else:
+                config['_ax_delegation'].pop('pr_assessment', None)
             config['_ax_delegation']['depends_on'] = dependencies
             config['_ax_delegation'].pop('dependency_results',None)
             parent_meta = grant.config.get('_ax_delegation', {})
@@ -1125,7 +1155,7 @@ class DelegationService:
                 self._save(job, "TASK_STATE_SUBMITTED")
                 self.jobs[session_id] = job
                 owner=grant.run.metadata.get('publication_owner')
-                if durable and role in {'backend_engineer','frontend_engineer'} and (
+                if durable and not assessment and role in {'backend_engineer','frontend_engineer'} and (
                         owner is None or owner != grant.run.root_id and owner not in self.jobs and owner not in self.retained):
                     grant.run.metadata['publication_owner']=session_id
                 if chat:
@@ -1491,6 +1521,8 @@ class DelegationService:
                 "metadata": {"sessionId": saved["sessionId"], "role": saved["role"],
                              "parentSessionId": meta["parent_session_id"]}}
         task['metadata']['durable'] = meta.get('durable', False)
+        if meta.get('pr_assessment'):
+            task['metadata']['stage'] = 'pr_readiness'
         task['metadata']['observations'] = _revision_observations(saved)
         if meta.get('outcomeRecordedAt'):
             task['metadata']['reportedAt'] = meta['outcomeRecordedAt']
