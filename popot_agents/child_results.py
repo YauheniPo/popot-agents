@@ -35,20 +35,28 @@ _CHILD_SOURCE = re.compile(r'\b(?:child|returned|полученн\w*|дочер�
 _EXACT_COPY = re.compile(r'\b(?:exact|unchanged|byte[- ]for[- ]byte|verbatim|точн\w* копи\w*|без изменений|побайтно)\b', re.I)
 
 
+def _exact_copy_request(clause):
+    """Return the single artifact a clause asks to copy verbatim, if any."""
+    action = _COPY_ACTION.search(clause)
+    if (not action or action['negated'] or not _CHILD_SOURCE.search(clause)
+            or not _EXACT_COPY.search(clause)):
+        return None
+    paths = {m[1] for m in _ARTIFACT_PATH.finditer(clause)}
+    return paths.pop() if len(paths) == 1 else None
+
+
 def _requested_copies(messages, exported_names):
     for message in messages:
         text = message.get('content')
         if message.get('role') not in {'user', 'assigning_agent'} or not isinstance(text, str):
             continue
         for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
-            action = _COPY_ACTION.search(clause)
-            if action and not action['negated'] and _CHILD_SOURCE.search(clause) and _EXACT_COPY.search(clause):
-                paths = {m[1] for m in _ARTIFACT_PATH.finditer(clause)}
-                if len(paths) == 1:
-                    path = paths.pop()
-                    name = path if path in exported_names else path.removesuffix('.')
-                    if name in exported_names:
-                        yield name
+            path = _exact_copy_request(clause)
+            if path is None:
+                continue
+            name = path if path in exported_names else path.removesuffix('.')
+            if name in exported_names:
+                yield name
 
 
 def _outage_receipt(item):
@@ -239,23 +247,27 @@ class ChildResults:
             raise ValueError('The artifact reader supports exported text artifacts only.')
         return source, deepcopy(artifact)
 
+    def _handoff_receipt(self, name):
+        """Resolve the expected export for one name or raise ValueError."""
+        source, artifact = self.artifact(name, text_only=False)
+        receipt = {'session_id': source, 'sha256': artifact['sha256']}
+        if 'encoding' in artifact:
+            receipt['encoding'] = artifact['encoding']
+        return receipt
+
     def handoff_errors(self, messages, exported):
         """Compare exact handoffs with this turn's verified parent export."""
         expected = dict(self.copied_artifacts)
         exported_names = {a['name'] for _, a in self._exports() if isinstance(a.get('name'), str)}
-        if exported_names:
-            for name in _requested_copies(messages, exported_names):
-                expected.setdefault(name, None)
+        for name in _requested_copies(messages, exported_names):
+            expected.setdefault(name, None)
         for name, receipt in expected.items():
             if receipt is None:
                 try:
-                    source, artifact = self.artifact(name, text_only=False)
+                    receipt = self._handoff_receipt(name)
                 except ValueError as exc:
                     yield name, f'Obtain the exact child export for {name}. {exc}'
                     continue
-                receipt = {'session_id': source, 'sha256': artifact['sha256']}
-                if 'encoding' in artifact:
-                    receipt['encoding'] = artifact['encoding']
             if exported.get(name, {}).get('sha256') != receipt['sha256']:
                 method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
                 yield name, (f"Restore artifacts/{name} from child {receipt['session_id']} "

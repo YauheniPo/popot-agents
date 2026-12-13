@@ -168,6 +168,20 @@ def _observed_pr_head(receipt, sha):
             and COMMIT_SHA.fullmatch(sha or ''))
 
 
+def _record_pinned_check(checks_by_sha, receipt, sha):
+    """Keep a passed check-run read for this head; any other status clears it."""
+    if receipt['status'] == 'passed':
+        checks_by_sha[sha] = receipt
+    else:
+        checks_by_sha.pop(sha, None)
+
+
+def _record_unpinned_check(checks_by_sha, head, unpinned_checks, sha):
+    """Attach an unpinned read when both reads bracket the same PR head."""
+    if unpinned_checks and head and head['revision'] == sha:
+        checks_by_sha[sha] = {**unpinned_checks, 'revision': sha}
+
+
 def _match_pr_checks(receipts):
     head = unpinned_checks = None
     checks_by_sha = {}
@@ -175,24 +189,30 @@ def _match_pr_checks(receipts):
         sha = r.get('revision')
         if _current_pr_assessment(r) and COMMIT_SHA.fullmatch(sha or ''):
             head, unpinned_checks = r, None
-            if r['status'] == 'passed':
-                checks_by_sha[sha] = r
-            else:
-                checks_by_sha.pop(sha, None)
+            _record_pinned_check(checks_by_sha, r, sha)
         elif _observed_pr_head(r, sha):
             # Minimal GitHub MCP check runs omit head_sha. Two reads of the
             # same PR head bracket the query, including when a specialist did it.
-            if unpinned_checks and head and head['revision'] == sha:
-                checks_by_sha[sha] = {**unpinned_checks, 'revision': sha}
+            _record_unpinned_check(checks_by_sha, head, unpinned_checks, sha)
             head, unpinned_checks = r, None
         elif r.get('revisionSource') == 'pr_checks' and r.get('kind') == 'ci':
-            if sha:
-                checks_by_sha[sha] = r
-                unpinned_checks = None
-            else:
-                unpinned_checks = r
+            checks_by_sha.update({sha: r} if sha else {})
+            unpinned_checks = None if sha else r
     checks = checks_by_sha.get(head['revision']) if head and not unpinned_checks else None
     return head, checks
+
+
+def _fresh_revision_receipt(receipt, reported, target):
+    """True when this receipt can pin the accepted revision for the given target."""
+    if not COMMIT_SHA.fullmatch(receipt.get('revision', '')) or not _fresh(receipt, reported):
+        return False
+    if not (_current_pr_assessment(receipt)
+            or receipt.get('revisionSource') == 'pr_head' and receipt.get('status') not in {'failed', 'unknown'}):
+        return False
+    if target is None:
+        return True
+    return (str(receipt.get('repository', '')).lower() == target['repository']
+            and receipt.get('pullRequest') == target['pullRequest'])
 
 
 def acceptance_revision(children, receipts, target=None):
@@ -217,13 +237,7 @@ def acceptance_revision(children, receipts, target=None):
         if head and (not revision or revision == head['revision'] or _fresh(head, reported)):
             return head['revision']
         return revision if not _fresh(push, reported) else None
-    fresh = (r for r in receipts
-             if COMMIT_SHA.fullmatch(r.get('revision', ''))
-             and (_current_pr_assessment(r) or
-                  r.get('revisionSource') == 'pr_head' and r.get('status') not in {'failed','unknown'})
-             and _fresh(r, reported)
-             and (target is None or (str(r.get('repository','')).lower() == target['repository']
-                                     and r.get('pullRequest') == target['pullRequest'])))
+    fresh = (r for r in receipts if _fresh_revision_receipt(r, reported, target))
     newest = max(fresh, key=lambda r: _moment(r.get('observedAt')) or _EPOCH, default=None)
     return newest['revision'] if newest else revision
 
