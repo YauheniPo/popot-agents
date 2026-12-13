@@ -268,6 +268,26 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(data['outcome']['reason'], 'provider_dns_unavailable')
         self.assertEqual(saved['roleConfig']['_workflow']['checkpoint'], checkpoint)
 
+    def test_child_publication_block_stops_parent_before_next_model_call(self):
+        class Delegation:
+            @contextmanager
+            def workflow(self, *_, metadata, **__):
+                self.metadata = metadata
+                yield
+
+            def await_children(self, *_):
+                if self.metadata.get('awaiting_children'):
+                    self.metadata['publicationBlock'] = {'session': 'b' * 16, 'reason': 'publication_approval_required'}
+
+        checkpoint = {'messages': [], 'failed_delegations': [[['backend_engineer', 'repair'],
+                      {'session_id': 'b' * 16, 'pending': True}]]}
+        pending = result('partial', remaining=('wait for child',))
+        pending['outcome']['reason'] = 'child_pending'
+        calls, data, saved = self.run_workflow([pending], checkpoint=checkpoint, delegation=Delegation())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data['outcome']['reason'], 'publication_approval_required')
+        self.assertEqual(saved['roleConfig']['_workflow']['checkpoint'], checkpoint)
+
     def test_child_wait_timeout_identifies_wait_stage_and_keeps_checkpoint(self):
         class Delegation:
             waits=0

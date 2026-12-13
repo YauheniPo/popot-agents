@@ -78,7 +78,7 @@ class CogneeMemoryTests(unittest.TestCase):
                                   {'id': 'other-id', 'name': 'project-b'}]
                     elif self.path.startswith('/api/v1/datasets/status'):
                         result = {'project-id': 'DATA_PROCESSED'}
-                    elif self.path == '/api/v1/recall':
+                    elif self.path == '/api/v1/popot/recall':
                         result = [{'text': 'Verified decision'}]
                 payload = json.dumps(result).encode()
                 self.send_response(status)
@@ -121,6 +121,8 @@ class CogneeMemoryTests(unittest.TestCase):
                       b'true', b'name="self_improvement"', b'false',
                       b'filename="memory_', b'Decision: use PostgreSQL.'):
             self.assertIn(value, body)
+        # AX analyzes the finished turn. Never schedule a second, dataset-wide run on upload.
+        self.assertIn(b'name="self_improvement"\r\n\r\nfalse\r\n', body)
         self.assertNotIn(b'session_id', body)
         self.assertNotIn('private-password', json.dumps(result))
 
@@ -141,7 +143,7 @@ class CogneeMemoryTests(unittest.TestCase):
                        'source': 'call-private-id', 'evidence_quote': 'RETRY_SECONDS = 60',
                        'provenance': {'tool': 'source-reader', 'source_type': 'observation',
                                       'observed_at': '2026-10-10T11:45:06+00:00'}}]}
-        self.memory.remember(json.dumps(record), 'project-a')
+        self.memory.remember(json.dumps(record), 'project-a', replaces_document_id='old-document')
         _, headers, body = self.calls[-1]
         message = BytesParser(policy=default).parsebytes(
             ('Content-Type: ' + headers['Content-Type'] + '\r\n\r\n').encode() + body)
@@ -151,6 +153,8 @@ class CogneeMemoryTests(unittest.TestCase):
         for value in ('2026-10-10', 'openrouter/free', 'call-private-id', 'evidence_quote', 'source-reader'):
             self.assertNotIn(value, parts['data'])
         metadata = json.loads(parts['external_metadata'])[0]['popot_memory']
+        self.assertEqual(metadata['replaces_document_id'], 'old-document')
+        self.assertNotIn('old-document', parts['data'])
         self.assertEqual(metadata['record'], record)
         self.assertEqual(metadata['version'], 2)
         self.assertEqual(json.loads(parts['labels']), [metadata['title']])
@@ -169,10 +173,20 @@ class CogneeMemoryTests(unittest.TestCase):
         self.assertEqual(payload, {'query': 'database decision', 'datasets': ['project-a'],
                                    'search_type': 'CHUNKS', 'top_k': 5})
 
+    def test_search_details_limit_mode_and_pass_the_remaining_deadline(self):
+        with self.assertRaises(ValueError):
+            self.memory.recall('test', 'project-a', mode='CYPHER')
+        self.assertEqual(self.calls, [])
+        self.memory.recall('test', 'project-a', mode='HYBRID', details=True, timeout_seconds=5)
+        payload = json.loads(self.calls[-1][2])
+        self.assertTrue(payload['details'])
+        self.assertEqual(payload['search_type'], 'HYBRID')
+        self.assertLessEqual(payload['budget_seconds'], 5)
+
     def test_empty_project_does_not_fall_back_to_other_projects(self):
         result = self.memory.recall('anything', 'missing-project')
         self.assertEqual(result, {'status': 'empty', 'memories': []})
-        self.assertFalse(any(path == '/api/v1/recall' for path, _, _ in self.calls))
+        self.assertFalse(any(path == '/api/v1/popot/recall' for path, _, _ in self.calls))
 
     def test_status_is_scoped_to_project_id(self):
         self.assertEqual(self.memory.status('project-a'),
@@ -206,6 +220,8 @@ class CogneeMemoryTests(unittest.TestCase):
         self.assertEqual({tool.name for tool in tools}, {'remember', 'recall', 'memory_status'})
         recall = next(tool for tool in tools if tool.name == 'recall')
         self.assertIn('query', recall.input_schema['properties'])
+        self.assertEqual(recall.input_schema['properties']['mode']['enum'],
+                         ['CHUNKS', 'GRAPH_COMPLETION', 'HYBRID'])
 
 
 if __name__ == '__main__':

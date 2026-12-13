@@ -61,6 +61,8 @@ jobs:
       - name: Python and AX tests with coverage
         id: python-tests
         run: python -m coverage run -m pytest --junitxml=reports/python.xml
+      - name: AX incident evaluations
+        run: python -m evals.incidents --output reports/incidents/report.json
       - name: Graph UI tests
         if: ${{ !cancelled() }}
         run: |

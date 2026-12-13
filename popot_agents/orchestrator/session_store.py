@@ -83,6 +83,14 @@ class SessionStore:
         path.unlink(missing_ok=True)
         return True
 
+    def workflow_children(self, root_id, run_id):
+        children = []
+        for saved in self.list_chats():
+            child = (saved.get('roleConfig') or {}).get('_ax_delegation') or {}
+            if child.get('root_session_id') == root_id and child.get('run_id') == run_id:
+                children.append(saved)
+        return sorted(children, key=lambda saved: (saved.get('createdAt', ''), saved['sessionId']))
+
     def list_chats(self) -> list[dict]:
         if not self.directory.exists():
             return []
@@ -96,7 +104,7 @@ class SessionStore:
             self._save(session_id, agent, messages, role, role_config)
 
     def _save(self, session_id, agent, messages, role, role_config, *, evidence=None,
-              interventions=None):
+              interventions=None, run_details=None):
         path = self._path(session_id)
         if path is None:
             raise ValueError("invalid session ID")
@@ -123,6 +131,8 @@ class SessionStore:
             "updatedAt": now,
             "interventions": (previous or {}).get('interventions', []) if interventions is None else interventions,
         }
+        if run_details is not None or (previous or {}).get('runDetails'):
+            payload['runDetails'] = run_details if run_details is not None else previous['runDetails']
         descriptor, temporary = tempfile.mkstemp(prefix=f".{session_id}-", dir=self.directory)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -133,6 +143,20 @@ class SessionStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def run_details(self, session_id, run_id, update=None):
+        """Atomically update run metadata independently of transcript saves."""
+        with self._write_lock:
+            saved = self.get(session_id)
+            if not saved:
+                raise ValueError('unknown session')
+            runs = saved.get('runDetails', {})
+            details = runs.setdefault(run_id, {})
+            if update is not None:
+                update(details)
+                self._save(session_id, saved['agent'], saved['messages'], saved['role'],
+                           saved['roleConfig'], run_details=runs)
+            return details
 
     def record_evidence(self, session_id, receipt):
         from popot_agents.work_evidence import retain_evidence

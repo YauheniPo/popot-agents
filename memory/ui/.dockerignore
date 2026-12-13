@@ -6,3 +6,8 @@
 !KnowledgePanel.tsx
 !apply-overlay.py
 !ProviderDiagnostics.tsx
+!WorkflowCard.tsx
+!MemoryActivity.tsx
+!sessions.module.css
+!MemoryHealth.tsx
+!DocumentPreview.tsx

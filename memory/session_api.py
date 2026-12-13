@@ -5,6 +5,9 @@ model usage only through Python. Extend its app without changing vendor files.
 """
 import asyncio
 import os
+import logging
+import re
+from datetime import datetime, timezone
 from typing import Literal
 
 from cognee.api.client import app
@@ -19,7 +22,9 @@ from cognee.modules.session_lifecycle.metrics import (
 )
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
-from fastapi import Depends
+from starlette.requests import Request
+from fastapi import BackgroundTasks, Depends
+from feedback import feedback_status, metrics, schedule_feedback
 from pydantic import BaseModel, ConfigDict, Field
 
 _AUTHENTICATED_USER = Depends(get_authenticated_user)
@@ -55,7 +60,7 @@ class SessionEvent(BaseModel):
 
 
 @app.post('/api/v1/popot/session')
-async def session_event(payload: SessionEvent, user: User = _AUTHENTICATED_USER):
+async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: User = _AUTHENTICATED_USER):
     row = await get_session_row(session_id=payload.session_id, user_id=user.id)
     if row is not None and row.status in ('completed', 'failed'):
         return {'status': row.status, 'session_id': payload.session_id}
@@ -104,13 +109,33 @@ async def session_event(payload: SessionEvent, user: User = _AUTHENTICATED_USER)
             'cost_reported': payload.cost_reported,
             'cost_note': 'provider-reported' if payload.cost_reported else 'not reported by provider'})
     if payload.status != 'running':
+        if (user.email == 'default_user@example.com'
+                and re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id)):
+            await schedule_feedback(tasks, payload, user, dataset_id, sm)
         await mark_ended(session_id=payload.session_id, user_id=user.id,
                          status=SessionStatus(payload.status))
+        if re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id):
+            try:
+                from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+                key = f'popot-memory:{user.id}:{dataset_id}:{payload.session_id}'
+                raw = await get_cache_engine().get_value(key)
+                if raw:
+                    metrics.turn(payload, MemoryProgress.model_validate_json(raw).model_dump())
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Memory metrics unavailable (%s)', type(exc).__name__)
     return {'status': payload.status, 'session_id': payload.session_id}
 
 
+@app.get('/internal/popot-memory-metrics')
+async def memory_metrics():
+    from starlette.responses import PlainTextResponse
+
+    from health_api import health_metrics
+    return PlainTextResponse(metrics.render() + health_metrics(), media_type='text/plain; version=0.0.4')
+
+
 @app.get('/api/v1/popot/sessions/{session_id}/provider-diagnostics')
-async def session_provider_diagnostics(session_id: str, user: User = _AUTHENTICATED_USER):
+async def session_provider_diagnostics(session_id: str, user: User = _AUTHENTICATED_USER, at: int | None = None):
     from fastapi import HTTPException
     from provider_diagnostics import provider_diagnostics
 
@@ -118,11 +143,226 @@ async def session_provider_diagnostics(session_id: str, user: User = _AUTHENTICA
     # session identifiers and cannot use them to inspect an AX trace.
     if user.email != 'default_user@example.com':
         raise HTTPException(404, 'AX session not found')
-    row = await get_session_row(session_id=session_id, user_id=user.id)
-    if row is None:
-        raise HTTPException(404, 'AX session not found')
+    # Grafana also links scheduled probes, which have no Cognee turn.
+    if re.fullmatch(r'[a-f0-9]{16}', session_id):
+        if at is None or not 0 < at <= 4102444800000:
+            raise HTTPException(422, 'Invalid observation time')
+        worker, start, end = session_id, None, datetime.fromtimestamp(at / 1000, timezone.utc)
+    else:
+        match = re.fullmatch(r'popot-([a-f0-9]{16})-[a-f0-9]{16}', session_id)
+        row = await get_session_row(session_id=session_id, user_id=user.id) if match else None
+        if row is None:
+            raise HTTPException(404, 'AX session not found')
+        worker, start, end = match[1], row.started_at, row.ended_at or row.last_activity_at
     try:
-        return await asyncio.to_thread(provider_diagnostics, session_id, row.started_at,
-                                       row.ended_at or row.last_activity_at, os.getenv('PHOENIX_API_KEY'))
+        return await asyncio.to_thread(provider_diagnostics, worker, start, end, os.getenv('PHOENIX_API_KEY'))
     except (OSError, ValueError, KeyError) as exc:
         raise HTTPException(503, 'Provider diagnostics unavailable') from exc
+
+
+def _workflow_request(payload):
+    import json
+    import socket
+
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(12)
+        client.connect(os.environ['AX_SESSIONS_SOCKET'])
+        client.sendall(json.dumps(payload).encode() + b'\n')
+        with client.makefile('rb') as response:
+            return json.loads(response.read(8 * 1024 * 1024))
+
+
+def _local_dashboard(request):
+    import socket
+
+    if request.method == 'POST' and request.headers.get('origin') != 'http://localhost:3001':
+        return False
+    return request.client is not None and request.client.host in socket.gethostbyname_ex('cognee-web')[2]
+
+
+async def _workflow(session_id, request, user, **params):
+    from fastapi import HTTPException
+    from starlette.responses import JSONResponse
+
+    match = re.fullmatch(r'popot-([a-f0-9]{16})-[a-f0-9]{16}', session_id)
+    if not match or user.email != 'default_user@example.com' or not await asyncio.to_thread(_local_dashboard, request):
+        raise HTTPException(404, 'AX session not found')
+    row = await get_session_row(session_id=session_id, user_id=user.id)
+    if not row or not row.started_at:
+        raise HTTPException(404, 'AX session not found')
+    started = row.started_at
+    if not started.tzinfo:
+        started = started.replace(tzinfo=timezone.utc)
+    try:
+        status, data = await asyncio.to_thread(_workflow_request, {'worker': match[1], 'at': started.timestamp(), **params})
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(503, 'Workflow unavailable') from exc
+    return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/api/v1/popot/sessions/{session_id}/workflow')
+async def workflow_card(session_id: str, request: Request, user: User = _AUTHENTICATED_USER):
+    return await _workflow(session_id, request, user)
+
+
+@app.post('/api/v1/popot/sessions/{session_id}/workflow/{run_id}/continue')
+async def continue_workflow(session_id: str, run_id: str, request: Request, user: User = _AUTHENTICATED_USER):
+    from fastapi import HTTPException
+
+    if not re.fullmatch('[a-f0-9]{32}', run_id):
+        raise HTTPException(422, 'Invalid run')
+    return await _workflow(session_id, request, user, resume=run_id)
+
+
+@app.get('/api/v1/popot/sessions/{session_id}/workflow/artifacts/{worker}/{digest}')
+async def workflow_artifact(session_id: str, worker: str, digest: str, request: Request, user: User = _AUTHENTICATED_USER):
+    from fastapi import HTTPException
+
+    if not re.fullmatch('[a-f0-9]{16}', worker) or not re.fullmatch('[a-f0-9]{64}', digest):
+        raise HTTPException(422, 'Invalid artifact')
+    return await _workflow(session_id, request, user, artifact=[worker, digest])
+
+
+@app.post('/api/v1/popot/sessions/{session_id}/workflow/{run_id}/approve/{operation}')
+async def approve_workflow_publication(session_id: str, run_id: str, operation: str, request: Request,
+                                       user: User = _AUTHENTICATED_USER):
+    from fastapi import HTTPException
+
+    if not re.fullmatch('[a-f0-9]{32}', run_id) or not re.fullmatch('[a-f0-9]{64}', operation):
+        raise HTTPException(422, 'Invalid publication')
+    return await _workflow(session_id, request, user, run=run_id, approve=operation)
+
+
+class MemoryNote(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['decision', 'constraint', 'fact', 'fix', 'check']
+    text: str = Field(min_length=1, max_length=1600)
+
+
+class RecallResult(BaseModel):
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    id: str = Field(pattern=r'^(?:[a-f0-9-]{36}|[a-f0-9]{64})$')
+    rank: int = Field(ge=1, le=20)
+    retrieval: Literal['graph', 'chunks', 'both'] | None = None
+    chars: int = Field(ge=0)
+    score: float | None = None
+    decision: Literal['selected', 'record_limit', 'context_limit', 'duplicate']
+    text: str = Field(default='', max_length=4000)
+    source: str = Field(default='', max_length=512)
+    recorded_at: str = Field(default='', max_length=64)
+    warnings: list[str] = Field(default_factory=list, max_length=5)
+
+
+class ModelExchange(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    included: bool
+    elapsed_ms: int = Field(ge=0)
+    response: str = Field(max_length=500)
+    tools: list[str] = Field(max_length=16)
+    error: str = Field(max_length=160)
+
+
+class MemoryInspection(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    query: str = Field(max_length=4000)
+    mode: Literal['CHUNKS', 'GRAPH_COMPLETION', 'HYBRID'] | None = None
+    fallback: Literal['graph_timeout', 'chunks_timeout', 'graph_empty', 'chunks_empty',
+                      'graph_error', 'chunks_error'] | None = None
+    elapsed_ms: int | None = Field(default=None, ge=0)
+    context_chars: int = Field(ge=0)
+    attempts: int = Field(ge=0)
+    with_memory: int = Field(ge=0)
+    results: list[RecallResult] = Field(max_length=20)
+    requests: list[ModelExchange] = Field(max_length=20)
+
+
+class MemoryProgress(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    inspection: MemoryInspection | None = None
+    read: Literal['pending', 'requesting', 'useful', 'empty', 'warming_up', 'failed']
+    chunks: int = Field(ge=0, le=20)
+    tool_read: Literal['requesting', 'failed', 'returned'] | None = None
+    write: Literal['pending', 'summarizing', 'saving', 'accepted', 'summary_failed',
+                   'save_unconfirmed', 'skipped', 'nothing_durable', 'insufficient_time']
+    notes: list[MemoryNote] = Field(max_length=5)
+
+
+async def _memory_owner(session_id, user):
+    from fastapi import HTTPException
+
+    if not re.fullmatch(r'popot-(?:[a-f0-9]{16}|standalone)-[a-f0-9]{16}', session_id):
+        raise HTTPException(404, 'Unknown turn')
+    row = await get_session_row(session_id=session_id, user_id=user.id)
+    if not row or not row.dataset_id or row.user_id != user.id:
+        raise HTTPException(404, 'Unknown turn')
+    return row, f'popot-memory:{user.id}:{row.dataset_id}:{session_id}'
+
+
+@app.post('/api/v1/popot/sessions/{session_id}/memory')
+async def report_memory(session_id: str, payload: MemoryProgress, user: User = _AUTHENTICATED_USER):
+    from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+    from fastapi import HTTPException
+
+    row, key = await _memory_owner(session_id, user)
+    if row.ended_at is not None:
+        raise HTTPException(409, 'Turn already closed')
+    # Keep curated statements private to the turn owner, outside shared agent traces.
+    await get_cache_engine().set_value(key, payload.model_dump_json(), ttl=7 * 86400)
+    return {'ok': True}
+
+
+async def _document_status(user, dataset_id, notes):
+    import hashlib
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models.Data import Data
+    from cognee.modules.ingestion.identify import content_hash_predicates
+    from cognee.modules.pipelines.models.DataItemStatus import is_data_item_completed
+    from sqlalchemy import select
+
+    # Match the pinned Cognee content lookup, then verify every actual statement.
+    text = '\n\n'.join(item.kind.capitalize() + ': ' + item.text.strip() for item in notes)
+    digest = hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
+    async with get_relational_engine().get_async_session() as session:
+        rows = await session.execute(select(Data.id, Data.external_metadata, Data.pipeline_status).where(
+            *content_hash_predicates(digest, user, dataset_id)))
+        for document, metadata, status in rows:
+            if not isinstance(metadata, dict):
+                continue
+            record = (metadata.get('popot_memory') or {}).get('record') or {}
+            items = record.get('memories')
+            if not isinstance(items, list) or len(items) != len(notes) or not all(
+                    isinstance(item, dict) and item.get('kind') == note.kind and item.get('text') == note.text
+                    for item, note in zip(items, notes)):
+                continue
+            slot = ((status or {}).get('cognify_pipeline') or {}).get(str(dataset_id))
+            return {'document': str(document), 'indexed': is_data_item_completed(slot)}
+    return {}
+
+
+@app.get('/api/v1/popot/sessions/{session_id}/memory')
+async def memory_progress(session_id: str, request: Request, user: User = _AUTHENTICATED_USER):
+    from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+    from fastapi import HTTPException
+    from starlette.responses import JSONResponse
+
+    if not await asyncio.to_thread(_local_dashboard, request):
+        raise HTTPException(404, 'Unknown turn')
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models.Dataset import Dataset
+    from sqlalchemy import select
+
+    row, key = await _memory_owner(session_id, user)
+    async with get_relational_engine().get_async_session() as session:
+        project = await session.scalar(select(Dataset.name).where(Dataset.id == row.dataset_id,
+                                                                  Dataset.owner_id == user.id))
+    raw = await get_cache_engine().get_value(key)
+    data = {'active': row.ended_at is None, 'datasetId': str(row.dataset_id), 'project': project}
+    if feedback := await feedback_status(get_cache_engine(), key):
+        data['feedback'] = feedback
+    if raw:
+        snapshot = MemoryProgress.model_validate_json(raw)
+        data.update(snapshot.model_dump())
+        if snapshot.notes and snapshot.write == 'accepted':
+            data.update(await _document_status(user, row.dataset_id, snapshot.notes))
+    return JSONResponse(data, headers={'Cache-Control': 'no-store'})

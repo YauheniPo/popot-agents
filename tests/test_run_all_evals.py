@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RunAllEvalTests(unittest.TestCase):
-    def run_launcher(self, fail=False, extra=(), matrix=False, mutate=False):
+    def run_launcher(self, fail=False, extra=(), matrix=False, mutate=False, offline=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'evals').mkdir()
@@ -42,9 +42,16 @@ class RunAllEvalTests(unittest.TestCase):
                    'EVAL_TEST_MUTATE': '1' if mutate else '', 'EVAL_TEST_SCRIPT': str(root / 'evals/run-all.sh')}
             if matrix:
                 env.update(POPOT_EVAL_SKIP_RUNTIME='1', POPOT_EVAL_BASELINE='1')
-            result = subprocess.run(['bash', str(root / 'evals/run-all.sh'), 'fixture', *extra],
+            result = subprocess.run(['bash', str(root / 'evals/run-all.sh'), *(['--offline'] if offline else []), 'fixture', *extra],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=10)
             return result, log.read_text()
+
+    def test_offline_suite_does_not_open_provider_or_docker(self):
+        result, log = self.run_launcher(offline=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('-m evals.incidents', log)
+        self.assertNotIn('exec ', log)
+        self.assertNotIn('evals.baseline', log)
 
     def test_both_suites_gateway_and_phoenix_import_run_in_order(self):
         result, log = self.run_launcher()

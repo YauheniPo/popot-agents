@@ -149,6 +149,7 @@ services:
       - default
       - kind
     environment:
+      AX_SESSIONS_SOCKET: /run/popot-sessions/workflow.sock
       AX_LOCAL_API_PORT: 8002
       AX_WORKER_LEASE_DIR: /var/lib/popot-worker-leases
       COGNEE_API_URL: http://cognee:8000
@@ -162,6 +163,7 @@ services:
       - ../config:/app/config
       - phoenix-outbox:/var/lib/popot-traces
       - worker-leases:/var/lib/popot-worker-leases
+      - workflow-cards:/run/popot-sessions
       - type: bind
         source: ./.local/kubeconfig-container
         target: /run/ax-local/kubeconfig
@@ -200,6 +202,9 @@ services:
     restart: unless-stopped
 
 volumes:
+  workflow-cards:
+    name: popot-workflow-cards
+    external: true
   worker-leases:
   phoenix-outbox:
   omniroute-data:

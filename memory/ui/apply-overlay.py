@@ -10,22 +10,26 @@ for name in ('linkedKnowledge.ts', 'KnowledgePanel.tsx', 'knowledgeLabels.ts'):
     shutil.copyfile(overlay / name, business / name)
 
 
-def replace(path, before, after):
+def replace(path, before, after, *, count=1):
     text = path.read_text()
-    if text.count(before) != 1:
+    if text.count(before) != count:
         raise RuntimeError(f'Pinned Cognee UI contract changed: {path.name}: {before!r}')
     path.write_text(text.replace(before, after))
 
 
+replace(business / 'getBrainGraph.ts', 'function requestGraph(', 'export function requestGraph(')
 panel = business / 'panels/NodePanel.tsx'
-replace(panel, 'interface NodePanelProps {', 'import KnowledgePanel from "../KnowledgePanel";\nimport type { KnowledgeRecord } from "../linkedKnowledge";\n\ninterface NodePanelProps {\n  knowledge: KnowledgeRecord[];')
+replace(panel, 'interface NodePanelProps {', 'interface NodePanelProps {\n  knowledge?: React.ReactNode;')
 replace(panel, 'entity, docCount, connectionCount, events, onClose,', 'entity, knowledge, docCount, connectionCount, events, onClose,')
 replace(panel, 'w-72 rounded-xl', 'w-[420px] max-w-[calc(100%-2rem)] max-h-[calc(100%-6rem)] overflow-y-auto rounded-xl')
-replace(panel, '      {/* The shortest-path trace', '      <KnowledgePanel records={knowledge} />\n      {/* The shortest-path trace')
+replace(panel, '      {/* The shortest-path trace', '      {knowledge}\n      {/* The shortest-path trace')
 
 view = source / 'src/app/(app)/business/BusinessView.tsx'
-replace(view, 'const WHAT_IF_SPOTLIGHT_MS', 'import { linkedKnowledge } from "@/modules/business/linkedKnowledge";\n\nconst WHAT_IF_SPOTLIGHT_MS')
-replace(view, '          entity={selection.selectedEntity}', '          entity={selection.selectedEntity}\n          knowledge={linkedKnowledge(selection.selectedEntity.id, scene.layerData[CONTENT_LAYER_ID])}')
+replace(view, 'const WHAT_IF_SPOTLIGHT_MS', 'import KnowledgePanel from "@/modules/business/KnowledgePanel";\n\nconst WHAT_IF_SPOTLIGHT_MS')
+replace(view, '          entity={selection.selectedEntity}', """          entity={selection.selectedEntity}
+          knowledge={scene.activeDatasetId && scene.layerData[CONTENT_LAYER_ID] &&
+            <KnowledgePanel instance={cogniInstance} datasetId={scene.activeDatasetId}
+              entityId={selection.selectedEntity.id} graph={scene.layerData[CONTENT_LAYER_ID]} />}""")
 
 layer = business / 'layers/contentLayer.ts'
 replace(layer, 'import { useBrainGraph }', 'import { useMemo } from "react";\nimport { knowledgeLabels } from "../knowledgeLabels";\nimport { useBrainGraph }')
@@ -34,25 +38,84 @@ replace(layer, '    return { data: data ?? null, isLoading, error: error ?? null
         '    return { data: labeled, isLoading, error: error ?? null };')
 
 sessions = source / 'src/app/(app)/sessions/page.tsx'
-for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx'):
+for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx', 'WorkflowCard.tsx', 'MemoryActivity.tsx', 'MemoryHealth.tsx', 'sessions.module.css'):
     shutil.copyfile(overlay / name, sessions.parent / name)
+# The pinned Sessions page uses translucent text on dark panels and selected rows.
+for opacity, count in (('0.25', 1), ('0.35', 9), ('0.45', 5)):
+    replace(sessions, f'rgba(237,236,234,{opacity})', 'rgba(237,236,234,0.68)', count=count)
+replace(sessions, 'rgba(188,155,255,0.60)', '#D3BAFF')
 replace(sessions, 'import { TrackPageView }',
-        'import ProviderDiagnostics from "./ProviderDiagnostics";\nimport { sessionDiagnostics } from "./sessionDiagnostics";\nimport { TrackPageView }')
+        'import styles from "./sessions.module.css";\nimport MemoryHealth from "./MemoryHealth";\nimport MemoryActivity from "./MemoryActivity";\nimport ProviderDiagnostics from "./ProviderDiagnostics";\nimport { sessionDiagnostics, workerObservation } from "./sessionDiagnostics";\nimport { TrackPageView }')
 replace(sessions, 'Agent runs that wrote to your memory',
-        'Session status tracks each agent turn. Open an AX turn for its outcome and memory health.')
+        'Success tracks agent turns. Open an AX turn to see memory reads and writes.')
+improvement = sessions.parent / 'partials/SelfImprovementCard.tsx'
+replace(sessions, '<SelfImprovementCard datasetId=',
+        '<SelfImprovementCard isAx={detail.session_id.startsWith("popot-")} datasetId=')
+replace(improvement, '{ datasetId, runs, loading }: { datasetId:',
+        '{ isAx, datasetId, runs, loading }: { isAx: boolean; datasetId:')
+replace(improvement, 'As a session accumulates turns or goes idle, Cognee automatically runs improve():',
+        'When Cognee runs improve(),')
+replace(improvement, 'No graph enrichment yet. Improve runs automatically once this session accumulates turns or goes idle.',
+        'No graph enrichment recorded for this session.'
+        '{isAx && " See Project memory for AX feedback and saved notes."}')
+replace(improvement, 'color: "rgba(237,236,234,0.55)", lineHeight: 1.5',
+        'color: "#DEDCE6", lineHeight: 1.5')
 replace(sessions, '  const dur = durationSeconds(detail);',
         '  const diagnostics = sessionDiagnostics(detail.traces ?? []);\n  const dur = durationSeconds(detail);')
-replace(sessions, '          {detail.last_model &&', '''          {detail.session_id.startsWith("popot-") && <>
+replace(sessions, '          {detail.last_model &&', '''          {detail.session_id.startsWith("popot-") && <div className={styles.diagnostics}>
             <MetaRow label="AX outcome" value={diagnostics?.outcome ?? "Not recorded"} />
             {diagnostics?.reason && <MetaRow label="Reason" value={diagnostics.reason} />}
             {!!diagnostics?.taskErrors.length && <details>
               <summary>AX errors ({diagnostics.taskErrors.length})</summary>
               <ul>{diagnostics.taskErrors.map((error, i) => <li key={i}>{error}</li>)}</ul>
             </details>}
-            {(detail.status === "failed" || diagnostics?.outcome === "blocked") &&
-              <ProviderDiagnostics key={detail.session_id} sessionId={detail.session_id} refreshNonce={refreshNonce}
-                unknown502={diagnostics?.taskErrors.some(e => /HTTP 502\\b/.test(e)) ?? false} />}
-            <MetaRow label="Memory" value={diagnostics?.memory ?? "Not recorded"} />
-            {!!diagnostics?.errors.length && <MetaRow label="Memory errors" value={diagnostics.errors.join(", ")} />}
-          </>}
+            <MemoryActivity key={"memory-" + detail.session_id} sessionId={detail.session_id}
+                history={diagnostics} refreshNonce={refreshNonce} />
+            <ProviderDiagnostics key={detail.session_id} sessionId={detail.session_id} refreshNonce={refreshNonce}
+                unknown502={diagnostics?.taskErrors.some(e => /HTTP 502\\b/.test(e)) ?? false} />
+          </div>}
           {detail.last_model &&''')
+
+# Probes can finish before Cognee creates a turn. Render the linked AX worker
+# independently of the selected date range and Cognee's paginated session list.
+replace(sessions, '  const [range, setRange]', """  const [workerLink, setWorkerLink] = useState<{id: string; at: number} | null>(null);
+  useEffect(() => {
+    setWorkerLink(workerObservation(window.location.search));
+  }, []);
+  const [range, setRange]""")
+replace(sessions, '      {/* Header + range filter */}', """      {workerLink && <div className={styles.diagnostics} style={{ padding: "12px 32px", overflowY: "auto", flexShrink: 0 }}>
+        <ProviderDiagnostics sessionId={workerLink.id} at={workerLink.at} refreshNonce={refreshNonce} />
+      </div>}
+      <MemoryHealth />
+      {/* Header + range filter */}""")
+
+local_provider = source / 'src/modules/tenant/LocalProvider.tsx'
+sign_in = source / 'src/app/(auth)/local-login/partials/LocalSignInForm.tsx'
+error_handler = source / 'src/utils/handleServerErrors.ts'
+redirect_import = 'import { localWorkerRedirect } from "@/app/(app)/sessions/sessionDiagnostics";'
+for page in (local_provider, sign_in):
+    replace(page, '"use client";', '"use client";\n' + redirect_import)
+replace(error_handler, 'import { redirect }', redirect_import + '\nimport { redirect }')
+for page in (local_provider, error_handler):
+    replace(page, 'window.location.href = "/local-login";',
+            'window.location.href = localWorkerRedirect("/local-login", window.location);')
+replace(sign_in, 'window.location.href = "/";', 'window.location.href = localWorkerRedirect("/", window.location);')
+
+datasets = source / 'src/app/(app)/datasets'
+shutil.copyfile(overlay / 'DocumentPreview.tsx', datasets / 'partials/DocumentPreview.tsx')
+replace(datasets / 'partials/DocumentsPanel.tsx', '<DocumentList docs={docs}',
+        '<DocumentList key={selectedId} datasetId={selectedId} docs={docs}')
+replace(datasets / '[id]/DatasetDetailPage.tsx', '<FilesTable\n', '<FilesTable datasetId={datasetId}\n')
+documents = datasets / 'partials/DocumentList.tsx'
+files = datasets / '[id]/partials/FilesTable.tsx'
+for table, prop, path in ((documents, 'docs', './'), (files, 'files', '../../partials/')):
+    replace(table, 'import type { ReactElement }', f'import DocumentPreview from "{path}DocumentPreview";\nimport type {{ ReactElement }}')
+    replace(table, f'  {prop},\n', f'  datasetId,\n  {prop},\n')
+    replace(table, f'  {prop}: ', f'  datasetId?: string;\n  {prop}: ')
+replace(documents,
+        '<span style={{ flex: 1, fontSize: 13, color: "#EDECEA", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{displayName}</span>',
+        '{datasetId ? <DocumentPreview datasetId={datasetId} documentId={doc.id} name={displayName} /> : <span>{displayName}</span>}')
+replace(files, 'flex: 1, display: "flex", alignItems: "center", gap: 10',
+        'flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10')
+replace(files, '<span title={repository ?? undefined} style={{ fontSize: 13, fontWeight: 500, color: "#EDECEA" }}>{displayName}</span>',
+        'datasetId ? <DocumentPreview datasetId={datasetId} documentId={file.id} name={displayName} /> : <span>{displayName}</span>')

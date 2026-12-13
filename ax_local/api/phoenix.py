@@ -1,5 +1,6 @@
 """Export runtime metadata through Phoenix's native spans API, with a disk outbox."""
 
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
@@ -14,12 +15,14 @@ import uuid
 
 from ax_local.omniroute import NoRedirect
 from popot_agents.progress import redact_text
+from popot_agents.prompts import render_prompt
 from popot_agents.telemetry import (VERSION, decode_payload, message_attributes,
                                     payload_attributes, sensitive_values)
 
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / 'evals/config.json'
 ROOT_SESSION_ID = 'popot.root_session_id'
+MEMORY_PREFIX = render_prompt('memory/context') + '\n'
 SKILLS_CONFIGURED = 'popot.skills.configured'
 SKILL_REFERENCE_REQUESTED = 'popot.skill.reference_requested'
 KNOWN_EVENTS = {'output', 'assistant_reasoning', 'assistant_message', 'assistant_answer',
@@ -85,6 +88,24 @@ def _skill_reference(tool, arguments, configured):
     return None
 
 
+def _memory_attributes(messages):
+    ids = []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict) or message.get('role') != 'user':
+            continue
+        text = message.get('content')
+        if not isinstance(text, str) or not text.startswith(MEMORY_PREFIX):
+            continue
+        try:
+            chunks = json.loads(text[len(MEMORY_PREFIX):])
+        except (ValueError, RecursionError):
+            return {'popot.memory.malformed': True}
+        if isinstance(chunks, list):
+            ids.extend(item['id'] for item in chunks if isinstance(item, dict)
+                       and re.fullmatch(r'(?:[a-f0-9-]{36}|[a-f0-9]{64})', str(item.get('id', ''))))
+    return {'popot.memory.chunk_ids': json.dumps(ids[:20]), 'popot.memory.chunk_count': len(ids)}
+
+
 def _warning(exc):
     print(json.dumps({'event': 'phoenix_export_failed', 'error_type': type(exc).__name__,
                       **({'http_status': exc.code} if isinstance(exc, error.HTTPError) else {})}),
@@ -111,6 +132,9 @@ class Span:
     def model_input(self, body, *, request_id=None):
         self.payload('input', body)
         attrs = self.data['attributes']
+        wire = decode_payload(body)
+        if isinstance(wire, dict):
+            attrs.update(_memory_attributes(wire.get('messages')))
         if isinstance(request_id, str) and re.fullmatch(r'[a-f0-9]{32}', request_id):
             attrs['popot.request_id'] = request_id
         clean = json.loads(attrs['input.value'])
@@ -200,6 +224,11 @@ class AgentSpan(Span):
                       'popot.worker_image': os.getenv('AX_LOCAL_WORKER_IMAGE', 'unknown'),
                       'metadata': json.dumps(metadata)}
         parent_id = parent.session_id if parent else delegation.get('parent_session_id')
+        cron = config.get('_ax_cron')
+        origin = 'delegation' if parent_id else 'direct'
+        if cron is not None:
+            origin = 'github_mcp_probe' if cron.get('probe') == 'github' else 'schedule'
+        attributes.update({'popot.worker_origin': origin, 'popot.model_requests': 0})
         if parent_id:
             attributes['popot.parent_session_id'] = parent_id
         super().__init__(tracer, role, 'AGENT', parent=parent, attributes=attributes)
@@ -216,6 +245,15 @@ class AgentSpan(Span):
             return
         if kind not in KNOWN_EVENTS:
             self._record_unknown(kind, event)
+        if kind in {'mcp_discovery_failed', 'mcp_probe_result'}:
+            diagnostic = {key: event[key] for key in ('server', 'stage', 'reason')
+                          if isinstance(event.get(key), str) and re.fullmatch(r'[A-Za-z0-9_/-]{1,64}', event[key])}
+            diagnostic['ok'] = kind == 'mcp_probe_result' and event.get('ok') is True
+            if type(event.get('attempt')) is int:
+                diagnostic['attempt'] = event['attempt']
+            elif kind == 'mcp_probe_result':
+                diagnostic['attempt'] = 1
+            self.data['attributes']['popot.mcp_diagnostic'] = json.dumps(diagnostic)
         if kind == 'harness_started':
             self.data['attributes']['popot.harness.config'] = payload_attributes('config', event.get('config', {}), limit=16384)['config.value']
             self.data['attributes']['popot.harness.sha256'] = event.get('harness_sha256', '')
@@ -352,9 +390,13 @@ class AgentSpan(Span):
 
 
 class PhoenixTracer:
-    def __init__(self, settings, *, api_key):
+    def __init__(self, settings, *, api_key, store=None):
+        self.store = store
+        self.last_success = None
+        self.last_errors = {}
         self.settings, self.api_key = dict(settings), api_key
         self.outbox = Path(settings['outbox_directory'])
+        self.quarantine = self.outbox / 'quarantine'
         self.opener = request.build_opener(NoRedirect())
         self.lock = threading.RLock()
         self.active = {}
@@ -376,10 +418,28 @@ class PhoenixTracer:
                 if self.active.get(session_id) is span:
                     del self.active[session_id]
             span.finish()
+            run_id = ((config or {}).get('_ax_delegation') or (config or {}).get('_workflow') or {}).get('run_id')
+            if run_id and self.store:
+                attrs = span.data['attributes']
+
+                def record(details):
+                    trace = details.setdefault('traces', {}).setdefault(span.data['context']['trace_id'], {})
+                    trace[session_id] = trace.get(session_id, 0) + attrs['popot.model_requests']
+
+                try:
+                    self.store.run_details(attrs[ROOT_SESSION_ID], run_id, record)
+                except (OSError, ValueError) as exc:
+                    _warning(exc)
+
+    def export_status(self):
+        return {'backlog': sum(1 for _ in self.outbox.glob('*.json')), 'lastSuccess': self.last_success,
+                'quarantined': sum(1 for _ in self.quarantine.glob('*.json')), 'lastErrors': self.last_errors}
 
     def model_span(self, session_id, model):
         with self.lock:
             parent = self.active.get(session_id)
+            if parent:
+                parent.data['attributes']['popot.model_requests'] += 1
             attrs = parent.base_attributes() if parent else {'popot.attribution_missing': True}
             return Span(self, model, 'LLM', parent=parent,
                         attributes={**attrs, 'llm.model_name': model, 'popot.requested_model': model})
@@ -392,6 +452,8 @@ class PhoenixTracer:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, 'w') as output:
                 json.dump({'project': self.settings['project'], 'span': span}, output)
+                output.flush()
+                os.fsync(output.fileno())
             temporary.replace(path)
             self.wake.set()
         except OSError as exc:
@@ -410,43 +472,68 @@ class PhoenixTracer:
         except error.HTTPError as exc:
             with exc:
                 body = exc.read(65536)
-            if exc.code == 400 and self._duplicate_accepted(body, span['context']['span_id']):
+            if exc.code == 400 and self._duplicate_accepted(body, span['context']):
                 return
             raise
 
     @staticmethod
-    def _duplicate_accepted(body, span_id):
+    def _duplicate_accepted(body, context):
         """Phoenix reports an already exported span as a 400 duplicate batch."""
         response = json.loads(body)
-        detail = response.get('detail', {}) if isinstance(response, dict) else {}
+        detail = response.get('detail', response) if isinstance(response, dict) else {}
         detail = json.loads(detail) if isinstance(detail, str) else detail
         duplicates = detail.get('duplicate_spans', []) if isinstance(detail, dict) else []
         return (isinstance(detail, dict) and detail.get('total_received') == 1
                 and detail.get('total_duplicates') == 1 and detail.get('total_invalid') == 0
                 and isinstance(duplicates, list) and len(duplicates) == 1
-                and isinstance(duplicates[0], dict) and duplicates[0].get('span_id') == span_id)
+                and detail.get('total_queued', 0) == 0 and not detail.get('invalid_spans')
+                and isinstance(duplicates[0], dict) and duplicates[0].get('span_id') == context['span_id']
+                and duplicates[0].get('trace_id') == context['trace_id'])
 
     def _flush_outbox(self):
-        drained = True
+        failures = Counter()
         for path in sorted(self.outbox.glob('*.json')):
             if self.stop.is_set():
                 break
             try:
-                self._deliver(json.loads(path.read_text()))
+                record = json.loads(path.read_text())
+                if not isinstance(record, dict) or not isinstance(record.get('span'), dict) or not record.get('project'):
+                    raise ValueError('invalid queue record')
+            except ValueError as exc:
+                _warning(exc)
+                # Only local decoding failures are permanent. Preserve the file for inspection.
+                try:
+                    self.quarantine.mkdir(mode=0o700, exist_ok=True)
+                    target = self.quarantine / path.name
+                    if target.exists():
+                        target = self.quarantine / f'{path.stem}-{uuid.uuid4().hex}.json'
+                    path.rename(target)
+                except OSError as move_error:
+                    _warning(move_error)
+                    failures['Queue quarantine failed'] += 1
+                continue
+            except OSError as exc:
+                _warning(exc)
+                failures['Queue read failed'] += 1
+                break
+            try:
+                self._deliver(record)
+                self.last_success = datetime.now(timezone.utc).isoformat()
                 path.unlink()
             except (ValueError, KeyError, TypeError) as exc:
                 _warning(exc)
-                drained = False
+                failures['Invalid span or response'] += 1
             except error.HTTPError as exc:
                 _warning(exc)
-                drained = False
+                failures[f'HTTP {exc.code}'] += 1
                 if exc.code not in {400, 413, 422}:
                     break
             except OSError as exc:
                 _warning(exc)
-                drained = False
+                failures['Export or queue cleanup failed'] += 1
                 break
-        return drained
+        self.last_errors = dict(failures)
+        return not failures
 
     def _run(self):
         while not self.stop.is_set():

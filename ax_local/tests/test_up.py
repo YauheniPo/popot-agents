@@ -200,12 +200,22 @@ class UpScriptTests(unittest.TestCase):
         self.assertIn("substrate-cleanup", calls)
         self.assertLess(calls.index("substrate-cleanup"), calls.index("worker-health"))
         self.assertLess(calls.index('worker-health'), calls.index('memory-up'))
-        self.assertEqual(calls[-4], 'memory-up')
+        self.assertEqual(calls[-5:-3], ['memory-up', 'docker volume create popot-workflow-cards'])
         self.assertIn("compose --env-file", calls[-3])
         self.assertIn("up --build -d --wait --wait-timeout 300 mcp-server", calls[-3])
         self.assertEqual(calls[-2:], ['deployment-cleanup', 'resource-monitoring'])
         self.assertTrue(any("--kubeconfig=" in call and "--context=kind-popot-ax" in call
                             for call in calls if call.startswith("kubectl ")))
+
+    def test_standalone_memory_creates_socket_volume_before_compose(self):
+        memory = self.root / 'memory'
+        shutil.copyfile(SOURCE.parent.parent / 'memory/up.sh', memory / 'up.sh')
+        (memory / 'setup.py').write_text('')
+        result = subprocess.run(['bash', str(memory / 'up.sh')], env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertLess(calls.index('docker volume create popot-workflow-cards'),
+                        next(i for i, call in enumerate(calls) if ' up --build ' in call))
 
     def test_invalid_build_config_prevents_cluster_changes(self):
         (self.root / 'pyproject.toml').write_text('[tool.popot.build]\n')

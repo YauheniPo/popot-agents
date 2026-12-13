@@ -1,0 +1,119 @@
+"""Turn-level memory quality using bounded series from the Cognee bridge."""
+
+
+def dashboard():
+    panels = []
+
+    def rate(metric):
+        return 'sum(rate(popot_memory_' + metric + '[$__rate_interval]))'
+
+    def ratio(metric, selector):
+        return rate(metric + '{' + selector + '}') + ' / ' + rate(metric)
+
+    def panel(title, expr, unit='short', legend='value', description=''):
+        i = len(panels)
+        series = [(legend, expr)] if isinstance(expr, str) else expr
+        panels.append({'id': i + 1, 'title': title, 'type': 'timeseries',
+            'description': description,
+            'datasource': {'type': 'prometheus', 'uid': 'popot-prometheus'},
+            'targets': [{'refId': chr(65 + j), 'expr': query, 'legendFormat': name}
+                        for j, (name, query) in enumerate(series)],
+            'fieldConfig': {'defaults': {'unit': unit, 'min': 0}, 'overrides': []}})
+
+    panel('Recall outcomes per minute', '60 * sum by(status) (rate(popot_memory_recalls_total[$__rate_interval]))',
+          legend='{{status}}')
+    panel('Recall latency · p95', 'histogram_quantile(0.95, sum by(le) (rate(popot_memory_recall_seconds_bucket[$__rate_interval])))', 's')
+    panel('Recall without failure', ratio('recalls_total', 'status!="failed"'), 'percentunit')
+    panel('Empty searches', ratio('recalls_total', 'status="empty"'), 'percentunit')
+    panel('Search hits per minute · selection and exclusions',
+          '60 * sum by(decision) (rate(popot_memory_records_total[$__rate_interval]))', legend='{{decision}}')
+    panel('Requests with selected context', ratio('requests_total', 'context="included"'), 'percentunit')
+    panel('Memory characters per request with context',
+          rate('context_chars_total') + ' / ' + rate('requests_total{context="included"}'))
+    panel('Duplicate search hits', ratio('records_total', 'decision="duplicate"'), 'percentunit')
+    panel('Capture outcomes per minute', '60 * sum by(status) (rate(popot_memory_writes_total[$__rate_interval]))',
+          legend='{{status}}')
+    panel('Notes accepted per minute', '60 * ' + rate('saved_notes_total'))
+    panel('Feedback jobs per minute', '60 * sum by(status) (rate(popot_memory_feedback_total[$__rate_interval]))',
+          legend='{{status}}')
+    panel('Completed turns with memory', ratio('turns_total', 'status="completed"'), 'percentunit')
+    panel('Repeated errors within a turn per minute', '60 * ' + rate('repeated_errors_total'))
+    panel('Records flagged for review per minute', '60 * ' + rate('review_flags_total'))
+    panel('Memory Health · records by current status',
+          'sum by(status) (popot_health_documents)', legend='{{status}}')
+    panel('Waiting for review · disputed and stale',
+          'sum(popot_health_documents{status=~"disputed|stale"})')
+    panel('Review decisions per hour · includes reversals',
+          'sum by(status) (increase(popot_health_decisions_total{status!="active"}[1h]))', legend='{{status}}')
+    panel('Search hits excluded per hour',
+          'sum(increase(popot_health_events_total{event="filtered"}[1h]))')
+    panel('Conflict review and scan events per hour',
+          'sum by(event) (increase(popot_health_events_total{event!="filtered"}[1h]))', legend='{{event}}')
+    panel('Time since last successful scheduled scan',
+          'time() - (popot_health_last_scan_seconds > 0)', 's')
+    inventory_start = len(panels)
+    panel('Memory inventory · all datasets', [
+        ('Documents', 'sum(popot_health_inventory_documents)'),
+        ('AX notes', 'sum(popot_health_inventory_notes)')],
+        description='Includes held and archived documents. One AX document can contain several notes.')
+    panel('Knowledge graph · all nodes', 'sum(popot_health_graph_nodes)', legend='Nodes',
+          description='Cognee graph summary at the latest indexing run. A gap means the count is unavailable.')
+    panel('Document changes · last hour',
+          'round(sum by(change) (increase(popot_health_document_changes_total[1h])))', legend='{{change}}',
+          description='Observed creations, deletions and edits. Replacements are a subset of creations. '
+                      'The first inventory is the baseline. Events are dated when observed.')
+    panel('Deleted documents without a known replacement', 'sum(popot_health_unreplaced_documents)',
+          legend='Unmatched deletions',
+          description='Outstanding since monitoring started. A linked replacement or restoration of the same ID '
+                      'in the same dataset clears one deletion. Unrelated new documents do not clear it.')
+    panel('Memory corrections and archives · last hour', [
+        ('Source corrections', 'round(sum(increase(popot_health_corrections_total[1h])))'),
+        ('Archived', 'round(sum(increase(popot_health_decisions_total{status="archived"}[1h])))')],
+        description='Corrections affect AX recall. Archives hide originals. Neither deletes a source document.')
+    panel('Time since last complete inventory', 'time() - max(popot_health_inventory_seconds)', 's',
+          legend='Age', description='Normally about one minute. Failed reads keep the previous inventory.')
+
+    def by_mode(metric):
+        return f'sum by(mode) (increase(popot_memory_mode_{metric}_total[1h]))'
+
+    def per_turn(metric):
+        return by_mode(metric) + ' / (' + by_mode('turns') + ' > 0)'
+
+    def channel(metric):
+        return f'sum by(channel) (increase(popot_memory_channel_{metric}_total[1h]))'
+
+    requests = channel('requests')
+    panel('Searches by channel · last hour', 'round(' + requests + ')', legend='{{channel}}',
+          description='Includes MCP and automatic recall. A hybrid query runs both channels.')
+    panel('Channel latency · average', channel('seconds') + ' / (' + requests + ' > 0)', 's', '{{channel}}')
+    panel('Searches returning eligible sources', channel('nonempty') + ' / (' + requests + ' > 0)',
+          'percentunit', '{{channel}}', 'After review filtering and before merging and context limits.')
+    panel('Channel errors · last hour', 'round(' + channel('errors') + ')', legend='{{channel}}')
+    panel('Recall modes · automatic searches per hour', 'round(' + by_mode('turns') + ')', legend='{{mode}}',
+          description='Terminal turns in the last hour by requested mode. Hybrid includes degraded searches.')
+    panel('Selected sources · last hour', 'round(sum by(source) (increase(popot_memory_selected_total[1h])))',
+          legend='{{source}}', description='Both means the same text was found by passage and graph search.')
+    panel('Turns with context sent to the model', per_turn('included'), 'percentunit', '{{mode}}',
+          'At least one request included selected evidence. This does not prove reliance on it.')
+    panel('Average recall latency', by_mode('seconds') + ' / (' + by_mode('timed') + ' > 0)', 's', '{{mode}}')
+    panel('Hybrid fallback · last hour', 'round(sum by(reason) (increase(popot_memory_fallback_total[1h])))',
+          legend='{{reason}}', description='The named search returned no eligible data, timed out or failed.')
+    panel('Failed automatic searches', per_turn('failed'), 'percentunit', '{{mode}}')
+    panel('Average model tokens per turn', per_turn('tokens'), legend='{{mode}}',
+          description='Reported input and output tokens for the entire turn, including work outside recall.')
+    panel('Repeated errors per turn', per_turn('repeats'), legend='{{mode}}',
+          description='Repeated error messages in the same recorded turn. Task mix varies by mode.')
+    panel('Completed turns by recall mode', per_turn('completed'), 'percentunit', '{{mode}}',
+          'Observed completion rate by requested mode over one hour. Workloads are not randomized.')
+    panel('Inventory failures · last hour', 'round(sum(increase(popot_health_inventory_errors_total[1h])))',
+          legend='Failures')
+    for item in panels[inventory_start:]:
+        item['options'] = {'legend': {'displayMode': 'table', 'placement': 'bottom', 'calcs': ['lastNotNull']},
+                           'tooltip': {'mode': 'multi', 'sort': 'desc'}}
+    # Keep existing panel links stable and put the inventory first.
+    panels = panels[inventory_start:] + panels[:inventory_start]
+    for index, item in enumerate(panels):
+        item['gridPos'] = {'x': index % 2 * 12, 'y': index // 2 * 8, 'w': 12, 'h': 8}
+    return {'uid': 'popot-memory', 'title': 'Agent Memory Quality', 'schemaVersion': 39,
+            'description': 'Terminal AX turns with automatic recall snapshots. Inclusion does not establish use. Empty ratios have no samples.',
+            'time': {'from': 'now-6h', 'to': 'now'}, 'refresh': '30s', 'panels': panels}

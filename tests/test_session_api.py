@@ -8,6 +8,8 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from memory import feedback
+
 
 class SessionApiTests(unittest.TestCase):
     def test_first_project_session_creates_owned_dataset_before_recording(self):
@@ -17,7 +19,7 @@ class SessionApiTests(unittest.TestCase):
         create_dataset = AsyncMock(return_value=SimpleNamespace(id='project-id'))
         ensure_session = AsyncMock()
         dependencies = {
-            'fastapi': {'Depends': lambda dependency: dependency},
+            'fastapi': {'BackgroundTasks': object, 'Depends': lambda dependency: dependency},
             'pydantic': {'BaseModel': type('BaseModel', (), {}),
                          'ConfigDict': lambda **kwargs: kwargs,
                          'Field': lambda default=None, **kwargs: default},
@@ -37,7 +39,7 @@ class SessionApiTests(unittest.TestCase):
                 {'get_authenticated_user': lambda: None},
             'cognee.modules.users.models': {'User': type('User', (), {})},
         }
-        modules = {}
+        modules = {'feedback': feedback}
         for name, attributes in dependencies.items():
             module = ModuleType(name)
             module.__dict__.update(attributes)
@@ -57,7 +59,7 @@ class SessionApiTests(unittest.TestCase):
                 model='', tokens_in=0, tokens_out=0, cost_usd=0,
                 cost_reported=False, memories_saved=0, outcome=None, reason='', errors=[])
             user = SimpleNamespace(id='user-id')
-            asyncio.run(module.session_event(payload, user))
+            asyncio.run(module.session_event(payload, Mock(), user))
 
         create_dataset.assert_awaited_once_with(payload.dataset_name, user)
         ensure_session.assert_awaited_once_with(

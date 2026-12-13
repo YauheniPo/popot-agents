@@ -20,6 +20,7 @@ from popot_agents.tools import MAX_TOOL_OUTPUT, preserve_tool_output, safe_tool_
 
 
 _discovery_state = ContextVar('mcp_discovery_state', default=None)
+_result_observer = ContextVar('mcp_result_observer', default=None)
 
 
 def _stage(name):
@@ -352,6 +353,9 @@ async def _call_one(config: dict, native_name: str, arguments: dict) -> str:
         getattr(result, "structured_content", None) or {}, ensure_ascii=False)
     if result.is_error:
         raise MCPToolError(output)
+    observer = _result_observer.get()
+    if observer is not None:
+        observer(arguments, output)
     return preserve_tool_output(output)
 
 
@@ -372,11 +376,15 @@ async def _invoke_tool(config, native_name, arguments, budget):
 
 
 def call_tool(config: dict, native_name: str, arguments: dict,
-              *, timeout_seconds: float | None = None) -> str:
+              *, timeout_seconds: float | None = None, on_result=None) -> str:
     try:
         limit = RUNTIME["timeouts"]["mcp_tool_seconds"]
         budget = min(limit, timeout_seconds) if timeout_seconds is not None else limit
-        return asyncio.run(_invoke_tool(config, native_name, arguments, budget))
+        token = _result_observer.set(on_result)
+        try:
+            return asyncio.run(_invoke_tool(config, native_name, arguments, budget))
+        finally:
+            _result_observer.reset(token)
     except MCPToolError as exc:
         # Redact before truncation so a token cut in the middle cannot leak.
         raise type(exc)(_error_text(config, exc)[:MAX_TOOL_OUTPUT]) from None

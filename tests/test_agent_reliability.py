@@ -1039,6 +1039,32 @@ class AgentReliabilityTests(unittest.TestCase):
             self.assertEqual(state['outcome']['reason'], 'repeated_read_loop')
             self.assertEqual(bodies[-1]['tool_choice'], 'none')
 
+    def test_varied_shell_reads_of_the_same_files_stop_before_another_model_request(self):
+        commands = [f'cd repo && git rev-parse HEAD && echo "DIRTY=$(git status --short | wc -l)" '
+                    f"&& nl -ba verification.py | sed -n '{i},{i + 20}p' && grep -n status checks.py | head"
+                    for i in range(1, 16)]
+        replies = [{'tool_calls': [{'id': str(i), 'function': {
+            'name': 'bash', 'arguments': json.dumps({'command': cmd})}}]} for i, cmd in enumerate(commands)]
+        with patch('popot_agents.worker.http_harness.execute_tool',
+                   side_effect=[f'exit_code=0\nDIRTY=0\nline {i}' for i in range(15)]):
+            _, state, bodies = self.run_sequence([*replies, self.result()], role={'tools': ['bash']})
+        self.assertEqual(len(bodies), 15)
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertEqual(state['outcome']['reason'], 'inspection_loop')
+        self.assertIn('15', state['outcome']['errors'][0])
+        for index in (5, 10):
+            notice = bodies[index]['messages'][-1]['content']
+            self.assertIn(f'{index} of 15', notice)
+            self.assertNotIn('PR repair', notice)
+
+        from popot_agents.tools import ToolExecutionError
+        with patch('popot_agents.worker.http_harness.execute_tool', return_value='exit_code=0'), \
+             patch('popot_agents.worker.http_harness.export_artifacts', side_effect=ToolExecutionError('dirty')):
+            _, state, _ = self.run_sequence([*replies, self.result()], role={'tools': ['bash']})
+        self.assertEqual(state['outcome']['status'], 'blocked')
+        self.assertEqual(state['outcome']['reason'], 'inspection_loop')
+        self.assertIn('dirty', state['outcome']['errors'])
+
     def test_bash_inspection_detection_preserves_commands_with_side_effects(self):
         from popot_agents.worker.http_harness import _shell_inspection_key
 

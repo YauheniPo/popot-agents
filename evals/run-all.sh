@@ -9,6 +9,8 @@ fi
 ROOT="${POPOT_EVAL_REPO_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 EVALS="${POPOT_EVAL_LAUNCHER_ROOT:-$ROOT/evals}"
 cd "$ROOT"
+OFFLINE=0
+if [[ "${1:-}" == --offline ]]; then OFFLINE=1; shift; fi
 RUN_NAME="${1:-full-$(date -u +%Y%m%dT%H%M%SZ)}"
 if (( $# )); then shift; fi
 if [[ ! "$RUN_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]]; then
@@ -18,6 +20,12 @@ fi
 OUTPUT="${POPOT_EVAL_OUTPUT:-$ROOT/reports/evals/$RUN_NAME}"
 mkdir -p "$(dirname "$OUTPUT")"
 mkdir "$OUTPUT"
+if (( OFFLINE )) || [[ "${POPOT_EVAL_SKIP_RUNTIME:-0}" != 1 ]]; then
+  python=python3
+  if [[ -x .venv/bin/python ]]; then python=.venv/bin/python; fi
+  "$python" -m evals.incidents --output "$OUTPUT/incidents/report.json"
+  if (( OFFLINE )); then exit 0; fi
+fi
 SOURCE_REVISION="$(git rev-parse HEAD)"
 if [[ -n "$(git status --porcelain)" ]]; then
   SOURCE_REVISION="$SOURCE_REVISION (dirty; see frozen source hashes)"

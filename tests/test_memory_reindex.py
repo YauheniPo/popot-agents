@@ -30,7 +30,7 @@ class ReindexTests(unittest.TestCase):
                 client._request.side_effect = [[{'id': 'dataset-id', 'name': 'p'}]]
                 main()
                 self.assertEqual(client.opener.open.call_count, 2)
-                client.remember.assert_called_once_with('note', 'p', run_in_background=False)
+                client.remember.assert_called_once_with('note', 'p', run_in_background=False, replaces_document_id='document-id')
 
     def test_unsafe_api_identifiers_are_rejected_before_followup_requests(self):
         for field in ('dataset', 'document'):

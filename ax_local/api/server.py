@@ -222,7 +222,7 @@ def _run_server(context, kind_ip, kubeconfig):
         from .phoenix import PhoenixTracer, load_config
         tracing = load_config()
         if tracing['enabled']:
-            tracer = PhoenixTracer(tracing, api_key=os.getenv(tracing['api_key_env'], ''))
+            tracer = PhoenixTracer(tracing, api_key=os.getenv(tracing['api_key_env'], ''), store=server.store)
             server.tracer = tracer
             server.cron.tracer = tracer
             if server.delegation:
@@ -244,6 +244,11 @@ def _run_server(context, kind_ip, kubeconfig):
         if server.delegation:
             a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
         server.cron.start()
+        if path := os.getenv('AX_SESSIONS_SOCKET'):
+            from .workflow_cards import WorkflowCards
+            cards = WorkflowCards(path, server)
+            cards.start()
+            server.workflow_cards = cards
     except Exception:
         _close_server_components(server, worker_pool, proxy, tracer, a2a=a2a)
         raise
@@ -257,6 +262,9 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     if a2a:
         a2a.server_close()
     if server is not None:
+        if cards := getattr(server, 'workflow_cards', None):
+            cards.shutdown()
+            cards.server_close()
         if notifications := getattr(server, 'route_notifications', None):
             notifications.shutdown()
             notifications.server_close()

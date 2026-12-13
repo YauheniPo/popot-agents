@@ -144,6 +144,14 @@ class WorkflowRun:
         return None
 
     def dependency_stop(self):
+        if block := self.meta.get('publicationBlock'):
+            self.meta.update(awaiting_children=False, waiting_for=None)
+            instruction = ('Approve the exact revision in Sessions before continuing.'
+                           if block['reason'] == 'publication_approval_required'
+                           else 'Verify the remote effect before continuing. Do not replay the write.')
+            detail = f"Child session {block['session']}. {instruction}"
+            prior = self.meta.get('outcome') or {}
+            return self.stop({'answer': detail, 'outcome': {**prior, 'remaining_work': [detail]}}, block['reason'])
         if child := self.meta.get('providerDnsBlock'):
             self.meta.update(awaiting_children=False, waiting_for=None)
             detail = f'Provider DNS recovery failed in child session {child}'
@@ -217,7 +225,7 @@ def run_history(saved, current):
     history = list(config.get('_workflow_runs', []))
     previous = config.get('_workflow')
     if previous and previous.get('run_id') != current.meta['run_id']:
-        entry = {k:previous.get(k) for k in ('run_id','started_at','finished_at','deadlineAt','state','turns')}
+        entry = {k:previous.get(k) for k in ('run_id','started_at','finished_at','deadlineAt','state','turns','publication_scope')}
         entry['run_id'] = entry['run_id'] or 'legacy-' + (saved or {})['sessionId']
         entry['reason'] = previous.get('outcome', {}).get('reason')
         history = [item for item in history if item.get('run_id') != entry['run_id']] + [entry]

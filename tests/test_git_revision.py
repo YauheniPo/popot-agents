@@ -98,6 +98,75 @@ class GitRevisionTests(unittest.TestCase):
         self.assertIn(local_head, str(resumed[0]['messages']))
         self.assertEqual((checkout / 'version.txt').read_text(), 'unfinished edit')
 
+    def test_repair_loop_uses_checkout_changes_even_for_opaque_shell_commands(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 90, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+        def run(commands, *, use_pi=False):
+            replies = [{'tool_calls': [{'id': str(i), 'function': {
+                'name': 'bash', 'arguments': json.dumps({'command': cmd})}}]} for i, cmd in enumerate(commands)]
+            return helper.run_sequence([*replies, helper.result('partial', remaining=['Run tests'])],
+                role=role, run_context=context, env={'PATH': os.environ['PATH']}, use_pi=use_pi)
+
+        def warnings(requests):
+            return [(index, msg['content']) for index, body in enumerate(requests, 1)
+                    for msg in body['messages'] if msg['role'] == 'system'
+                    and 'PR repair stalled' in msg['content']]
+
+        reads = [f"awk 'NR <= {i}' version.txt" for i in range(1, 16)]
+        _, state, requests = run(reads)
+        self.assertEqual(len(requests), 15)
+        self.assertEqual(state['outcome']['reason'], 'inspection_loop')
+        notices = warnings(requests)
+        self.assertEqual([index for index, _ in notices], [6, 11])
+        for index, notice in notices:
+            self.assertIn(f'{index - 1} of 15', notice)
+            self.assertIn('git ls-files', notice)
+            self.assertIn('blocker', notice)
+            self.assertEqual(requests[index - 1]['messages'][-1]['content'], notice)
+        _, state, requests = run([*reads[:4], 'echo changed > version.txt', *reads[:5]], use_pi=True)
+        self.assertEqual([index for index, _ in warnings(requests)], [11])
+        self.assertIn('5 of 15', warnings(requests)[0][1])
+        self.assertNotEqual(state['outcome']['reason'], 'inspection_loop')
+        _, state, requests = run([*reads[:-1], 'echo edited > version.txt'])
+        self.assertEqual(len(requests), 16)
+        self.assertNotEqual(state['outcome']['reason'], 'inspection_loop')
+
+    def test_repair_keeps_prior_inspection_visible_when_memory_leaves_little_history_space(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 90, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+        calls = [{'tool_calls': [{'id': name, 'function': {'name': 'bash',
+                  'arguments': json.dumps({'command': f"printf '{name}%09000d' 1"})}}]}
+                 for name in ('first', 'second')]
+        memory = 'project evidence ' * 1000
+        with patch('popot_agents.worker.http_harness.TurnMemory.context', return_value=memory), \
+             patch('popot_agents.worker.http_harness.HISTORY_BUDGET_CHARS', 43000):
+            _, _, requests = helper.run_sequence([*calls, helper.result('partial', remaining=['Run tests'])],
+                role=role, run_context=context, env={'PATH': os.environ['PATH']})
+        sent = requests[-1]['messages']
+        self.assertIn(memory, [msg.get('content') for msg in sent])
+        results = {m['tool_call_id']: m['content'] for m in sent if m['role'] == 'tool'}
+        self.assertEqual(list(results), ['first', 'second'])
+        prior = json.loads(results['first'])
+        self.assertTrue(prior['context_compacted'])
+        self.assertIn('first', prior['preview'])
+        self.assertIn('first', (self.root / prior['outputArtifact']).read_text())
+        self.assertIn('second', results['second'])
+        self.assertGreater(len(results['second']), 9000)
+
     def test_stale_assigned_pr_revision_stops_before_model_or_checkout(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 

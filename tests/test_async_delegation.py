@@ -21,6 +21,53 @@ def pending(sid='a'*16):
 
 
 class AsyncHarnessTests(unittest.TestCase):
+    def test_work_key_identifies_a_pending_deliverable_across_rewording_and_checkpoint(self):
+        helper = reliability.AgentReliabilityTests()
+        delegate = Mock(side_effect=[pending(), pending('b' * 16)])
+        context = {'run_id': 'example', 'authorization': ['Check the billing and shipping reports']}
+        first = {'role': 'qa_engineer', 'task': 'Verify the billing report', 'work_key': 'billing'}
+        join = call('await_tasks', {'session_ids': ['a' * 16]}, 'join')
+        _, state, bodies = helper.run_sequence([call('delegate_task', first), join],
+            delegate=delegate, run_context=context)
+        again = {**first, 'task': 'Проверь расчёты в отчёте по оплате'}
+        independent = {**first, 'task': 'Verify the shipping report', 'work_key': 'shipping'}
+        _, state, resumed = helper.run_sequence([call('delegate_task', again, 'again'),
+            call('delegate_task', independent, 'other'), join], state=state,
+            delegate=delegate, run_context=context)
+        self.assertEqual(delegate.call_count, 2)
+        self.assertIn('shipping', delegate.call_args.args[0]['task'])
+        self.assertNotIn('work_key', delegate.call_args.args[0])
+        receipt = next(json.loads(m['content']) for m in state['messages'] if m.get('tool_call_id') == 'again')
+        self.assertEqual(receipt['sessionId'], 'a' * 16)
+        self.assertFalse(receipt['executed'])
+        schema = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')
+        self.assertIn('work_key', schema['parameters']['properties'])
+        schema = next(t['function'] for t in resumed[0]['tools'] if t['function']['name'] == 'delegate_task')
+        self.assertIn('billing', schema['parameters']['properties']['work_key']['description'])
+
+    def test_work_key_does_not_merge_independent_assignments_or_revisions(self):
+        helper = reliability.AgentReliabilityTests()
+        for change in ({'work_key': 'shipping'}, {'revision': 'b' * 40}, {'scope': 'whole_task'}):
+            with self.subTest(change=change):
+                delegate = Mock(side_effect=[pending(), pending('b' * 16)])
+                first = {'role': 'qa_engineer', 'task': 'Verify the report', 'work_key': 'billing',
+                         'revision': 'a' * 40}
+                _, state, _ = helper.run_sequence([call('delegate_task', first, 'one'),
+                    call('delegate_task', {**first, **change}, 'two'),
+                    call('await_tasks', {'session_ids': ['a' * 16, 'b' * 16]}, 'wait')], delegate=delegate)
+                self.assertEqual(delegate.call_count, 2)
+                self.assertEqual(len(state['failed_delegations']), 2)
+
+    def test_invalid_key_does_not_submit_a_child(self):
+        helper = reliability.AgentReliabilityTests()
+        delegate = Mock()
+        _, _, bodies = helper.run_sequence([call('delegate_task', {
+            'role': 'qa_engineer', 'task': 'Check totals', 'work_key': 'bad key'}, 'invalid'),
+            helper.result('blocked', remaining=['Correct the key'])], delegate=delegate)
+        delegate.assert_not_called()
+        self.assertIn('work_key', next(m['content'] for m in bodies[-1]['messages']
+                                       if m.get('tool_call_id') == 'invalid'))
+
     def test_parent_performs_own_tool_after_fork_before_explicit_join(self):
         helper=reliability.AgentReliabilityTests()
         delegate=Mock(return_value=pending())

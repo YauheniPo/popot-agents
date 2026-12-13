@@ -39,9 +39,11 @@ def receiver():
             if any(s['context']['span_id'] == span['context']['span_id'] for s in state['spans']):
                 self.send_response(400)
                 self.end_headers()
-                self.wfile.write(json.dumps({'detail': json.dumps({'total_received': 1,
-                    'total_duplicates': 1, 'total_invalid': 0,
-                    'duplicate_spans': [span['context']]})}).encode())
+                duplicate = {'total_received': 1, 'total_queued': 0,
+                             'total_duplicates': 1, 'total_invalid': 0,
+                             'duplicate_spans': [span['context']], 'invalid_spans': []}
+                body = duplicate if state.get('flat') else {'detail': json.dumps(duplicate)}
+                self.wfile.write(json.dumps(body).encode())
                 return
             state['spans'].extend(payload['data'])
             if state['lose_ack']:
@@ -278,28 +280,45 @@ class PhoenixRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, receiver() as (endpoint, state):
             bad = Path(tmp) / '000.json'
             bad.write_text('invalid')
+            empty = Path(tmp) / '001.json'
+            empty.touch()
             tracer = PhoenixTracer(self.settings(tmp, endpoint), api_key='test')
             try:
                 with tracer.session('a' * 16, 'qa_engineer', {}) as span:
                     span.result({'outcome': {'status': 'completed'}})
                 wait_for(lambda: len(state['spans']) == 1)
-                self.assertTrue(bad.exists())
+                wait_for(lambda: tracer.export_status()['backlog'] == 0)
+                self.assertEqual(tracer.export_status()['quarantined'], 2)
+                self.assertEqual((bad.parent / 'quarantine' / bad.name).read_text(), 'invalid')
+                self.assertEqual((bad.parent / 'quarantine' / empty.name).stat().st_size, 0)
+                self.assertTrue(tracer._flush_outbox())
+                self.assertTrue(tracer.export_status()['lastSuccess'])
             finally:
                 tracer.close()
 
     def test_lost_acknowledgement_does_not_duplicate_or_stall_the_outbox(self):
         from ax_local.api.phoenix import PhoenixTracer
 
-        with tempfile.TemporaryDirectory() as tmp, receiver() as (endpoint, state):
-            state['lose_ack'] = True
-            tracer = PhoenixTracer(self.settings(tmp, endpoint), api_key='test')
-            try:
-                with tracer.session('a' * 16, 'qa_engineer', {}) as scope:
-                    scope.result({'outcome': {'status': 'completed'}})
-                wait_for(lambda: state['requests'] >= 2 and not list(Path(tmp).glob('*.json')))
-                self.assertEqual(len(state['spans']), 1)
-            finally:
-                tracer.close()
+        for flat in (False, True):
+            with self.subTest(flat=flat), tempfile.TemporaryDirectory() as tmp, receiver() as (endpoint, state):
+                state.update(lose_ack=True, flat=flat)
+                tracer = PhoenixTracer(self.settings(tmp, endpoint), api_key='test')
+                try:
+                    with tracer.session('a' * 16, 'qa_engineer', {}) as scope:
+                        scope.result({'outcome': {'status': 'completed'}})
+                    wait_for(lambda: state['requests'] >= 2 and not list(Path(tmp).glob('*.json')))
+                    self.assertEqual(len(state['spans']), 1)
+                finally:
+                    tracer.close()
+
+    def test_duplicate_must_match_the_sent_span_and_trace(self):
+        from ax_local.api.phoenix import PhoenixTracer
+        context = {'span_id': 'a' * 16, 'trace_id': 'b' * 32}
+        report = {'total_received': 1, 'total_duplicates': 1, 'total_invalid': 0, 'duplicate_spans': [context]}
+        for change in ({'total_invalid': 1}, {'total_queued': 1},
+                       {'duplicate_spans': [{**context, 'span_id': 'c' * 16}]},
+                       {'duplicate_spans': [{**context, 'trace_id': 'd' * 32}]}):
+            self.assertFalse(PhoenixTracer._duplicate_accepted(json.dumps({**report, **change}), context))
 
     def test_root_execution_is_traced_without_a_streaming_client(self):
         from ax_local.api.phoenix import PhoenixTracer

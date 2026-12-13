@@ -344,6 +344,15 @@ class DelegationService:
                     if grant.run is yield_run:
                         grant.run = None
 
+    def retained_children(self, parent_id):
+        """Check ownership and expiry without starting or waking any worker."""
+        with self.lock:
+            now = time.monotonic()
+            return {sid for sid, (chat, touched) in self.retained.items()
+                    if not chat.closed and sid in self.grants
+                    and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id') == parent_id
+                    and now - touched < getattr(chat, 'idle_timeout_seconds', RUNTIME['sessions']['default_idle_seconds'])}
+
     def turn_context(self, session_id):
         with self.lock:
             grant = self.grants.get(session_id)
@@ -367,13 +376,11 @@ class DelegationService:
                 cutoff = run.metadata.get('implementationDeadlineAt')
             child_sessions = {sid for sid, child in self.jobs.items()
                               if child.config['_ax_delegation']['parent_session_id'] == session_id}
-            child_sessions.update(sid for sid, (chat, _) in self.retained.items()
-                                  if not chat.closed and sid in self.grants
-                                  and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id')
-                                  == session_id)
+            child_sessions.update(self.retained_children(session_id))
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
                 'session_id':session_id,'role':grant.role,
-                'available_child_sessions':sorted(child_sessions),
+                'available_child_sessions':sorted(child_sessions), 'publication_journal': True,
+                **({'resumed_from': run.metadata['resumed_from']} if run.metadata.get('resumed_from') else {}),
                 'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),
@@ -1011,6 +1018,8 @@ class DelegationService:
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
             if existing is not None:
                 return existing
+            if grant.run.metadata.get('publicationBlock'):
+                raise A2AError('Workflow waiting for publication reconciliation or approval')
             if grant.run.metadata.get('providerDnsBlock'):
                 raise A2AError('Workflow blocked by provider DNS failure')
             if block := grant.run.metadata.get('discoveryBlock'):
@@ -1463,8 +1472,7 @@ class DelegationService:
                     self._save(job, state, answer if state == "TASK_STATE_COMPLETED" else None,
                                issue, failure)
                     if job.run.persistent and not job.config.get('_ax_harness2_probe'):
-                        if (job.config['_ax_delegation'].get('outcome') or {}).get('reason') == 'provider_dns_unavailable':
-                            job.run.metadata['providerDnsBlock'] = job.session_id
+                        self._record_child_block(job.run.metadata, job.session_id, job.config)
                         if (failure or {}).get('code') == 'mcp_discovery_failed':
                             saved = self.store.get(job.session_id)
                             self._record_discovery_outcome(job.run.metadata, saved)
@@ -1481,6 +1489,14 @@ class DelegationService:
                     if self.jobs.get(job.session_id) is job:
                         self.jobs.pop(job.session_id)
 
+    @staticmethod
+    def _record_child_block(metadata, session_id, config):
+        reason = (config['_ax_delegation'].get('outcome') or {}).get('reason')
+        if reason == 'provider_dns_unavailable':
+            metadata['providerDnsBlock'] = session_id
+        if reason in {'publication_approval_required', 'publication_uncertain'}:
+            metadata['publicationBlock'] = {'session': session_id, 'reason': reason}
+
     def _restore_discovery_streaks(self, run):
         """Include children that finished after the root's last durable checkpoint."""
         children = []
@@ -1495,8 +1511,7 @@ class DelegationService:
             run.metadata.pop('discoveryStreaks', None)
         for saved in sorted(children, key=lambda row:
                 row['roleConfig']['_ax_delegation'].get('outcomeRecordedAt') or row['updatedAt']):
-            if (saved['roleConfig']['_ax_delegation'].get('outcome') or {}).get('reason') == 'provider_dns_unavailable':
-                run.metadata['providerDnsBlock'] = saved['sessionId']
+            self._record_child_block(run.metadata, saved['sessionId'], saved['roleConfig'])
             self._record_discovery_outcome(run.metadata, saved)
 
     def _record_discovery_outcome(self, metadata, saved):

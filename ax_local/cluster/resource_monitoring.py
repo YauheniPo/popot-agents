@@ -74,6 +74,10 @@ def extend_prometheus_config(original: str, node: str, address: str, *, scrape_i
   - job_name: popot-kube-state-metrics
     static_configs:
       - targets: ['kube-state-metrics.otel-system.svc:8080']
+  - job_name: popot-memory
+    metrics_path: /internal/popot-memory-metrics
+    static_configs:
+      - targets: ['popot-memory-cognee-1:8000']
   - job_name: popot-evals
     static_configs:
       - targets: ['opentelemetry-collector.otel-system.svc:8890']
@@ -337,6 +341,7 @@ def install():
 
 
 def configure_grafana(cluster, settings):
+    from ax_local.cluster.memory_dashboard import dashboard as memory_dashboard
     from ax_local.cluster.eval_dashboard import dashboard as eval_dashboard
     from ax_local.cluster.trace_eval_dashboard import dashboard as trace_dashboard
 
@@ -345,7 +350,7 @@ def configure_grafana(cluster, settings):
     data = {'datasources.yaml': json.dumps(provision), 'dashboards.yaml': json.dumps(providers),
             'resources.json': json.dumps(dashboard())}
     eval_data = {'evals.json': json.dumps(eval_dashboard(), ensure_ascii=False, separators=(',', ':'))}
-    trace_data = {'trace-evals.json': json.dumps(trace_dashboard())}
+    trace_data = {'trace-evals.json': json.dumps(trace_dashboard()), 'memory.json': json.dumps(memory_dashboard())}
     grafana = deployment('grafana', 'grafana/grafana:' + BUILD_VERSIONS['GRAFANA_VERSION'], uid=472,
         resources=settings['grafana']['resources'],
         ports=[{'name': 'web', 'containerPort': 3000}],

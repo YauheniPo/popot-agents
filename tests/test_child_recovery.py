@@ -10,11 +10,128 @@ class ChildRecoveryTests(unittest.TestCase):
     run_sequence = reliability.AgentReliabilityTests.run_sequence
     result = staticmethod(reliability.AgentReliabilityTests.result)
 
+    def test_user_update_unlocks_only_one_retry_per_stalled_child(self):
+        role = 'backend_engineer'
+        first = {'id': 'first', 'message': 'Apply the scoped correction now'}
+        second = {'id': 'second', 'message': 'Use the corrected filename'}
+        for updates, expected in (([first], 1), ([first, second], 2)):
+            with self.subTest(expected=expected):
+                state = self.checkpoint('inspection_loop', role)
+                child = state['failed_delegations'][0][1]
+                delegate = Mock(return_value=json.dumps({
+                    'sessionId': child['session_id'], 'role': role, 'state': 'TASK_STATE_COMPLETED',
+                    'outcome': child['outcome'], 'resumable': True, 'answer': 'Stopped without changes'}))
+                calls = []
+                for index in range(6):
+                    call = self.continuation()
+                    fn = call['tool_calls'][0]['function']
+                    fn['arguments'] = fn['arguments'].replace('qa_engineer', role)
+                    call['tool_calls'][0]['id'] = f'resume{index}'
+                    calls.append(call)
+                with patch('popot_agents.worker.http_harness._pending_interventions',
+                           side_effect=[[first]] + [updates] * 6):
+                    _, state, _ = self.run_sequence(calls, delegate=delegate, state=state,
+                                                    delegation_roles=(role,))
+                self.assertEqual(delegate.call_count, expected)
+                self.assertEqual(state['child_recoveries'], {child['session_id']: expected})
+                self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+
+    def test_exhausted_loop_reports_limit_instead_of_requesting_more_input(self):
+        state = self.checkpoint('inspection_loop')
+        state['child_recoveries'] = {'a' * 16: 4}
+        delegate = Mock()
+        _, state, _ = self.run_sequence([self.continuation(), self.continuation()],
+                                        delegate=delegate, state=state)
+        delegate.assert_not_called()
+        self.assertIn('recovery limit reached', state['outcome']['errors'][0])
+
+    def test_explicit_verification_continuation_accepts_uppercase_sha(self):
+        revision = 'b' * 40
+        state = self.checkpoint('workflow_no_progress')
+        child = state['failed_delegations'][0][1]
+        child['target_revision'] = revision
+        child['outcome']['revision'] = revision
+        delegate = Mock(return_value=self.completed(revision))
+        _, state, _ = self.run_sequence([
+            self.continuation(revision.upper()), self.result(), self.result('partial', remaining=['check'])],
+            delegate=delegate, state=state)
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['_scope_revision'], revision)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_denied_backend_loop_cannot_be_retried_by_omitting_session_id(self):
+        role = 'backend_engineer'
+        for reason in ('inspection_loop', 'repeated_read_loop', 'tool_loop_detected',
+                       'output_read_loop', 'workflow_no_progress'):
+            with self.subTest(reason=reason):
+                delegate = Mock()
+                calls = []
+                for index, task in enumerate(('Continue the fix', 'Start a new patch', 'Try again')):
+                    args = {'role': role, 'task': task}
+                    if index != 1:
+                        args['session_id'] = 'a' * 16
+                    calls.append({'tool_calls': [{'id': str(index), 'function': {
+                        'name': 'delegate_task', 'arguments': json.dumps(args)}}]})
+                _, state, bodies = self.run_sequence(calls, delegate=delegate, delegation_roles=(role,),
+                                                     state=self.checkpoint(reason, role))
+                delegate.assert_not_called()
+                receipts = [json.loads(m['content']) for m in state['messages'] if m['role'] == 'tool']
+                self.assertEqual([r['code'] for r in receipts], ['child_recovery_denied'])
+                self.assertTrue(all(not r['retryable'] and not r['executed'] for r in receipts))
+                self.assertEqual(len(bodies), 1)
+                self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+                self.assertIn('artifact already written', state['outcome']['evidence'])
+
+    def test_unscoped_analysis_stops_on_first_denied_inspection_retry(self):
+        role = 'analyst'
+        state = self.checkpoint('inspection_loop', role)
+        delegate = Mock()
+        context = {'authorization': ['Compare the quarterly reports']}
+        calls = [{'tool_calls': [{'id': field, 'function': {'name': 'delegate_task',
+            'arguments': json.dumps({'role': role, 'task': 'Apply the fix', 'stage': 'subtask',
+                                     field: 'a' * 16})}}]} for field in ('session_id', 'replaces_session_id')]
+        _, state, bodies = self.run_sequence(calls, delegate=delegate, state=state,
+                                            delegation_roles=(role,), run_context=context)
+        delegate.assert_not_called()
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+        self.assertIn('artifact already written', state['outcome']['evidence'])
+        self.assertIn('no progress', state['outcome']['errors'][0])
+
+    def test_resumed_run_can_continue_an_inspection_loop_in_the_same_workspace(self):
+        state = self.checkpoint('inspection_loop', 'backend_engineer')
+        delegate = Mock(return_value=self.completed().replace('qa_engineer', 'backend_engineer'))
+        fresh = reliability.AgentReliabilityTests.delegate_call()
+        resume = self.continuation()
+        for call in (fresh, resume):
+            fn = call['tool_calls'][0]['function']
+            fn['arguments'] = fn['arguments'].replace('qa_engineer', 'backend_engineer')
+        _, state, bodies = self.run_sequence([fresh, resume, self.result()], delegate=delegate, state=state,
+            delegation_roles=('backend_engineer',), run_context={'resumed_from': 'prior-run'})
+        hint = next(json.loads(m['content']) for m in bodies[1]['messages'] if m['role'] == 'tool')
+        self.assertEqual(hint['code'], 'child_continuation_required')
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
+        self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
+
     def dependency_continuation(self, dependencies=None):
         return {'tool_calls': [{'id': 'continue-by-dependency', 'function': {
             'name': 'delegate_task', 'arguments': json.dumps({'role': 'qa_engineer',
                 'task': 'Read back the existing artifact; preserve earlier writes',
                 'depends_on': ['a' * 16] if dependencies is None else dependencies})}}]}
+
+    def test_loop_cannot_be_restarted_by_rephrasing_the_assignment(self):
+        for reason in ('workflow_no_progress', 'inspection_loop', 'repeated_read_loop'):
+            with self.subTest(reason=reason):
+                state = self.checkpoint(reason, 'backend_engineer')
+                call = self.continuation()
+                fn = call['tool_calls'][0]['function']
+                fn['arguments'] = fn['arguments'].replace('qa_engineer', 'backend_engineer')
+                delegate = Mock(return_value=self.completed().replace('qa_engineer', 'backend_engineer'))
+                _, state, _ = self.run_sequence([call, self.result('partial', remaining=['check'])],
+                    delegate=delegate, state=state, delegation_roles=('backend_engineer',))
+                delegate.assert_not_called()
+                self.assertEqual(state['failed_delegations'][0][1]['outcome']['reason'], reason)
 
     def test_dependency_on_budget_exhausted_child_continues_its_existing_session(self):
         delegate = Mock(return_value=self.completed())

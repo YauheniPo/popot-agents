@@ -46,6 +46,16 @@ class PostgresSessionStoreTests(unittest.TestCase):
     def tearDown(self):
         self.store.delete(self.session_id)
 
+    def test_workflow_card_only_reads_children_of_selected_run(self):
+        root, run = uuid.uuid4().hex[:16], uuid.uuid4().hex
+        self.store.save(self.session_id, 'test', [{'role': 'user', 'content': 'private'}], 'qa_engineer',
+                        {'_ax_delegation': {'root_session_id': root, 'run_id': run}, 'instructions': 'private'})
+        child, = self.store.workflow_children(root, run)
+        self.assertEqual(child['sessionId'], self.session_id)
+        self.assertNotIn('private', str(child))
+        self.assertEqual(self.store.workflow_children(root, 'other'), [])
+        self.assertEqual(self.store.workflow_children('other', run), [])
+
     def test_history_role_and_creation_time_survive_reconnection(self):
         from popot_agents.orchestrator.postgres_session_store import PostgresSessionStore
 
@@ -160,3 +170,36 @@ class PostgresSessionStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(os.getenv('AGENT_TEST_POSTGRES'), 'requires a PostgreSQL test database')
+class PublicationStoreTests(unittest.TestCase):
+    def test_only_one_worker_can_claim_the_same_publication(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from ax_local.api.publications import publication_request
+        from popot_agents.orchestrator.postgres_session_store import PostgresSessionStore
+
+        store = PostgresSessionStore()
+        sid, run = uuid.uuid4().hex[:16], uuid.uuid4().hex
+        self.addCleanup(store.delete, sid)
+        store.save(sid, 'test', [], 'backend_engineer', {})
+        sha = 'a' * 40
+        op = {'action': 'push', 'repo': 'example/project', 'target': 'branch', 'sha': sha}
+        meta = {'publication_owner': sid, 'run_id': run,
+                'authorization': [f'/approve push example/project branch {sha}']}
+        grant = SimpleNamespace(session_id=sid, root_id=sid, config={'tools': ['bash']},
+                                run=SimpleNamespace(metadata=meta))
+
+        def attempt(_):
+            return publication_request(store, grant, {'method': 'claim', 'operation': op})['state']
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            states = list(pool.map(attempt, range(8)))
+        self.assertEqual(states.count('execute'), 1)
+        self.assertEqual(states.count('unknown'), 7)
+        store.save(sid, 'test', [], 'backend_engineer', {})
+        reopened = PostgresSessionStore()
+        self.assertEqual(len(reopened.run_details(sid, run)['publications']), 1)
+        store.delete(sid)
+        self.assertEqual(reopened.run_details(sid, run), {})

@@ -146,9 +146,19 @@ def model_tool_output(output, save_output):
     return json.dumps(model_data, ensure_ascii=False)
 
 
-def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=()):
+def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=(), history_overflow=0):
     tools = [m for m in messages if m.get('role') == 'tool']
     total = sum(len(m.get('content', '')) for m in tools)
+    if history_overflow > 0:
+        # Preserve the last complete exchange. Compact older observations before
+        # compact_history has to remove their calls and results altogether.
+        budget_chars = min(budget_chars, total - history_overflow)
+        recent_results = 0
+        for message in reversed(messages):
+            if message.get('role') == 'assistant':
+                break
+            if message.get('role') == 'tool':
+                recent_results += 1
     if total <= budget_chars:
         return 0
     calls = {c.get('id'): (m, c) for m in messages for c in m.get('tool_calls', [])}

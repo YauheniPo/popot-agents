@@ -95,12 +95,21 @@ def dashboard() -> dict:
           f'sum by({identity})(popot_sandbox_process_memory_bytes{{{task_scope}}} and on({pid}) {task_active})',
           'bytes', agent_legend, 'Sum of process RSS for each agent session; shared pages may be counted more than once.')
     panel('Agents involved in selected period',
-          f'clamp_max(count by({identity})(max_over_time(popot_sandbox_process_sampled_at_seconds{{{task_scope}}}[$__range])), 1)',
+          f'floor(1000 * max by({identity})(max_over_time(popot_sandbox_process_sampled_at_seconds{{{task_scope}}}[$__range])))',
           'short', agent_legend, 'Includes finished and suspended agent sessions sampled in the selected time range.')
     panels[-1]['type'] = 'stat'
     panels[-1]['targets'][0].update(instant=True, range=False)
     panels[-1]['options'] = {'reduceOptions': {'calcs': ['lastNotNull'], 'fields': '', 'values': False},
                             'textMode': 'name', 'colorMode': 'value'}
+
+    for entry in panels:
+        if entry['targets'][0].get('legendFormat') == agent_legend:
+            moment = '${__value.raw}' if entry['type'] == 'stat' else '${__value.time}'
+            entry['fieldConfig']['defaults']['links'] = [{
+                'title': 'Open worker in Sessions',
+                'url': 'http://localhost:3001/sessions?worker=${__field.labels.session_id}&at=' + moment,
+                'targetBlank': True,
+            }]
 
     def variable(name, query):
         return {'name': name, 'label': name.title(), 'type': 'query',

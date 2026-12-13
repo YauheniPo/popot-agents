@@ -8,6 +8,7 @@ FILES=(-f "$ROOT/memory/compose.yaml")
 if docker network inspect kind >/dev/null 2>&1; then
   FILES+=(-f "$ROOT/memory/compose.ax.yaml")
 fi
+docker volume create popot-workflow-cards >/dev/null
 bash "$ROOT/compose.sh" --env-file "$ROOT/.env" "${FILES[@]}" up --build -d --wait --wait-timeout 360
 bash "$ROOT/compose.sh" --env-file "$ROOT/.env" "${FILES[@]}" exec -T cognee \
   python /app/popot-sync/import_skills.py

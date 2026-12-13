@@ -663,3 +663,40 @@ def test_pr_readback_stops_without_a_head_or_time_for_the_query():
             read.assert_called_once()
             assert read.call_args.args[2]['method'] == 'get'
             assert 'revision' not in state['outcome']
+
+
+def test_recovered_qa_must_match_fresh_pr_head():
+    from popot_agents.worker.verification import acceptance_revision, verified_roles
+
+    old, new = 'a' * 40, 'b' * 40
+    saved = [{'role': role, 'reportedAt': '2026-12-01T10:00:00Z',
+              'outcome': {'status': 'completed', 'revision': old, 'findings': [], 'evidence': ['tests passed']}}
+             for role in ('backend_engineer', 'qa_engineer')]
+    target = {'repository': 'example/project', 'pullRequest': 90}
+    observation = {**target, 'observedAt': '2026-12-01T11:00:00Z', 'revision': new,
+                   'revisionSource': 'pr_head', 'status': 'observed'}
+    assert 'qa_engineer' in verified_roles(saved, old, require_findings=True)
+    revision = acceptance_revision(saved, [observation], target)
+    assert revision == new
+    assert 'qa_engineer' not in verified_roles(saved, revision, require_findings=True)
+
+
+def test_recovery_refuses_push_when_fresh_pr_read_fails():
+    from unittest.mock import patch
+    from tests.test_harness_loops import tool_call
+
+    helper = reliability.AgentReliabilityTests()
+    url = 'https://github.com/example/repo/pull/42'
+    name = 'mcp__github__pull_request_read'
+    schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+        'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+    with patch('popot_agents.worker.http_harness.execute_tool', return_value='exit_code=0') as execute, \
+         patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
+         patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=RuntimeError('offline')) as read:
+        helper.run_sequence([
+            {'tool_calls': [tool_call('publish', 'bash', {'command': 'git push origin HEAD:feature'})]},
+            helper.result('blocked', remaining=['check PR'])],
+            role={'tools': ['bash'], 'permissions': {'shell': True}, 'mcpServers': {'github': {}}},
+            run_context={'authorization': [url], 'resumed_from': 'a' * 32, 'run_id': 'b' * 32})
+    execute.assert_not_called()
+    read.assert_called_once()

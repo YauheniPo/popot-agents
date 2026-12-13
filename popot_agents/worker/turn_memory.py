@@ -8,11 +8,13 @@ import uuid
 import os
 import re
 import sys
+import time
 
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import safe_tool_env
 from popot_agents.progress import trace_event, redact_text as scrub
+from popot_agents.telemetry import safe_value
 from .cognee_memory import CogneeMemory
 
 
@@ -74,6 +76,93 @@ def parse_summary(content) -> dict:
     return result
 
 
+def _provenance(raw):
+    metadata = raw.get('external_metadata')
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return {}
+    memory = metadata.get('popot_memory') if isinstance(metadata, dict) else None
+    record = memory.get('record') if isinstance(memory, dict) else None
+    return safe_value(record) if isinstance(record, dict) else {}
+
+
+def _review_flags(text, record, entry, assignments):
+    """Flag conflicting literal settings and dated check results, never edit evidence."""
+    try:
+        recorded = datetime.fromisoformat(str(record.get('recorded_at', '')).replace('Z', '+00:00'))
+    except ValueError:
+        recorded = None
+    items = record.get('memories')
+    if recorded and recorded.tzinfo and isinstance(items, list) and any(
+            isinstance(item, dict) and item.get('kind') == 'check' for item in items):
+        if (datetime.now(timezone.utc) - recorded).days >= 30:
+            entry['warnings'].append('Check result is at least 30 days old. Verify against the current revision.')
+    for key, value in re.findall(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})', text):
+        assignments.setdefault(key, {}).setdefault(value, []).append(entry)
+
+
+def pack_recall(result):
+    """Keep Cognee rank order and admit whole, distinct records only."""
+    chunks, results = [], []
+    seen = set()
+    assignments = {}
+    warming_up = False
+    for rank, item in enumerate(result if isinstance(result, list) else [], 1):
+        if not isinstance(item, dict):
+            continue
+        if item.get('status') == 'memory_warming_up':
+            warming_up = True
+            continue
+        text = item.get('text')
+        if item.get('source') == 'system' or not isinstance(text, str) or not text.strip():
+            continue
+        text = safe_value(text)
+        raw = item.get('raw')
+        raw = raw if isinstance(raw, dict) else {}
+        record = _provenance(raw)
+        chunk_id = str(raw.get('id', ''))
+        verified_id = bool(re.fullmatch(r'[a-f0-9-]{36}', chunk_id))
+        if not verified_id:
+            chunk_id = hashlib.sha256(text.encode()).hexdigest()
+        chunk = {'text': text, 'id': chunk_id} if verified_id or record else text
+        if record:
+            chunk['provenance'] = record
+        score = item.get('score')
+        entry = {'rank': rank, 'id': chunk_id, 'chars': len(text), 'decision': 'selected', 'warnings': []}
+        if item.get('retrieval') in ('chunks', 'graph', 'both'):
+            entry['retrieval'] = item['retrieval']
+        _review_flags(text, record, entry, assignments)
+        if type(score) in (float, int) and math.isfinite(score):
+            entry['score'] = score
+        # Only identified Cognee documents get a private preview, never tool payloads.
+        if verified_id:
+            entry['text'] = text[:4000]
+            entry['recorded_at'] = str(record.get('recorded_at') or '')[:64]
+            refs = record.get('references')
+            if isinstance(refs, list) and refs:
+                entry['source'] = str(refs[0])[:512]
+        results.append(entry)
+        if text in seen:
+            entry['decision'] = 'duplicate'
+        elif len(json.dumps(chunk, ensure_ascii=False)) > MEMORY['chunk_chars']:
+            entry['decision'] = 'record_limit'
+        elif len(json.dumps([*chunks, chunk], ensure_ascii=False)) > MEMORY['context_chars']:
+            entry['decision'] = 'context_limit'
+        else:
+            seen.add(text)
+            chunks.append(chunk)
+    for key, values in assignments.items():
+        if len(values) > 1:
+            for entries in values.values():
+                for entry in entries:
+                    warning = f'Conflicting values for {key} in search results. Verify the applicable version.'
+                    if len(entry['warnings']) < 5 and warning not in entry['warnings']:
+                        entry['warnings'].append(warning)
+    return chunks, results, warming_up
+
+
 class TurnMemory:
     def __init__(self, role: dict, messages: list[dict], *, client=None, session_request_limit=float('inf')):
         env = safe_tool_env()
@@ -95,6 +184,8 @@ class TurnMemory:
         self.cost_usd = 0.0
         self.cost_reported = False
         self.saved_count = 0
+        self.recall_context = ''
+        self.progress = {'read': 'pending', 'write': 'pending', 'chunks': 0, 'notes': []}
         self.session_started = False
         self.session_request_limit = session_request_limit
         self.run_complete = True
@@ -120,6 +211,40 @@ class TurnMemory:
             self.warnings.append('Project memory is unavailable; main work continues without memory.')
             trace('memory_session_failed', phase='start', error_type=type(exc).__name__, error=scrub(str(exc)))
 
+    def memory_progress(self, **changes):
+        self.progress.update(changes)
+        if not self.session_started:
+            return
+        try:
+            self.client.memory_progress(self.session_id, dict(self.progress))
+        except (RuntimeError, OSError, ValueError) as exc:
+            trace('memory_progress_failed', error_type=type(exc).__name__)
+
+    def record_request(self, request_id, messages, result, failure, elapsed):
+        inspection = self.progress.get('inspection')
+        if not inspection or not request_id:
+            return
+        included = bool(self.recall_context and any(
+            m.get('role') == 'user' and m.get('content') == self.recall_context for m in messages))
+        choices = (result or {}).get('choices') or []
+        message = choices[0].get('message') or {} if choices else {}
+        output = message.get('content')
+        names = [scrub(str(call['function'].get('name', '')))[:128]
+                 for call in (message.get('tool_calls') or [])[:16] if isinstance(call, dict)
+                 and isinstance(call.get('function'), dict)]
+        entry = {'id': request_id, 'included': included, 'elapsed_ms': round(elapsed * 1000),
+                 'response': safe_value(output)[:500] if isinstance(output, str) else '',
+                 'tools': names, 'error': scrub(str(failure))[:160] if failure else ''}
+        inspection['attempts'] += 1
+        inspection['with_memory'] += int(included)
+        # Keep the first exchange and the latest attempts even during long runs.
+        calls = inspection['requests']
+        if len(calls) == 20:
+            del calls[1]
+        calls.append(entry)
+        if len(calls) == 1:
+            self.memory_progress()
+
     def record_usage(self, result):
         usage = result.get('usage') if isinstance(result, dict) else None
         if not isinstance(usage, dict):
@@ -137,6 +262,8 @@ class TurnMemory:
         if not self.session_started:
             return
         try:
+            if self.progress.get('inspection', {}).get('attempts', 0) > 1:
+                self.memory_progress()
             outcome = self.outcome or {}
             errors = [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
             checkpoint = (outcome.get('status') == 'partial'
@@ -159,6 +286,7 @@ class TurnMemory:
             trace('memory_session_failed', phase='finish', error_type=type(exc).__name__, error=scrub(str(exc)))
 
     def capture_failed(self, exc, *, phase='summary'):
+        self.memory_progress(write='summary_failed' if phase == 'summary' else 'save_unconfirmed')
         self.warnings.append('Memory capture failed; main task result is unchanged.')
         # The terminal memory failure must remain visible even after a long tool loop.
         if len(self.tools) >= MEMORY['trace_tool_limit']:
@@ -170,45 +298,42 @@ class TurnMemory:
         if not self.enabled or seconds < MEMORY["timeouts"]["memory_recall_min_seconds"]:
             return ''
         try:
+            self.recall_context = ''
+            query = safe_value(self.task)[:MEMORY['query_chars']]
+            inspection = {'query': query, 'mode': MEMORY['recall_mode'], 'results': [], 'requests': [], 'attempts': 0,
+                          'with_memory': 0, 'context_chars': 0}
+            self.memory_progress(read='requesting', inspection=inspection)
+            started = time.monotonic()
             # Login, dataset lookup and search share the actual remaining budget.
             self.client.timeout = seconds
-            result = self.client.recall(self.task[:MEMORY["query_chars"]], self.dataset,
-                                       top_k=MEMORY["recall_top_k"], timeout_seconds=seconds)
-            chunks = []
-            warming_up = False
-            for item in (result if isinstance(result, list) else []):
-                if not isinstance(item, dict) or not isinstance(item.get('text'), str):
-                    continue
-                if item.get('status') == 'memory_warming_up':
-                    warming_up = True
-                    continue
-                if item.get('source') == 'system' or not item['text'].strip():
-                    continue
-                text = item['text']
-                raw = item.get('raw')
-                metadata = raw.get('external_metadata') if isinstance(raw, dict) else None
-                try:
-                    metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
-                except ValueError:
-                    metadata = None
-                memory = metadata.get('popot_memory') if isinstance(metadata, dict) else None
-                record = memory.get('record') if isinstance(memory, dict) else None
-                if isinstance(record, dict):
-                    text = json.dumps({'text': text, 'provenance': record}, ensure_ascii=False)
-                chunks.append(scrub(text)[:MEMORY["chunk_chars"]])
+            result = self.client.recall(query, self.dataset,
+                                       top_k=MEMORY["recall_top_k"], timeout_seconds=seconds,
+                                       mode=inspection['mode'], details=True)
+            if isinstance(result, dict) and 'hits' in result:
+                inspection['fallback'] = result.get('fallback')
+                result = result['hits']
+            inspection['elapsed_ms'] = round((time.monotonic() - started) * 1000)
+            chunks, results, warming_up = pack_recall(result)
+            inspection['results'] = results
+            if chunks:
+                self.recall_context = render_prompt('memory/context') + '\n' + json.dumps(chunks, ensure_ascii=False)
+                inspection['context_chars'] = len(self.recall_context)
             outcome = 'useful' if chunks else 'warming_up' if warming_up else 'empty'
             self.tools.append({'name': 'cognee.recall', 'status': 'success',
                                'output_chars': len(json.dumps(result)),
-                               'recall_outcome': outcome, 'chunks': len(chunks)})
-            trace('memory_recalled', dataset=self.dataset, chunks=len(chunks), outcome=outcome)
-            if chunks:
-                return (render_prompt('memory/context') + '\n'
-                        + json.dumps(chunks, ensure_ascii=False)[:MEMORY["context_chars"]])
+                               'recall_outcome': outcome, 'chunks': len(results)})
+            self.memory_progress(read=outcome, chunks=len(results))
+            trace('memory_selection', selected=len(chunks), excluded=len(results) - len(chunks),
+                  mode=inspection['mode'], fallback=inspection.get('fallback'),
+                  elapsed_ms=inspection['elapsed_ms'], context_chars=inspection['context_chars'])
+            trace('memory_recalled', dataset=self.dataset, chunks=len(results), outcome=outcome)
+            return self.recall_context
         except Exception as exc:
             self.enabled = False
             self.warnings.append('Project memory recall failed; using current sources and tools.')
             self.tools.append({'name': 'cognee.recall', 'status': 'error', 'output_chars': 0,
                                'error_type': type(exc).__name__})
+            self.memory_progress(read='failed', write='skipped')
             trace('memory_recall_failed', dataset=self.dataset, error_type=type(exc).__name__,
                   error=scrub(str(exc))[:500])
         return ''
@@ -224,6 +349,8 @@ class TurnMemory:
         if len(self.tools) < MEMORY["trace_tool_limit"]:
             self.tools.append({'name': name[:200], 'status': 'error' if is_error else 'success',
                                'output_chars': len(output)})
+        if name == 'mcp__cognee__recall':
+            self.memory_progress(tool_read='failed' if is_error else 'returned')
         if name.startswith('mcp__cognee__') or is_error:
             return
         self.evidence[call_id] = scrub(output)[:RUNTIME["limits"]["tool_evidence_chars"]]
@@ -279,9 +406,16 @@ class TurnMemory:
             record = {'project': self.dataset, 'task_status': task_status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                       'agent_model': os.getenv('HARNESS_MODEL', ''), 'references': references,
                       'trust': 'agent-derived historical notes; verify current sources', 'memories': accepted}
-            self.client.remember(json.dumps(record, ensure_ascii=False), self.dataset)
+            self.memory_progress(write='saving', notes=[{'kind': item['kind'], 'text': item['text']}
+                                                        for item in accepted])
+            response = self.client.remember(json.dumps(record, ensure_ascii=False), self.dataset)
+            if isinstance(response, dict) and response.get('status') in {'failed', 'errored'}:
+                raise RuntimeError('Cognee rejected the memory document')
+            self.memory_progress(write='accepted')
             if len(self.tools) < MEMORY["trace_tool_limit"]:
                 self.tools.append({'name': 'cognee.remember', 'status': 'success', 'output_chars': 0})
+        else:
+            self.memory_progress(write='nothing_durable')
         self.saved_count = len(accepted)
         trace('memory_saved' if accepted else 'memory_skipped', dataset=self.dataset,
               count=len(accepted), reason='durable_evidence' if accepted else 'nothing_durable')
