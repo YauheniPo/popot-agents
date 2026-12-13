@@ -182,6 +182,13 @@ def _record_unpinned_check(checks_by_sha, head, unpinned_checks, sha):
         checks_by_sha[sha] = {**unpinned_checks, 'revision': sha}
 
 
+def _selected_checks(checks_by_sha, head, unpinned_checks):
+    """A check-run read only applies when it is pinned to the accepted head."""
+    if not head or unpinned_checks:
+        return None
+    return checks_by_sha.get(head['revision'])
+
+
 def _match_pr_checks(receipts):
     head = unpinned_checks = None
     checks_by_sha = {}
@@ -198,8 +205,7 @@ def _match_pr_checks(receipts):
         elif r.get('revisionSource') == 'pr_checks' and r.get('kind') == 'ci':
             checks_by_sha.update({sha: r} if sha else {})
             unpinned_checks = None if sha else r
-    checks = checks_by_sha.get(head['revision']) if head and not unpinned_checks else None
-    return head, checks
+    return head, _selected_checks(checks_by_sha, head, unpinned_checks)
 
 
 def _fresh_revision_receipt(receipt, reported, target):
