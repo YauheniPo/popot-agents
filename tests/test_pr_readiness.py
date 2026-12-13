@@ -1,5 +1,7 @@
 """Acceptance depends on fresh independent observations of the same PR head."""
+import base64
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -48,6 +50,21 @@ def remote(monkeypatch):
 
 def check(scope='patch'):
     return pr.readiness('team/repo', 74, 'team_repo', scope, 100)
+
+
+def test_sonar_project_key_discovery_requires_one_base64_file(monkeypatch):
+    monkeypatch.setattr(pr, 'github', lambda url: {'encoding': 'none', 'type': 'file', 'content': 'x'})
+    assert pr.sonar_project_at('repos/team/repo', SHA) is None
+
+    payload = base64.b64encode(b'sonar.projectKey=team_repo\n').decode()
+    monkeypatch.setattr(pr, 'github',
+                        lambda url: {'encoding': 'base64', 'type': 'file', 'content': payload})
+    assert pr.sonar_project_at('repos/team/repo', SHA) == 'team_repo'
+
+    duplicate = base64.b64encode(b'sonar.projectKey=one\nsonar.projectKey=two\n').decode()
+    monkeypatch.setattr(pr, 'github',
+                        lambda url: {'encoding': 'base64', 'type': 'file', 'content': duplicate})
+    assert pr.sonar_project_at('repos/team/repo', SHA) is None
 
 
 def test_scope_state_and_head_are_independent(remote):
@@ -252,6 +269,20 @@ def test_only_confirmed_scans_can_establish_zero_alerts(remote, monkeypatch):
     assert check()['criteria']['ci']['state'] == 'passed'
     monkeypatch.setattr(pr, 'remaining_threads', lambda *args: (_ for _ in ()).throw(RuntimeError('unavailable')))
     assert check()['criteria']['open_review_threads']['state'] == 'unknown'
+
+
+def test_coverage_threshold_detection_is_line_scoped_and_linear():
+    from popot_agents.worker.verification import _mentions_coverage_threshold
+    for accepted in ('покрытие 100%', 'coverage 85 %', 'covarage 100%', '100% покрытие'):
+        assert _mentions_coverage_threshold(accepted), accepted
+    for rejected in ('покрытие тестами', 'покрытие\n100%', 'coverage and latency'):
+        assert not _mentions_coverage_threshold(rejected), rejected
+    # User-supplied runs of the marker or of digits must not drive
+    # polynomial regex backtracking.
+    started = time.monotonic()
+    assert not _mentions_coverage_threshold('покрыти' * 20000)
+    assert not _mentions_coverage_threshold('покрытие ' + '9' * 20000)
+    assert time.monotonic() - started < 5
 
 
 def test_assessment_only_accepts_valid_scoped_receipts(remote):
@@ -494,7 +525,8 @@ def test_rephrased_assessment_uses_pending_session_after_checkpoint():
     assert state['await_tasks']['session_ids'] == [sid]
     result = next(json.loads(m['content']) for m in reversed(bodies[-1]['messages'])
                   if m.get('tool_call_id') == 'assess')
-    assert result['pending'] and result['sessionId'] == sid
+    assert result['pending']
+    assert result['sessionId'] == sid
 
 
 def test_original_request_cannot_finish_with_basic_assessment(remote):
@@ -528,7 +560,8 @@ def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, m
     assert child['outcome']['reason'] == 'pr_assessed'
     receipts = _revision_observations({'sessionId': 'child', 'roleConfig': {
         '_ax_delegation': {'run_id': 'run'}, '_work_evidence': child['tool_evidence']}})
-    assert len(receipts) == 1 and receipts[0]['sourceSessionId'] == 'child'
+    assert len(receipts) == 1
+    assert receipts[0]['sourceSessionId'] == 'child'
     assert f'coverage_project={expected}' in receipts[0]['summary']
     completed = {'sessionId': 'child', 'role': 'qa_engineer', 'stage': 'pr_readiness',
                  'observations': receipts, 'outcome': child['outcome']}

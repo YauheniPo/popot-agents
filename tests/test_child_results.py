@@ -1,4 +1,5 @@
 """Child reports reconcile one assignment without erasing unrelated work."""
+import base64
 import json
 import hashlib
 from copy import deepcopy
@@ -114,6 +115,19 @@ def test_worker_checks_own_literal_against_fresh_export_and_uses_utf8_bytes():
 ])
 def test_literal_check_leaves_unassigned_or_multiline_outputs_alone(instruction):
     assert not list(ChildResults().handoff_errors([{'role': 'user', 'content': instruction}], {}))
+
+
+def test_binary_handoff_requires_the_permitted_file_tool():
+    child = report()
+    payload = b'\x00binary copy'
+    artifact = {'name': 'clip.bin', 'content': base64.b64encode(payload).decode(),
+                'sha256': hashlib.sha256(payload).hexdigest(), 'encoding': 'base64'}
+    child['outcome']['artifacts'] = [artifact]
+    children = ChildResults({'completed_delegations': {SESSION: child}})
+    instruction = 'Copy the child file byte-for-byte to `artifacts/clip.bin`.'
+    errors = dict(children.handoff_errors([{'role': 'user', 'content': instruction}], {}))
+    assert 'permitted binary file tools' in errors['clip.bin']
+    assert not list(children.handoff_errors([{'role': 'system', 'content': instruction}], {}))
 
 
 def test_selected_child_copy_stays_bound_to_its_source_after_resume():
