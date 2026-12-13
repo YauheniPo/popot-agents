@@ -286,6 +286,22 @@ def requires_issue_check(messages):
                if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
 
 
+_COVERAGE_MARKER = re.compile(r'(?:покрыти|cov[ea]rage)', re.IGNORECASE)
+_PERCENT = re.compile(r'\d+\s?%')
+
+
+def _mentions_coverage_threshold(text):
+    """True when a line pairs a coverage word with a percentage.
+
+    Anchored to one line and free of unbounded repetition between the two
+    markers so user-supplied text cannot drive quadratic regex backtracking.
+    """
+    for line in text.splitlines():
+        if _COVERAGE_MARKER.search(line) and _PERCENT.search(line):
+            return True
+    return False
+
+
 def pr_requirements(messages):
     """Freeze the user's acceptance criteria independently of specialist assignments."""
     users = [m for m in messages if m.get('role') == 'user' and isinstance(m.get('content'), str)]
@@ -293,8 +309,7 @@ def pr_requirements(messages):
     if not isinstance(target, dict) or not merge_assessment(users):
         return None
     coverage = requested_coverage(users)
-    invalid_threshold = any(re.search(r'(?:покрыти|cov[ea]rage).*?\d\s*%|\d\s*%\s*(?:покрыти|cov[ea]rage)',
-                                      m['content'], re.I) for m in users)
+    invalid_threshold = any(_mentions_coverage_threshold(m['content']) for m in users)
     scope, minimum = coverage or ('unspecified' if invalid_threshold else 'none', 0)
     repair = False
     for message in users:

@@ -1,5 +1,6 @@
 """Acceptance depends on fresh independent observations of the same PR head."""
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -252,6 +253,18 @@ def test_only_confirmed_scans_can_establish_zero_alerts(remote, monkeypatch):
     assert check()['criteria']['ci']['state'] == 'passed'
     monkeypatch.setattr(pr, 'remaining_threads', lambda *args: (_ for _ in ()).throw(RuntimeError('unavailable')))
     assert check()['criteria']['open_review_threads']['state'] == 'unknown'
+
+
+def test_coverage_threshold_detection_is_line_scoped_and_linear():
+    from popot_agents.worker.verification import _mentions_coverage_threshold
+    for accepted in ('покрытие 100%', 'coverage 85 %', 'covarage 100%', '100% покрытие'):
+        assert _mentions_coverage_threshold(accepted), accepted
+    for rejected in ('покрытие тестами', 'покрытие\n100%', 'coverage and latency'):
+        assert not _mentions_coverage_threshold(rejected), rejected
+    # A user-supplied run of the marker must not drive quadratic backtracking.
+    started = time.monotonic()
+    assert not _mentions_coverage_threshold('покрыти' * 20000)
+    assert time.monotonic() - started < 5
 
 
 def test_assessment_only_accepts_valid_scoped_receipts(remote):
