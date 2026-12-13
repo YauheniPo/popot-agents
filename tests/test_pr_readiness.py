@@ -285,6 +285,17 @@ def test_coverage_threshold_detection_is_line_scoped_and_linear():
     assert time.monotonic() - started < 5
 
 
+def test_prepare_request_detection_is_linear_in_whitespace():
+    from popot_agents.worker.verification import _prepares_pr_checks
+    for accepted in ('prepare the PR with green CI', 'prepare , this pull request with passing checks',
+                     'подготовь чтобы не было никаких падений в CI'):
+        assert _prepares_pr_checks({'content': accepted}), accepted
+    assert not _prepares_pr_checks({'content': 'prepare the release notes with green CI'})
+    started = time.monotonic()
+    assert not _prepares_pr_checks({'content': 'prepare' + ' ' * 40000 + 'x'})
+    assert time.monotonic() - started < 5
+
+
 def test_assessment_only_accepts_valid_scoped_receipts(remote):
     from popot_agents.worker.verification import requires_issue_check
     assert requires_issue_check([{'role': 'user', 'content': 'не должно быть открытых issues'}])

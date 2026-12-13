@@ -342,7 +342,7 @@ def requires_issue_check(messages):
 
 def _prepares_pr_checks(message):
     text = _HTTPS_PULL_REQUEST.sub('', message['content'])
-    prepare = re.search(r'\b(?:prepare|подготовь(?:те)?)\b\s*,?\s*(?:(?:the|this|этот)\s+)?'
+    prepare = re.search(r'\b(?:prepare|подготовь(?:те)?)\b\s*(?:,\s*)?(?:(?:the|this|этот)\s+)?'
                         r'(?:PR|pull request|пул[л]?[- ]реквест|so that|чтобы)\b', text, re.I)
     return bool(prepare and (
         _coverage_target(text) or requires_issue_check([message])
