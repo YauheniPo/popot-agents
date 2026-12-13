@@ -191,7 +191,7 @@ its indexed graph. Memory persists independently of AX Tasks. See
 | --- | --- |
 | [config/runtime.json](config/runtime.json) | Harness, session, model/tool/MCP budgets, message and evidence limits, logging |
 | [config/agents.json](config/agents.json) | HTTP provider endpoints, model variable names and model parameters |
-| [config/roles/](config/roles/) | Role instructions, tools, permissions, skills, delegation and schedules |
+| [config/roles/](config/roles) | Role instructions, tools, permissions, skills, delegation and schedules |
 | [config/omniroute/settings.json](config/omniroute/settings.json) | OmniRoute settings, resilience, provider secret references and AX key policy |
 | [config/omniroute/combos.json](config/omniroute/combos.json) | Model order, fallback chains and their timeouts |
 | [ax_local/config.json](ax_local/config.json) | kind context, WorkerPool, Task resources, queue, snapshots, AX timeouts, delegation and proxy |
@@ -219,8 +219,10 @@ HTTP profiles can also pass OpenRouter's optional `reasoning` object through
 `model_parameters`, for example in the `openrouter` block of `config/agents.json`:
 
 ```json
-"model_parameters": {
-  "reasoning": {"effort": "medium", "exclude": false}
+{
+  "model_parameters": {
+    "reasoning": {"effort": "medium", "exclude": false}
+  }
 }
 ```
 
@@ -253,7 +255,9 @@ The `nvidia_nim` profile uses `NVIDIA_MODEL=nvidia/nemotron-3.5-lightning-30b-a3
 in `.env.example` and the local `.env`, with NVIDIA's native thinking option:
 
 ```json
-"model_parameters": {"max_tokens": 8192, "chat_template_kwargs": {"enable_thinking": false}}
+{
+  "model_parameters": {"max_tokens": 8192, "chat_template_kwargs": {"enable_thinking": false}}
+}
 ```
 
 Only boolean `enable_thinking` is accepted inside `chat_template_kwargs`.
@@ -353,7 +357,7 @@ passed literally:
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/90 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
+https://github.com/YauheniPo/popot-agents/pull/91 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
 TASK_TEXT
 )" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
@@ -449,7 +453,9 @@ specific to each specialist.
 Optional per-role overrides in `config/roles/<role>.json` contain limits only:
 
 ```json
-"coordination": {"turn_seconds": 900, "max_turns": 4}
+{
+  "coordination": {"turn_seconds": 900, "max_turns": 4}
+}
 ```
 
 There is no enable/disable switch. Missing overrides use shared defaults.
@@ -583,7 +589,7 @@ client authentication.
 
 ## Roles and tools
 
-Roles live in [config/roles/](config/roles/), one `<role>.json` file per role.
+Roles live in [config/roles/](config/roles), one `<role>.json` file per role.
 The filename supplies the role name; the JSON contains only its settings,
 without an outer role key or a `name` field. Each role selects an
 `agent` profile from `config/agents.json` and defines instructions, built-in `tools`,
@@ -596,7 +602,9 @@ Each role's `skills` list selects directories relative to the repository's
 [`skills/`](skills/README.md) folder, for example:
 
 ```json
-"skills": ["engineering/codebase-design", "engineering/tdd"]
+{
+  "skills": ["engineering/codebase-design", "engineering/tdd"]
+}
 ```
 
 An omitted field or `[]` disables skills for that role. At worker startup, the
@@ -814,10 +822,12 @@ cd "$(git rev-parse --show-toplevel)" && python -m pip install --group mcp
 using Streamable HTTP. Its config contains only the token variable name:
 
 ```json
-"github": {
-  "url": "https://api.githubcopilot.com/mcp/",
-  "bearer_token_env": "GITHUB_PERSONAL_ACCESS_TOKEN",
-  "tools": ["get_me", "get_file_contents", "search_repositories", "list_branches", "create_branch", "create_or_update_file", "create_pull_request"]
+{
+  "github": {
+    "url": "https://api.githubcopilot.com/mcp/",
+    "bearer_token_env": "GITHUB_PERSONAL_ACCESS_TOKEN",
+    "tools": ["get_me", "get_file_contents", "search_repositories", "list_branches", "create_branch", "create_or_update_file", "create_pull_request"]
+  }
 }
 ```
 
