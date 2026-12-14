@@ -61,13 +61,19 @@ def _literal_lines(messages):
             continue
         # A later instruction for the same path can replace the original literal.
         for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
-            if re.match(r'(?:replace|rewrite|change|update|delete|remove)\b', clause, re.I):
-                for path in _ARTIFACT_PATH.finditer(clause):
-                    lines.pop(path[1].removesuffix('.'), None)
+            for path in _superseded_paths(clause):
+                lines.pop(path, None)
         for match in _LITERAL_LINE.finditer(text):
             value = match['quoted'] or match['code'] or match['token']
             lines[match['name']] = (value + '\n', bool(match['delegated']))
     return lines
+
+
+def _superseded_paths(clause):
+    """Yield artifact names that one replacement instruction retires."""
+    if not re.match(r'(?:replace|rewrite|change|update|delete|remove)\b', clause, re.I):
+        return ()
+    return (path[1].removesuffix('.') for path in _ARTIFACT_PATH.finditer(clause))
 
 
 def _exact_copy_request(clause):
@@ -315,20 +321,35 @@ class ChildResults:
                     yield name, f'Obtain the exact child export for {name}. {exc}'
                     continue
             if content is not None:
-                data = content.encode('utf-8')
-                digest = hashlib.sha256(data).hexdigest()
-                if receipt and receipt['sha256'] != digest:
-                    yield name, (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
-                                 f'Correct the source to the requested UTF-8 literal including its final LF '
-                                 f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
+                error = self._handoff_literal_error(name, content, receipt, exported)
+                if error:
+                    yield name, error
                     continue
-                if not receipt and exported.get(name, {}).get('sha256') != digest:
-                    yield name, (f'Write the requested UTF-8 literal including its final LF to artifacts/{name} '
-                                 f'and verify its {len(data)} bytes (SHA-256 {digest}).')
-            if receipt and exported.get(name, {}).get('sha256') != receipt['sha256']:
-                method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
-                yield name, (f"Restore artifacts/{name} from child {receipt['session_id']} "
-                             f"using {method}. Expected SHA-256 {receipt['sha256']}.")
+            if receipt:
+                error = self._handoff_receipt_error(name, receipt, exported)
+                if error:
+                    yield name, error
+
+    def _handoff_literal_error(self, name, content, receipt, exported):
+        """Return the correction for one requested exact literal, or None when it matches."""
+        data = content.encode('utf-8')
+        digest = hashlib.sha256(data).hexdigest()
+        if receipt and receipt['sha256'] != digest:
+            return (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
+                    f'Correct the source to the requested UTF-8 literal including its final LF '
+                    f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
+        if not receipt and exported.get(name, {}).get('sha256') != digest:
+            return (f'Write the requested UTF-8 literal including its final LF to artifacts/{name} '
+                    f'and verify its {len(data)} bytes (SHA-256 {digest}).')
+        return None
+
+    def _handoff_receipt_error(self, name, receipt, exported):
+        """Return the correction when a copied artifact differs from its child export."""
+        if exported.get(name, {}).get('sha256') == receipt['sha256']:
+            return None
+        method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
+        return (f"Restore artifacts/{name} from child {receipt['session_id']} "
+                f"using {method}. Expected SHA-256 {receipt['sha256']}.")
 
     def artifact_catalog(self):
         """Text manifests available to the model-facing artifact reader."""

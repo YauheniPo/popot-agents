@@ -104,15 +104,22 @@ def _mentions_other_repository(messages, expected):
         content = message.get('content')
         if not isinstance(content, str):
             continue
-        for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
-            reference = match[1].lower()
-            if reference == expected:
-                continue
-            # A bare link can end a sentence. Preserve dots inside explicit URL paths.
-            if (match.end() == len(content) or content[match.end()].isspace()) \
-                    and reference.rstrip('.') == expected:
-                continue
+        if _content_names_other_repository(content, expected):
             return True
+    return False
+
+
+def _content_names_other_repository(content, expected):
+    """Report whether one message body links a different GitHub repository."""
+    for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
+        reference = match[1].lower()
+        if reference == expected:
+            continue
+        # A bare link can end a sentence. Preserve dots inside explicit URL paths.
+        if (match.end() == len(content) or content[match.end()].isspace()) \
+                and reference.rstrip('.') == expected:
+            continue
+        return True
     return False
 
 
@@ -144,19 +151,22 @@ def github_read_repository_correction(native_tool, arguments, messages, *, recei
     if (native_tool != 'pull_request_read' or receipts is not None) \
             and _mentions_other_repository(messages, target['repository']):
         return None
+    if _is_repository_typo(repo, expected_repo):
+        return expected_repo
+    return None
+
+
+def _is_repository_typo(repo, expected_repo):
+    """Report whether a scoped read names a close typo of the expected repository."""
     if len(repo) != len(expected_repo):
         shorter, longer = sorted((repo, expected_repo), key=len)
         extra = len(longer) - len(shorter)
         start = next((i for i, (a, b) in enumerate(zip(shorter, longer)) if a != b), len(shorter))
         prefix, repeated, suffix = longer[:start], longer[start:start + extra], longer[start + extra:]
-        if prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated)):
-            return expected_repo
-        return None
+        return prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated))
     differences = [(actual, expected) for actual, expected in zip(repo, expected_repo)
                    if actual != expected]
-    if len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]:
-        return expected_repo
-    return None
+    return len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]
 
 
 def observed_revision(report, receipts, target=None):
