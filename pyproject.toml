@@ -15,7 +15,7 @@ worker = [
     "mcp-server-git==2026.12.5",
 ]
 orchestrator = ["psycopg[binary]==3.3.10"]
-ax = ["a2a-sdk[http-server]==1.4.0", "uvicorn==0.54.0"]
+ax = ["a2a-sdk[http-server]==1.4.1", "uvicorn==0.54.0"]
 ci = [
     {include-group = "harness2"},
     {include-group = "build"},
