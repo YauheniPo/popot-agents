@@ -2,19 +2,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPLAY_ID="${CALL_ID:-}"
-NEW_SESSION="${NEW_SESSION:-false}"
+if [[ "${1:-}" == --pending ]]; then
+  exec python3 "$SCRIPT_DIR/terminal_input.py" --pending
+fi
+if [[ "${1:-}" == --respond || "${1:-}" == --approval ]]; then
+  [[ $# == 2 ]] || { echo 'Usage: --respond ROOT_SESSION_ID' >&2; exit 2; }
+  exec python3 "$SCRIPT_DIR/terminal_input.py" "$2"
+fi
 ROLE="${ROLE:-}"
 SESSION_ID="${SESSION_ID:-}"
 DISABLE_DELEGATION="${DISABLE_DELEGATION:-}"
 CALL_ID="${CALL_ID:-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')}"
 PROGRESS_TOKEN="${PROGRESS_TOKEN:-$CALL_ID}"
-
-case "$NEW_SESSION" in
-  true) [[ -z "$SESSION_ID" ]] || { echo 'Choose SESSION_ID or NEW_SESSION=true' >&2; exit 2; } ;;
-  false) ;;
-  *) echo 'NEW_SESSION must be true or false' >&2; exit 2 ;;
-esac
 
 PAYLOAD="$(python3 - "$ROLE" "$SESSION_ID" "$CALL_ID" "$PROGRESS_TOKEN" "$DISABLE_DELEGATION" 3<&0 <<'PY'
 import json
@@ -61,15 +60,6 @@ CURL_ARGS=(
   -H 'MCP-Protocol-Version: 2025-11-25'
   --data-binary @-
 )
-if [[ -z "$SESSION_ID" && -z "$REPLAY_ID" && "$NEW_SESSION" == false ]]; then
-  LOOKUP="$(python3 "$SCRIPT_DIR/mcp_session_choice.py" lookup <<<"$PAYLOAD")"
-  if [[ -n "$LOOKUP" ]]; then
-    LOOKUP_RESPONSE="$(curl "${CURL_ARGS[@]}" <<<"$LOOKUP")"
-    terminal=batch
-    if [[ -t 0 && -t 2 ]]; then terminal=interactive; fi
-    PAYLOAD="$(python3 "$SCRIPT_DIR/mcp_session_choice.py" "$terminal" 3<&0 4<<<"$LOOKUP_RESPONSE" <<<"$PAYLOAD")"
-  fi
-fi
 python3 - curl "${CURL_ARGS[@]}" 3<<<"$PAYLOAD" <<'PY'
 import json
 import os
@@ -94,13 +84,16 @@ else
   exit "$status"
 fi
 
+# Keep task text (including piped input) separate from the human decision.
+exec 3<&0
+if [[ ! -t 0 && -t 2 ]] && { exec 3</dev/tty; } 2>/dev/null; then :; fi
 python3 - "$RESPONSE_FILE" "$SCRIPT_DIR" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, sys.argv[2])
-from mcp_session_choice import tool_result
+from mcp_response import tool_result
 
 # SSE lines use LF; Unicode separators inside JSON belong to the message.
 result = tool_result(Path(sys.argv[1]).read_text(encoding='utf-8').split('\n'))
@@ -128,6 +121,11 @@ status = task_result['outcome'].get('status')
 reason = task_result['outcome'].get('reason')
 print(f"Task {task_result.get('sessionId', '?')}: {status or 'unknown'}"
       + (f" ({reason})" if reason else ''), file=sys.stderr)
+if status == 'blocked' and task_result.get('inputRunId'):
+    import os
+    from terminal_input import main
+    with os.fdopen(3, encoding='utf-8') as terminal:
+        sys.exit(main(task_result['sessionId'], task_result['inputRunId'], terminal))
 if status != 'completed':
     sys.exit(1)
 PY

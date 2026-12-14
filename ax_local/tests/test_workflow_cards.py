@@ -160,3 +160,68 @@ def test_publication_requires_exact_revision_and_survives_continue(api, tmp_path
     assert publication_request(reopened, grant, request)['state'] == 'confirmed'
     with pytest.raises(ValueError):
         publication_request(reopened, grant, {**request, 'method': 'approve'})
+
+
+def test_terminal_card_is_current_root_only_with_checked_revision_and_safe_summary(api, tmp_path, monkeypatch):
+    api.delegation.retained_children.return_value = {CHILD}
+    sha = '4' * 40
+    root = api.store.get(ROOT)['roleConfig']
+    root['_workflow']['outcome']['reason'] = 'publication_approval_required'
+    root['_workflow']['resumed_from'] = 'a' * 32
+    root['_workflow']['original_task'] = '\n  Проверить сборку token=sensitive\nprivate task details'
+    api.store.save(ROOT, 'fixture', [], 'planner', root)
+    child = api.store.get(CHILD)['roleConfig']
+    child['_work_evidence'] = [{'kind': 'checks', 'revision': sha, 'summary': '5 passed', 'status': 'passed'},
+                               {'kind': 'checks', 'revision': 'stale', 'summary': '7 passed'}]
+    api.store.save(CHILD, 'fixture', [], 'backend_engineer', child)
+    item = {'action': 'push', 'repo': 'test/project', 'sha': sha, 'target': 'branch',
+            'id': DIGEST, 'state': 'pending_approval', 'requestedRun': RUN, 'requester': CHILD}
+    api.store.run_details(ROOT, RUN, lambda d: d.update(publications={DIGEST: item}))
+    monkeypatch.chdir(tmp_path)
+    with WorkflowCards('terminal.sock', api) as cards:
+        status, card = cards.dispatch(ROOT)
+        assert status == 200 and card['resumedFrom'] == 'a' * 32
+        assert card['taskTitle'].startswith('Проверить сборку')
+        assert 'sensitive' not in str(card)
+        assert 'taskTitle' not in lookup(api, ROOT, AT)
+        assert '5 passed' in str(card['checks']) and '7 passed' not in str(card)
+        assert 'private' not in str(card)
+        assert cards.dispatch(CHILD)[0] == 404
+        assert cards.dispatch(ROOT, run='bad', approve=DIGEST)[0] == 409
+
+
+def test_terminal_title_is_bounded_and_only_for_approval(api):
+    api.delegation.retained_children.return_value = set()
+    config = api.store.get(ROOT)['roleConfig']
+    assert 'taskTitle' not in lookup(api, ROOT, None)
+    config['_workflow']['outcome']['reason'] = 'publication_approval_required'
+    config['_workflow']['original_task'] = 'д' * 141
+    api.store.save(ROOT, 'fixture', [], 'planner', config)
+    assert lookup(api, ROOT, None)['taskTitle'] == 'д' * 139 + '…'
+
+
+def test_push_approval_binds_remote_base_and_rejection_to_claiming_run(api):
+    from ax_local.api.publications import approve_publication, publication_request
+
+    meta = api.store.get(ROOT)['roleConfig']['_workflow']
+    meta.update(publication_owner=CHILD, publication_scope=RUN)
+    grant = SimpleNamespace(session_id=CHILD, root_id=ROOT, config={'tools': ['bash']},
+                            run=SimpleNamespace(metadata=meta))
+    op = {'action': 'push', 'repo': 'example/project', 'target': 'topic', 'sha': '1' * 40}
+
+    def send(base, method='claim'):
+        return publication_request(api.store, grant, {'method': method, 'operation': op, 'base': base})
+
+    with pytest.raises(ValueError):
+        send('not a revision')
+    first = send('2' * 40)
+    assert approve_publication(api.store, ROOT, RUN, first['id'])
+    assert send('3' * 40)['state'] == 'pending_approval'
+    assert approve_publication(api.store, ROOT, RUN, first['id'])
+    assert send('3' * 40)['state'] == 'execute'
+    with pytest.raises(ValueError):
+        send('2' * 40, 'reject')
+    meta['run_id'] = 'c' * 32
+    with pytest.raises(ValueError):
+        send('3' * 40, 'reject')
+    assert send('3' * 40)['state'] == 'unknown'

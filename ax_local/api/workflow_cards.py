@@ -1,4 +1,4 @@
-"""Local Sessions adapter. Only run summaries, exported files and explicit continuation."""
+"""Local Sessions and terminal adapter. Only run summaries, exported files and explicit continuation."""
 import json
 import re
 from datetime import datetime
@@ -9,7 +9,8 @@ from threading import Lock, Thread
 
 from ax_local.api.publications import approve_publication
 from popot_agents.artifacts import validate_artifacts
-from popot_agents.orchestrator.recovery import can_continue, child_action
+from popot_agents.orchestrator.recovery import can_continue, child_action, valid_answers
+from popot_agents.workflow_config import INPUT_REASONS
 from popot_agents.progress import redact_text
 from popot_agents.runtime_config import RUNTIME
 
@@ -33,16 +34,28 @@ def _row(saved, meta, actions):
                           for item in outcome.get('artifacts', [])]}
 
 
+def _task_title(task):
+    lines = redact_text(task).splitlines()
+    title = next((' '.join(line.split()) for line in lines if line.strip()), '')
+    return title if len(title) <= 140 else title[:139] + '…'
+
+
 def lookup(api, worker, at, artifact=None):
     """Match the selected Cognee turn by time. Never attach a newer run to an old turn."""
     saved = api.store.get(worker)
     root = _config(saved).get('_ax_delegation', {}).get('root_session_id', worker)
+    if at is None and worker != root:
+        return None
     parent = saved if root == worker else api.store.get(root)
     config = _config(parent)
     current = config.get('_workflow') or {}
     for meta in [current, *reversed(config.get('_workflow_runs', []))]:
         if not meta.get('started_at') or not meta.get('run_id'):
             continue
+        if at is None:
+            if meta is not current:
+                return None
+            break
         if datetime.fromisoformat(meta['started_at']).timestamp() > at:
             continue
         if meta.get('finished_at') and datetime.fromisoformat(meta['finished_at']).timestamp() < at:
@@ -70,6 +83,23 @@ def lookup(api, worker, at, artifact=None):
     details = api.store.run_details(root, meta['run_id'])
     scope = meta.get('publication_scope')
     ledger = api.store.run_details(root, scope) if scope else details
+    if at is None:
+        publications = [op for op in ledger.get('publications', {}).values()
+                        if op.get('requestedRun', meta['run_id']) == meta['run_id']
+                        or op['state'] in {'confirmed', 'unknown', 'approved'}]
+        answer = meta.get('blocked_message') or ''
+        if not answer and meta.get('state') == 'completed' and parent['messages']:
+            last = parent['messages'][-1]
+            if last.get('role') == 'assistant':
+                answer = last['content']
+        outcome = meta.get('outcome') or {}
+        waiting = outcome.get('reason') in INPUT_REASONS
+        return {'root': root, 'run': meta['run_id'], 'resumedFrom': meta.get('resumed_from'),
+                **({'taskTitle': _task_title(meta.get('original_task') or '')} if waiting else {}),
+                'questions': outcome.get('questions', []) if waiting else [],
+                'canContinue': eligible, 'publications': publications,
+                'rows': [_row(item, state, actions) for item, state in members],
+                'answer': redact_text(answer[:6000]), 'checks': _checks(api, publications)}
     tracer = getattr(api, 'tracer', None)
     return {'publications': list(ledger.get('publications', {}).values()),
             'traces': details.get('traces', {}), 'export': tracer.export_status() if tracer else None,
@@ -78,11 +108,24 @@ def lookup(api, worker, at, artifact=None):
             'continuedBy': current.get('run_id') if current.get('resumed_from') == meta['run_id'] else None}
 
 
+def _checks(api, publications):
+    checks = []
+    for op in publications:
+        if op['state'] not in {'pending_approval', 'approved'} or not op.get('requester'):
+            continue
+        config = _config(api.store.get(op['requester']))
+        for receipt in config.get('_work_evidence', []):
+            if receipt.get('kind') == 'checks' and receipt.get('revision') == op['sha']:
+                summary = redact_text(str(receipt.get('summary', ''))[:180])
+                checks.append(f"{op['sha'][:12]} · {receipt.get('status')} · {summary}")
+    return checks[-8:]
+
+
 class _Handler(StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(10)
         try:
-            request = json.loads(self.rfile.readline(512))
+            request = json.loads(self.rfile.readline(320000))
             status, body = self.server.dispatch(**request)
         except (ValueError, KeyError, TypeError, OSError):
             status, body = 503, {}
@@ -112,8 +155,17 @@ class WorkflowCards(ThreadingUnixStreamServer):
         if self.path.is_socket():
             self.path.unlink()
 
-    def dispatch(self, worker, at, resume=None, artifact=None, approve=None, run=None):
-        if not re.fullmatch('[a-f0-9]{16}', worker) or not 0 < at < 4102444800:
+    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):
+        if worker == 'pending' and all(v is None for v in (at, resume, artifact, approve, run, answers)):
+            rows = []
+            for item in self.api.store.list_chats():
+                meta = _config(item).get('_workflow') or {}
+                if can_continue(meta) and meta['outcome'].get('reason') in INPUT_REASONS:
+                    rows.append({'root': item['sessionId'], 'role': item['role'],
+                                 'reason': meta['outcome']['reason'],
+                                 'taskTitle': _task_title(meta['original_task'])})
+            return 200, rows
+        if not re.fullmatch('[a-f0-9]{16}', worker) or (at is not None and not 0 < at < 4102444800):
             return 400, {}
         card = lookup(self.api, worker, at, artifact)
         if card is None:
@@ -121,6 +173,19 @@ class WorkflowCards(ThreadingUnixStreamServer):
         if artifact:
             return 200, card
         root = card['root']
+        if card['rows'][0]['reason'] == 'user_input_required' and (resume is not None or approve is not None):
+            if (at is not None or approve is not None or not valid_answers(card['questions'], answers)):
+                return 409, {}
+        elif answers is not None:
+            return 409, {}
+        elif at is None and (approve or resume):
+            if card['rows'][0]['reason'] != 'publication_approval_required':
+                return 409, {}
+            allowed = [op for op in card['publications'] if op.get('requestedRun', card['run']) == card['run']]
+            if approve and not any(op['id'] == approve and op['state'] == 'pending_approval' for op in allowed):
+                return 409, {}
+            if resume and not any(op['state'] == 'approved' for op in allowed):
+                return 409, {}
         if approve is not None:
             if not card['canContinue'] or card['run'] != run or resume is not None:
                 return 409, {}
@@ -137,15 +202,18 @@ class WorkflowCards(ThreadingUnixStreamServer):
                 return 409, {}
             self.pending.add(root)
             self.failures.pop(root, None)
-        Thread(target=self._continue, args=(root, resume), daemon=True).start()
+        Thread(target=self._continue, args=(root, resume, answers), daemon=True).start()
         return 202, {'status': 'accepted'}
 
-    def _continue(self, root, run):
+    def _continue(self, root, run, answers=None):
         # Re-enter the normal admission path. The session lock checks run identity again.
         connection = HTTPConnection(*self.api.server_address[:2], timeout=RUNTIME['workflow']['total_seconds'] + 60)
         failed = True
         try:
-            connection.request('POST', '/messages', json.dumps({'sessionId': root, 'resumeRunId': run}),
+            payload = {'sessionId': root, 'resumeRunId': run}
+            if answers is not None:
+                payload['answers'] = answers
+            connection.request('POST', '/messages', json.dumps(payload),
                                {'Content-Type': 'application/json'})
             response = connection.getresponse()
             failed = response.status >= 400

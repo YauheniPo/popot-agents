@@ -34,7 +34,7 @@ from popot_agents.artifacts import ArtifactError, MAX_ARTIFACTS, artifact_error_
 from popot_agents.repository_handoff import bundle_from_artifacts
 from popot_agents.work_evidence import pr_progress_keys, comparable_tool_output, executed_commands, observe_tool_result, retain_evidence, reusable_checks, latest_checkout_head, last_clean_checkout
 from popot_agents.child_results import ChildResults, child_recovery_allowed, model_outage_recovery
-from popot_agents.workflow_config import final_answer_reserve, repository_handoff_reserve, role_policy, tool_round_threshold
+from popot_agents.workflow_config import INPUT_REASONS, final_answer_reserve, repository_handoff_reserve, role_policy, tool_round_threshold
 from .context import (HISTORY_BUDGET_CHARS, compact_history, compact_tool_results, upsert_context,
                       model_tool_output, refresh_repository_handoff, without_past_reasoning)
 from .checks import full_pytest
@@ -43,6 +43,7 @@ from .delegation_policy import (WORK_KEY_PATTERN, available_roles, delegation_in
                                 pending_assignment, take_work_identity,
                                 handoff_task, publication_policy, check_publication_owner)
 from .pr_publication import create_or_find
+from .user_input import question_tool
 from .publication_journal import GITHUB_WRITES, PublicationBlocked, github_publication, shell_publication
 from .verification import pr_requirements, readiness_observation
 from .verification import (observed_revision, acceptance_revision, requested_pull_request, published_pr_state,
@@ -466,8 +467,13 @@ def _memory_messages(messages: list, run_context) -> list:
 
 def _checkpoint_matches_run(state, run_context):
     run_id = run_context.get('run_id') if isinstance(run_context, dict) else None
-    return bool(state and state.get('messages') and
-                (not run_id or state.get('run_id') == run_id))
+    if not state or not state.get('messages'):
+        return False
+    if not run_id or state.get('run_id') == run_id:
+        return True
+    resumed = run_context.get('input_resumed_from')
+    return bool(resumed and state.get('run_id') == resumed
+                and (state.get('outcome') or {}).get('reason') in INPUT_REASONS)
 
 
 @worker_model_scope()
@@ -601,6 +607,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         messages = [*saved, messages[-1]]
         refresh_repository_handoff(messages, role_config.get('instructions', ''))
     extra_tools = dict(extra_tools or {})
+    questions = []
+    if (run_context or {}).get('interactive'):
+        extra_tools['ask_user'] = question_tool(run_context, questions)
     if 'delegate_task' in extra_tools:
         # This scope controls the HTTP parent's lifecycle, not the child's task API.
         delegation = dict(extra_tools['delegate_task'])
@@ -1213,6 +1222,8 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                if report else {'evidence': [], 'remaining_work': [],
                                'errors': [value['error'] for value in failed_delegations.values()]
                                    + ([model_failure] if model_failure else [])})}
+        if reason == 'user_input_required':
+            outcome['questions'] = questions
         warnings = list(dict.fromkeys([*memory_warnings, *memory.warnings]))
         if warnings:
             outcome['warnings'] = warnings
@@ -1278,7 +1289,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
             saved_artifacts.update(artifacts)
         except (ArtifactError, ToolExecutionError) as exc:
             # A failed export must not turn a loop stop into an automatic continuation.
-            if reason != 'inspection_loop':
+            if reason != 'inspection_loop' and reason not in INPUT_REASONS:
                 status = 'partial'
                 outcome.update(status=status, reason='artifact_export_failed')
             outcome['errors'].append(str(exc))
@@ -1362,7 +1373,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 raise RuntimeError('Harness checkpoint exceeds the history limit; sandbox must not restart with empty context')
             state.clear()
             state.update(checkpoint)
-        if not assessment_stage and reason != 'child_pending':
+        if not assessment_stage and reason not in {'child_pending', 'user_input_required'}:
             capture_memory(answer, status)
         memory.outcome = outcome
         if memory.warnings:
@@ -1693,6 +1704,15 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
         if run_context is not None:
             scope = {key: run_context.get(key, []) for key in ('authorization', 'assignments')}
             scope['user_updates'] = list(user_updates.values())
+            if run_context.get('user_answers'):
+                scope['user_answers'] = run_context['user_answers']
+            if round_number == 1 and run_context.get('approved_publications'):
+                scope['approved_publications'] = run_context['approved_publications']
+                scope['next_publication_step'] = (
+                    'One attempt is approved for the exact listed operation. Resume its original worker when '
+                    'available. Reconcile local and remote state once, then use the authorized publication '
+                    'tool for the matching revision before further edits. Verify the remote result. '
+                    'If state differs or the operation is unsafe, report the blocker. Never replay a write.')
             if requirements:
                 scope['pr_requirements'] = requirements
                 assessment = scoped_assessment([*tool_evidence, *child_results.observations()], current_revision())
@@ -1983,6 +2003,9 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     if use_pi and result['choices'][0].get('finish_reason') == 'length':
                         skip_reason = 'truncated_arguments'
                         skip_detail = 'The response hit the token limit. Reissue the tool call with complete arguments.'
+                    elif questions and (tool_call.get('function') or {}).get('name') != 'ask_user':
+                        skip_reason = 'user_input_required'
+                        skip_detail = 'Paused for user input. This action was not executed.'
                     elif publication_stop:
                         skip_reason = publication_stop.reason
                         skip_detail = str(publication_stop)
@@ -2595,6 +2618,12 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                     round_reads.append((key, hashlib.sha256(comparable_tool_output(name, output).encode()).digest()))
                 if use_pi:
                     yield model_output
+            if questions:
+                prompts = [item['question'] for item in questions]
+                _trace('waiting_for_user', count=len(questions))
+                return save_result('\n'.join(prompts), 'blocked', 'user_input_required', {
+                    'evidence': retained_receipts(messages, completed_delegations, tool_evidence),
+                    'errors': [], 'remaining_work': prompts})
             if publication_stop:
                 return save_result(str(publication_stop), 'blocked', publication_stop.reason, {
                     'evidence': retained_receipts(messages, completed_delegations, tool_evidence),

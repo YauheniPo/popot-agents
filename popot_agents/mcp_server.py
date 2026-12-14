@@ -15,7 +15,7 @@ from popot_agents.progress import is_progress_message, redact_text
 
 MAX_LOG_BODY_BYTES = RUNTIME["logging"]["mcp_body_max_bytes"]
 _PR_LINK = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/\d+(?=$|[\s/#?)\]>,.!:])', re.I | re.ASCII)
-SECRET_NAMES = {"authorization", "proxy-authorization", "cookie", "set-cookie",
+SECRET_NAMES = {"answers", "authorization", "proxy-authorization", "cookie", "set-cookie",
                 "mcp-session-id", "x-api-key", "api_key", "apikey", "password",
                 "secret", "token", "access_token", "refresh_token"}
 
@@ -374,7 +374,6 @@ def main() -> None:
     async def run_task(task: str, role: str | None = None, agent: str | None = None,
                        sessionId: str | None = None, session_id: str | None = None,
                        disable_delegation: bool | None = None,
-                       new_session: bool = False,
                        ctx: Context = None) -> dict:
         """Start a task with a configured role or agent; omit both to use the configured default role.
         By default, roles coordinate tasks, select permitted specialists and continue checkpoints,
@@ -383,10 +382,11 @@ def main() -> None:
         With delegation enabled, let the reviewer delegate an authorized fix to backend_engineer
         or start a new implementation workflow. If the user requested MCP execution,
         report an MCP publication blocker instead of silently implementing locally.
-        For a follow-up, pass the returned sessionId or session_id instead.
-        For a PR with retained sessions, ask the user to select a returned sessionId
-        or explicitly start fresh with new_session=true. A callId uses request replay
-        semantics; clients supplying one can first discover matches with list_chats(task=...).
+        Omit the session ID to start a new session, even for a previously seen PR.
+        For a follow-up, pass the returned sessionId or session_id.
+        Reuse a callId only to replay the same request.
+        For user_input_required show outcome.questions to the user and call answer_questions
+        with their answers and inputRunId. Never answer on the user's behalf.
         Set disable_delegation=true for a new session when the selected agent must
         work on its own; the setting is immutable for that session.
         For clients that hide progress notifications, monitor the running call with
@@ -398,16 +398,9 @@ def main() -> None:
         if sessionId is not None and session_id is not None and sessionId != session_id:
             raise ValueError("sessionId and session_id must match")
         selected = sessionId if sessionId is not None else session_id
-        if selected and new_session:
-            raise ValueError("new_session cannot be combined with a session ID")
         if selected is None and role is None and agent is None:
             role = RUNTIME['mcp']['default_role']
         request_id = _call_request_id(ctx)
-        if selected is None and not new_session and not request_id:
-            matches = await _tool_call(asyncio.to_thread(client.previous_sessions, task, role, agent))
-            if matches:
-                return {'status': 'session_choice_required', 'sessions': matches,
-                        'message': 'Select a sessionId to continue or set new_session=true to start fresh.'}
         if ctx is None:
             return await _tool_call(asyncio.to_thread(client.run_task, task, role=role, agent=agent,
                                                        session_id=selected, disable_delegation=disable_delegation))
@@ -454,6 +447,19 @@ def main() -> None:
         if agent is not None:
             payload['agent'] = agent
         return await _tool_call(asyncio.wait_for(stream_call(client, '/messages', payload, ctx), timeout=client.timeout_seconds))
+
+    @server.tool()
+    async def answer_questions(session_id: str, run_id: str, answers: dict[str, str],
+                               ctx: Context = None) -> dict:
+        """Continue a paused root session with the user's exact replies, keyed by question ID.
+        Use inputRunId as run_id. Get pending questions from workflow.result.outcome.questions
+        via get_chat. Never infer answers or use this for publication approval.
+        """
+        payload = {'sessionId': session_id, 'resumeRunId': run_id, 'answers': answers}
+        if ctx is None:
+            return await _tool_call(asyncio.to_thread(client._request, 'POST', '/messages', payload))
+        return await _tool_call(asyncio.wait_for(stream_call(client, '/messages', payload, ctx),
+                                                 timeout=client.timeout_seconds))
 
     @server.tool()
     def list_chats(task: str | None = None, role: str | None = None, agent: str | None = None) -> dict:

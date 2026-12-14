@@ -20,14 +20,19 @@ class PublicationBlocked(tools.ToolInputError):
         super().__init__(message)
 
 
-def journal(operation, method='claim'):
+def journal(operation, method='claim', *, preview=None, base=None):
     url = urlsplit(os.getenv('AX_DELEGATION_URL', ''))
     token = os.getenv('AX_DELEGATION_TOKEN')
     if not url.hostname or url.scheme != 'http' or not token:
         raise PublicationBlocked('AX publication journal unavailable. Verify previous effects before continuing.')
     conn = HTTPConnection(url.hostname, url.port, timeout=5)
     try:
-        conn.request('POST', '/publications', json.dumps({'operation': operation, 'method': method}),
+        body = {'operation': operation, 'method': method}
+        if base is not None:
+            body['base'] = base
+        if preview:
+            body['preview'] = preview
+        conn.request('POST', '/publications', json.dumps(body),
                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
         response = conn.getresponse()
         state = json.loads(response.read(4096)).get('state') if response.status == 200 else None
@@ -36,7 +41,10 @@ def journal(operation, method='claim'):
     finally:
         conn.close()
     if state == 'pending_approval':
-        raise PublicationBlocked('Approve this exact publication in Sessions, then Continue. '
+        if method == 'reject':
+            raise PublicationBlocked('Git refused the push. Review the failure and approve a new attempt only '
+                                     'after fixing the cause.', 'publication_approval_required')
+        raise PublicationBlocked('Approve this exact publication in the AX terminal or use Approve and Continue in Sessions. '
                                  'No write attempted.', 'publication_approval_required')
     if state not in {'execute', 'unknown', 'confirmed'} or (method == 'confirm' and state != 'confirmed'):
         raise PublicationBlocked('Publication journal rejected the operation. Check scope and permissions.')
@@ -50,6 +58,9 @@ def _git(cwd, *args):
         raise PublicationBlocked('Git check unavailable. Verify the remote revision before continuing.') from exc
     status, _, text = output.partition('\n')
     if status != 'exit_code=0':
+        if 'ls-remote' in args:
+            detail = _git_failure(output) or 'Remote revision unavailable.'
+            raise PublicationBlocked(f'Git remote check failed. {detail} Verify the branch before continuing.')
         raise PublicationBlocked('Could not establish Git publication state. Inspect the repository and remote.')
     return text.strip()
 
@@ -82,8 +93,64 @@ def _push_plan(arguments):
     op = {'action': 'push', 'repo': repo, 'target': branch, 'sha': sha}
     ref = 'refs/heads/' + branch
     # Bind the actual push to the approved commit even if HEAD moves while awaiting approval.
-    pinned = shlex.join(['git', 'push', *([upstream] if upstream else []), remote, sha + ':' + ref])
-    return op, cwd, url, ref, pinned
+    options = _git_options(url)
+    pinned = shlex.join(['git', *options, 'push', '--porcelain', *([upstream] if upstream else []),
+                         remote, sha + ':' + ref])
+    return op, cwd, url, ref, pinned, options
+
+
+def _git_options(url):
+    # Only the role-selected environment reaches Git. Never interpolate a credential into argv.
+    if not url.startswith('https://github.com/') or not tools.safe_tool_env().get('GITHUB_PERSONAL_ACCESS_TOKEN'):
+        return []
+    helper = ('!f() { if [ "$1" = get ] && [ -n "$GITHUB_PERSONAL_ACCESS_TOKEN" ]; then '
+              'printf "username=x-access-token\\npassword=%s\\n" "$GITHUB_PERSONAL_ACCESS_TOKEN"; fi; }; f')
+    return ['-c', 'credential.helper=', '-c', f'credential.{url}.helper={helper}',
+            '-c', 'http.followRedirects=false']
+
+
+def _remote_head(cwd, options, url, ref):
+    current = _git(cwd, *options, 'ls-remote', '--refs', url, ref)
+    if not current:
+        return ''
+    sha, _, name = current.partition('\t')
+    if not re.fullmatch('[a-f0-9]{40}', sha) or name != ref:
+        raise PublicationBlocked('Unexpected Git remote response. Verify the branch before continuing.')
+    return sha
+
+
+def _push_preview(cwd, base, op):
+    """Report only tracked paths and line counts, never patch contents."""
+    flags = ['--no-ext-diff', '--no-textconv', '--no-color', '--stat=100,72,24']
+    heading = f'Remote HEAD {base}' if base else 'New remote branch. Latest commit only'
+    try:
+        if base:
+            diff = _git(cwd, 'diff', *flags, base, op['sha'], '--')
+        else:
+            diff = _git(cwd, 'show', '--format=', *flags, op['sha'], '--')
+    except PublicationBlocked:
+        diff = 'Git summary unavailable. Inspect the commits before approving.'
+    return f'{heading}\n{diff}'[:3000]
+
+
+def _git_failure(result, ref=None):
+    """Only recognize explicit single-ref rejections. Never forward arbitrary Git output."""
+    status, _, text = result.partition('\n')
+    if not re.fullmatch(r'exit_code=[1-9][0-9]{0,2}', status):
+        return None
+    for line in text.splitlines():
+        if line.startswith(('fatal: Authentication failed for ', 'fatal: could not read Username for ',
+                            'fatal: could not read Password for ')):
+            return f'Git authentication failed ({status})'
+        if line.startswith('fatal: unable to access ') and line.endswith('The requested URL returned error: 403'):
+            return f'Git access denied (HTTP 403, {status})'
+        flag, _, fields = line.partition('\t')
+        refs, _, summary = fields.partition('\t')
+        if ref and flag == '!' and refs.endswith(':' + ref):
+            for reason in ('remote rejected', 'rejected'):
+                if summary.startswith(f'[{reason}]'):
+                    return f'Git {reason} ({status})'
+    return None
 
 
 def shell_publication(arguments, execute):
@@ -91,10 +158,11 @@ def shell_publication(arguments, execute):
         return execute(arguments)
     if arguments['command'].strip().startswith('gh '):
         return _merge(arguments, execute)
-    op, cwd, url, ref, pinned = _push_plan(arguments)
-    state = journal(op)
-    current = _git(cwd, 'ls-remote', '--refs', url, ref)
-    if current.split() == [op['sha'], ref]:
+    op, cwd, url, ref, pinned, options = _push_plan(arguments)
+    base = _remote_head(cwd, options, url, ref)
+    preview = _push_preview(cwd, base, op)
+    state = journal(op, preview=preview, base=base)
+    if base == op['sha']:
         if state != 'confirmed':
             journal(op, 'confirm')
         return 'exit_code=0\nRemote already at ' + op['sha'] + '. No push executed.'
@@ -104,8 +172,12 @@ def shell_publication(arguments, execute):
         result = execute({**arguments, 'command': pinned})
     except (tools.ToolExecutionError, OSError) as exc:
         raise PublicationBlocked('Push reply lost. Verify the remote revision on Continue.') from exc
-    if _git(cwd, 'ls-remote', '--refs', url, ref).split() != [op['sha'], ref]:
-        raise PublicationBlocked('Git did not confirm the requested remote revision. Inspect the branch.')
+    current = _remote_head(cwd, options, url, ref)
+    if current != op['sha']:
+        failure = _git_failure(result, ref)
+        if failure and current == base:
+            journal(op, 'reject', base=base, preview=f'{failure}. Remote unchanged.\n{preview}')
+        raise PublicationBlocked(f"Expected {op['sha']}, observed {current or 'no branch'}. Do not replay the push.")
     journal(op, 'confirm')
     return result
 
@@ -195,7 +267,10 @@ def github_publication(name, args, call, allowed):
         nonlocal attempted
         if native != name:
             return call(native, params)
-        state = journal(op)
+        if name == 'create_or_update_file':
+            state = journal(op, preview='File: ' + str(params.get('path', ''))[:350])
+        else:
+            state = journal(op)
         if state == 'unknown':
             raise PublicationBlocked('Earlier GitHub write has an unknown outcome. Inspect remote state before retrying.')
         if state == 'confirmed':

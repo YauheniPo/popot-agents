@@ -7,8 +7,9 @@ from contextlib import ExitStack
 
 from popot_agents.progress import emit_progress, trace_event, redact_text, observe_progress, progress_observer
 from popot_agents.runtime_config import RUNTIME
+from popot_agents.workflow_config import INPUT_REASONS
 from .errors import AgentRunError
-from .workflow import include_interventions
+from .workflow import include_interventions, _pending_child_reports
 
 
 def _at_implementation_boundary(remaining):
@@ -116,6 +117,12 @@ class _RootExecution:
                 self.server.store.recent_interventions(self.session_id), intervention_ids))
             self.stage = 'record_result'
             checkpoint = record.worker.get_checkpoint() if hasattr(record.worker, 'get_checkpoint') else None
+            asking = workflow.meta.get('childQuestions') or (result.get('outcome') or {}).get('questions')
+            if asking and self.delegation and _pending_child_reports(checkpoint or {}):
+                self.stage = 'waiting_for_children'
+                self.delegation.await_children(self.session_id, record.worker, record.messages, workflow.deadline)
+                checkpoint = record.worker.get_checkpoint()
+                self.stage = 'record_result'
             yield_for_verification = _at_implementation_boundary(self.implementation_remaining())
             terminal = workflow.record(result, checkpoint, yield_for_verification=yield_for_verification)
             if terminal is not None:
@@ -124,7 +131,9 @@ class _RootExecution:
                     and terminal.get('outcome', {}).get('status') == 'partial'):
                 workflow.meta.update(state='running', awaiting_children=True, verificationPhaseStarted=True)
                 terminal = None
-            workflow.meta['waiting_for'] = 'children' if terminal is None and result.get('outcome', {}).get('reason') == 'child_pending' else None
+            reason = result.get('outcome', {}).get('reason')
+            workflow.meta['waiting_for'] = ('user' if reason in INPUT_REASONS else
+                                            'children' if terminal is None and reason == 'child_pending' else None)
         history = record.messages + [{'role': 'user', 'content': self.message.strip()},
                                      {'role': 'assistant', 'content': result['answer']}]
         emit_progress('saving')
@@ -291,6 +300,9 @@ def _run_root_turns(scope, execution, workflow, delegation):
                                   workflow.deadline)
     result = _run_turns(execution)
     execution.stage = 'after_turn'
+    if hasattr(execution.record.worker, 'awaiting_user_input'):
+        execution.record.worker.awaiting_user_input = (
+            (result.get('outcome') or {}).get('reason') in INPUT_REASONS)
     if hasattr(execution.record.worker, 'after_turn'):
         execution.record.worker.after_turn()
     return result

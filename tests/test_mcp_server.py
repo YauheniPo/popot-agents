@@ -257,20 +257,20 @@ class GatewayTests(unittest.TestCase):
             pr = 'https://github.com/org/repo/pull/63'
             matches = [{'sessionId': 'retained'}]
             with patch('popot_agents.mcp_server.OrchestratorClient.previous_sessions', return_value=matches) as lookup:
-                calls_before = list(self.calls)
-                choice = run(pr)
-                self.assertEqual(choice['status'], 'session_choice_required')
-                self.assertEqual(choice['sessions'], matches)
-                self.assertEqual(self.calls, calls_before)
-                self.assertEqual(run(pr, new_session=True)['sessionId'], 'task123')
+                self.assertEqual(run(pr)['sessionId'], 'task123')
+                self.assertEqual(self.calls[-1], ('POST', '/tasks', {'task': pr, 'role': 'planner'}))
                 self.assertEqual(run(pr, sessionId='retained')['sessionId'], 'retained')
-                with self.assertRaisesRegex(ValueError, 'cannot be combined'):
-                    run(pr, sessionId='retained', new_session=True)
                 with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as replay:
                     replay.return_value = {'sessionId': 'replayed'}
                     self.assertEqual(run(pr, ctx=context)['sessionId'], 'replayed')
                     self.assertEqual(replay.call_args.args[2]['requestId'], 'solo-call')
-                lookup.assert_called_once_with(pr, 'planner', None)
+                lookup.assert_not_called()
+            with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as answer:
+                answer.return_value = {'sessionId': 'retained'}
+                respond = FakeMCPServer.instance.tools['answer_questions']
+                self.assertEqual(respond('retained', 'run', {'q': 'CSV'}, ctx=context), answer.return_value)
+                self.assertEqual(answer.call_args.args[1:3], ('/messages', {
+                    'sessionId': 'retained', 'resumeRunId': 'run', 'answers': {'q': 'CSV'}}))
             list_chats = FakeMCPServer.instance.tools['list_chats']
             with patch('popot_agents.mcp_server.OrchestratorClient.list_chats', return_value={'chats': []}):
                 self.assertEqual(list_chats(), {'chats': []})
@@ -280,8 +280,8 @@ class GatewayTests(unittest.TestCase):
             no_id = types.SimpleNamespace(request_context=types.SimpleNamespace(meta={}))
             with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as fresh:
                 fresh.return_value = {'sessionId': 'fresh'}
-                self.assertEqual(run(pr, new_session=True, ctx=no_id)['sessionId'], 'fresh')
-                self.assertNotIn('requestId', fresh.call_args.args[2])
+                self.assertEqual(run(pr, ctx=no_id)['sessionId'], 'fresh')
+                self.assertEqual(fresh.call_args.args[1:3], ('/tasks', {'task': pr, 'role': 'planner'}))
             with patch('popot_agents.mcp_server.stream_call', new_callable=AsyncMock) as streamed:
                 streamed.return_value = {'sessionId': 'solo123', 'answer': 'done'}
                 solo = FakeMCPServer.instance.tools["run_task"](
@@ -330,7 +330,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("session", advertised["send_message"]["properties"]["session_id"]["description"])
         self.assertEqual(server.name, "popot-agents")
         self.assertEqual(server.transport, "streamable-http")
-        self.assertEqual(set(server.tools), {"run_task", "send_message", "list_chats", "get_chat"})
+        self.assertEqual(set(server.tools), {"run_task", "send_message", "answer_questions", "list_chats", "get_chat"})
         self.assertTrue(server.transport_settings["stateless_http"])
         self.assertFalse(server.transport_settings["json_response"])
         self.assertTrue(server.transport_settings["transport_security"]["enable_dns_rebinding_protection"])

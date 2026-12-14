@@ -4,6 +4,8 @@ import json
 import re
 from datetime import datetime, timezone
 
+from popot_agents.progress import redact_text
+
 REVIEW = {'pull_request_review_write', 'add_comment_to_pending_review'}
 BRANCH = {'push', 'create_pull_request', 'create_branch', 'create_or_update_file', 'merge'}
 
@@ -34,10 +36,14 @@ def _validate(grant, op):
 
 def publication_request(store, grant, body):
     """Claim before sending. A crash after claim leaves an uncertain effect, never a new permit."""
-    if not isinstance(body, dict) or body.get('method') not in ('claim', 'confirm', 'observed'):
+    if not isinstance(body, dict) or body.get('method') not in ('claim', 'confirm', 'observed', 'reject'):
         raise ValueError('invalid publication method')
     op = body.get('operation')
     _validate(grant, op)
+    base = body.get('base')
+    if base is not None and (op['action'] != 'push' or not isinstance(base, str)
+                             or not re.fullmatch('(?:[a-f0-9]{40})?', base)):
+        raise ValueError('invalid remote revision')
     meta = grant.run.metadata
     scope = meta.get('publication_scope') or meta.get('run_id')
     if not scope:
@@ -59,7 +65,12 @@ def publication_request(store, grant, body):
                 item.update(state='confirmed', updated=now)
             result['state'] = 'confirmed'
             return
-        if body['method'] == 'confirm':
+        if body['method'] == 'reject':
+            if (not item or item['state'] != 'unknown' or base is None or item.get('base') != base
+                    or item.get('actor') != grant.session_id or item.get('claimedRun') != meta['run_id']):
+                raise ValueError('rejection does not match the current push')
+            item.update(state='pending_approval', updated=now)
+        elif body['method'] == 'confirm':
             if not item or item['state'] not in {'unknown', 'confirmed'}:
                 raise ValueError('publication not claimed')
             item.update(state='confirmed', updated=now)
@@ -69,8 +80,18 @@ def publication_request(store, grant, body):
             approved = op['action'] in REVIEW or meta.get('authorization', [])[-1:] == [approval]
             item = records[key] = {**op, 'id': key, 'updated': now,
                                    'state': 'approved' if approved else 'pending_approval'}
+        elif item['state'] == 'approved' and op['action'] == 'push' and item.get('base') != base:
+            # The user reviewed a different diff. Keep the operation key stable across base changes.
+            item.update(state='pending_approval', updated=now)
+        if base is not None and item['state'] in {'pending_approval', 'approved'}:
+            item['base'] = base
+        if item['state'] == 'pending_approval':
+            item.update(requestedRun=meta['run_id'], requester=grant.session_id)
+            preview = body.get('preview')
+            if isinstance(preview, str) and preview:
+                item['preview'] = redact_text(preview[:3000])
         if item['state'] == 'approved':
-            item.update(state='unknown', actor=grant.session_id, updated=now)
+            item.update(state='unknown', actor=grant.session_id, claimedRun=meta['run_id'], updated=now)
             result['state'] = 'execute'
         else:
             result['state'] = item['state']
@@ -80,7 +101,7 @@ def publication_request(store, grant, body):
 
 
 def approve_publication(store, root, run_id, key):
-    """Only the authenticated dashboard handles approval. Workers cannot call this path."""
+    """Approval uses the private local socket. Workers cannot call this path."""
     config = (store.get(root) or {}).get('roleConfig') or {}
     meta = config.get('_workflow') or {}
     if meta.get('run_id') != run_id or meta.get('state') not in {'blocked', 'failed'}:

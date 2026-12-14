@@ -249,6 +249,12 @@ class AxLifecycleTests(unittest.TestCase):
         self.chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 12)
         self.runner.snapshot_mode = 'full'
 
+    def test_publication_hold_outlives_a_day_without_extending_live_worker_timeout(self):
+        self.chat.awaiting_user_input = True
+        self.assertEqual(self.chat.idle_timeout_seconds, RUNTIME['sessions']['default_idle_seconds'])
+        self.chat.suspended = True
+        self.assertGreater(self.chat.idle_timeout_seconds, 24 * 3600)
+
     def test_only_confirmed_suspension_uses_long_snapshot_retention(self):
         self.assertEqual(self.chat.idle_timeout_seconds, RUNTIME['sessions']['default_idle_seconds'])
         self.chat.suspended = True
