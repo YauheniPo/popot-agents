@@ -3,7 +3,7 @@ name = "popot-agents"
 version = "0.1.0"
 requires-python = ">=3.10"
 [dependency-groups]
-build = ["pip==26.3"]
+build = ["pip==26.3.1"]
 mcp = ["mcp==2.3.0"]
 browser = ["playwright==1.66.0"]
 harness2 = [
