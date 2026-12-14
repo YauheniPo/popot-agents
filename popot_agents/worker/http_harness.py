@@ -556,7 +556,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                 arguments[field] = arguments.pop(alias)
         for field in ('offset', 'limit'):
             value = arguments.get(field)
-            if isinstance(value, str) and re.fullmatch(r'[0-9]{1,12}', value):
+            if isinstance(value, str) and re.fullmatch(r'\d{1,12}', value, re.ASCII):
                 arguments[field] = int(value)
         offset, limit = arguments.get('offset', 0), arguments.get('limit', RUNTIME['limits']['tool_output_chars'])
         if (set(arguments) - {'name', 'offset', 'limit', 'session_id'}
