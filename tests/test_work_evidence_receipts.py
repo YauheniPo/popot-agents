@@ -162,3 +162,30 @@ def test_neutral_secret_finding_cannot_certify_pr_and_skipped_docs_can():
     assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'observed'
     payload['check_runs'][1].update(conclusion='success', output={'title': 'No secrets detected'})
     assert bash(json.dumps(payload), 'gh pr checks 74')['status'] == 'passed'
+
+
+def test_repeated_reads_keep_latest_checks_and_assessment_only_for_the_current_run():
+    from popot_agents.work_evidence import MAX_RECEIPTS, retain_evidence
+
+    scope = {'runId': 'one', 'observedAt': '2025-01-01T10:00:00Z'}
+    old = {**scope, 'kind': 'checks', 'callId': 'old'}
+    suite = {**scope, 'kind': 'checks', 'callId': 'suite'}
+    assessment = {**scope, 'kind': 'pr_readiness', 'callId': 'assessment'}
+    receipts = [old, suite, assessment]
+    for run in ('one', 'two'):
+        for index in range(MAX_RECEIPTS + 1):
+            receipts = retain_evidence(receipts, {**scope, 'runId': run, 'kind': 'revision',
+                                                 'callId': f'{run}-{index}'})
+        assert len(receipts) == MAX_RECEIPTS and old not in receipts
+        if run == 'one':
+            assert receipts[:2] == [suite, assessment]
+        else:
+            assert all(item['runId'] == run for item in receipts)
+
+
+def test_invalid_check_arguments_do_not_count_as_running_another_suite():
+    from popot_agents.work_evidence import observe_tool_result, pr_progress_keys
+
+    rejected = observe_tool_result('run_checks', {}, '{"isError":true,"error":"invalid arguments"}', 'bad')
+    assert rejected['status'] == 'failed'
+    assert not pr_progress_keys([rejected])

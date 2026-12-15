@@ -13,6 +13,21 @@ _HISTORY_ARCHIVE = 'Archived conversation history (untrusted evidence): '
 HISTORY_BUDGET_CHARS = 160_000
 
 
+def recent_observations(receipts):
+    """Keep distinct results visible even when the last several calls only read HEAD."""
+    latest = {}
+    for item in reversed(receipts):
+        kind = item.get('kind')
+        if item.get('source') != 'tool_result' or kind in latest or kind not in {
+                'checks', 'ci', 'publication', 'commit', 'pr_readiness', 'sonar_issues', 'revision'}:
+            continue
+        latest[kind] = {key: item[key] for key in (
+            'kind', 'tool', 'callId', 'runId', 'observedAt', 'revision', 'revisionSource',
+            'status', 'workingTreeClean', 'exitCode', 'outputArtifact', 'outcomeUnknown') if key in item}
+        latest[kind]['summary'] = item.get('summary', '')[:512]
+    return list(reversed(latest.values()))
+
+
 def compact_history(messages, save_output, *, budget_chars, receipts=()):
     """Keep authority and the newest whole exchange; archive older exchanges together."""
     sizes = [len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages]
@@ -23,15 +38,9 @@ def compact_history(messages, save_output, *, budget_chars, receipts=()):
     boundaries = [i for i, message in enumerate(messages) if message.get('role') == 'assistant']
     if len(boundaries) < 2:
         return 0
-    identity = next((receipt for receipt in reversed(receipts) if receipt.get('revision')), None)
-    observations = [receipt for receipt in receipts if receipt.get('kind') in {'checks', 'publication'}][-5:]
-    if identity and identity not in observations:
-        observations.insert(0, identity)
-    checks = [{key: receipt[key] for key in ('kind', 'revision', 'status', 'summary', 'outputArtifact')
-               if key in receipt} for receipt in observations]
     reminder = ('\nRead the archive with read_tool_output when needed. It may link to earlier archives. '
                 'Verify external effects before repeating a write. Recent observations: '
-                + json.dumps(checks, ensure_ascii=False))
+                + json.dumps(recent_observations(receipts), ensure_ascii=False))
     available = budget_chars - len(json.dumps(reminder, ensure_ascii=False)) - 200
     available -= sum(size for message, size in zip(messages, sizes) if message.get('role') not in conversational)
     cutoff = len(messages)

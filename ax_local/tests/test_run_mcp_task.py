@@ -29,6 +29,27 @@ print('data: ' + json.dumps({'id': 1, 'result': {'content': [{
 
 
 class RunMcpTaskTests(unittest.TestCase):
+    def test_progress_stream_needs_no_response_file_and_preserves_late_curl_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, script in {
+                'mktemp': 'exit 99',
+                'curl': """cat >/dev/null
+echo 'data: {"method":"progress"}'
+echo 'data: {"id":1,"result":{"content":[]}}'
+echo ': end'
+exit 18""",
+            }.items():
+                command = Path(directory) / name
+                command.write_text('#!/bin/sh\n' + script + '\n')
+                command.chmod(0o755)
+            env = {**os.environ, 'TASK': 'stream', 'PATH': directory + os.pathsep + os.environ['PATH']}
+            run = subprocess.run(['bash', str(SCRIPT)], env=env, input='', text=True,
+                                 capture_output=True, timeout=10, check=False)
+            self.assertEqual(run.returncode, 18, run.stderr)
+            self.assertIn('data: {"method":"progress"}', run.stdout)
+            self.assertTrue(run.stdout.endswith(': end\n'))
+            self.assertNotIn('no task outcome', run.stderr)
+
     def test_sse_errors_are_distinguished_from_a_missing_final_reply(self):
         for message in ({'error': {'message': 'failed'}}, {'result': {'isError': True}}):
             lines = ['data: ' + json.dumps({'id': 1, **message})]

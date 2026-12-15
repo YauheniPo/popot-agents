@@ -55,7 +55,9 @@ def pr_progress_keys(receipts):
         elif kind in {'checks', 'ci', 'publication', 'commit', 'pr_readiness', 'sonar_issues'}:
             summary = receipt.get('summary', '')
             if kind == 'checks':
-                summary = re.sub(r'\b\d+(?:\.\d+)?\s*(?:seconds?|s)\b', '<duration>', summary)
+                # Pytest adds a second clock representation for long runs.
+                summary = re.sub(r'\b\d+(?:\.\d+)?\s*(?:seconds?|s)\b(?: \(\d+:\d{2}:\d{2}\))?',
+                                 '<duration>', summary)
             value = [kind, revision, receipt.get('repository'), receipt.get('pullRequest'),
                      receipt.get('status'), summary, receipt.get('exitCode')]
             if kind == 'checks':
@@ -1052,7 +1054,7 @@ def observe_tool_result(name, arguments, output, call_id):
     status, kind, summary = 'observed', None, ''
     revision = None
     content_reference = None
-    if name == 'run_checks':
+    if name == 'run_checks' and not (error and data.get('exit_code') is None):
         kind = 'checks'
         exit_code = data.get('exit_code')
         summary = str(data.get('summary') or data.get('error') or 'Check command finished; inspect saved output.')
@@ -1280,13 +1282,18 @@ def retain_evidence(existing, receipt):
     # The call ID deduplicates progress forwarded through several coordinators.
     key = (receipt['callId'], receipt['observedAt'])
     retained = [r for r in existing if (r.get('callId'), r.get('observedAt')) != key] + [receipt]
-    recent = retained[-MAX_RECEIPTS:]
-    if len(retained) > MAX_RECEIPTS and not any(r.get('kind') == 'publication' for r in recent):
-        push = next((r for r in reversed(retained[:-MAX_RECEIPTS]) if r.get('kind') == 'publication'
-                     and r.get('runId') == receipt.get('runId')), None)
-        if push:
-            recent[0] = push
-    return recent
+    if len(retained) <= MAX_RECEIPTS:
+        return retained
+    # Keep the latest results for this run through long stretches of read-only work.
+    latest = {r['kind']: i for i, r in enumerate(retained)
+              if r.get('runId') == receipt.get('runId')
+              and r.get('kind') in {'publication', 'checks', 'ci', 'pr_readiness'}}
+    keep = set(latest.values())
+    for i in reversed(range(len(retained))):
+        if len(keep) == MAX_RECEIPTS:
+            break
+        keep.add(i)
+    return [retained[i] for i in sorted(keep)]
 
 
 def evidence_event(message):

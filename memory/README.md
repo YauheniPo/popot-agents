@@ -86,6 +86,10 @@ backend address. [compose.yaml](compose.yaml) reads these with native Compose
 `extends`; it retains image pins, secrets, mounts and service dependencies.
 Apply service changes with `bash "$(git rev-parse --show-toplevel)/memory/up.sh"`. Passwords stay in the root `.env`.
 
+The embedded graph backend uses a 512 MiB buffer pool per database
+(`KUZU_BUFFER_POOL_SIZE`) and two query threads (`KUZU_NUM_THREADS`).
+Total Cognee memory also includes other open databases, models and caches.
+
 The same file's `x-agent` section configures agent recall/capture, summary token
 budgets, memory text limits, the Cognee tool journal and `memory_*` timeouts.
 These values are validated and read by the Python runtime; Compose ignores the

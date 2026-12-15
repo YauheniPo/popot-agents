@@ -93,6 +93,18 @@ class SubstrateCleanupTests(unittest.TestCase):
         self.assertNotIn('privileged', security)
         self.assertTrue(all('/containers/1/' in p['path'] for p in patch[1:]))
 
+    def test_local_image_cache_is_bounded_across_reinstalls(self):
+        ds = self.fixture()
+        container = ds['spec']['template']['spec']['containers'][1]
+        for args in ([], ['--log-level=info', '--image-cache-max-bytes=0'],
+                     ['--log-level=info', '--image-cache-max-bytes=8589934592']):
+            with self.subTest(args=args):
+                container['args'] = args
+                changes = daemonset_patch(ds, 'image')
+                updated = next(op['value'] for op in changes if op['path'].endswith('/args'))
+                self.assertEqual(updated, args[:1] + ['--image-cache-max-bytes=8589934592'])
+                self.assertEqual(container['args'], args)
+
     def test_nonroot_or_ambiguous_atelet_is_rejected(self):
         original = self.fixture()
         original['spec']['template']['spec']['containers'][1]['securityContext']['runAsUser'] = 123
@@ -219,7 +231,8 @@ class SubstrateCleanupTests(unittest.TestCase):
                         else:
                             container = live['spec']['template']['spec']['containers'][1]
                             container['image'] = changes[1]['value']
-                            container['securityContext'] = changes[2]['value']
+                            for change in changes[2:]:
+                                container[change['path'].rsplit('/', 1)[-1]] = change['value']
                         output = ''
                     else:
                         output = ''

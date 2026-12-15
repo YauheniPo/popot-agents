@@ -21,7 +21,7 @@ from .ax_runner import AxAgentRunner
 from .cron import CronScheduler
 from .delegation import DelegationService, start_a2a_server
 from .worker_queue import WorkerQueue
-from .worker_pool import KubernetesWorkerPool, WorkerPoolController
+from .worker_pool import KubernetesWorkerPool, WorkerPoolController, memory_worker_limit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -235,7 +235,7 @@ def _run_server(context, kind_ip, kubeconfig):
             KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig,
                                  legacy_session=server.store.get),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
-            idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
+            idle_seconds=AX_CONFIG['worker_pool_idle_seconds'], capacity_limit=memory_worker_limit)
         for runner in server.worker_managers:
             runner.worker_pool = worker_pool
         # Let startup cleanup finish before orphan reconciliation claims leases.

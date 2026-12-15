@@ -254,3 +254,38 @@ def test_model_output_rewrites_child_path_even_without_an_exported_artifact():
     answer = json.loads(model_tool_output(json.dumps(payload), None))
     assert answer['outcome']['evidence'] == [
         'read [child workspace output. Use read_child_artifact for exported files or verify at the source.]']
+
+
+def test_pi_replays_recorded_checks_and_assessment_after_archive():
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    helper = AgentReliabilityTests()
+    run = 'sample'
+    base = {'source': 'tool_result', 'revision': 'a' * 40, 'runId': run,
+            'status': 'failed', 'observedAt': '2025-01-01T10:00:00Z'}
+    state = {'run_id': run, 'outcome': {'status': 'partial', 'reason': 'work_budget_exhausted'},
+             'messages': [{'role': 'system', 'content': 'policy ' * 6000},
+                          {'role': 'user', 'content': 'Fix the failing check'},
+                          {'role': 'assistant', 'content': 'No tool results available'}],
+             'tool_evidence': [
+                 {**base, 'kind': 'checks', 'tool': 'run_checks', 'callId': 'suite',
+                  'summary': '2 failed, 42 passed', 'exitCode': 1, 'command': 'private invocation',
+                  'outputArtifact': '.tool-results/' + 'a' * 32 + '.txt'},
+                 {**base, 'kind': 'pr_readiness', 'tool': 'pr_readiness', 'callId': 'assessment',
+                  'summary': 'patch coverage 81%'},
+                 {**base, 'source': 'assistant', 'kind': 'checks', 'summary': 'invented success'},
+                 *[{**base, 'kind': 'revision', 'callId': str(i), 'summary': 'head observed'}
+                   for i in range(8)]]}
+    _, _, bodies = helper.run_sequence([
+        {'tool_calls': [{'id': 'new', 'function': {
+            'name': 'calculate', 'arguments': json.dumps({'expression': '1 + 1'})}}]},
+        helper.result('partial', remaining=['Repair the check'])],
+        state=state, role={'tools': ['calculate'], 'max_tool_rounds': 1},
+        run_context={'run_id': run, 'authorization': ['Fix the failing check']})
+    assert len(bodies) == 2 and 'tools' not in bodies[-1]
+    for body in bodies:
+        text = json.dumps(body['messages'])
+        assert '2 failed, 42 passed' in text and 'patch coverage 81%' in text
+        assert '2025-01-01T10:00:00Z' in text and '.tool-results/' in text
+        assert 'private invocation' not in text and 'invented success' not in text
+        assert text.count('head observed') == 1

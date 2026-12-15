@@ -73,6 +73,7 @@
       "environment": {
         "PHOENIX_HOST": "0.0.0.0",
         "PHOENIX_WORKING_DIR": "/data",
+        "PHOENIX_DEFAULT_RETENTION_POLICY_DAYS": "30",
         "PHOENIX_ENABLE_AUTH": "true",
         "PHOENIX_ENABLE_MCP_CODE_MODE": "false",
         "PHOENIX_TELEMETRY_ENABLED": "false",

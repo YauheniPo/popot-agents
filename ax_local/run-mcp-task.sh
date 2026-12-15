@@ -19,12 +19,16 @@ DISABLE_DELEGATION="${DISABLE_DELEGATION:-}"
 CALL_ID="${CALL_ID:-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')}"
 PROGRESS_TOKEN="${PROGRESS_TOKEN:-$CALL_ID}"
 
-PAYLOAD="$(python3 - "$ROLE" "$SESSION_ID" "$CALL_ID" "$PROGRESS_TOKEN" "$DISABLE_DELEGATION" 3<&0 <<'PY'
+PAYLOAD="$(python3 - "$ROLE" "$SESSION_ID" "$CALL_ID" "$PROGRESS_TOKEN" "$DISABLE_DELEGATION" "$SCRIPT_DIR" 3<&0 <<'PY'
 import json
 import os
+import shutil
 import sys
 
-role, session_id, call_id, progress_token, disable_delegation = sys.argv[1:]
+role, session_id, call_id, progress_token, disable_delegation, directory = sys.argv[1:]
+free_gib = shutil.disk_usage(directory).free / 1024**3
+if free_gib < 20:
+    print(f'AX warning: only {free_gib:.1f} GiB free on the project disk.', file=sys.stderr)
 try:
     task = os.environb.get(b'TASK', b'').decode('utf-8')
     if not task:
@@ -78,29 +82,30 @@ with os.fdopen(3, encoding='ascii') as source:
 print('POPOT_MCP_REQUEST')
 PY
 
-RESPONSE_FILE="$(mktemp)"
-trap 'rm -f "$RESPONSE_FILE"' EXIT
-if printf '%s' "$PAYLOAD" | curl "${CURL_ARGS[@]}" | tee "$RESPONSE_FILE"; then
-  :
-else
-  status=$?
-  printf 'curl/tee failed (exit %s)\n' "$status" >&2
-  exit "$status"
-fi
-
 # Keep task text (including piped input) separate from the human decision.
 exec 3<&0
 if [[ ! -t 0 && -t 2 ]] && { exec 3</dev/tty; } 2>/dev/null; then :; fi
-python3 - "$RESPONSE_FILE" "$SCRIPT_DIR" <<'PY'
+printf '%s' "$PAYLOAD" | python3 - "$SCRIPT_DIR" "${CURL_ARGS[@]}" 4<&0 <<'PY'
 import json
-from pathlib import Path
+import subprocess
 import sys
 
-sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, sys.argv[1])
 from mcp_response import tool_result
 
-# SSE lines use LF; Unicode separators inside JSON belong to the message.
-result = tool_result(Path(sys.argv[1]).read_text(encoding='utf-8').split('\n'))
+def events(curl):
+    # Echo raw SSE lines immediately. Keep only the final reply in memory.
+    for line in curl.stdout:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        yield line.decode('utf-8', errors='replace')
+    status = curl.wait()
+    if status:
+        print(f'curl failed (exit {status})', file=sys.stderr)
+        sys.exit(status if status > 0 else 128 - status)
+
+with subprocess.Popen(['curl', *sys.argv[2:]], stdin=4, stdout=subprocess.PIPE) as curl:
+    result = tool_result(events(curl))
 task_result = None
 queued = None
 for item in result.get('content', []):

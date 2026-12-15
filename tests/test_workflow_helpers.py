@@ -172,3 +172,25 @@ class TurnPrefixTests(unittest.TestCase):
     def test_child_wait_prefix(self):
         workflow = SimpleNamespace(meta={'turns': 4, 'awaiting_children': True})
         self.assertIn('Child wait finished', _turn_prefix(workflow))
+
+
+def test_repeated_failed_suite_with_different_timings_cannot_renew_repair_budget():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.work_evidence import pr_progress_keys
+    from tests.test_workflow import POLICY, result
+
+    workflow = WorkflowRun({**POLICY, 'max_turns': 10}, 'Repair the failing suite')
+    report = result('partial', remaining=['Fix the failing test'])
+    report['outcome']['reason'] = 'work_budget_exhausted'
+    keys = set()
+    for i, count in enumerate([4, 2, 2, 2]):
+        receipt = {'kind': 'checks', 'status': 'failed', 'source': 'tool_result',
+                   'revision': 'a' * 40, 'commandSha256': 'b' * 64, 'exitCode': 1,
+                   'summary': f'{count} failed, 6 passed in 12{i}.33s (0:02:0{i})'}
+        keys.update(pr_progress_keys([receipt]))
+        workflow.begin()
+        terminal = workflow.record(report, {'messages': [], 'pr_tree': 'unchanged',
+            'pr_repair': True, 'tool_evidence': [receipt], 'pr_observations': sorted(keys)})
+        if i < 3:
+            assert terminal is None
+    assert terminal and terminal['outcome']['reason'] == 'workflow_no_progress'

@@ -25,6 +25,39 @@ class Backend:
 
 
 class WorkerPoolScalingTests(unittest.TestCase):
+    def test_docker_memory_thresholds(self):
+        from unittest.mock import patch
+
+        from ax_local.api.worker_pool import memory_worker_limit
+        for mib, expected in [(1535, 0), (1536, 1), (3071, 1), (3072, 2), (6144, 2), (6145, 4)]:
+            with self.subTest(mib=mib), patch('pathlib.Path.read_text',
+                    return_value=f'MemFree: 1 kB\nMemAvailable: {mib * 1024} kB\n'):
+                self.assertEqual(memory_worker_limit(), expected)
+
+    def test_memory_pressure_waits_then_recovers_without_evicting_active_workers(self):
+        limit = [1]
+        backend = Backend()
+        pool = WorkerPoolController(backend, warm_workers=0, max_workers=16, idle_seconds=60,
+                                    poll_seconds=.01, capacity_limit=lambda: limit[0])
+        pool.start()
+        self.addCleanup(pool.close)
+        pool.acquire('first', deadline=time.monotonic() + 2)
+        limit[0] = 0
+        wait_for(lambda: pool.status()['ready'] == 0)
+        waiting = threading.Thread(target=pool.acquire, args=('second',),
+                                   kwargs={'deadline': time.monotonic() + 3})
+        waiting.start()
+        wait_for(lambda: pool.status()['pending'] == 1)
+        self.assertEqual(pool.admitted, {'first'})
+        backend.busy = {'external'}
+        limit[0] = 2
+        wait_for(lambda: pool.status()['ready'] == 1)
+        self.assertEqual(pool.status()['pending'], 1)
+        backend.busy.clear()
+        waiting.join(2)
+        self.assertEqual(pool.admitted, {'first', 'second'})
+        self.assertEqual(backend.scaled, [])
+
     def setUp(self):
         self.backend = Backend()
         self.now = [0.0]

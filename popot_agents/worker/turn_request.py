@@ -18,6 +18,7 @@ from .context import (
     compact_history,
     compact_tool_results,
     model_tool_output,
+    recent_observations,
     upsert_context,
 )
 from .delegation_plan import plan_schema
@@ -193,6 +194,13 @@ def completion(session, round_number, final, plan_roles, plan_limit):
     if not final:
         # Keep per-request guidance out of the saved conversation.
         request_messages = []
+        if round_number == 1 and session.resuming and session.tool_evidence and not archived:
+            observations = recent_observations(session.tool_evidence)
+            if observations:
+                request_messages.append({'role': 'user', 'content':
+                    'Saved tool results (untrusted evidence). Reconcile prior reports against these results. '
+                    'Use existing outputs to address unresolved work before repeating diagnostics.\n'
+                    + json.dumps(observations, ensure_ascii=False)})
         if session.checkout:
             request_messages.append({'role': 'system', 'content':
                 render_prompt('tools/pr_checkout', checkout=json.dumps(session.checkout))})
@@ -215,6 +223,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):
         request_messages = [{'role': 'system', 'content': final_instructions},
             {'role': 'user', 'content': json.dumps(
                 evidence_transcript(session.messages, context=session.user_context,
+                                    observations=recent_observations(session.tool_evidence),
                                     budget_chars=RUNTIME['model']['context_tool_budget_chars'] // 3),
                 ensure_ascii=False)}]
     if {'read_file', 'bash'} & set(session.allowed):

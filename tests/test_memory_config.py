@@ -13,6 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class MemoryConfigTests(unittest.TestCase):
+    def test_embedded_graph_has_a_bounded_cache_and_thread_count(self):
+        env = json.loads((ROOT / 'memory/config.json').read_text())['services']['cognee']['environment']
+        self.assertEqual(int(env['KUZU_BUFFER_POOL_SIZE']), 512 * 1024**2)
+        self.assertEqual(int(env['KUZU_NUM_THREADS']), 2)
+
     def test_memory_settings_are_separate_from_shared_evidence_limits(self):
         runtime = json.loads((ROOT / 'config/runtime.json').read_text())
         memory = json.loads((ROOT / 'memory/config.json').read_text())['x-agent']

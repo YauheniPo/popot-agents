@@ -254,6 +254,19 @@ def migrate_prometheus_storage(cluster, prom):
         cluster.run('-n', NS, 'delete', 'pod', name, '--wait=false')
 
 
+def configure_jaeger(cluster):
+    containers = cluster.get('deployment', 'jaeger')['spec']['template']['spec']['containers']
+    jaeger, = (c for c in containers if c['name'] == 'jaeger')
+    args = [arg for arg in jaeger.get('args', []) if not arg.startswith('--memory.max-traces=')]
+    args.append('--memory.max-traces=10000')
+    limits = jaeger.setdefault('resources', {}).setdefault('limits', {})
+    if jaeger.get('args') == args and limits.get('memory') == '512Mi':
+        return
+    jaeger['args'] = args
+    limits['memory'] = '512Mi'
+    cluster.patch('deployment', 'jaeger', {'spec': {'template': {'spec': {'containers': containers}}}})
+
+
 def install():
     cluster = Cluster()
     settings = load_monitoring(ROOT)
@@ -330,8 +343,9 @@ def install():
         'template': {'metadata': {'annotations': {'popot.dev/resource-config': digest}}, 'spec': spec}}})
 
     configure_grafana(cluster, settings)
+    configure_jaeger(cluster)
     configure_collector(cluster, overrides.get('opentelemetry-collector'))
-    for name in ['prometheus', 'kube-state-metrics', 'grafana', 'opentelemetry-collector']:
+    for name in ['prometheus', 'jaeger', 'kube-state-metrics', 'grafana', 'opentelemetry-collector']:
         print(cluster.run('-n', NS, 'rollout', 'status', f'deployment/{name}', '--timeout=600s').strip())
     cluster.run('-n', NS, 'exec', 'deployment/prometheus', '--', 'promtool', 'check', 'config',
                 '/etc/prometheus/prometheus.yml')
@@ -458,7 +472,8 @@ def forward():
         signal.signal(signal.SIGTERM, stop_forward)
         while True:
             command = cluster.command + FORWARD_ARGS
-            child = subprocess.Popen(command)
+            # kubectl prints a line per Grafana connection. Keep errors only.
+            child = subprocess.Popen(command, stdout=subprocess.DEVNULL)
             try:
                 child.wait()
             finally:

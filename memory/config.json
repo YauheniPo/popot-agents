@@ -37,6 +37,8 @@
         "POPOT_MEMORY_CONFIG": "/app/popot-sync/config.json",
         "SYSTEM_ROOT_DIRECTORY": "/cognee-storage/system",
         "DATA_ROOT_DIRECTORY": "/cognee-storage/data",
+        "KUZU_BUFFER_POOL_SIZE": "536870912",
+        "KUZU_NUM_THREADS": "2",
         "HF_HOME": "/cognee-storage/system/model-cache/huggingface",
         "FASTEMBED_CACHE_PATH": "/cognee-storage/system/model-cache/fastembed",
         "ENABLE_BACKEND_ACCESS_CONTROL": "true",
