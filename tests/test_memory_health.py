@@ -179,3 +179,17 @@ def test_inventory_links_only_new_documents_once_in_the_same_scan(tmp_path):
     report = store.metrics('u')
     assert 'popot_health_unreplaced_documents 1\n' in report
     assert 'popot_health_document_changes_total{change="replaced"} 1\n' in report
+
+
+def test_archived_documents_are_scoped_and_reversible(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    docs = [note('a', 'Historical snapshot'), note('b', 'Keep')]
+    store.scan('user', 'ds', 'project', docs)
+    rev = store.history('user', 'ds', 'a')[0]['revision']
+    store.decide('user', 'ds', 'a', rev, 'archive')
+    assert store.archived('user', 'ds') == ['a']
+    assert store.archived('other', 'ds') == []
+    assert store.archived('user', 'other') == []
+    rev = store.history('user', 'ds', 'a')[0]['revision']
+    store.decide('user', 'ds', 'a', rev, 'undo')
+    assert store.archived('user', 'ds') == []

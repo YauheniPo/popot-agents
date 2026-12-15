@@ -13,7 +13,7 @@ import time
 
 from .agent_worker import run_harness
 from .context import REPOSITORY_HANDOFF_PREFIX
-from .http_harness import run_http
+from .pi_session import NetworkSetupUnavailable, run_session
 from .mcp_client import DiscoveryCache, probe_github
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, worker_model_scope
@@ -99,9 +99,7 @@ def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
     http_mode = use_pi or os.getenv("HARNESS_SESSION_MODE") == "http"
     if http_mode:
         def answer(messages, **options):
-            if use_pi:
-                options['use_pi'] = True
-            return run_http(messages, role_config, extra_tools=extra_tools,
+            return run_session(messages, role_config, extra_tools=extra_tools,
                             state=harness_state, discovery_cache=discovery_cache, **options)
     else:
         answer = lambda messages, **options: answer_with_cli(messages, role_config.get("instructions", ""), **options)
@@ -172,6 +170,8 @@ def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
                             result['interventionIds'] = harness_state.get('intervention_ids', [])
                             if result['outcome']['status'] in {'partial', 'blocked', 'failed'}:
                                 result['checkpoint'] = harness_state
+                            if result['outcome'].get('reason') == 'waiting_for_network':
+                                conversation.messages = conversation.messages[:-2]
                 elif payload.get('action') == 'recover':
                     request_id = payload.get('request_id')
                     if not isinstance(request_id, str) or not re.fullmatch(r'[a-f0-9]{32}', request_id):
@@ -193,6 +193,8 @@ def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
                     result = {"status": "ok"}
                 else:
                     result = {"error": "unknown action"}
+            except NetworkSetupUnavailable as exc:
+                result = {'network_setup_pause': exc.args[0] if exc.args else True}
             except subprocess.TimeoutExpired:
                 _trace("worker_error", error_type="TimeoutExpired")
                 # The subprocess may already have changed external state. Return
@@ -214,7 +216,7 @@ def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
                 pass  # The response remains available to a reconnecting client.
 
     with socketserver.UnixStreamServer(SOCKET_PATH, Handler) as server:
-        _trace("worker_ready", session_mode="pi" if use_pi else "http" if http_mode else "cli")
+        _trace("worker_ready", session_mode="pi" if http_mode else "cli")
         server.serve_forever()
 
 

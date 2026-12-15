@@ -366,6 +366,15 @@ def install(app):
             raise HTTPException(503, 'Memory search unavailable') from exc
         return result if payload.details else result['hits']
 
+    @app.get('/api/v1/popot/memory-health/{dataset}/archived')
+    async def archived(dataset: UUID, request: Request, user: User = Depends(get_authenticated_user)):
+        if not await asyncio.to_thread(_local_dashboard, request):
+            raise HTTPException(404, 'Dashboard only')
+        if not any(ds.id == dataset for ds in await get_datasets(user.id)):
+            raise HTTPException(404, 'Unknown dataset')
+        ids = await asyncio.to_thread(store.archived, str(user.id), str(dataset))
+        return JSONResponse(ids, headers={'Cache-Control': 'no-store'})
+
     @app.get('/api/v1/popot/memory-health')
     async def overview(request: Request, user: User = Depends(get_authenticated_user)):
         if not await asyncio.to_thread(_local_dashboard, request):

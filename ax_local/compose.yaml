@@ -150,6 +150,7 @@ services:
       - kind
     environment:
       AX_SESSIONS_SOCKET: /run/popot-sessions/workflow.sock
+      AX_TERMINAL_SOCKET: /run/ax-terminal.sock
       AX_LOCAL_API_PORT: 8002
       AX_WORKER_LEASE_DIR: /var/lib/popot-worker-leases
       COGNEE_API_URL: http://cognee:8000

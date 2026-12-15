@@ -122,6 +122,18 @@ class RuntimeConfigTests(unittest.TestCase):
         self.assertGreater(AX_CONFIG['route_timeout_seconds'],
                            RUNTIME['timeouts']['max_turn_seconds'] + AX_CONFIG['response_margin_seconds'])
 
+    def test_network_pause_must_fit_the_transport_and_daily_limit(self):
+        from popot_agents.runtime_config import load_runtime_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'runtime.json'
+            for key, value in [('network_wait_seconds', 86401), ('mcp_upstream_seconds', 86400)]:
+                settings = load_runtime_config()
+                settings['timeouts'][key] = value
+                path.write_text(json.dumps(settings))
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'network'):
+                    load_runtime_config(path)
+
     def test_ax_mcp_inherits_shared_transport_budget(self):
         compose = Path(__file__).resolve().parents[1] / 'ax_local/compose.yaml'
         self.assertNotIn('MCP_UPSTREAM_TIMEOUT_SECONDS:', compose.read_text())
@@ -138,7 +150,8 @@ class RuntimeConfigTests(unittest.TestCase):
     def test_mcp_transport_covers_the_complete_workflow_and_ax_setup(self):
         from popot_agents.runtime_config import RUNTIME
         from ax_local.config import AX_CONFIG
-        required = (RUNTIME['workflow']['total_seconds'] + AX_CONFIG['worker_queue_timeout_seconds']
+        required = (RUNTIME['workflow']['total_seconds'] + RUNTIME['timeouts']['network_wait_seconds']
+                    + AX_CONFIG['worker_queue_timeout_seconds']
                     + AX_CONFIG['startup_timeout_seconds'] + AX_CONFIG['restore_timeout_seconds']
                     + 3 * AX_CONFIG['cli_timeout_seconds'] + AX_CONFIG['response_margin_seconds'])
         self.assertGreaterEqual(RUNTIME['timeouts']['mcp_upstream_seconds'], required)
@@ -154,7 +167,7 @@ class RuntimeConfigTests(unittest.TestCase):
 
     def test_shared_final_answer_reserve_changes_runtime_behavior(self):
         from popot_agents.runtime_config import RUNTIME
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         now = [0.0]
         requests = []
         def respond(call, timeout):
@@ -166,10 +179,10 @@ class RuntimeConfigTests(unittest.TestCase):
         with patch.dict(RUNTIME['model'], {'final_answer_reserve_seconds': 10}), \
              patch.dict(os.environ, {'HARNESS_BASE_URL':'http://model/v1', 'HARNESS_MODEL':'test',
                                     'HARNESS_TURN_TIMEOUT_SECONDS':'60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='ok') as tool:
-            answer = run_http('task', {'tools':['utc_time']})
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', return_value='ok') as tool:
+            answer = run_session('task', {'tools':['utc_time']})
         self.assertIn('Partial result', answer)
         self.assertTrue(answer.endswith('done'))
         tool.assert_called_once()
@@ -290,7 +303,7 @@ class RuntimeConfigTests(unittest.TestCase):
 
     def test_ax_profile_model_parameters_reach_harness(self):
         from popot_agents.runtime_config import RUNTIME
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         from ax_local.api.ax_runner import AxAgentRunner
         runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'test', 'http://model/v1',
@@ -307,26 +320,26 @@ class RuntimeConfigTests(unittest.TestCase):
             "HARNESS_BASE_URL": "https://model.example/v1", "HARNESS_MODEL": "test",
             "HARNESS_MODEL_PARAMETERS_JSON": env["HARNESS_MODEL_PARAMETERS_JSON"],
         }), patch("urllib.request.urlopen", side_effect=urlopen):
-            self.assertEqual(run_http("hello"), "ok")
+            self.assertEqual(run_session("hello"), "ok")
         self.assertEqual(calls[0][0]["temperature"], 0.3)
         self.assertEqual(calls[0][0]["max_tokens"], 512)
         self.assertGreater(calls[0][1], 0)
         self.assertLessEqual(calls[0][1], RUNTIME['timeouts']['model_request_seconds'])
 
     def test_model_parameters_cannot_override_conversation_payload(self):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         with patch.dict(os.environ, {
             "HARNESS_BASE_URL": "https://model.example/v1", "HARNESS_MODEL": "test",
             "HARNESS_MODEL_PARAMETERS_JSON": '{"messages":[]}',
         }), patch("urllib.request.urlopen") as urlopen:
             with self.assertRaisesRegex(ValueError, "model parameters"):
-                run_http("hello")
+                run_session("hello")
         urlopen.assert_not_called()
 
     def test_reasoning_parameters_reach_model(self):
         from ax_local.api.ax_runner import AxAgentRunner
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         for reasoning in ({'effort': 'high', 'exclude': True},
                           {'max_tokens': 2048, 'exclude': False},
@@ -347,13 +360,13 @@ class RuntimeConfigTests(unittest.TestCase):
                     'HARNESS_BASE_URL': 'http://model.test/v1', 'HARNESS_MODEL': 'test',
                     'HARNESS_MODEL_PARAMETERS_JSON': env['HARNESS_MODEL_PARAMETERS_JSON'],
                 }, clear=True), patch('urllib.request.urlopen', side_effect=respond):
-                    self.assertEqual(run_http('hello'), 'ok')
+                    self.assertEqual(run_session('hello'), 'ok')
                 self.assertEqual(calls[0]['reasoning'], reasoning)
                 self.assertEqual(calls[0]['max_tokens'], 4096)
                 self.assertEqual(calls[0]['messages'], [{'role': 'user', 'content': 'hello'}])
 
     def test_invalid_reasoning_is_rejected_before_model_request(self):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         for reasoning in (None, True, 'high', [], {'effort': 'invalid'}, {'effort': []},
                           {'max_tokens': 0}, {'max_tokens': True}, {'max_tokens': 1.5},
@@ -364,12 +377,12 @@ class RuntimeConfigTests(unittest.TestCase):
                 'HARNESS_MODEL_PARAMETERS_JSON': json.dumps({'reasoning': reasoning}),
             }, clear=True), patch('urllib.request.urlopen') as urlopen:
                 with self.assertRaisesRegex(ValueError, 'reasoning'):
-                    run_http('hello')
+                    run_session('hello')
                 urlopen.assert_not_called()
 
     def test_nvidia_thinking_parameters_reach_model(self):
         from ax_local.api.ax_runner import AxAgentRunner
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         for enabled in (True, False):
             parameters = {'chat_template_kwargs': {'enable_thinking': enabled}}
@@ -388,13 +401,13 @@ class RuntimeConfigTests(unittest.TestCase):
                     'HARNESS_BASE_URL': 'http://model.test/v1', 'HARNESS_MODEL': 'test',
                     'HARNESS_MODEL_PARAMETERS_JSON': env['HARNESS_MODEL_PARAMETERS_JSON'],
                 }, clear=True), patch('urllib.request.urlopen', side_effect=respond):
-                    self.assertEqual(run_http('hello'), 'ok')
+                    self.assertEqual(run_session('hello'), 'ok')
                 self.assertEqual(calls[0]['chat_template_kwargs'], parameters['chat_template_kwargs'])
                 self.assertNotIn('reasoning', calls[0])
                 self.assertEqual(calls[0]['messages'], [{'role': 'user', 'content': 'hello'}])
 
     def test_invalid_chat_template_kwargs_are_rejected_before_model_request(self):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         for options in (None, True, [], 'thinking', {'enable_thinking': 'true'},
                         {'enable_thinking': 1}, {'enable_thinking': None},
@@ -404,7 +417,7 @@ class RuntimeConfigTests(unittest.TestCase):
                 'HARNESS_MODEL_PARAMETERS_JSON': json.dumps({'chat_template_kwargs': options}),
             }, clear=True), patch('urllib.request.urlopen') as urlopen:
                 with self.assertRaisesRegex(ValueError, 'chat_template_kwargs'):
-                    run_http('hello')
+                    run_session('hello')
                 urlopen.assert_not_called()
 
 

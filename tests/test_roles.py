@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from popot_agents.tools import execute_tool
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 from popot_agents.orchestrator.main import create_server, load_agents, load_roles
 from popot_agents.runtime_config import RUNTIME
 
@@ -372,7 +372,7 @@ class ToolLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported expression"):
             execute_tool("calculate", {"expression": "__import__('os').system('id')"}, ["calculate"])
 
-    def test_http_harness_executes_allowed_tool_then_returns_final_answer(self):
+    def test_pi_session_executes_allowed_tool_then_returns_final_answer(self):
         received = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -400,7 +400,7 @@ class ToolLoopTests(unittest.TestCase):
         try:
             with patch.dict(os.environ, {"HARNESS_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
                                       "HARNESS_MODEL": "test"}):
-                answer = run_http("compute", {"instructions": "Be exact.", "tools": ["calculate"]})
+                answer = run_session("compute", {"instructions": "Be exact.", "tools": ["calculate"]})
         finally:
             server.shutdown()
             server.server_close()

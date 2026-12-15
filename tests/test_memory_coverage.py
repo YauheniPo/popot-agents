@@ -256,7 +256,7 @@ def test_registered_session_route_accepts_terminal_events():
         sys.modules.pop('memory.session_api', None)
 
 
-def test_workflow_routes_require_dashboard_origin_and_owned_turn(monkeypatch):
+def test_workflow_routes_are_read_only_and_require_dashboard_and_owned_turn(monkeypatch):
     from datetime import datetime, timezone
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -273,11 +273,13 @@ def test_workflow_routes_require_dashboard_origin_and_owned_turn(monkeypatch):
         request = SimpleNamespace(method='POST', headers={}, client=SimpleNamespace(host='gateway'))
         monkeypatch.setattr('socket.gethostbyname_ex', lambda _: ('', [], ['gateway']))
         api.get_session_row = AsyncMock(return_value=None)
-        api._workflow_request = Mock(return_value=(202, {'status': 'accepted'}))
-        sid, run = 'popot-' + 'a' * 16 + '-' + 'b' * 16, 'c' * 32
+        api._workflow_request = Mock(return_value=(200, {'rows': []}))
+        sid = 'popot-' + 'a' * 16 + '-' + 'b' * 16
+        assert not hasattr(api, 'continue_workflow')
+        assert not hasattr(api, 'approve_workflow_publication')
 
         def submit():
-            return asyncio.run(api.continue_workflow(sid, run, request, user))
+            return asyncio.run(api.workflow_card(sid, request, user))
 
         with pytest.raises(HTTPException):
             submit()
@@ -295,9 +297,9 @@ def test_workflow_routes_require_dashboard_origin_and_owned_turn(monkeypatch):
             submit()
         api._workflow_request.assert_not_called()
         user.email = 'default_user@example.com'
-        assert submit().status_code == 202
-        api._workflow_request.assert_called_once_with({'worker': 'a' * 16, 'at': 100, 'resume': run})
         request.method = 'GET'
+        assert submit().status_code == 200
+        api._workflow_request.assert_called_once_with({'worker': 'a' * 16, 'at': 100, 'artifact': None})
         api._workflow_request.return_value = (200, {'content': 'fixture'})
         assert asyncio.run(api.workflow_artifact(sid, 'a' * 16, 'e' * 64, request, user)).status_code == 200
         api._workflow_request.side_effect = OSError()

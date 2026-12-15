@@ -1001,8 +1001,8 @@ def create_server(
                 "answer": result["answer"], "role": record.role, "agent": record.agent,
                 "workspace": getattr(record.worker, "workspace_path", None),
                 **({'inputRunId': self._workflow.meta['run_id']}
-                   if getattr(self, '_workflow', None) and (result.get('outcome') or {}).get('reason')
-                   in INPUT_REASONS else {}),
+                   if getattr(self, '_workflow', None) and ((result.get('outcome') or {}).get('reason')
+                   in INPUT_REASONS or can_continue(self._workflow.meta)) else {}),
                 **({'outcome': result['outcome']} if 'outcome' in result else {}),
             })
 

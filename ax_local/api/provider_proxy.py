@@ -9,6 +9,7 @@ import json
 import math
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ from urllib import error, request
 from urllib.parse import urlsplit
 
 from ax_local.config import AX_CONFIG
+from popot_agents.network import reachable as provider_reachable
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import valid_target
 
@@ -247,7 +249,8 @@ def _observe_http_error(error_observer, exc):
 
 def dispatch_request(routes: dict[str, Provider], path: str,
                      authorization: str, body: bytes, *, correlation=None, error_observer=None,
-                     response_headers=None, cooldown=None, route_ticket=None, dns_budget=None) -> tuple[int, bytes]:
+                     response_headers=None, cooldown=None, route_ticket=None, dns_budget=None,
+                     network_recovery=False) -> tuple[int, bytes]:
     if path != "/v1/chat/completions":
         return 404, b'{}'
     selected = authorized_provider(routes, authorization)
@@ -267,7 +270,7 @@ def dispatch_request(routes: dict[str, Provider], path: str,
             response_headers['Retry-After'] = str(remaining)
         return 429, b'{}'
     headers = response_headers if response_headers is not None else {}
-    send = partial(_dispatch_upstream, selected, upstream, headers, error_observer, cooldown)
+    send = partial(_dispatch_upstream, selected, upstream, headers, error_observer, cooldown, network_recovery)
     root = upstream.get_header('X-popot-root-session-id')
     run = upstream.get_header('X-popot-run-id')
     if dns_budget is not None and root and run:
@@ -275,7 +278,7 @@ def dispatch_request(routes: dict[str, Provider], path: str,
     return send()
 
 
-def _dispatch_upstream(selected, upstream, response_headers, error_observer, cooldown):
+def _dispatch_upstream(selected, upstream, response_headers, error_observer, cooldown, network_recovery=False):
     # Leave time to deliver an upstream timeout before the worker's socket expires.
     # A shorter remaining turn budget can still disconnect; _reply handles that.
     model_timeout = RUNTIME["timeouts"]["model_request_seconds"]
@@ -308,6 +311,10 @@ def _dispatch_upstream(selected, upstream, response_headers, error_observer, coo
             kind = 'connection_closed'
         elif isinstance(cause, TimeoutError):
             kind = 'timeout'
+        if network_recovery and not isinstance(cause, ssl.SSLError) and not provider_reachable(selected.base_url):
+            # AX now owns the wait. Do not latch the short DNS circuit breaker.
+            response_headers.pop('X-Popot-DNS', None)
+            response_headers['X-Popot-Network'] = 'offline'
         return _transport_failure(selected, exc, timeout, started_at, error_observer, kind)
 
 
@@ -406,7 +413,8 @@ def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
                 self._reply(413, b'{}')
                 return
             body = self.rfile.read(size)
-            dispatch = partial(dispatch_request, routes, self.path, authorization, body, cooldown=cooldown, dns_budget=dns_budget)
+            dispatch = partial(dispatch_request, routes, self.path, authorization, body, cooldown=cooldown,
+                               dns_budget=dns_budget, network_recovery=self.headers.get('X-Popot-Network-Wait') == '1')
             status, answer, response_headers = _dispatch_observed(
                 dispatch, provider, body, self.headers, tracer, model_routes)
             self._reply(status, answer, response_headers)

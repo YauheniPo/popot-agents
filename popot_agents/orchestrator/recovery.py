@@ -6,6 +6,7 @@ from popot_agents.workflow_config import INPUT_REASONS
 
 RECOVERABLE = {
     'workflow_execution_uncertain', 'workflow_interrupted_execution', 'workflow_budget_exhausted',
+    'network_wait_expired', 'turn_deadline_exhausted',
     'workflow_no_progress', 'workflow_turn_limit', 'pi_interrupted',
     'workflow_deadline_exhausted', 'provider_dns_unavailable', 'repeated_mcp_discovery_failure',
     *INPUT_REASONS, 'publication_uncertain', 'model_request_failed', 'delegated_task_blocked', 'model_rate_limited',
@@ -13,10 +14,14 @@ RECOVERABLE = {
 
 
 def can_continue(meta):
-    checkpoint = meta.get('checkpoint') or {}
+    checkpoint = meta.get('checkpoint')
+    reason = (meta.get('outcome') or {}).get('reason')
+    # A connection outage during initial setup can precede the first Pi exchange.
+    setup_pause = reason == 'network_wait_expired' and checkpoint == {}
     return bool(meta.get('state') in {'blocked', 'failed'} and meta.get('run_id')
-                and meta.get('original_task') and (meta.get('outcome') or {}).get('reason') in RECOVERABLE
-                and checkpoint.get('messages') and checkpoint.get('run_id', meta['run_id']) == meta['run_id'])
+                and meta.get('original_task') and reason in RECOVERABLE and isinstance(checkpoint, dict)
+                and (checkpoint.get('messages') or setup_pause)
+                and checkpoint.get('run_id', meta['run_id']) == meta['run_id'])
 
 
 def child_action(child, available):
@@ -38,6 +43,9 @@ def valid_answers(questions, answers):
 def continue_run(policy, previous, available, answers=None):
     workflow = WorkflowRun(policy, previous['original_task'])
     workflow.set_authorization(previous.get('authorization') or [previous['original_task']])
+    if not answers and 'artifact_requirements' in previous:
+        for key in ('pr_requirements', 'artifact_requirements'):
+            workflow.meta[key] = deepcopy(previous[key])
     checkpoint = deepcopy(previous['checkpoint'])
     checkpoint['run_id'] = workflow.meta['run_id']
     outcome = recovery_outcome(previous, available, answering=bool(answers))

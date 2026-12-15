@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 
 from ax_local.worker.delegation import make_tools
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 from popot_agents.runtime_config import RUNTIME
 
 
@@ -328,8 +328,8 @@ class WorkerDelegationTests(unittest.TestCase):
             requests.append(json.loads(call.data))
             return io.BytesIO(json.dumps({"choices": [{"message": answers.pop(0)}]}).encode())
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "http://model/v1", "HARNESS_MODEL": "test"}), \
-             patch("popot_agents.worker.http_harness.request.urlopen", side_effect=urlopen):
-            result = run_http("do work", {}, extra_tools=schemas)
+             patch("popot_agents.worker.model_transport.request.urlopen", side_effect=urlopen):
+            result = run_session("do work", {}, extra_tools=schemas)
         self.assertEqual(result, "final answer")
         self.assertEqual(json.loads(requests[1]["messages"][-1]["content"])['answer'], 'tested')
         self.assertRegex(schemas["delegate_task"]["call"].call_args.kwargs["call_id"],

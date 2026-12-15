@@ -10,7 +10,7 @@ from popot_agents import tools
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import observe_progress
 from popot_agents.worker.agent_worker import run_harness
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 def tool_call(identifier, name, arguments):
@@ -35,10 +35,10 @@ class HttpRecoveryLoopTests(unittest.TestCase):
                 message = {'content': json.dumps(report)}
             return io.BytesIO(json.dumps({'choices': [{'message': message}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='4') as execute, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', return_value='4') as execute, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Calculate and publish', {'tools': ['calculate', 'bash'], 'max_tool_rounds': 1},
+            answer = run_session('Calculate and publish', {'tools': ['calculate', 'bash'], 'max_tool_rounds': 1},
                               state=state)
         self.assertIn('Verified calculation', answer)
         self.assertEqual(state['outcome']['status'], 'partial')
@@ -61,10 +61,10 @@ class HttpRecoveryLoopTests(unittest.TestCase):
                     'status': 'completed', 'answer': text, 'evidence': ['diff read'],
                     'remaining_work': ['verify tests'], 'errors': []})}}]}
                 with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-                     patch('popot_agents.worker.http_harness.request.urlopen',
+                     patch('popot_agents.worker.model_transport.request.urlopen',
                            return_value=io.BytesIO(json.dumps(response).encode())), \
                      redirect_stderr(io.StringIO()):
-                    self.assertEqual(run_http('review', {}, state=state), text)
+                    self.assertEqual(run_session('review', {}, state=state), text)
                 self.assertEqual(state['outcome']['status'], 'partial')
                 self.assertEqual(state['outcome']['remaining_work'], ['verify tests'])
 
@@ -81,13 +81,13 @@ class HttpRecoveryLoopTests(unittest.TestCase):
             requests.append(json.loads(call.data))
             return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='4') as execute, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', return_value='4') as execute, \
              redirect_stderr(io.StringIO()):
-            run_http('Calculate and verify', {'tools': ['calculate'], 'max_tool_rounds': 1}, state=checkpoint)
+            run_session('Calculate and verify', {'tools': ['calculate'], 'max_tool_rounds': 1}, state=checkpoint)
             self.assertEqual(checkpoint['outcome']['status'], 'partial')
             restored = json.loads(json.dumps(checkpoint))
-            answer = run_http('Continue verification', {'tools': ['calculate']}, state=restored)
+            answer = run_session('Continue verification', {'tools': ['calculate']}, state=restored)
         self.assertEqual(answer, 'Verified the earlier evidence: 4.')
         self.assertEqual(restored['outcome']['status'], 'completed')
         self.assertIn({'role': 'tool', 'tool_call_id': 'proof', 'content': '4'}, requests[-1]['messages'])
@@ -108,10 +108,10 @@ class HttpRecoveryLoopTests(unittest.TestCase):
                                                         {'expression': '1+1'})]})
                     return io.BytesIO(json.dumps({'choices': [{'message': message}]}).encode())
                 with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-                     patch('popot_agents.worker.http_harness.execute_tool', return_value='2') as execute, \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+                     patch('popot_agents.tools.execute_tool', return_value='2') as execute, \
                      redirect_stderr(io.StringIO()):
-                    answer = run_http('task', {**role, 'tools': ['calculate'], 'max_tool_rounds': 2})
+                    answer = run_session('task', {**role, 'tools': ['calculate'], 'max_tool_rounds': 2})
                 self.assertIn('Partial result', answer)
                 self.assertIn('Verified checks', answer)
                 self.assertEqual(execute.call_count, 2)
@@ -129,15 +129,15 @@ class HttpRecoveryLoopTests(unittest.TestCase):
                 tool_call(f'write-{len(requests)}', 'write_file', {'path': 'a.txt', 'content': 'fixture'})]
             }}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='written') as execute, \
-             patch('popot_agents.worker.http_harness.TurnMemory') as memory_class, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', return_value='written') as execute, \
+             patch('popot_agents.worker.pi_session.TurnMemory') as memory_class, \
              redirect_stderr(io.StringIO()):
             memory = memory_class.return_value
             memory.context.return_value = ''
             memory.enabled = False
             memory.run_complete = True
-            answer = run_http('task', {'tools': ['write_file'], 'max_tool_rounds': 1})
+            answer = run_session('task', {'tools': ['write_file'], 'max_tool_rounds': 1})
         execute.assert_called_once()
         self.assertIn('Partial result', answer)
         self.assertEqual(len(requests), 2)
@@ -156,9 +156,9 @@ class HttpRecoveryLoopTests(unittest.TestCase):
                        {'tool_calls': [tool_call('calc', 'calculate', {'expression': '1+1'})]})
             return io.BytesIO(json.dumps({'choices': [{'message': message}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Review PR', {'_ax_role': 'code_reviewer', 'tools': ['calculate'], 'max_tool_rounds': 2})
+            answer = run_session('Review PR', {'_ax_role': 'code_reviewer', 'tools': ['calculate'], 'max_tool_rounds': 2})
         self.assertIn('Partial result', answer)
         self.assertIn('Review remains pending', answer)
         self.assertEqual(len(requests), 3)
@@ -174,9 +174,9 @@ class HttpRecoveryLoopTests(unittest.TestCase):
                      {'tool_calls':[tool_call('calc','calculate',{'expression':'1+1'})]})
             return io.BytesIO(json.dumps({'choices':[{'message':message}]}).encode())
         with patch.dict(os.environ,{'HARNESS_BASE_URL':'http://fake/v1','HARNESS_MODEL':'fake'},clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen',side_effect=respond), \
+             patch('popot_agents.worker.model_transport.request.urlopen',side_effect=respond), \
              redirect_stderr(io.StringIO()):
-            answer=run_http('Inspect project',{'name':'project_operator','tools':['calculate'],'max_tool_rounds':2})
+            answer=run_session('Inspect project',{'name':'project_operator','tools':['calculate'],'max_tool_rounds':2})
         self.assertIn('Verified the current state',answer)
         self.assertEqual(len(requests),3)
         self.assertEqual(requests[-1]['tool_choice'],'none')
@@ -189,10 +189,10 @@ class HttpRecoveryLoopTests(unittest.TestCase):
             with self.subTest(role=role), \
                  patch.dict(RUNTIME['model'], {'default_max_tool_rounds': 2}), \
                  patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-                 patch('popot_agents.worker.http_harness.request.urlopen',
+                 patch('popot_agents.worker.model_transport.request.urlopen',
                        side_effect=lambda *a, **k: io.BytesIO(json.dumps(reply).encode())) as model, \
                  redirect_stderr(io.StringIO()):
-                answer = run_http('task', {'tools': ['calculate'], **role})
+                answer = run_session('task', {'tools': ['calculate'], **role})
                 self.assertIn('Partial result', answer)
                 self.assertEqual(model.call_count, expected + 1)
 
@@ -202,10 +202,10 @@ class HttpRecoveryLoopTests(unittest.TestCase):
             self.requests.append(json.loads(call.data))
             return io.BytesIO(json.dumps({'choices': [{'message': messages.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
-             patch('popot_agents.worker.http_harness.read_repository_context', return_value=''), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.turn_request.read_repository_context', return_value=''), \
              redirect_stderr(io.StringIO()):
-            return run_http('task', {'tools': allowed, 'max_tool_rounds': 4})
+            return run_session('task', {'tools': allowed, 'max_tool_rounds': 4})
 
     def test_invalid_arguments_do_not_discard_other_tool_results(self):
         for arguments in ('{bad-json', '[]', {'expression': '1/0'}, {'expression': 5}):

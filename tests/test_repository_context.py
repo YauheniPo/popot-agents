@@ -12,7 +12,7 @@ from unittest.mock import patch
 from popot_agents import tools
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker import file_worker
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 class RepositoryContextTests(unittest.TestCase):
@@ -50,8 +50,8 @@ class RepositoryContextTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                     'HARNESS_MODEL': 'fake'}, clear=True), \
              patch.object(tools, 'WORKSPACE_ROOT', self.workspace), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=model_response):
-            return run_http('work on the repository', {
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=model_response):
+            return run_session('work on the repository', {
                 'instructions': 'Keep the role permissions.',
                 'tools': ['read_file'] if allowed is None else allowed,
                 'max_tool_rounds': 3}, state=state, timeout_seconds=timeout_seconds)

@@ -84,6 +84,7 @@ class PRProgressTests(unittest.TestCase):
         from tests.test_workflow import POLICY, result
         workflow = WorkflowRun({**POLICY, 'max_turns': 10},
                                'Prepare this PR for green CI https://github.com/example/repo/pull/90')
+        workflow.meta['pr_requirements'] = {'repair': True, 'repository': 'example/repo', 'pullRequest': 90}
         outcome = result('partial', remaining=['fix checks'])
         for index, tree in enumerate(('before', 'before', 'edited', 'edited', 'edited')):
             workflow.begin()

@@ -315,7 +315,7 @@ class AxServerTests(unittest.TestCase):
     def test_selected_profile_model_parameters_reach_ax_worker(self):
         from ax_local.api.server import ROOT
         from ax_local.api.provider_proxy import Provider, make_upstream_request
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         profiles = json.loads((ROOT / 'config/agents.json').read_text())
         profiles['openrouter']['model_parameters'] = {
@@ -356,7 +356,7 @@ class AxServerTests(unittest.TestCase):
 
                     with patch.dict(os.environ, env, clear=True), \
                          patch('urllib.request.urlopen', side_effect=respond):
-                        self.assertEqual(run_http('hello'), 'ok')
+                        self.assertEqual(run_session('hello'), 'ok')
                     for key, value in parameters.items():
                         self.assertEqual(calls[0][key], value)
             finally:

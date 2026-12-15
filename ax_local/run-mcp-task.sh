@@ -5,11 +5,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [[ "${1:-}" == --pending ]]; then
   exec python3 "$SCRIPT_DIR/terminal_input.py" --pending
 fi
-if [[ "${1:-}" == --respond || "${1:-}" == --approval ]]; then
+if [[ "${1:-}" == --respond ]]; then
   [[ $# == 2 ]] || { echo 'Usage: --respond ROOT_SESSION_ID' >&2; exit 2; }
   exec python3 "$SCRIPT_DIR/terminal_input.py" "$2"
 fi
 ROLE="${ROLE:-}"
+if [[ "${1:-}" == --* ]]; then
+  echo 'Usage: run-mcp-task.sh [--pending | --respond ROOT_SESSION_ID]' >&2
+  exit 2
+fi
 SESSION_ID="${SESSION_ID:-}"
 DISABLE_DELEGATION="${DISABLE_DELEGATION:-}"
 CALL_ID="${CALL_ID:-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')}"
@@ -121,7 +125,7 @@ status = task_result['outcome'].get('status')
 reason = task_result['outcome'].get('reason')
 print(f"Task {task_result.get('sessionId', '?')}: {status or 'unknown'}"
       + (f" ({reason})" if reason else ''), file=sys.stderr)
-if status == 'blocked' and task_result.get('inputRunId'):
+if status in ('blocked', 'failed') and task_result.get('inputRunId'):
     import os
     from terminal_input import main
     with os.fdopen(3, encoding='utf-8') as terminal:

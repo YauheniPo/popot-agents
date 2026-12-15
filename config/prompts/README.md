@@ -7,7 +7,7 @@ JSON-экранирования и дополнительных библиоте
 | Каталог | Что менять | Основные файлы |
 | --- | --- | --- |
 | `delegation/` | Выбор специалиста, передача контекста, продолжение задачи | [instructions.md](delegation/instructions.md), [handoff.md](delegation/handoff.md), [review_routing.md](delegation/review_routing.md) |
-| `workflow/` | Координация и использование общего бюджета реализации и проверок | [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md) |
+| `workflow/` | Координация и использование общего бюджета реализации и проверок | [task_contract.md](workflow/task_contract.md), [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md) |
 | `review/` | Проверка исходников, публикация, checkpoint и продолжение ревью | [source_and_publication.md](review/source_and_publication.md), [verification.md](review/verification.md), [checkpoint_instructions.md](review/checkpoint_instructions.md), [focus.md](review/focus.md) |
 | `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md) |
 | `memory/` | Использование исторической памяти и извлечение новых записей | [lifecycle.md](memory/lifecycle.md), [extract.md](memory/extract.md) |
@@ -18,9 +18,10 @@ JSON-экранирования и дополнительных библиоте
 
 Инструкции конкретной роли по-прежнему находятся в `config/roles/<role>.json`.
 Числовые лимиты и разрешения по-прежнему применяются настройками runtime/ролей
-и проверками Python. Python
-выбирает нужные сообщения, подставляет контекст, проверяет результаты и
-управляет исполнением. Изменение текста не меняет разрешения инструментов,
+и проверками Python. Python подставляет значения в шаблоны, проверяет
+результаты и сохраняет контрольные точки. Pi ведёт диалог, добавляет
+инструкции текущего раунда и задаёт порядок вызовов инструментов.
+Изменение текста не меняет разрешения инструментов,
 схему JSON-ответа или условие остановки цикла. Технические описания аргументов
 инструментов и диагностические сообщения остаются рядом с кодом их проверки.
 В финальном ответе инструменты уже недоступны: планы продолжения остаются
@@ -59,8 +60,6 @@ Available delegation capability:
 | `harness2/selection` | `subject` |
 | `tools/repository_context` | `context` |
 | [`tools/pr_checkout`](tools/pr_checkout.md) | `checkout` — путь и SHA на момент подготовки PR |
-| [`tools/pr_repair_progress`](tools/pr_repair_progress.md) | `rounds` — число раундов без прогресса, `limit` — порог остановки |
-| [`tools/inspection_progress`](tools/inspection_progress.md) | `rounds` — число повторных осмотров файлов, `limit` — порог остановки |
 
 Остальные файлы не содержат параметров. Отсутствующий или пустой файл, пропущенный
 параметр и лишний аргумент вызывают явную ошибку; встроенной запасной копии текста нет.

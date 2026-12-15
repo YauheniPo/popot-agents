@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from popot_agents.network import NetworkSetupUnavailable, reachable, service_url
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.progress import trace_event
 from popot_agents.tools import MAX_TOOL_OUTPUT, preserve_tool_output, safe_tool_env
@@ -59,6 +60,8 @@ def _discovery_reason(exc, stage):
             return f'http_{status}'
         code = {'ConnectTimeout': 'connect_timeout', 'ConnectError': 'connect_error',
                 'ReadTimeout': 'read_timeout', 'RemoteProtocolError': 'protocol_error'}.get(type(error).__name__)
+        if isinstance(error, ConnectionError):
+            reason = 'connect_error'
         if code:
             reason = code
         elif isinstance(error, TimeoutError) and reason == 'discovery_error':
@@ -75,6 +78,49 @@ class MCPToolError(RuntimeError):
 
 class MCPTransportError(MCPToolError):
     """No confirmed response; external effects must be checked before retrying."""
+
+
+_RESUMABLE_READS = {
+    'github': {
+        'get_me', 'get_commit', 'get_file_contents', 'search_repositories', 'list_branches',
+        'pull_request_read', 'list_pull_requests', 'actions_list', 'actions_get', 'get_job_logs',
+        'get_code_scanning_alert', 'list_code_scanning_alerts', 'get_dependabot_alert',
+        'list_dependabot_alerts', 'get_secret_scanning_alert', 'list_secret_scanning_alerts',
+    },
+    'sonarqube': {
+        'list_pull_requests', 'search_security_hotspots', 'search_files_by_coverage',
+        'get_file_coverage_details', 'get_component_measures', 'search_sonar_issues_in_projects',
+        'get_project_quality_gate_status', 'show_security_hotspot',
+    },
+    'cognee': {'memory_status', 'recall'},
+}
+
+
+def resumable_read(selected):
+    return selected and selected['native_name'] in _RESUMABLE_READS.get(selected['server'], ())
+
+
+def offline_service(alias, servers, exc):
+    """Distinguish a failed local gateway from its unreachable upstream."""
+    if alias not in _RESUMABLE_READS:
+        return None
+    if isinstance(exc, MCPToolError) and not isinstance(exc, MCPTransportError):
+        if alias == 'github':
+            return None
+        if alias == 'sonarqube':
+            alias = 'sonarcloud'
+    else:
+        reason = _discovery_reason(exc, 'https')
+        if reason.startswith('http_') or reason in {'tls_error', 'catalog_mismatch'}:
+            return None
+        if (reason == 'discovery_error' and not isinstance(exc, (MCPTransportError, OSError))
+                and not _retryable_discovery_error(exc)):
+            return None
+    url = service_url(alias, servers)
+    if url and not reachable(url):
+        return alias
+    if alias == 'sonarqube' and not reachable(service_url('sonarcloud', servers)):
+        return 'sonarcloud'
 
 
 def _bearer_token(config):
@@ -229,7 +275,7 @@ class DiscoveryCache:
 
 
 def discover_tools(servers: dict, *, timeout_seconds: float | None = None,
-                   cache: DiscoveryCache | None = None) -> dict:
+                   cache: DiscoveryCache | None = None, network_recovery=False) -> dict:
     discovered = {}
     if cache is not None:
         cache.warnings.clear()
@@ -262,17 +308,16 @@ def discover_tools(servers: dict, *, timeout_seconds: float | None = None,
             discovered.update(tools)
             if cache is not None:
                 cache.entries[alias] = {'key':key, 'tools':deepcopy(tools)}
-        except (TimeoutError, asyncio.TimeoutError) as exc:
-            if optional:
-                _optional_failure(alias, key, cache)
-                continue
-            trace_event('mcp_discovery_failed', server=alias, reason='deadline_exceeded',
-                        elapsed_seconds=round(time.monotonic() - started, 3), **state)
-            raise RuntimeError(f"MCP server {alias} timed out during discovery") from exc
         except Exception as exc:
+            if network_recovery and alias != 'cognee' and (offline := offline_service(alias, servers, exc)):
+                raise NetworkSetupUnavailable(offline) from None
             if optional:
                 _optional_failure(alias, key, cache)
                 continue
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                trace_event('mcp_discovery_failed', server=alias, reason='deadline_exceeded',
+                            elapsed_seconds=round(time.monotonic() - started, 3), **state)
+                raise RuntimeError(f"MCP server {alias} timed out during discovery") from exc
             trace_event('mcp_discovery_failed', server=alias, error=_error_text(config, exc),
                         reason=_discovery_reason(exc, state['stage']),
                         elapsed_seconds=round(time.monotonic() - started, 3), **state)

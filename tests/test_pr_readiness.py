@@ -8,7 +8,8 @@ import pytest
 
 from popot_agents import pr_readiness as pr
 from popot_agents.work_evidence import evidence_event, observe_tool_result
-from popot_agents.worker.verification import readiness_observation, requested_coverage
+from popot_agents.worker.verification import readiness_observation
+from popot_agents.worker.task_contract import interpret
 
 
 SHA = 'a' * 40
@@ -102,7 +103,7 @@ def test_incident_requires_exact_provider_disposition(monkeypatch):
 
 
 def test_coordinator_receipt_survives_worker_boundary(remote):
-    scope = requested_coverage([{'role': 'user', 'content': 'Prepare PR with 100% coverage on changed lines'}])
+    scope = ('patch', 100)
     result = check()
     args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
     receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'call')
@@ -129,14 +130,13 @@ def test_latest_push_invalidates_unscoped_readiness_and_child_result(remote):
 @pytest.mark.parametrize('question', ['Can I merge this PR?', 'Is it safe to merge this?', 'Можно нажимать merge?',
                                       'Подготовь PR к ревью и к merge'])
 def test_merge_assessment_language(question):
-    from popot_agents.worker.verification import merge_assessment
-    assert merge_assessment([{'role': 'user', 'content': question}])
+    assert criteria(['https://github.com/team/repo/pull/74 ' + question])['pr_requirements']['repair'] is False
 
 
 def test_unverified_positive_merge_claim_is_rejected_by_real_harness():
     from tests.test_agent_reliability import AgentReliabilityTests
     helper = AgentReliabilityTests()
-    _, state, _ = helper.run_sequence([helper.result()], run_context={'authorization': [
+    _, state, _ = helper.run_sequence([helper.result()], run_context={**criteria([INCIDENT]), 'authorization': [
         'Can I merge https://github.com/team/repo/pull/74? Coverage must be 100%.']})
     assert state['outcome']['status'] == 'partial'
     assert state['outcome']['reason'] == 'publication_checks_unverified'
@@ -271,37 +271,15 @@ def test_only_confirmed_scans_can_establish_zero_alerts(remote, monkeypatch):
     assert check()['criteria']['open_review_threads']['state'] == 'unknown'
 
 
-def test_coverage_threshold_detection_is_line_scoped_and_linear():
-    from popot_agents.worker.verification import _mentions_coverage_threshold
-    for accepted in ('покрытие 100%', 'coverage 85 %', 'covarage 100%', '100% покрытие'):
-        assert _mentions_coverage_threshold(accepted), accepted
-    for rejected in ('покрытие тестами', 'покрытие\n100%', 'coverage and latency'):
-        assert not _mentions_coverage_threshold(rejected), rejected
-    # User-supplied runs of the marker or of digits must not drive
-    # polynomial regex backtracking.
+@pytest.mark.parametrize('content', ['покрыти' * 20000, 'coverage ' + '9' * 20000, 'prepare' + ' ' * 40000 + 'x'],
+                         ids=['repeated', 'digits', 'whitespace'])
+def test_long_input_is_passed_without_intent_regex(content):
     started = time.monotonic()
-    assert not _mentions_coverage_threshold('покрыти' * 20000)
-    assert not _mentions_coverage_threshold('покрытие ' + '9' * 20000)
-    assert time.monotonic() - started < 5
-
-
-def test_prepare_request_detection_is_linear_in_whitespace():
-    from popot_agents.worker.verification import _prepares_pr_checks
-    for accepted in ('prepare the PR with green CI', 'prepare , this pull request with passing checks',
-                     'подготовь чтобы не было никаких падений в CI'):
-        assert _prepares_pr_checks({'content': accepted}), accepted
-    assert not _prepares_pr_checks({'content': 'prepare the release notes with green CI'})
-    started = time.monotonic()
-    assert not _prepares_pr_checks({'content': 'prepare' + ' ' * 40000 + 'x'})
+    assert criteria([content])['pr_requirements'] is None
     assert time.monotonic() - started < 5
 
 
 def test_assessment_only_accepts_valid_scoped_receipts(remote):
-    from popot_agents.worker.verification import requires_issue_check
-    assert requires_issue_check([{'role': 'user', 'content': 'не должно быть открытых issues'}])
-    assert not requires_issue_check([{'role':'system', 'content':'no issues'}])
-    assert requested_coverage([{'role':'user', 'content':'coverage 101%'}, {'role':'system'}]) is None
-    assert requested_coverage([]) is None
     assert readiness_observation([], None, None, None) is None
     report = pr.readiness('team/repo', 74, '', 'none', 0)
     args = {'repository':'team/repo', 'number':74, 'coverage_scope':'none'}
@@ -319,8 +297,9 @@ def test_current_passed_readiness_can_finish_in_harness_without_push(remote):
     helper = AgentReliabilityTests()
     args = {'repository':'team/repo', 'number':74, 'coverage_scope':'patch'}
     call = {'tool_calls': [{'id':'assessment', 'function': {'name':'pr_readiness', 'arguments':json.dumps(args)}}]}
-    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(check())):
+    with patch('popot_agents.tools.execute_tool', return_value=json.dumps(check())):
         _, state, _ = helper.run_sequence([call, helper.result()], role={'tools':['pr_readiness']}, run_context={
+            'pr_requirements': dict(INCIDENT_CONTEXT['pr_requirements'], repair=False, issues=False, coverage_scope='patch'),
             'authorization':['Can I merge https://github.com/team/repo/pull/74 with 100% coverage on changed lines?']})
     assert state['outcome']['status'] == 'completed'
 
@@ -354,7 +333,6 @@ def test_failed_and_partial_check_pages_do_not_prove_readiness():
     report = {'check_runs': [{'conclusion':'success'}], 'total_count': 2}
     receipt = observe_tool_result('bash', {'command':'gh pr checks 74'}, 'exit_code=0\n' + json.dumps(report), 'ci')
     assert receipt['status'] == 'observed'
-    assert requested_coverage([{'role':'user','content':'Can I merge this?'}]) is None
 
 
 def test_local_cli_authentication_does_not_export_secrets_to_other_tasks(monkeypatch):
@@ -427,57 +405,40 @@ INCIDENT = ('https://github.com/team/repo/pull/74 подготовь в merge ч
             'паденияй и issues и covarage 100%')
 
 
+def criteria(texts, mode='assess', scope='project'):
+    result = {'mode': mode, 'coverage_scope': scope, 'minimum_coverage': 100, 'issues': True}
+    return interpret(texts, lambda _: json.dumps({'pr': result, 'artifacts': []}))
+
+
+INCIDENT_CONTEXT = {'authorization': [INCIDENT], **criteria([INCIDENT], 'repair')}
+
+
 def test_run_preserves_merge_requirements_from_original_request():
     from popot_agents.orchestrator.workflow import WorkflowRun
     policy = {'total_seconds': 60}
     run = WorkflowRun(policy, INCIDENT)
+    run.meta.update(INCIDENT_CONTEXT)
     expected = {'repository': 'team/repo', 'pullRequest': 74, 'coverage_scope': 'project',
                 'minimum_coverage': 100, 'issues': True, 'repair': True}
     assert run.meta['pr_requirements'] == expected
     assert WorkflowRun(policy, 'Continue', previous=run.meta).meta['pr_requirements'] == expected
 
 
-def test_run_preserves_explicit_new_coverage_and_zero_issues():
-    from popot_agents.orchestrator.workflow import WorkflowRun
-
-    task = ('https://github.com/YauheniPo/popot-agents/pull/84 подготовь в merge '
-            'чтобы не было никаких падений в CI и issues 0 и new covarage 100%')
-    assert WorkflowRun({'total_seconds': 60}, task).meta['pr_requirements'] == {
-        'repository': 'yauhenipo/popot-agents', 'pullRequest': 84, 'coverage_scope': 'patch',
-        'minimum_coverage': 100, 'issues': True, 'repair': True}
-
-
 @pytest.mark.parametrize('repository,number', [('Example/Payments', 3), ('AnotherOrg/service.api', 12345)])
-def test_prepare_pr_with_acceptance_criteria_without_saying_merge(repository, number):
+def test_read_only_follow_up_revokes_repair_intent(repository, number):
     from popot_agents.orchestrator.workflow import WorkflowRun
-
-    task = (f'https://github.com/{repository}/pull/{number} подготовь чтобы не было никаких '
-            'падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем')
+    task = f'https://github.com/{repository}/pull/{number} 変更分 100% ✓'
     run = WorkflowRun({'total_seconds': 60}, task)
+    run.meta.update(criteria([task], 'repair', 'patch'))
     assert run.meta['pr_requirements'] == {
         'repository': repository.lower(), 'pullRequest': number, 'coverage_scope': 'patch',
         'minimum_coverage': 100, 'issues': True, 'repair': True}
     run.set_authorization([task, 'Только проверь, ничего не исправляй'])
-    assert run.meta['pr_requirements']['repair'] is False
-
-
-@pytest.mark.parametrize('instruction', ['подготовь описание изменений',
-    'подготовь отчёт по требованиям: 100% покрытия нового кода и issues 0'])
-def test_pr_description_or_summary_is_not_a_readiness_request(instruction):
-    from popot_agents.worker.verification import pr_requirements
-
-    task = f'https://github.com/team/repo/pull/74 {instruction}'
-    assert pr_requirements([{'role': 'user', 'content': task}]) is None
-
-
-def test_read_only_follow_up_revokes_repair_intent():
-    from popot_agents.orchestrator.workflow import WorkflowRun
-    run = WorkflowRun({'total_seconds': 60}, INCIDENT)
-    run.set_authorization([INCIDENT, 'Только проверь, ничего не исправляй'])
+    assert 'pr_requirements' not in run.meta
+    assert 'artifact_requirements' not in run.meta
+    run.meta.update(criteria(run.meta['authorization'], 'assess', 'patch'))
     assert not run.meta['pr_requirements']['repair']
     assert run.meta['pr_requirements']['minimum_coverage'] == 100
-    run.set_authorization(['Can I merge this fix? https://github.com/team/repo/pull/74'])
-    assert not run.meta['pr_requirements']['repair']
 
 
 @pytest.mark.parametrize('second_role,number,expected_calls', [
@@ -504,7 +465,7 @@ def test_parallel_pr_repairs_wait_for_the_same_implementer(second_role, number, 
         repair('first', 'backend_engineer', 'Fix CI and coverage https://github.com/team/repo/pull/74'),
         repair('second', second_role, f'https://github.com/Team/Repo/pull/{number} исправь проверки CI'),
         wait], delegate=delegate, delegation_roles=('backend_engineer', 'frontend_engineer'),
-        run_context={'run_id': 'run', 'authorization': [INCIDENT]})
+        run_context={'run_id': 'run', **INCIDENT_CONTEXT})
     assert delegate.call_count == expected_calls
     assert state['await_tasks']['session_ids'] == [sid]
     if expected_calls == 1:
@@ -527,7 +488,7 @@ def test_rephrased_assessment_uses_pending_session_after_checkpoint():
             'arguments': json.dumps({'role': 'qa_engineer', 'stage': 'pr_readiness', 'task': text})}}]}
     wait = {'tool_calls': [{'id': 'wait', 'function': {'name': 'await_tasks',
         'arguments': json.dumps({'session_ids': [sid]})}}]}
-    ctx = {'run_id': 'run', 'authorization': [INCIDENT]}
+    ctx = {'run_id': 'run', **INCIDENT_CONTEXT}
     _, state, _ = helper.run_sequence([assess('Check coverage and CI'), wait], delegate=delegate, run_context=ctx)
     _, state, bodies = helper.run_sequence([assess('Read the PR head and verify all checks'), wait],
                                             delegate=delegate, state=state, run_context=ctx)
@@ -547,9 +508,9 @@ def test_original_request_cannot_finish_with_basic_assessment(remote):
             'coverage_scope': 'none', 'minimum_coverage': 0}
     call = {'tool_calls': [{'id': 'read', 'function': {'name': 'pr_readiness', 'arguments': json.dumps(args)}}]}
     basic = pr.readiness('team/repo', 74, '', 'none', 0)
-    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(basic)):
+    with patch('popot_agents.tools.execute_tool', return_value=json.dumps(basic)):
         _, state, _ = helper.run_sequence([call, helper.result()], role={'tools': ['pr_readiness']},
-                                          run_context={'authorization': [INCIDENT]})
+                                          run_context={**INCIDENT_CONTEXT})
     assert state['outcome']['status'] == 'partial'
 
 
@@ -559,12 +520,12 @@ def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, m
     from popot_agents.worker.verification import verified_roles
     from tests.test_agent_reliability import AgentReliabilityTests
     helper = AgentReliabilityTests()
-    ctx = {'run_id': 'run', 'authorization': [INCIDENT], 'session_id': 'child',
+    ctx = {'run_id': 'run', **INCIDENT_CONTEXT, 'session_id': 'child',
            'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': SHA}
     measurement = {'percent': measured} if measured is not None else None
     with patch.object(pr, 'coverage', return_value=measurement):
         report = check('project')
-    with patch('popot_agents.worker.http_harness.execute_tool', return_value=json.dumps(report)):
+    with patch('popot_agents.tools.execute_tool', return_value=json.dumps(report)):
         _, child, bodies = helper.run_sequence([], role={'name': 'qa_engineer', 'tools': ['pr_readiness']},
                                                run_context=ctx)
     assert not bodies
@@ -579,7 +540,7 @@ def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, m
     assert not verified_roles([completed], SHA)
     _, parent, _ = helper.run_sequence([helper.result()], state={'run_id': 'run', 'messages': [{'role': 'user', 'content': INCIDENT}],
                            'outcome': {'status': 'partial'}, 'completed_delegations': {'child': completed}},
-                    run_context={'run_id': 'run', 'authorization': [INCIDENT], 'session_id': 'parent', 'root_session_id': 'parent'})
+                    run_context={'run_id': 'run', **INCIDENT_CONTEXT, 'session_id': 'parent', 'root_session_id': 'parent'})
     assert parent['outcome']['status'] == ('completed' if expected == 'passed' else 'partial')
     if expected != 'passed':
         assert f'coverage_project={expected}' in ' '.join(parent['outcome']['remaining_work'])

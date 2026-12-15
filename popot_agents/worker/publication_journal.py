@@ -44,7 +44,7 @@ def journal(operation, method='claim', *, preview=None, base=None):
         if method == 'reject':
             raise PublicationBlocked('Git refused the push. Review the failure and approve a new attempt only '
                                      'after fixing the cause.', 'publication_approval_required')
-        raise PublicationBlocked('Approve this exact publication in the AX terminal or use Approve and Continue in Sessions. '
+        raise PublicationBlocked('Approve this exact publication in the AX terminal. '
                                  'No write attempted.', 'publication_approval_required')
     if state not in {'execute', 'unknown', 'confirmed'} or (method == 'confirm' and state != 'confirmed'):
         raise PublicationBlocked('Publication journal rejected the operation. Check scope and permissions.')

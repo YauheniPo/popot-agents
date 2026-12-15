@@ -1,4 +1,4 @@
-from popot_agents.worker.http_harness import _mentions_github_url
+from popot_agents.worker.turn_result import _mentions_github_url
 
 
 def test_pull_request_link_counts_as_a_github_link():

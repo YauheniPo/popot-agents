@@ -28,7 +28,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
             return json.dumps('/workspace/.handoff/review.bundle')
 
         with patch('popot_agents.tools._file_action', side_effect=receive), \
-                patch.object(session_worker, 'run_http', return_value='must not run') as model:
+                patch.object(session_worker, 'run_session', return_value='must not run') as model:
             result = self._request({'action': 'message', 'message': 'verify', 'timeout_seconds': .01,
                                     'repository_bundle': {'revision': 'a' * 40, 'sha256': 'b' * 64}})
         model.assert_not_called()
@@ -62,7 +62,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
             self.assertEqual(actual, payload['revision'])
             return 'verified original revision'
 
-        with patch('popot_agents.tools.WORKSPACE_ROOT', child), patch.object(session_worker, 'run_http', side_effect=model):
+        with patch('popot_agents.tools.WORKSPACE_ROOT', child), patch.object(session_worker, 'run_session', side_effect=model):
             result = self._request({'action': 'message', 'message': 'verify', 'repository_bundle': payload})
             self.assertEqual(self._request({'action': 'message', 'message': 'review another revision'}).get('answer'),
                              'new assignment')
@@ -128,7 +128,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
         skills = ['productivity/handoff']
         with patch.dict(ROLE, skills=skills):
             self._serve(mode='http')
-        with patch.object(session_worker, 'run_http', return_value='done'), \
+        with patch.object(session_worker, 'run_session', return_value='done'), \
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.connect(self.socket_path)
             client.sendall(b'{"action":"message","message":"work","progress":true}\n')
@@ -161,7 +161,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
         encoded = base64.urlsafe_b64encode(json.dumps({
             'action': 'message', 'message': 'continue', 'result_details': True,
         }).encode()).decode()
-        with patch.object(session_worker, 'run_http', side_effect=timed_out) as answer:
+        with patch.object(session_worker, 'run_session', side_effect=timed_out) as answer:
             result = remote_client.call(encoded)
             answer.assert_called_once()
         self.assertEqual(result['error_type'], 'TimeoutExpired')
@@ -184,7 +184,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
                                    messages=[{'role': 'tool', 'content': 'work already done'}])
             return 'saved result'
 
-        with patch.object(session_worker, 'run_http', side_effect=answer) as run:
+        with patch.object(session_worker, 'run_session', side_effect=answer) as run:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as disconnected:
                 disconnected.connect(self.socket_path)
                 disconnected.sendall((json.dumps(request) + '\n').encode())
@@ -201,14 +201,14 @@ class ResultDetailsProtocolTests(unittest.TestCase):
 
     def test_recovery_of_unknown_request_never_starts_work(self):
         self._serve(mode='http')
-        with patch.object(session_worker, 'run_http') as run:
+        with patch.object(session_worker, 'run_session') as run:
             result = self._request({'action': 'recover', 'request_id': 'b' * 32})
         self.assertEqual(result['error_type'], 'RecoveryUnavailable')
         run.assert_not_called()
 
     def test_invalid_request_ids_are_rejected_for_message_and_recover(self):
         self._serve(mode='http')
-        with patch.object(session_worker, 'run_http') as run:
+        with patch.object(session_worker, 'run_session') as run:
             message = self._request({'action': 'message', 'message': 'work', 'request_id': 'nope'})
             recovery = self._request({'action': 'recover', 'request_id': 'nope'})
         self.assertEqual(message, {'error': 'invalid worker request ID'})
@@ -230,7 +230,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
                     'Error: receiving output stream: rpc error: code = Unavailable desc = EOF'))
             return result
 
-        with patch.object(session_worker, 'run_http', return_value='work completed') as run, \
+        with patch.object(session_worker, 'run_session', return_value='work completed') as run, \
              patch.object(runner, '_remote_command', side_effect=drop_response), \
              patch('ax_local.api.ax_runner.time.sleep'):
             result = runner.remote('task', {'action': 'message', 'message': 'publish'}, timeout=3)

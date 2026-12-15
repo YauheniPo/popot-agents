@@ -5,10 +5,16 @@ from http.client import HTTPSConnection
 import json
 import os
 import re
+import ssl
 import subprocess
 from urllib.parse import quote, urlencode
 
+from popot_agents.network import READINESS_URLS, reachable
 from popot_agents.pr_checks import ci_result, finding_count, guardian_check, guardian_status
+
+
+class OfflineRead(Exception):
+    """Stop the complete assessment instead of reporting a stale partial result."""
 
 
 def api(host, path, headers=None, body=None):
@@ -20,6 +26,12 @@ def api(host, path, headers=None, body=None):
         if response.status != 200:
             raise RuntimeError(f'{host}: HTTP {response.status}')
         return json.loads(response.read())
+    except OSError as exc:
+        if os.getenv('AX_NETWORK_WAIT') == '1' and not isinstance(exc, ssl.SSLError):
+            for name, url in READINESS_URLS.items():
+                if url == 'https://' + host and not reachable(url):
+                    raise OfflineRead(name) from None
+        raise
     finally:
         conn.close()
 
@@ -262,8 +274,12 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', args.repository) or args.number <= 0 or not 0 <= args.minimum_coverage <= 100:
         parser.error('Invalid repository, PR number or coverage threshold')
-    report = readiness(args.repository, args.number, args.sonar_project, args.coverage_scope, args.minimum_coverage,
-                       discover_sonar_project=args.discover_sonar_project)
+    try:
+        report = readiness(args.repository, args.number, args.sonar_project, args.coverage_scope, args.minimum_coverage,
+                           discover_sonar_project=args.discover_sonar_project)
+    except OfflineRead as exc:
+        print(json.dumps({'offline': exc.args[0]}))
+        return 3
     print(json.dumps(report, indent=2))
     return 0 if report['ready'] else 1
 

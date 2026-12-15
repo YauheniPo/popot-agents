@@ -10,7 +10,6 @@ from threading import Lock, Thread
 from ax_local.api.publications import approve_publication
 from popot_agents.artifacts import validate_artifacts
 from popot_agents.orchestrator.recovery import can_continue, child_action, valid_answers
-from popot_agents.workflow_config import INPUT_REASONS
 from popot_agents.progress import redact_text
 from popot_agents.runtime_config import RUNTIME
 
@@ -23,10 +22,11 @@ def _row(saved, meta, actions):
     running = meta.get('state') in {'running', 'TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING'}
     outcome = {} if running else meta.get('outcome') or {}
     workflow = meta.get('workflow') or meta
+    offline = running and workflow.get('waiting_for') == 'network'
     return {'id': saved['sessionId'], 'role': saved['role'], 'profile': saved['agent'],
             'started': workflow.get('started_at') or saved.get('createdAt'),
             'ended': workflow.get('finished_at') or meta.get('outcomeRecordedAt'),
-            'status': outcome.get('status') or meta.get('state'),
+            'status': 'waiting_for_network' if offline else outcome.get('status') or meta.get('state'),
             'reason': redact_text(str(outcome.get('reason') or meta.get('reason') or ''))[:180],
             'errors': [redact_text(e)[:240] for e in outcome.get('errors', [])[:3] if isinstance(e, str)],
             'action': actions.get(saved['sessionId']),
@@ -38,6 +38,10 @@ def _task_title(task):
     lines = redact_text(task).splitlines()
     title = next((' '.join(line.split()) for line in lines if line.strip()), '')
     return title if len(title) <= 140 else title[:139] + '…'
+
+
+def _eligible(config, meta):
+    return not config.get('_ax_cron') and not config.get('_ax_delegation') and can_continue(meta)
 
 
 def lookup(api, worker, at, artifact=None):
@@ -74,7 +78,7 @@ def lookup(api, worker, at, artifact=None):
                 validate_artifacts(files)
                 return next((f for f in files if f['sha256'] == artifact[1]), None)
         return None
-    eligible = meta is current and not config.get('_ax_cron') and can_continue(meta)
+    eligible = meta is current and _eligible(config, meta)
     actions = {}
     if eligible:
         available = api.delegation.retained_children(root) if api.delegation else set()
@@ -93,17 +97,18 @@ def lookup(api, worker, at, artifact=None):
             if last.get('role') == 'assistant':
                 answer = last['content']
         outcome = meta.get('outcome') or {}
-        waiting = outcome.get('reason') in INPUT_REASONS
+        remaining = [redact_text(text[:400]) for text in outcome.get('remaining_work', [])[:6]
+                     if isinstance(text, str)]
         return {'root': root, 'run': meta['run_id'], 'resumedFrom': meta.get('resumed_from'),
-                **({'taskTitle': _task_title(meta.get('original_task') or '')} if waiting else {}),
-                'questions': outcome.get('questions', []) if waiting else [],
+                **({'taskTitle': _task_title(meta['original_task'])} if eligible else {}),
+                'questions': outcome.get('questions', []), 'remaining': remaining,
                 'canContinue': eligible, 'publications': publications,
                 'rows': [_row(item, state, actions) for item, state in members],
                 'answer': redact_text(answer[:6000]), 'checks': _checks(api, publications)}
     tracer = getattr(api, 'tracer', None)
     return {'publications': list(ledger.get('publications', {}).values()),
             'traces': details.get('traces', {}), 'export': tracer.export_status() if tracer else None,
-            'root': root, 'run': meta['run_id'], 'current': meta is current, 'canContinue': eligible,
+            'root': root, 'run': meta['run_id'], 'current': meta is current,
             'rows': [_row(item, state, actions) for item, state in members],
             'continuedBy': current.get('run_id') if current.get('resumed_from') == meta['run_id'] else None}
 
@@ -135,7 +140,8 @@ class _Handler(StreamRequestHandler):
 class WorkflowCards(ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path, api):
+    def __init__(self, path, api, *, dashboard=False):
+        self.dashboard = dashboard
         self.api = api
         self.path = Path(path)
         self.lock = Lock()
@@ -146,8 +152,8 @@ class WorkflowCards(ThreadingUnixStreamServer):
         super().__init__(str(self.path), _Handler)
 
     def start(self):
-        # Only Cognee (uid 1000) and AX share this volume.
-        self.path.chmod(0o666)
+        # Only the read-only dashboard socket lives on the shared volume.
+        self.path.chmod(0o666 if self.dashboard else 0o600)
         Thread(target=self.serve_forever, daemon=True).start()
 
     def server_close(self):
@@ -156,11 +162,15 @@ class WorkflowCards(ThreadingUnixStreamServer):
             self.path.unlink()
 
     def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):
+        if self.dashboard and at is None:
+            return 403, {}
+        if at is not None and any(v is not None for v in (resume, approve, run, answers)):
+            return 403, {}
         if worker == 'pending' and all(v is None for v in (at, resume, artifact, approve, run, answers)):
             rows = []
             for item in self.api.store.list_chats():
                 meta = _config(item).get('_workflow') or {}
-                if can_continue(meta) and meta['outcome'].get('reason') in INPUT_REASONS:
+                if _eligible(_config(item), meta):
                     rows.append({'root': item['sessionId'], 'role': item['role'],
                                  'reason': meta['outcome']['reason'],
                                  'taskTitle': _task_title(meta['original_task'])})
@@ -170,21 +180,22 @@ class WorkflowCards(ThreadingUnixStreamServer):
         card = lookup(self.api, worker, at, artifact)
         if card is None:
             return 404, {}
-        if artifact:
+        if at is not None or artifact:
             return 200, card
         root = card['root']
-        if card['rows'][0]['reason'] == 'user_input_required' and (resume is not None or approve is not None):
-            if (at is not None or approve is not None or not valid_answers(card['questions'], answers)):
+        reason = card['rows'][0]['reason']
+        if resume is not None and reason == 'user_input_required':
+            if not valid_answers(card['questions'], answers):
                 return 409, {}
         elif answers is not None:
             return 409, {}
-        elif at is None and (approve or resume):
-            if card['rows'][0]['reason'] != 'publication_approval_required':
-                return 409, {}
+        if approve is not None and reason != 'publication_approval_required':
+            return 409, {}
+        if reason == 'publication_approval_required':
             allowed = [op for op in card['publications'] if op.get('requestedRun', card['run']) == card['run']]
-            if approve and not any(op['id'] == approve and op['state'] == 'pending_approval' for op in allowed):
+            if approve is not None and not any(op['id'] == approve and op['state'] == 'pending_approval' for op in allowed):
                 return 409, {}
-            if resume and not any(op['state'] == 'approved' for op in allowed):
+            if resume is not None and not any(op['state'] == 'approved' for op in allowed):
                 return 409, {}
         if approve is not None:
             if not card['canContinue'] or card['run'] != run or resume is not None:
@@ -207,7 +218,8 @@ class WorkflowCards(ThreadingUnixStreamServer):
 
     def _continue(self, root, run, answers=None):
         # Re-enter the normal admission path. The session lock checks run identity again.
-        connection = HTTPConnection(*self.api.server_address[:2], timeout=RUNTIME['workflow']['total_seconds'] + 60)
+        timeout = RUNTIME['workflow']['total_seconds'] + RUNTIME['timeouts']['network_wait_seconds'] + 60
+        connection = HTTPConnection(*self.api.server_address[:2], timeout=timeout)
         failed = True
         try:
             payload = {'sessionId': root, 'resumeRunId': run}

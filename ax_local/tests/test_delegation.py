@@ -1986,9 +1986,11 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(result["state"], "TASK_STATE_COMPLETED")
 
     def test_model_selected_pr_comment_followup_uses_actual_a2a(self):
+        self.enterContext(patch('popot_agents.worker.pi_session.model_contract',
+                                return_value={'pr_requirements': None, 'artifact_requirements': {}}))
         import os
         from ax_local.worker.delegation import make_tools
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         self.roles['code_reviewer'] = {'agent': 'test', 'instructions': 'review', 'tools': [],
                                        '_ax_role': 'code_reviewer', 'allowed_roles': []}
         self.roles['backend_engineer']['allowed_roles'].append('code_reviewer')
@@ -2014,9 +2016,9 @@ class DelegationTests(unittest.TestCase):
         with self.service.turn(parent, 5), \
              patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond) as parent_model, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond) as parent_model, \
              redirect_stderr(io.StringIO()):
-            answer = run_http(history, self.roles['backend_engineer'], extra_tools=tools)
+            answer = run_session(history, self.roles['backend_engineer'], extra_tools=tools)
         self.assertEqual(parent_model.call_count, 2)
         self.assertEqual(len(self.runner.chats), 1)
         child = self.runner.chats[0]

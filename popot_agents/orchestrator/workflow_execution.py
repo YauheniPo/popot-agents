@@ -24,11 +24,37 @@ def _execute_turn(execution):
         return terminal
     emit_progress('turn_started')
     execution.stage = 'worker_send'
-    result = execution.send()
+    result = _send_with_recovery(execution)
     terminal = execution.record_result(result)
     if terminal is not None:
         return terminal
     return execution.advance(result)
+
+
+def _send_with_recovery(execution):
+    """Keep the original turn and tool budget while AX parks the sandbox."""
+    spent = 0
+    while True:
+        started = time.monotonic()
+        result = execution.send(spent)
+        if not result.get('network_pause'):
+            return result
+        spent += time.monotonic() - started
+        execution.stage = 'waiting_for_network'
+        workflow = execution.workflow
+        workflow.meta.update(phase='waiting_for_network', waiting_for='network',
+                             checkpoint=execution.worker.get_checkpoint())
+        execution.save_pause()
+        ready = execution.delegation.wait_for_network(
+            execution.session_id, execution.worker, result['network_pause'])
+        workflow.meta.update(phase='executing', waiting_for=None)
+        execution.save_pause()
+        if not ready or spent >= workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
+            reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
+            detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
+            return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
+                    'remaining_work': [detail], 'errors': [], 'evidence': []}}
+        execution.stage = 'worker_send'
 
 
 def _run_turns(execution):
@@ -54,6 +80,7 @@ class _RootExecution:
     def __init__(self, server, session_id, record, message, workflow, role_config, delegation):
         self.server, self.session_id, self.record = server, session_id, record
         self.message, self.workflow, self.delegation = message, workflow, delegation
+        self.worker = record.worker
         self.config = record.role_config if role_config is None else role_config
         self.stage = 'delegation_setup'
 
@@ -99,10 +126,13 @@ class _RootExecution:
             return self.delegation.implementation_remaining(self.session_id)
         return None
 
-    def send(self):
+    def save_pause(self):
+        self.save(self.record.messages)
+
+    def send(self, spent=0):
         if not self.workflow:
             return self.record.worker.send(self.message.strip())
-        timeout = min(self.workflow.policy['turn_seconds'], self.workflow.remaining())
+        timeout = min(self.workflow.policy['turn_seconds'] - spent, self.workflow.remaining())
         implementation = self.implementation_remaining()
         if implementation is not None and implementation > 0:
             timeout = min(timeout, implementation)
@@ -293,8 +323,10 @@ def _enter_trace(scope, server, session_id, record, execution):
 def _run_root_turns(scope, execution, workflow, delegation):
     session_id = execution.session_id
     if workflow and delegation:
-        scope.enter_context(delegation.workflow(session_id, workflow.deadline,
+        run = scope.enter_context(delegation.workflow(session_id, workflow.deadline,
             max_turns=workflow.policy['max_turns'], metadata=workflow.meta))
+        if run is not None:
+            run.workflow = workflow
         execution.stage = 'waiting_for_children'
         delegation.await_children(session_id, execution.record.worker, execution.record.messages,
                                   workflow.deadline)
@@ -327,6 +359,7 @@ def _root_failure(execution, workflow, record, exc):
 class _ChildExecution:
     def __init__(self, service, job, workflow, intervention_ids):
         self.service, self.job, self.workflow = service, job, workflow
+        self.session_id, self.worker, self.delegation = job.session_id, job.chat, service
         self.intervention_ids = intervention_ids
         self.message = job.task
 
@@ -357,10 +390,15 @@ class _ChildExecution:
             for key in ('state', 'turns', 'checkpoint') if key in workflow.meta}
         self.service._save(job, 'TASK_STATE_WORKING')
 
-    def send(self):
+    def save_pause(self):
+        self.job.config['_ax_delegation']['workflow'] = {key: self.workflow.meta[key]
+            for key in ('state', 'turns', 'phase', 'waiting_for', 'checkpoint')}
+        self.service._save(self.job, 'TASK_STATE_WORKING')
+
+    def send(self, spent=0):
         timeout = self.service._remaining(self.job)
         if self.workflow:
-            timeout = min(timeout, self.workflow.policy['turn_seconds'])
+            timeout = min(timeout, self.workflow.policy['turn_seconds'] - spent)
             implementation = self.service.implementation_remaining(self.job.session_id)
             if implementation is not None:
                 timeout = min(timeout, implementation)

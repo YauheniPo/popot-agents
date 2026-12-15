@@ -95,7 +95,7 @@ def test_delegated_worker_records_required_mcp_failure_before_model_request(monk
     import pytest
 
     from popot_agents.progress import observe_progress
-    from popot_agents.worker.http_harness import run_http
+    from popot_agents.worker.pi_session import run_session
 
     parent, worker = 'a' * 16, 'b' * 16
     config = {'_ax_delegation': {'parent_session_id': parent}, 'mcpServers': {
@@ -110,9 +110,9 @@ def test_delegated_worker_records_required_mcp_failure_before_model_request(monk
     monkeypatch.setenv('HARNESS_MODEL', 'fixture')
     monkeypatch.setenv('HARNESS_CHAT_ID', worker)
     with patch('mcp.Client', return_value=client), observe_progress(span.event), \
-         patch('popot_agents.worker.http_harness.request.urlopen', side_effect=AssertionError('unexpected model call')), \
+         patch('popot_agents.worker.model_transport.request.urlopen', side_effect=AssertionError('unexpected model call')), \
          pytest.raises(RuntimeError, match='MCP server github failed during discovery'):
-        run_http('Check the PR', config, state={}, timeout_seconds=120)
+        run_session('Check the PR', config, state={}, timeout_seconds=120)
     span.finish()
     attrs = tracer.submit.call_args.args[0]['attributes']
     assert attrs['popot.worker_origin'] == 'delegation' and attrs['popot.parent_session_id'] == parent

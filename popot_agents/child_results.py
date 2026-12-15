@@ -31,69 +31,6 @@ _TOOL_RECEIPT = re.compile(
     r' \[sha256=([a-f0-9]{64})\](?: Full output: \S+)?')
 
 
-# Compatibility for same-name transfers made with ordinary filesystem tools.
-# Infer a destination only when an instruction names one path and explicitly
-# asks for an unchanged copy from a child. Native copies carry their own receipt.
-_ARTIFACT_PATH = re.compile(r'(?<![\w/.-])(?:/workspace/)?artifacts/([a-zA-Z0-9][a-zA-Z0-9._-]{0,199})(?![\w./-])')
-_COPY_ACTION = re.compile(
-    r"\b(?P<negated>not |never |don't |не )?(?:save|copy|forward|preserve|сохран(?:и|ите|ить)|"
-    r"скопир(?:уй|уйте|овать))\b", re.I)
-_CHILD_SOURCE = re.compile(r'\b(?:child|returned|полученн\w*|дочерн\w*)\b', re.I)
-_EXACT_COPY = re.compile(r'\b(?:exact|unchanged|byte[- ]for[- ]byte|verbatim|точн\w* копи\w*|без изменений|побайтно)\b', re.I)
-
-# Recognize a literal single-line deliverable, not arbitrary prose or code.
-# A child-only creation request is a parent obligation only for a requested copy.
-_LITERAL_LINE = re.compile(
-    r'(?:^|(?<=[.!?])[^\S\n]+)(?P<delegated>ask (?:it|the child) to )?'
-    r'(?:create|write) (?:the file )?[`"]?(?:/workspace/)?artifacts/(?P<name>[A-Za-z0-9][A-Za-z0-9._-]{0,199})[`"]?'
-    r'(?: in (?:your|the)(?: own)?(?: \(child\))? workspace)?'
-    r' (?:with|containing) exactly (?:the text )?'
-    r'(?:"(?P<quoted>[^"\\\r\n]+)"|`(?P<code>[^`\\\r\n]+)`|(?P<token>[\w.-]+))'
-    r' followed by (?:a single|one|a) newline(?: character)?'
-    r'(?=$|\.(?:\s|$)| \(\d+ bytes?\b|(?:,? (?:then|and) |, )verify\b)', re.I | re.M)
-
-
-def _literal_lines(messages):
-    lines = {}
-    for message in messages:
-        text = message.get('content')
-        if message.get('role') not in {'user', 'assigning_agent'} or not isinstance(text, str):
-            continue
-        # A later instruction for the same path can replace the original literal.
-        for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
-            if re.match(r'(?:replace|rewrite|change|update|delete|remove)\b', clause, re.I):
-                for path in _ARTIFACT_PATH.finditer(clause):
-                    lines.pop(path[1].removesuffix('.'), None)
-        for match in _LITERAL_LINE.finditer(text):
-            value = match['quoted'] or match['code'] or match['token']
-            lines[match['name']] = (value + '\n', bool(match['delegated']))
-    return lines
-
-
-def _exact_copy_request(clause):
-    """Return the single artifact a clause asks to copy verbatim, if any."""
-    action = _COPY_ACTION.search(clause)
-    if (not action or action['negated'] or not _CHILD_SOURCE.search(clause)
-            or not _EXACT_COPY.search(clause)):
-        return None
-    paths = {m[1] for m in _ARTIFACT_PATH.finditer(clause)}
-    return paths.pop() if len(paths) == 1 else None
-
-
-def _requested_copies(messages, exported_names):
-    for message in messages:
-        text = message.get('content')
-        if message.get('role') not in {'user', 'assigning_agent'} or not isinstance(text, str):
-            continue
-        for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
-            path = _exact_copy_request(clause)
-            if path is None:
-                continue
-            name = path if path in exported_names else path.removesuffix('.')
-            if name in exported_names:
-                yield name
-
-
 def _outage_receipt(item):
     """Identify a successful tool observation that can justify another attempt."""
     if not isinstance(item, str):
@@ -296,15 +233,15 @@ class ChildResults:
             receipt['encoding'] = artifact['encoding']
         return receipt
 
-    def handoff_errors(self, messages, exported):
+    def handoff_errors(self, requirements, exported):
         """Compare exact handoffs with this turn's verified parent export."""
         expected = dict(self.copied_artifacts)
-        exported_names = {a['name'] for _, a in self._exports() if isinstance(a.get('name'), str)}
-        literals = _literal_lines(messages)
-        for name in _requested_copies(messages, exported_names | literals.keys()):
-            expected.setdefault(name, None)
-        local_literals = {name: content for name, (content, delegated) in literals.items()
-                          if not delegated or name in expected}
+        local_literals = {}
+        for name, item in requirements.items():
+            if item.get('copy'):
+                expected.setdefault(name, None)
+            if 'literal' in item:
+                local_literals[name] = item['literal']
         for name in dict.fromkeys([*expected, *local_literals]):
             receipt = expected.get(name)
             content = local_literals.get(name)
@@ -315,15 +252,16 @@ class ChildResults:
                     yield name, f'Obtain the exact child export for {name}. {exc}'
                     continue
             if content is not None:
+                suffix = ' including its final LF' if content.endswith('\n') else ''
                 data = content.encode('utf-8')
                 digest = hashlib.sha256(data).hexdigest()
                 if receipt and receipt['sha256'] != digest:
                     yield name, (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
-                                 f'Correct the source to the requested UTF-8 literal including its final LF '
+                                 f'Correct the source to the requested UTF-8 literal{suffix} '
                                  f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
                     continue
                 if not receipt and exported.get(name, {}).get('sha256') != digest:
-                    yield name, (f'Write the requested UTF-8 literal including its final LF to artifacts/{name} '
+                    yield name, (f'Write the requested UTF-8 literal{suffix} to artifacts/{name} '
                                  f'and verify its {len(data)} bytes (SHA-256 {digest}).')
             if receipt and exported.get(name, {}).get('sha256') != receipt['sha256']:
                 method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'

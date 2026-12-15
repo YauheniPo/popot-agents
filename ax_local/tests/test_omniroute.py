@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from ax_local.api.provider_proxy import start_proxy
 from ax_local.api.server import make_server
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 class OmniRouteTests(unittest.TestCase):
@@ -77,7 +77,7 @@ class OmniRouteTests(unittest.TestCase):
         with patch.dict(os.environ, worker_env, clear=True), \
              patch('urllib.request.urlopen', side_effect=respond), \
              redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http('Calculate 2+2.', role), '4')
+            self.assertEqual(run_session('Calculate 2+2.', role), '4')
         self.assertEqual(len(upstream_calls), 2)
 
 

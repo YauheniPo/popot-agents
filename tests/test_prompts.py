@@ -92,7 +92,7 @@ class PromptConfigTests(unittest.TestCase):
     def test_runtime_exposes_selected_credential_presence_without_values(self):
         import io
         import os
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         calls = []
         def respond(req, **kwargs):
             calls.append(json.loads(req.data))
@@ -100,8 +100,8 @@ class PromptConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL':'http://test/v1','HARNESS_MODEL':'test',
                 'HARNESS_TOOL_ENV_NAMES_JSON':'["GITHUB_PERSONAL_ACCESS_TOKEN","SONAR_TOKEN"]',
                 'GITHUB_PERSONAL_ACCESS_TOKEN':'private-credential-value'},clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen',side_effect=respond):
-            run_http('inspect',{'tools':['bash'],'env_names':['GITHUB_PERSONAL_ACCESS_TOKEN','SONAR_TOKEN']})
+             patch('popot_agents.worker.model_transport.request.urlopen',side_effect=respond):
+            run_session('inspect',{'tools':['bash'],'env_names':['GITHUB_PERSONAL_ACCESS_TOKEN','SONAR_TOKEN']})
         instructions = '\n'.join(m.get('content','') for m in calls[0]['messages'] if m['role']=='system')
         self.assertIn('Runtime credential availability',instructions)
         self.assertIn('"GITHUB_PERSONAL_ACCESS_TOKEN": true',instructions)

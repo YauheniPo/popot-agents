@@ -36,9 +36,9 @@ class WorkflowStabilityTests(unittest.TestCase):
             if not minimal:
                 check['head_sha'] = new
             with self.subTest(available=available, minimal=minimal, moved=moved), \
-                 patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+                 patch('popot_agents.worker.mcp_client.discover_tools',
                        return_value={name: schema} if available else {}), \
-                 patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=read) as remote:
+                 patch('popot_agents.worker.mcp_client.call_tool', side_effect=read) as remote:
                 child = {'role': 'backend_engineer', 'session_id': 'child', 'status': 'blocked',
                          'error': 'Repository export failed', 'outcome': {'status': 'blocked', 'revision': old},
                          'observations': [{**push, 'sourceSessionId': 'child'}]}
@@ -92,7 +92,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         note = {'name': 'qa.txt', 'content': 'QA', 'sha256': hashlib.sha256(b'QA').hexdigest()}
         for dirty, remote, edited in ((0, sha, False), (1, sha, False), (0, 'a' * 40, False), (0, sha, True)):
             with self.subTest(dirty=dirty, remote=remote, edited=edited), \
-                 patch('popot_agents.worker.http_harness.export_artifacts',
+                 patch('popot_agents.worker.turn_result.export_artifacts',
                        side_effect=[ArtifactError('repository_io'), [note]]) as export:
                 local = observe_tool_result('bash', {'command': 'git rev-parse HEAD && git status --porcelain | wc -l'},
                                             f'exit_code=0\n{sha}\n{dirty}', 'local')
@@ -225,7 +225,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         role = {'name': 'backend_engineer', '_workflow_coordinator': True, 'tools': ['bash']}
         _, state, _ = helper.run_sequence([helper.result()], role=role, run_context=context)
         self.assertEqual(state['outcome']['status'], 'partial')
-        with patch('popot_agents.worker.http_harness.execute_tool',
+        with patch('popot_agents.tools.execute_tool',
                    return_value='exit_code=0\n' + revision + '\n') as execute:
             _, recovered, _ = helper.run_sequence([
                 {'tool_calls': [tool_call('head-read', 'bash', {'command': 'git rev-parse HEAD'})]},
@@ -529,7 +529,7 @@ class WorkflowStabilityTests(unittest.TestCase):
                 return result['outcome']
 
             partial = helper.result('partial', remaining=['Verify the local fix'])
-            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]) as export:
+            with patch('popot_agents.worker.turn_result.export_artifacts', return_value=[]) as export:
                 self.assertEqual(checkpoint(partial)['revision'], head)
                 completed = checkpoint(helper.result())
                 self.assertEqual(completed['status'], 'completed')
@@ -542,7 +542,7 @@ class WorkflowStabilityTests(unittest.TestCase):
             self.assertEqual(bundle_from_artifacts(outcome['artifacts'], local)['revision'], local)
 
             damaged = [{**artifact, 'sha256': '0' * 64} for artifact in outcome['artifacts']]
-            with patch('popot_agents.worker.http_harness.export_artifacts', return_value=damaged):
+            with patch('popot_agents.worker.turn_result.export_artifacts', return_value=damaged):
                 rejected = checkpoint(partial)
             self.assertEqual(rejected['reason'], 'artifact_export_failed')
             self.assertEqual(rejected['status'], 'partial')
@@ -598,9 +598,9 @@ def test_combined_test_and_push_receipt_is_scoped_and_failed_readback_degrades_c
     report = json.loads(helper.result()['content'])
     report['verification_status'] = 'passed'
     output = 'exit_code=0\n1 passed\n   aaaaaaa..bbbbbbb  HEAD -> feature\n'
-    with patch('popot_agents.worker.http_harness.execute_tool', return_value=output), \
-         patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
-         patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=RuntimeError('unavailable')) as read:
+    with patch('popot_agents.tools.execute_tool', return_value=output), \
+         patch('popot_agents.worker.mcp_client.discover_tools', return_value={name: schema}), \
+         patch('popot_agents.worker.mcp_client.call_tool', side_effect=RuntimeError('unavailable')) as read:
         _, state, _ = helper.run_sequence([
             {'tool_calls': [tool_call('publish', 'bash', {'command': 'python -m pytest -q && git push origin HEAD:feature'})]},
             {'tool_calls': [tool_call('calculation', 'calculate', {'expression': '1 + 1'})]},
@@ -621,7 +621,7 @@ def test_unscoped_git_push_is_preserved_without_starting_pr_refresh():
 
     helper = reliability.AgentReliabilityTests()
     state = {'outcome': {'status': 'partial'}}
-    with patch('popot_agents.worker.http_harness.execute_tool',
+    with patch('popot_agents.tools.execute_tool',
                return_value='exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> feature\n'):
         _, state, _ = helper.run_sequence([
             {'tool_calls': [tool_call('publish', 'bash', {'command': 'git push origin HEAD:feature'})]},
@@ -650,8 +650,8 @@ def test_pr_readback_stops_without_a_head_or_time_for_the_query():
             if budget_exhausted:
                 clock[0] = 60.0
             return {name: schema}
-        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', side_effect=discover), \
-             patch('popot_agents.worker.http_harness.mcp_client.call_tool', return_value='{}') as read:
+        with patch('popot_agents.worker.mcp_client.discover_tools', side_effect=discover), \
+             patch('popot_agents.worker.mcp_client.call_tool', return_value='{}') as read:
             model = [] if budget_exhausted else [helper.result('partial', remaining=['Recheck the head'])]
             _, state, bodies = helper.run_sequence(model, state=state, timeout=60, clock=clock,
                 role={'tools': [], 'mcpServers': {'github': {}}}, run_context={'authorization': [url]})
@@ -690,9 +690,9 @@ def test_recovery_refuses_push_when_fresh_pr_read_fails():
     name = 'mcp__github__pull_request_read'
     schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
         'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
-    with patch('popot_agents.worker.http_harness.execute_tool', return_value='exit_code=0') as execute, \
-         patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
-         patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=RuntimeError('offline')) as read:
+    with patch('popot_agents.tools.execute_tool', return_value='exit_code=0') as execute, \
+         patch('popot_agents.worker.mcp_client.discover_tools', return_value={name: schema}), \
+         patch('popot_agents.worker.mcp_client.call_tool', side_effect=RuntimeError('offline')) as read:
         helper.run_sequence([
             {'tool_calls': [tool_call('publish', 'bash', {'command': 'git push origin HEAD:feature'})]},
             helper.result('blocked', remaining=['check PR'])],

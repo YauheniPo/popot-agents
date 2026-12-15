@@ -307,7 +307,7 @@ transcript is restored in a new worker. See
 AX limits each API process to 10 created workers, including suspended sessions.
 New worker starts wait in FIFO order for up to 5400 seconds. Continuation of an
 existing worker does not acquire another slot. The shared MCP upstream budget
-is 28800 seconds to cover queueing, startup and the workflow. See
+is 115200 seconds to cover queueing, startup, the workflow and up to 24 hours of provider downtime. See
 [AX worker queue](ax_local/README.md#лимит-worker-и-очередь-запуска).
 Model requests have a socket timeout of up to 1800 seconds, bounded by the
 remaining turn time. OmniRoute applies the fallback budgets from
@@ -622,7 +622,7 @@ Each role's `skills` list selects directories relative to the repository's
 
 An omitted field or `[]` disables skills for that role. At worker startup, the
 harness loads the selected `SKILL.md` files and their Markdown references into
-the role instructions. AX uses these instructions in its HTTP harness.
+the role instructions. AX passes these instructions to the Pi session.
 The worker emits a `skills_loaded` event containing names and prompt size.
 Scripts are bundled but never executed by the loader; skills do not grant tools
 or change permissions. Unknown paths, duplicates, symlinks and oversized content
@@ -894,11 +894,20 @@ These checks validate client behavior, not a real token's validity or permission
 
 ### Harness execution loops
 
-AX workers use Pi's agent loop for all roles. The Python worker owns provider
-requests, role tools, deadlines, receipts and the AX checkpoint format. Pi
-requests completions and schedules the resulting tool calls in order through a
-private subprocess connection. A failed tool does not discard successful
-results from other calls in the same round.
+All HTTP roles use [Pi’s agent loop](popot_agents/worker/pi/bridge.mjs) and require Node.js.
+The [AX session](popot_agents/worker/pi_session.py) connects Pi to the provider,
+tool permissions and checkpoints. Pi restores the
+conversation from the AX checkpoint and handles user steering and follow-ups
+between turns. Batches of independent local `read_file` calls can run concurrently
+(up to four reads at a time). Mixed batches, writes and remote calls run in
+order. Results always retain their call order. Repeated successful inspections
+can trigger guidance while the model retains its tools and original work budget.
+The worker refreshes history after compaction. Python handles provider transport,
+permissions, deadlines, evidence and durable storage. It checks each call ID
+and name against the original response and uses the original arguments.
+A failed tool does not discard successful results from the same round.
+If the private connection breaks, the checkpoint retains completed results
+and marks undispatched calls as unexecuted.
 
 Invalid JSON/object arguments, local input validation errors, completed file or
 clone failures and MCP `isError` results are fed back to the model. The model can
@@ -981,7 +990,7 @@ recursively appended to the user-facing result.
 Requests to resume an already completed child return its previous verified result
 with `continuation_skipped=true` and an explicit notice that no new work ran.
 Fresh verification requires a new task, not continuation of a completed session.
-The HTTP harness exposes `delegate_task.scope`: `subtask` (default) keeps parent
+The AX worker exposes `delegate_task.scope`: `subtask` (default) keeps parent
 tools available; `whole_task` means the child owns every requested deliverable.
 After a valid completed child outcome with evidence and no unresolved delegated
 failures, `whole_task` blocks later calls in the same batch and switches the parent

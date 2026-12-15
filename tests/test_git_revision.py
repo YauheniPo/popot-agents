@@ -75,7 +75,7 @@ class GitRevisionTests(unittest.TestCase):
                 'name': 'bash', 'arguments': '{"command":"git rev-parse HEAD"}'}}]}
             _, state, bodies = helper.run_sequence([shell, helper.result('partial', remaining=['Run tests'])],
                                                   state=state, role=role, run_context=context,
-                                                  use_pi=state is not None, env={'PATH': os.environ['PATH']})
+                                                  env={'PATH': os.environ['PATH']})
             return state, bodies
 
         state, bodies = invoke()
@@ -98,7 +98,7 @@ class GitRevisionTests(unittest.TestCase):
         self.assertIn(local_head, str(resumed[0]['messages']))
         self.assertEqual((checkout / 'version.txt').read_text(), 'unfinished edit')
 
-    def test_repair_loop_uses_checkout_changes_even_for_opaque_shell_commands(self):
+    def test_checkout_remains_editable_after_fifteen_shell_inspections(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 
         self.git('update-ref', 'refs/pull/90/head', self.sha)
@@ -108,35 +108,96 @@ class GitRevisionTests(unittest.TestCase):
         context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
                    'pullRequest': 90, 'repair': True, 'coverage_scope': 'none',
                    'minimum_coverage': 0, 'issues': False}}
-        def run(commands, *, use_pi=False):
+        def run(commands):
             replies = [{'tool_calls': [{'id': str(i), 'function': {
                 'name': 'bash', 'arguments': json.dumps({'command': cmd})}}]} for i, cmd in enumerate(commands)]
             return helper.run_sequence([*replies, helper.result('partial', remaining=['Run tests'])],
-                role=role, run_context=context, env={'PATH': os.environ['PATH']}, use_pi=use_pi)
-
-        def warnings(requests):
-            return [(index, msg['content']) for index, body in enumerate(requests, 1)
-                    for msg in body['messages'] if msg['role'] == 'system'
-                    and 'PR repair stalled' in msg['content']]
+                role=role, run_context=context, env={'PATH': os.environ['PATH']})
 
         reads = [f"awk 'NR <= {i}' version.txt" for i in range(1, 16)]
-        _, state, requests = run(reads)
-        self.assertEqual(len(requests), 15)
-        self.assertEqual(state['outcome']['reason'], 'inspection_loop')
-        notices = warnings(requests)
-        self.assertEqual([index for index, _ in notices], [6, 11])
-        for index, notice in notices:
-            self.assertIn(f'{index - 1} of 15', notice)
-            self.assertIn('git ls-files', notice)
-            self.assertIn('blocker', notice)
-            self.assertEqual(requests[index - 1]['messages'][-1]['content'], notice)
-        _, state, requests = run([*reads[:4], 'echo changed > version.txt', *reads[:5]], use_pi=True)
-        self.assertEqual([index for index, _ in warnings(requests)], [11])
-        self.assertIn('5 of 15', warnings(requests)[0][1])
+        _, state, requests = run([*reads, 'echo edited > version.txt'])
+        self.assertEqual(len(requests), 17)
+        self.assertIn('tools', requests[15])
+        self.assertEqual(state['outcome']['reason'], 'artifact_export_failed')
+        self.assertEqual(state['outcome']['handoff_error'], 'repository_dirty')
+        self.assertEqual((self.root / 'pr-90.example.repo/version.txt').read_text(), 'edited\n')
+
+    def test_workflow_can_resume_an_inspection_checkpoint_and_apply_a_fix(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+        from tests.test_workflow import POLICY
+
+        self.git('update-ref', 'refs/pull/42/head', self.sha)
+        helper = AgentReliabilityTests()
+        workflow = WorkflowRun({**POLICY, 'max_turns': 10}, 'Repair the checkout')
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'run_id': workflow.meta['run_id'], 'target_revision': self.sha,
+                   'pr_requirements': {'repository': 'example/repo', 'pullRequest': 42, 'repair': True,
+                                       'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
+        state = {}
+
+        def step(commands):
+            workflow.begin()
+            replies = [{'tool_calls': [tool_call(str(i), 'bash', {'command': cmd})]}
+                       for i, cmd in enumerate(commands)]
+            answer, _, requests = helper.run_sequence([*replies, helper.result('partial', remaining=['Verify'])],
+                role=role, run_context=context, state=state, env={'PATH': os.environ['PATH']})
+            return workflow.record({'answer': answer, 'outcome': state['outcome']}, dict(state)), requests
+
+        reads = [f"awk 'NR <= {i}' version.txt" for i in range(1, 16)]
+        terminal, _ = step(reads)
+        self.assertIsNone(terminal)
+        self.assertEqual(state['outcome']['reason'], 'agent_reported')
+        before = state['pr_tree']
+        self.assertIn('Verify', workflow.continuation(compact=True))
+        terminal, _ = step(['echo fixed > version.txt'])
+        self.assertIsNone(terminal)
+        self.assertNotEqual(before, state['pr_tree'])
+        self.assertEqual((self.root / 'pr-42.example.repo/version.txt').read_text(), 'fixed\n')
+        for _ in range(workflow.policy['max_no_progress']):
+            terminal, _ = step(reads)
+        self.assertEqual(terminal['outcome']['reason'], 'workflow_no_progress')
+
+    def test_workspace_edits_are_only_applied_on_explicit_execution(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.git('update-ref', 'refs/pull/42/head', self.sha)
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash', 'write_file', 'run_checks'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 42, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+
+        def call(index, name='bash', **args):
+            return {'tool_calls': [{'id': str(index), 'function': {
+                'name': name, 'arguments': json.dumps(args)}}]}
+
+        def run(last):
+            script = 'echo repaired >> version.txt'
+            replies = [call(1, 'write_file', path='scratch/apply.sh', content=script),
+                       call(2, command='sh ../scratch/apply.sh && python -m pytest -q'),
+                       *[call(i, command=f"awk 'NR <= {i}' version.txt") for i in range(3, 16)],
+                       last, helper.result('partial', remaining=['Check edits'])]
+            return helper.run_sequence(replies, role=role, run_context=context, env={'PATH': os.environ['PATH']})
+
+        checkout = self.root / 'pr-42.example.repo'
+        _, state, requests = run(call(16, 'write_file', path='another.txt', content='scratch'))
+        self.assertEqual(len(requests), 17)
+        self.assertEqual(state['outcome']['reason'], 'agent_reported')
+        self.assertEqual((checkout / 'version.txt').read_text(), 'review')
+        results = {m['tool_call_id']: m['content'] for m in requests[2]['messages'] if m['role'] == 'tool'}
+        self.assertIn('../scratch/apply.sh', results['1'])
+        self.assertIn('No part of this command ran', results['2'])
+        self.assertIn('../another.txt', next(m['content'] for m in requests[-1]['messages']
+                                              if m.get('tool_call_id') == '16'))
+
+        _, state, requests = run(call(16, command='sh ../scratch/apply.sh'))
+        self.assertEqual(len(requests), 17)
         self.assertNotEqual(state['outcome']['reason'], 'inspection_loop')
-        _, state, requests = run([*reads[:-1], 'echo edited > version.txt'])
-        self.assertEqual(len(requests), 16)
-        self.assertNotEqual(state['outcome']['reason'], 'inspection_loop')
+        self.assertEqual((checkout / 'version.txt').read_text(), 'reviewrepaired\n')
 
     def test_repair_keeps_prior_inspection_visible_when_memory_leaves_little_history_space(self):
         from tests.test_agent_reliability import AgentReliabilityTests
@@ -152,8 +213,8 @@ class GitRevisionTests(unittest.TestCase):
                   'arguments': json.dumps({'command': f"printf '{name}%09000d' 1"})}}]}
                  for name in ('first', 'second')]
         memory = 'project evidence ' * 1000
-        with patch('popot_agents.worker.http_harness.TurnMemory.context', return_value=memory), \
-             patch('popot_agents.worker.http_harness.HISTORY_BUDGET_CHARS', 43000):
+        with patch('popot_agents.worker.pi_session.TurnMemory.context', return_value=memory), \
+             patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', 43000):
             _, _, requests = helper.run_sequence([*calls, helper.result('partial', remaining=['Run tests'])],
                 role=role, run_context=context, env={'PATH': os.environ['PATH']})
         sent = requests[-1]['messages']
@@ -341,8 +402,8 @@ class GitRevisionTests(unittest.TestCase):
             'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
         role = {'_ax_role': 'backend_engineer', 'tools': ['bash'], 'permissions': {'shell': True},
                 'mcpServers': {'github': {}}}
-        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={name: schema}), \
-             patch('popot_agents.worker.http_harness.mcp_client.call_tool',
+        with patch('popot_agents.worker.mcp_client.discover_tools', return_value={name: schema}), \
+             patch('popot_agents.worker.mcp_client.call_tool',
                    return_value=json.dumps({'head': {'sha': revision}})):
             for requested_pr, dirty in ((64, False), (63, False), (63, True)):
                 if dirty:

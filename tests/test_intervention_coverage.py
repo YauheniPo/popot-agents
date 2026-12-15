@@ -10,7 +10,7 @@ from unittest import mock
 
 from popot_agents.orchestrator.session_store import SessionStore
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.worker import http_harness
+from popot_agents.worker import pi_session
 
 
 class StoreInterventionEdgeTests(unittest.TestCase):
@@ -58,30 +58,30 @@ class StoreInterventionEdgeTests(unittest.TestCase):
 class PendingInterventionPollTests(unittest.TestCase):
     def test_missing_credentials_skip_polling(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(http_harness._pending_interventions(), [])
+            self.assertEqual(pi_session._pending_interventions(), [])
 
     def test_valid_entries_are_filtered(self):
         payload = {'interventions': [{'id': 'a', 'message': 'm'}, {'id': 2}, 'junk',
                                      {'id': 'b', 'message': 3}]}
         with mock.patch.dict(os.environ, {'AX_DELEGATION_URL': 'http://ax/',
                                           'AX_DELEGATION_TOKEN': 't'}), \
-                mock.patch.object(http_harness.request, 'urlopen',
+                mock.patch.object(pi_session.request, 'urlopen',
                                   return_value=io.BytesIO(json.dumps(payload).encode())):
-            self.assertEqual(http_harness._pending_interventions(), [{'id': 'a', 'message': 'm'}])
+            self.assertEqual(pi_session._pending_interventions(), [{'id': 'a', 'message': 'm'}])
 
     def test_non_list_payload_is_rejected(self):
         payload = {'interventions': 'nope'}
         with mock.patch.dict(os.environ, {'AX_DELEGATION_URL': 'http://ax',
                                           'AX_DELEGATION_TOKEN': 't'}), \
-                mock.patch.object(http_harness.request, 'urlopen',
+                mock.patch.object(pi_session.request, 'urlopen',
                                   return_value=io.BytesIO(json.dumps(payload).encode())):
-            self.assertEqual(http_harness._pending_interventions(), [])
+            self.assertEqual(pi_session._pending_interventions(), [])
 
     def test_transport_failure_is_tolerated(self):
         with mock.patch.dict(os.environ, {'AX_DELEGATION_URL': 'http://ax',
                                           'AX_DELEGATION_TOKEN': 't'}), \
-                mock.patch.object(http_harness.request, 'urlopen', side_effect=OSError('down')):
-            self.assertEqual(http_harness._pending_interventions(), [])
+                mock.patch.object(pi_session.request, 'urlopen', side_effect=OSError('down')):
+            self.assertEqual(pi_session._pending_interventions(), [])
 
 
 class InterventionsHandlerTests(unittest.TestCase):

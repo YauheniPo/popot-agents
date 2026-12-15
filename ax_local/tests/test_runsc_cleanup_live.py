@@ -20,7 +20,7 @@ class CleanupFixtureRunner(AxAgentRunner):
         manifest = super().task_manifest(chat_id, role_config)
         script = '''
 import popot_agents.worker.session_worker as worker
-worker.run_http = lambda *args, **kwargs: 'cleanup fixture'
+worker.run_session = lambda *args, **kwargs: 'cleanup fixture'
 from ax_local.worker.entrypoint import main
 main()
 '''

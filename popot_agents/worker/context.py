@@ -57,14 +57,6 @@ def _archive_notice(message):
     return message.get('role') == 'system' and (message.get('content') or '').startswith(_HISTORY_ARCHIVE)
 
 
-def without_past_reasoning(messages):
-    """Keep completed turns' calls and results, and the entire current tool exchange."""
-    boundary = next((i for i in reversed(range(len(messages))) if messages[i].get('role') == 'user'), 0)
-    return [{k: v for k, v in m.items() if k not in ('reasoning', 'reasoning_content')}
-            if i < boundary and m.get('role') == 'assistant' else m
-            for i, m in enumerate(messages)]
-
-
 def refresh_repository_handoff(messages, instructions):
     """Replace this assignment's handoff while preserving saved role and tool history."""
     for index in reversed(range(len(messages))):

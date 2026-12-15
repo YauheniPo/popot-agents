@@ -24,7 +24,13 @@ a model or change the dataset.
 The UI, `/api/v1/` gateway and agent tools use the same Cognee instance and
 user. The dashboard checks the backend through the same origin at
 `http://localhost:3001/health`. Open [Graph](http://localhost:3001/knowledge-graph)
-and select a project dataset.
+and select a project dataset. A focused canvas uses only the selected content graph.
+The operators panel still uses the workspace permissions graph. New AX documents
+carry the native `ax_memory` source. Existing AX notes are labeled from their
+metadata. Untagged graph nodes display their type when available. These fallback
+labels do not modify stored provenance or affect retrieval. The canvas hides
+archived documents and their exclusive fragments, summaries and entities.
+Use Undo decision in Memory Health to restore them and refresh the graph.
 The graph is initially empty; it appears after the first memory has finished
 indexing. Dataset processing status distinguishes queued work from a finished
 graph.
@@ -274,7 +280,10 @@ empty model response gets one bounded correction attempt; task tools and memory
 writes are never retried by that correction.
 
 Recall and capture share the existing turn deadline and have short request
-timeouts. An unavailable memory service, invalid summary or exhausted budget
+timeouts. During a persistent AX run, an unreachable Cognee API during session
+setup, recall or a status read triggers the shared [network wait](../ax_local/README.md#ax-network-wait).
+Connectivity probes carry no credentials or user text. AX does not replay
+memory capture or telemetry writes. An invalid summary or exhausted budget
 does not turn a completed task into a failure. Model-driven memory calls also
 degrade to recoverable tool errors when memory is disabled or no project is
 known; repeating these calls does not create a structural task blocker.
@@ -547,19 +556,18 @@ two scrapes and ratios remain undefined without observations. Completion
 measures turn status, not independent task verification. Context size is in
 characters because provider token usage covers the complete request.
 
-**Publication journal** lists the proposed action, repository, target and SHA.
-**Approve this revision** grants one attempt and keeps the workflow paused.
-Choose **Continue** separately to resume. Verify unknown effects on the remote.
-See [AX publication scope](../ax_local/README.md#журнал-публикаций).
+The AX workflow card is read-only. It refreshes every five seconds while
+the task runs or waits for the network. **Publication journal** lists the
+action, repository, target and SHA. Verify unknown effects on the remote.
+Use the [AX terminal](../ax_local/README.md#подтверждение-в-терминале) for
+questions, publication approvals and [manual recovery](../ax_local/README.md#продолжение-остановленного-запуска).
 
-**Continue** requests a new budget for the same authorized task and can incur
-provider charges. AX checks the selected run again under the session lock.
 The dashboard requires the local service account and a matching Cognee turn.
-Only the local web gateway can use the card routes. Continuation also checks the
-browser origin. The API and Cognee share a Unix socket on the dedicated
-`popot-workflow-cards` volume. Both Compose projects treat it as external.
-The memory and AX launchers create it if missing and reuse it in either
-startup order. AX writes the socket and Cognee mounts the volume read-only.
+Only the local web gateway can use the card routes. The shared socket accepts
+timestamped card and artifact reads. AX keeps its terminal socket private
+inside the API container. Both Compose projects treat the shared
+`popot-workflow-cards` volume as external. The launchers create it if missing
+and reuse it in either startup order. Cognee mounts the volume read-only.
 For a first start that bypasses the launchers, run
 `docker volume create popot-workflow-cards` before Compose.
 

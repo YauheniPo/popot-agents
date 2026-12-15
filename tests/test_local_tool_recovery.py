@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from popot_agents import tools
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 class LocalToolRecoveryTests(unittest.TestCase):
@@ -32,9 +32,9 @@ class LocalToolRecoveryTests(unittest.TestCase):
              patch.object(tools, 'WORKSPACE_ROOT', Path(workspace)), \
              patch.object(tools, '_run_command', return_value='exit_code=0\n',
                           side_effect=command_error) as command, \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=model_response):
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=model_response):
             self.command = command
-            return run_http('clone repository', {'tools': ['git_clone'] if allowed is None else allowed,
+            return run_session('clone repository', {'tools': ['git_clone'] if allowed is None else allowed,
                                                   'max_tool_rounds': rounds})
 
     def test_model_corrects_directory_after_rejected_call(self):

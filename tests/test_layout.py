@@ -197,11 +197,11 @@ class ProjectLayoutTests(unittest.TestCase):
 
     def test_worker_entrypoints_are_importable(self):
         from popot_agents.worker.agent_worker import run_harness
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         from popot_agents.worker.session_worker import Conversation
 
         self.assertTrue(callable(run_harness))
-        self.assertTrue(callable(run_http))
+        self.assertTrue(callable(run_session))
         self.assertTrue(callable(Conversation))
 
 

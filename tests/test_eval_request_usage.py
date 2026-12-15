@@ -91,7 +91,7 @@ class EvalRequestUsageTests(unittest.TestCase):
         self.assertEqual((metrics['prompt_tokens'], metrics['completion_tokens']), (5, 2))
 
     def test_generated_request_id_survives_secret_redaction_without_bypassing_it(self):
-        from popot_agents.worker import http_harness as harness
+        from popot_agents.worker import model_transport as harness
         from popot_agents.progress import observe_progress, format_progress
         events = []
         call = Request('http://provider.invalid')
@@ -108,10 +108,10 @@ class EvalRequestUsageTests(unittest.TestCase):
         self.assertEqual([e['request_id'] for e in events], ['b' * 32, 'b' * 32])
 
     def test_transport_failure_has_a_correlated_error_receipt(self):
-        from popot_agents.worker import http_harness as harness
+        from popot_agents.worker import model_transport as harness
         events = []
         with patch.object(harness.request, 'urlopen', side_effect=URLError('private detail')), \
-                patch.object(harness, '_trace', side_effect=lambda event, **fields: events.append({'event': event, **fields})), \
+                patch('popot_agents.progress.trace_event', side_effect=lambda event, **fields: events.append({'event': event, **fields})), \
                 patch.object(harness, 'trace_output'), patch.dict(harness.RUNTIME['model'], {'request_retries': 0}):
             with self.assertRaises(RuntimeError):
                 harness._model_request(Request('http://provider.invalid'), round_number=1,
@@ -121,12 +121,12 @@ class EvalRequestUsageTests(unittest.TestCase):
         self.assertNotIn('private detail', str(events))
 
     def test_received_response_is_traced_at_the_transport_with_its_attempt_id(self):
-        from popot_agents.worker import http_harness as harness
+        from popot_agents.worker import model_transport as harness
         events = []
         reply = {'choices': [{'message': {'content': 'done'}}]}
         call = Request('http://provider.invalid/v1/chat/completions', data=b'{}')
         with patch.object(harness.request, 'urlopen', return_value=io.BytesIO(json.dumps(reply).encode())), \
-                patch.object(harness, '_trace', side_effect=lambda event, **fields: events.append({'event': event, **fields})), \
+                patch('popot_agents.progress.trace_event', side_effect=lambda event, **fields: events.append({'event': event, **fields})), \
                 patch.object(harness, 'trace_output'):
             harness._model_request(call, round_number=1, messages=[], schemas=[], remaining_seconds=lambda: 100)
         self.assertEqual([e['event'] for e in events], ['model_request', 'model_response'])

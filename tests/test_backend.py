@@ -230,8 +230,8 @@ class BackendRoleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "internet permission"):
                 load_roles(path, load_agents(root / "agents.json"))
 
-    def test_http_harness_exposes_and_calls_only_role_selected_mcp_tools(self):
-        from popot_agents.worker.http_harness import run_http
+    def test_pi_session_exposes_and_calls_only_role_selected_mcp_tools(self):
+        from popot_agents.worker.pi_session import run_session
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import json
         import threading
@@ -268,7 +268,7 @@ class BackendRoleTests(unittest.TestCase):
                                       "HARNESS_MODEL": "test"}):
                 with patch("popot_agents.worker.mcp_client.discover_tools", return_value=discovered), \
                      patch("popot_agents.worker.mcp_client.call_tool", return_value="page text") as call:
-                    answer = run_http("fetch", {"tools": [], "mcpServers": config})
+                    answer = run_session("fetch", {"tools": [], "mcpServers": config})
         finally:
             server.shutdown()
             server.server_close()

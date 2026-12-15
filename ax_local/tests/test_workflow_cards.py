@@ -3,6 +3,7 @@ import hashlib
 import json
 import socket
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -40,7 +41,7 @@ def api(tmp_path):
 def test_turn_selection_export_and_retention(api):
     api.delegation.retained_children.return_value = {CHILD}
     card = lookup(api, CHILD, AT)
-    assert card['canContinue'] and [r['id'] for r in card['rows']] == [ROOT, CHILD]
+    assert 'canContinue' not in card and [r['id'] for r in card['rows']] == [ROOT, CHILD]
     assert card['rows'][1]['action'] == 'resume'
     assert 'private' not in str(card) and 'content' not in str(card)
     assert lookup(api, OTHER, AT) is None
@@ -57,7 +58,7 @@ def test_turn_selection_export_and_retention(api):
     api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow_runs': [saved],
                    '_workflow': {**saved, 'run_id': '2' * 32, 'started_at': '2026-01-01T00:00:00Z'}})
     historical = lookup(api, ROOT, AT)
-    assert not historical['canContinue'] and not historical['current']
+    assert 'canContinue' not in historical and not historical['current']
     assert historical['run'] == RUN
 
 
@@ -72,12 +73,13 @@ def test_socket_cannot_send_arbitrary_messages_or_replay_pending_run(api, tmp_pa
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(3)
             client.connect(path)
-            client.sendall(json.dumps({'worker': ROOT, 'at': AT, **fields}).encode() + b'\n')
+            client.sendall(json.dumps({'worker': ROOT, **fields}).encode() + b'\n')
             with client.makefile('rb') as reply:
                 return json.load(reply)
 
     try:
         assert call()[0] == 200
+        assert Path(path).stat().st_mode & 0o777 == 0o600
         assert call(resume='stale')[0] == 409
         assert call(resume=RUN, message='unexpected')[0] != 202
         with patch('ax_local.api.workflow_cards.HTTPConnection') as connect:
@@ -132,6 +134,8 @@ def test_publication_requires_exact_revision_and_survives_continue(api, tmp_path
     api.session_lock = lambda sid: nullcontext()
     meta = api.store.get(ROOT)['roleConfig']['_workflow']
     meta['publication_owner'] = CHILD
+    meta['outcome']['reason'] = 'publication_approval_required'
+    api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow': meta})
     grant = SimpleNamespace(session_id=CHILD, root_id=ROOT, role='backend_engineer',
                             config={'tools':['bash']}, run=SimpleNamespace(metadata=meta))
     op = {'action': 'push', 'repo': 'example/project', 'target': 'feature', 'sha': '1' * 40}
@@ -141,8 +145,8 @@ def test_publication_requires_exact_revision_and_survives_continue(api, tmp_path
     assert pending['state'] == 'pending_approval'
     monkeypatch.chdir(tmp_path)
     with WorkflowCards('workflow-test.sock', api) as bridge:
-        assert bridge.dispatch(ROOT, AT, approve=pending['id'], run='old')[0] == 409
-        assert bridge.dispatch(ROOT, AT, approve=pending['id'], run=RUN)[0] == 200
+        assert bridge.dispatch(ROOT, approve=pending['id'], run='old')[0] == 409
+        assert bridge.dispatch(ROOT, approve=pending['id'], run=RUN)[0] == 200
     updated = {**request, 'operation': {**op, 'sha': '2' * 40}}
     assert publication_request(api.store, grant, updated)['state'] == 'pending_approval'
     grant.run.metadata = continue_run(POLICY, meta, set()).meta
@@ -190,10 +194,10 @@ def test_terminal_card_is_current_root_only_with_checked_revision_and_safe_summa
         assert cards.dispatch(ROOT, run='bad', approve=DIGEST)[0] == 409
 
 
-def test_terminal_title_is_bounded_and_only_for_approval(api):
+def test_terminal_title_is_bounded_for_recoverable_stops(api):
     api.delegation.retained_children.return_value = set()
     config = api.store.get(ROOT)['roleConfig']
-    assert 'taskTitle' not in lookup(api, ROOT, None)
+    assert lookup(api, ROOT, None)['taskTitle'] == 'private task'
     config['_workflow']['outcome']['reason'] = 'publication_approval_required'
     config['_workflow']['original_task'] = 'д' * 141
     api.store.save(ROOT, 'fixture', [], 'planner', config)
@@ -225,3 +229,31 @@ def test_push_approval_binds_remote_base_and_rejection_to_claiming_run(api):
     with pytest.raises(ValueError):
         send('3' * 40, 'reject')
     assert send('3' * 40)['state'] == 'unknown'
+
+
+def test_dashboard_socket_is_read_only_even_without_timestamp(api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    api.delegation.retained_children.return_value = set()
+    with WorkflowCards('dashboard.sock', api, dashboard=True) as cards:
+        status, card = cards.dispatch(CHILD, AT)
+        assert status == 200 and not {'pending', 'canContinue', 'requestFailed', 'questions'} & card.keys()
+        assert cards.dispatch(CHILD, AT, artifact=[CHILD, DIGEST])[1]['content'] == 'patch'
+        assert cards.dispatch(ROOT)[0] == 403
+        assert cards.dispatch('pending')[0] == 403
+        for at in (None, AT):
+            assert cards.dispatch(ROOT, at, resume=RUN)[0] == 403
+            assert cards.dispatch(ROOT, at, run=RUN, approve=DIGEST)[0] == 403
+
+
+def test_expired_network_wait_visible_for_manual_recovery(api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = api.store.get(ROOT)['roleConfig']
+    meta = config['_workflow']
+    meta['outcome']['reason'] = 'network_wait_expired'
+    meta['networkWaitSeconds'] = 86400
+    api.store.save(ROOT, 'fixture', [], 'planner', config)
+    with WorkflowCards('terminal.sock', api) as cards:
+        rows = cards.dispatch('pending')[1]
+        assert [row['root'] for row in rows] == [ROOT]
+        assert can_continue(meta)
+        assert not continue_run(POLICY, meta, set()).meta.get('networkWaitSeconds')

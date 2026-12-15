@@ -8,7 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.worker.http_harness import _model_request
+from popot_agents.worker.model_transport import _model_request
 
 
 class NetworkRecoveryTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class NetworkRecoveryTests(unittest.TestCase):
                 if len(attempts) == 1:
                     raise HTTPError('http://model', 429, 'rate limited', {'Retry-After': hint}, io.BytesIO())
                 return io.BytesIO(b'{"choices": []}')
-            with self.subTest(hint=hint), patch('popot_agents.worker.http_harness.time.time', return_value=1000):
+            with self.subTest(hint=hint), patch('popot_agents.worker.model_transport.time.time', return_value=1000):
                 result, _, sleeps, calls = self.request(response)
                 self.assertEqual(result, {'choices': []})
                 self.assertEqual(sleeps, [delay])
@@ -67,9 +67,9 @@ class NetworkRecoveryTests(unittest.TestCase):
             calls.append((now[0], timeout))
             return response(now, timeout)
         with patch.dict(RUNTIME['model'], {'request_retries': retries, 'request_retry_window_seconds': 180}), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.time.sleep', side_effect=sleep), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=perform), \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.time.sleep', side_effect=sleep), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=perform), \
              redirect_stderr(io.StringIO()):
             try:
                 result = _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],

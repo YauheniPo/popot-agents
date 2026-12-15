@@ -1,4 +1,4 @@
-"""Small, explicit tool registry for the HTTP harness."""
+"""Small, explicit tool registry for the AX worker."""
 
 import ast
 import json
@@ -32,6 +32,10 @@ class ToolInputError(ValueError):
 
 class ToolExecutionError(RuntimeError):
     """A completed tool reported failure; inspect effects before choosing another step."""
+
+
+class ReadinessOffline(ToolExecutionError):
+    """The read-only assessment could not reach a dependency."""
 
 
 class SavedToolOutputUnavailable(ToolExecutionError):
@@ -464,7 +468,7 @@ def _evaluate(node):
 
 def execute_tool(name: str, arguments: dict, allowed: list[str],
                  *, timeout_seconds: float | None = None, check_cache: dict | None = None,
-                 checkpoint_required: bool = False) -> str:
+                 checkpoint_required: bool = False, network_recovery: bool = False) -> str:
     if name not in allowed or name not in TOOL_SCHEMAS:
         raise ValueError(f"tool is not allowed: {name}")
     if not isinstance(arguments, dict):
@@ -479,12 +483,15 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 arguments['repository'], str(arguments['number']), '--sonar-project', arguments['sonar_project'],
                 '--coverage-scope', arguments['coverage_scope'], '--minimum-coverage', str(arguments['minimum_coverage']),
                 *(['--discover-sonar-project'] if arguments.get('discover_sonar_project') else [])],
-                cwd=Path(__file__).resolve().parents[1], env={'GH_TOKEN': token, **{
+                cwd=Path(__file__).resolve().parents[1], env={'GH_TOKEN': token,
+                    **({'AX_NETWORK_WAIT': '1'} if network_recovery else {}), **{
                     k: env[k] for k in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'GITGUARDIAN_API_KEY') if k in env}},
                 capture_output=True, text=True, timeout=timeout_seconds)
             data = json.loads(result.stdout)
         except (subprocess.TimeoutExpired, KeyError, ValueError, TypeError, OSError) as exc:
             raise ToolExecutionError('PR readiness unavailable: ' + type(exc).__name__) from exc
+        if network_recovery and result.returncode == 3 and isinstance(data, dict) and data.get('offline'):
+            raise ReadinessOffline(data['offline'])
         if result.returncode not in (0, 1) or not isinstance(data, dict) or 'ready' not in data:
             raise ToolExecutionError('PR readiness could not read remote evidence')
         return result.stdout

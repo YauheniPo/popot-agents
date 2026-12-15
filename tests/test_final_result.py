@@ -240,7 +240,7 @@ class FinalResultTests(unittest.TestCase):
                 def unsupported():
                     raise HTTPError('http://fake/v1/chat/completions', status,
                                     'unsupported response_format', {}, io.BytesIO(b''))
-                with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+                with patch('popot_agents.tools.execute_tool') as execute:
                     _, state, bodies = self.run_sequence([{'content': 'not JSON'}, unsupported, self.result()])
                 self.assertEqual(len(bodies), 3)
                 self.assertEqual(bodies[1]['response_format']['type'], 'json_schema')
@@ -255,7 +255,7 @@ class FinalResultTests(unittest.TestCase):
         def unsupported():
             raise HTTPError('http://fake/v1/chat/completions', 400,
                             'unsupported response_format', {}, io.BytesIO(b''))
-        with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+        with patch('popot_agents.tools.execute_tool') as execute:
             _, state, bodies = self.run_sequence([{'content': 'not JSON'}, unsupported, unsupported, self.result()])
         self.assertEqual(len(bodies), 4)
         self.assertNotIn('response_format', bodies[-1])
@@ -264,7 +264,7 @@ class FinalResultTests(unittest.TestCase):
         execute.assert_not_called()
 
     def test_schema_does_not_accept_a_tool_shaped_report_or_repeat_tools(self):
-        with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+        with patch('popot_agents.tools.execute_tool') as execute:
             _, state, bodies = self.run_sequence([{'content': 'not JSON'},
                 {'content': '{"command":"git status"}'}])
         self.assertEqual(bodies[-1]['response_format']['type'], 'json_schema')
@@ -298,7 +298,7 @@ class FinalResultTests(unittest.TestCase):
     def test_invalid_final_checkpoint_repairs_format_without_repeating_work(self):
         _, state, _ = self.run_sequence([{'content': 'not JSON'}, {'content': 'still not JSON'}])
         self.assertEqual(state['outcome']['reason'], 'invalid_final_result')
-        with patch('popot_agents.worker.http_harness.execute_tool', return_value='4') as execute:
+        with patch('popot_agents.tools.execute_tool', return_value='4') as execute:
             _, resumed, bodies = self.run_sequence([
                 {'tool_calls': [{'id': 'repeat-tests', 'function': {
                     'name': 'calculate', 'arguments': '{"expression":"2+2"}'}}]}, self.result()], state=state)
@@ -310,7 +310,7 @@ class FinalResultTests(unittest.TestCase):
 
     def test_format_only_resume_does_not_depend_on_mcp_discovery(self):
         _, state, _ = self.run_sequence([{'content': 'not JSON'}, {'content': 'still not JSON'}])
-        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+        with patch('popot_agents.worker.mcp_client.discover_tools',
                    side_effect=RuntimeError('MCP is temporarily unavailable')) as discover:
             _, state, bodies = self.run_sequence([self.result('partial', remaining=['Verify CI'])],
                 state=state, role={'tools': ['calculate'], 'mcpServers': {'github': {}}})
@@ -423,7 +423,7 @@ class FinalResultTests(unittest.TestCase):
                    'status': 'open', 'rationale': 'Outside the assigned change'}
         valid = {**json.loads(self.result()['content']), 'findings': [finding]}
         invalid = {**valid, 'findings': [{**finding, 'scope': 'out-of-scope'}]}
-        with patch('popot_agents.worker.http_harness._trace') as trace:
+        with patch('popot_agents.progress.trace_event') as trace:
             _, state, bodies = self.run_sequence([
                 {'content': json.dumps(invalid)}, {'content': json.dumps(valid)}])
         self.assertEqual(len(bodies), 2)
@@ -629,7 +629,7 @@ class FinalResultTests(unittest.TestCase):
         self.assertIn('4', answer)
 
     def test_final_response_diagnostics_identify_schema_error_without_content(self):
-        with patch('popot_agents.worker.http_harness._trace') as trace:
+        with patch('popot_agents.progress.trace_event') as trace:
             _, state, _ = self.run_sequence([{'content': '{}'}, {'content': 'bad'}])
         events = [c.kwargs for c in trace.call_args_list if c.args[0] == 'final_result_invalid']
         self.assertEqual(len(events), 2)
@@ -648,7 +648,7 @@ class FinalResultTests(unittest.TestCase):
         answer = 'Проверено:\n| check | result |\n| tests | PASS |\r\n\tExit 0'
         report = self.result(answer=answer)['content']
         report = report.replace('\\n', '\n').replace('\\r', '\r').replace('\\t', '\t')
-        with patch('popot_agents.worker.http_harness._trace') as trace:
+        with patch('popot_agents.progress.trace_event') as trace:
             actual, state, bodies = self.run_sequence([{'content': report}, self.result(answer=answer)])
         self.assertEqual(actual, answer)
         self.assertEqual(state['outcome']['status'], 'completed')

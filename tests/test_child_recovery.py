@@ -1,7 +1,6 @@
 import json
 import unittest
-from unittest.mock import Mock
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests import test_agent_reliability as reliability
 
@@ -28,7 +27,7 @@ class ChildRecoveryTests(unittest.TestCase):
                     fn['arguments'] = fn['arguments'].replace('qa_engineer', role)
                     call['tool_calls'][0]['id'] = f'resume{index}'
                     calls.append(call)
-                with patch('popot_agents.worker.http_harness._pending_interventions',
+                with patch('popot_agents.worker.pi_session._pending_interventions',
                            side_effect=[[first]] + [updates] * 6):
                     _, state, _ = self.run_sequence(calls, delegate=delegate, state=state,
                                                     delegation_roles=(role,))
@@ -58,6 +57,74 @@ class ChildRecoveryTests(unittest.TestCase):
         delegate.assert_called_once()
         self.assertEqual(delegate.call_args.args[0]['_scope_revision'], revision)
         self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_explicit_correction_can_resume_implementation_at_reported_revision(self):
+        role = 'backend_engineer'
+        state = self.checkpoint('workflow_no_progress', role)
+        child = state['failed_delegations'][0][1]
+        child['target_revision'] = child['outcome']['revision'] = 'b' * 40
+        call = self.continuation()
+        call['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': role, 'session_id': child['session_id'], 'stage': 'subtask',
+            'scope': 'subtask', 'work_key': 'fix-parser', 'task': 'Correct the parser and test it'})
+        delegate = Mock(return_value=self.completed().replace('qa_engineer', role))
+        _, state, _ = self.run_sequence([call, self.result()], delegate=delegate, state=state,
+                                        delegation_roles=(role,))
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], child['session_id'])
+        self.assertEqual(state['child_recoveries'], {child['session_id']: 1})
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_stalled_correction_requires_a_changed_assignment_in_the_same_workspace(self):
+        role = 'frontend_engineer'
+        revision = 'b' * 40
+        for case in ('same_task', 'spent', 'conflicting_target', 'conflicting_report',
+                     'only_reported', 'invalid_revision', 'other_loop'):
+            with self.subTest(case=case):
+                state = self.checkpoint('workflow_no_progress', role)
+                key, child = state['failed_delegations'][0]
+                key[1] = 'verify layout\nTarget revision: ' + revision
+                child['target_revision'] = child['outcome']['revision'] = revision
+                args = {'role': role, 'task': 'Correct the layout', 'session_id': child['session_id']}
+                if case == 'same_task':
+                    args['task'] = ' verify\n layout '
+                elif case == 'spent':
+                    state['child_recoveries'] = {child['session_id']: 1}
+                elif case == 'conflicting_target':
+                    args['revision'] = 'c' * 40
+                elif case == 'conflicting_report':
+                    child['outcome']['revision'] = 'c' * 40
+                elif case == 'only_reported':
+                    del child['target_revision']
+                elif case == 'invalid_revision':
+                    child['target_revision'] = child['outcome']['revision'] = 'short'
+                elif case == 'other_loop':
+                    child['outcome']['reason'] = 'inspection_loop'
+                call = self.continuation()
+                call['tool_calls'][0]['function']['arguments'] = json.dumps(args)
+                delegate = Mock()
+                _, state, _ = self.run_sequence([call], delegate=delegate, state=state,
+                                                delegation_roles=(role,))
+                delegate.assert_not_called()
+                self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+
+    def test_scoped_correction_suggests_missing_id_before_dispatch(self):
+        role = 'frontend_engineer'
+        state = self.checkpoint('workflow_no_progress', role)
+        child = state['failed_delegations'][0][1]
+        child['target_revision'] = child['outcome']['revision'] = 'b' * 40
+        args = {'role': role, 'task': 'Correct the layout'}
+        calls = [{'tool_calls': [{'id': name, 'function': {
+            'name': 'delegate_task', 'arguments': json.dumps(arguments)}}]}
+            for name, arguments in [('fresh', args), ('resume', dict(args, session_id=child['session_id']))]]
+        delegate = Mock(return_value=self.completed().replace('qa_engineer', role))
+        _, state, bodies = self.run_sequence([*calls, self.result()], delegate=delegate, state=state,
+                                             delegation_roles=(role,))
+        hint = json.loads(bodies[1]['messages'][-1]['content'])
+        self.assertEqual(hint['code'], 'child_continuation_required')
+        self.assertEqual(hint['required_arguments'], {'role': role, 'session_id': child['session_id']})
+        delegate.assert_called_once()
+        self.assertEqual(state['child_recoveries'], {child['session_id']: 1})
 
     def test_denied_backend_loop_cannot_be_retried_by_omitting_session_id(self):
         role = 'backend_engineer'
@@ -113,6 +180,44 @@ class ChildRecoveryTests(unittest.TestCase):
         delegate.assert_called_once()
         self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
         self.assertEqual(state['child_recoveries'], {'a' * 16: 1})
+
+    def test_dirty_handoff_gets_one_same_session_recovery_within_existing_limit(self):
+        sid = 'a' * 16
+        role = 'backend_engineer'
+        state = self.checkpoint('inspection_loop', role)
+        state['child_recoveries'] = {sid: 2}
+        child = state['failed_delegations'][0][1]
+        child['outcome']['handoff_error'] = 'repository_dirty'
+        delegate = Mock(return_value=json.dumps({
+            'sessionId': sid, 'role': role, 'state': 'TASK_STATE_COMPLETED',
+            'outcome': child['outcome'], 'resumable': True, 'answer': 'Still blocked'}))
+
+        def resume():
+            return {'tool_calls': [{'id': 'save', 'function': {'name': 'delegate_task',
+                'arguments': json.dumps({'role': role, 'session_id': sid, 'task': 'Finish the edits'})}}]}
+
+        _, state, _ = self.run_sequence([resume(), self.result('partial', remaining=['Check edits'])],
+            delegate=delegate, state=state, delegation_roles=(role,))
+        delegate.assert_called_once()
+        self.assertEqual(delegate.call_args.args[0]['session_id'], sid)
+        self.assertIn('local checkpoint', delegate.call_args.args[0]['task'])
+        self.assertEqual(state['child_recoveries'], {sid: 3})
+        _, state, _ = self.run_sequence([resume()], delegate=delegate, state=state, delegation_roles=(role,))
+        delegate.assert_called_once()
+        self.assertEqual(state['outcome']['reason'], 'delegated_task_blocked')
+
+    def test_dirty_handoff_cannot_override_recovery_limit(self):
+        state = self.checkpoint('inspection_loop', 'backend_engineer')
+        state['child_recoveries'] = {'a' * 16: 4}
+        state['failed_delegations'][0][1]['outcome']['handoff_error'] = 'repository_dirty'
+        delegate = Mock()
+        call = self.continuation()
+        fn = call['tool_calls'][0]['function']
+        fn['arguments'] = fn['arguments'].replace('qa_engineer', 'backend_engineer')
+        _, state, _ = self.run_sequence([call], delegate=delegate, state=state,
+                                        delegation_roles=('backend_engineer',))
+        delegate.assert_not_called()
+        self.assertIn('recovery limit reached', state['outcome']['errors'][0])
 
     def dependency_continuation(self, dependencies=None):
         return {'tool_calls': [{'id': 'continue-by-dependency', 'function': {
@@ -201,6 +306,9 @@ class ChildRecoveryTests(unittest.TestCase):
         self.assertEqual(state['outcome']['status'], 'completed')
         self.assertEqual(len(state['resolved_delegations']), 1)
         self.assertTrue(bodies[1].get('tools'))
+        for body in bodies[1:]:
+            self.assertEqual(sum(m.get('content', '').startswith('The proposed answer is incomplete.')
+                                 for m in body['messages'] if m['role'] == 'system'), 1)
 
     def test_partial_recovery_guidance_is_bounded_when_the_model_does_not_act(self):
         delegate = Mock()
@@ -247,7 +355,7 @@ class ChildRecoveryTests(unittest.TestCase):
         call['tool_calls'][0]['function']['arguments'] = json.dumps({
             'role': 'qa_engineer', 'stage': 'subtask', 'task': 'Run the one failed CI test again'})
         delegate = Mock(return_value=self.completed(revision))
-        with patch('popot_agents.worker.http_harness.acceptance_revision', return_value=revision):
+        with patch('popot_agents.worker.pi_session.acceptance_revision', return_value=revision):
             self.run_sequence([call, self.result()], delegate=delegate, state=state)
         delegate.assert_called_once()
         self.assertEqual(delegate.call_args.args[0]['session_id'], 'a' * 16)
@@ -279,6 +387,7 @@ class ChildRecoveryTests(unittest.TestCase):
     def test_final_fallback_after_503_yields_for_recovery_in_the_same_child(self):
         import io
         from urllib.error import HTTPError
+
         from popot_agents.runtime_config import RUNTIME
 
         def unavailable():
@@ -286,7 +395,7 @@ class ChildRecoveryTests(unittest.TestCase):
 
         delegate = Mock(return_value=self.completed())
         with patch.dict(RUNTIME['model'], request_retries=1), \
-                patch('popot_agents.worker.http_harness.time.sleep'):
+                patch('popot_agents.worker.model_transport.time.sleep'):
             _, state, bodies = self.run_sequence([unavailable, unavailable,
                 self.result('partial', remaining=['Preserve local changes and verify tests'])],
                 delegate=delegate, state=self.outage_checkpoint())
@@ -718,7 +827,11 @@ class ChildRecoveryTests(unittest.TestCase):
 
 
 def test_outage_recovery_handles_legacy_or_malformed_receipts():
-    from popot_agents.child_results import ChildResults, _outage_receipts, child_recovery_allowed
+    from popot_agents.child_results import (
+        ChildResults,
+        _outage_receipts,
+        child_recovery_allowed,
+    )
     assert not _outage_receipts({})
     read = ChildRecoveryTests.tool_receipt('call', 'a')
     assert not _outage_receipts({'evidence': [None, read.replace('mcp__github__get_file_contents', 'await_tasks')]})

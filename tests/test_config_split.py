@@ -32,7 +32,7 @@ class ConfigSplitTests(unittest.TestCase):
 
     def test_shared_services_do_not_load_backend_configs(self):
         self.run_python('''
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 from popot_agents.mcp_server import MAX_LOG_BODY_BYTES
 from popot_agents.orchestrator.session_store import SessionStore
 ''', POPOT_AX_CONFIG='/missing/ax.json')

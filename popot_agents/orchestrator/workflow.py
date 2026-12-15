@@ -5,7 +5,6 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from popot_agents.worker.verification import pr_requirements
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import redact_text
 from popot_agents.work_evidence import pr_progress_keys, tool_progress_receipt
@@ -62,8 +61,9 @@ class WorkflowRun:
         self.deadline = time.monotonic() + max(0, self.meta['deadlineAt'] - time.time())
 
     def set_authorization(self, messages):
-        if messages != self.meta.get('authorization') or 'pr_requirements' not in self.meta:
-            self.meta['pr_requirements'] = pr_requirements([{'role': 'user', 'content': text} for text in messages])
+        if messages != self.meta.get('authorization'):
+            self.meta.pop('pr_requirements', None)
+            self.meta.pop('artifact_requirements', None)
         self.meta['authorization'] = messages
 
     def remaining(self):
@@ -158,7 +158,7 @@ class WorkflowRun:
                 **prior, 'questions': questions, 'remaining_work': prompts}}, 'user_input_required')
         if block := self.meta.get('publicationBlock'):
             self.meta.update(awaiting_children=False, waiting_for=None)
-            instruction = ('Approve the exact revision in the AX terminal or use Approve and Continue in Sessions.'
+            instruction = ('Approve the exact revision in the AX terminal.'
                            if block['reason'] == 'publication_approval_required'
                            else 'Verify the remote effect before continuing. Do not replay the write.')
             detail = f"Child session {block['session']}. {instruction}"

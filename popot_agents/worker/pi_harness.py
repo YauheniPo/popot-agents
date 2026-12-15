@@ -1,4 +1,4 @@
-"""Drive the worker's policy steps through Pi's agent loop."""
+"""Private Pi transport. Only the worker can reach providers and execute tools."""
 
 import json
 import os
@@ -8,21 +8,37 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 
 _BRIDGE = Path(__file__).with_name('pi') / 'bridge.mjs'
+_NODE = shutil.which('node')
 _IPC_TIMEOUT = 10
+_MAX_FRAME = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True)
 class ModelRequest:
-    on_interruption: Callable[[str], str]
+    model: str
+    schemas: list
+    history: list
+    guidance: list
+    final: bool
+    strip_reasoning: bool
+    compacted: bool
+
+    def frame(self, committed):
+        reset = self.compacted or not committed or committed > len(self.history)
+        return {'model': self.model, 'tools': [s['function'] for s in self.schemas],
+                'history' if reset else 'append': self.history if reset else self.history[committed:],
+                'guidance': self.guidance, 'final': self.final, 'stripReasoning': self.strip_reasoning}
 
 
 @dataclass(frozen=True)
 class ModelReply:
-    tool_count: int
+    message: dict
+    finish_reason: str | None
+    usage: dict | None
+    parallel: bool = False
 
 
 class _BridgeError(RuntimeError):
@@ -31,92 +47,121 @@ class _BridgeError(RuntimeError):
 
 def _read(stream):
     try:
-        line = stream.readline(256)
+        line = stream.readline(_MAX_FRAME)
         if not line.endswith(b'\n'):
             raise _BridgeError('Pi stopped responding before the turn settled')
-        return json.loads(line)
+        command = json.loads(line)
+        if not isinstance(command, dict):
+            raise _BridgeError('Invalid Pi command')
+        return command
     except (OSError, ValueError) as exc:
         raise _BridgeError('Pi command could not be read') from exc
 
 
 def _send(connection, payload):
     try:
-        connection.sendall(json.dumps(payload).encode() + b'\n')
-    except OSError as exc:
+        connection.sendall(json.dumps(payload, allow_nan=False).encode() + b'\n')
+    except (OSError, ValueError) as exc:
         raise _BridgeError('Pi response could not be delivered') from exc
 
 
-def _drive(steps, first, connection, deadline):
-    pending = 0
-    expected = 'round'
-    step = first
+def _tool_commands(stream, pending, parallel):
+    # Pi invokes an entire parallel batch before consuming any results.
+    # Validate all its callbacks before allowing any speculative local read.
+    commands = []
+    for call in reversed(pending):
+        command = _read(stream)
+        if (command.get('action') != 'tool' or command.get('id') != call['id']
+                or command.get('name') != call['function']['name']
+                or parallel and command.get('rejected') is not False):
+            raise _BridgeError('Pi requested an unexpected tool')
+        commands.append(command)
+        if not parallel:
+            break
+    return list(reversed(commands))
+
+
+def _drive(turn, connection, deadline):
+    number = committed = 0
+    expected = 'prepare'
+    current = None
+    pending = []
+    commands = []
+    parallel = False
     with connection.makefile('rb') as stream:
         while True:
             connection.settimeout(max(0.1, min(_IPC_TIMEOUT, deadline - time.monotonic())))
-            command = _read(stream)
-            if command != expected:
+            if expected == 'tool' and not commands:
+                commands = _tool_commands(stream, pending, parallel)
+            command = commands.pop() if commands else _read(stream)
+            action = command.get('action')
+            if action != expected:
                 raise _BridgeError('Pi requested an action out of order')
             try:
-                # Fetch the next step only after Pi requests it; pending writes
-                # must never be driven again after a broken connection.
-                result = step if step is not None else next(steps)
+                if action == 'prepare':
+                    number += 1
+                    current = turn(number)
+                    result = next(current)
+                elif action == 'model':
+                    if not isinstance(command.get('messages'), list):
+                        raise _BridgeError('Pi omitted the model context')
+                    result = current.send(command['messages'])
+                elif action == 'tool':
+                    # Authorize the original provider payload, never input supplied
+                    # or coerced by the bridge. Consume this call exactly once.
+                    call = pending.pop()
+                    result = current.send((call, command.get('rejected') is not False))
+                else:
+                    result = current.send(None)
             except StopIteration as completed:
-                # The worker already committed its outcome. A lost shutdown
-                # notification cannot invalidate it or justify replay.
+                if completed.value is None and action == 'finish':
+                    expected = 'prepare'
+                    _send(connection, {'settled': True})
+                    continue
+                # A lost shutdown notification cannot invalidate a saved result.
                 try:
                     _send(connection, {'done': True})
                 except _BridgeError:
-                    pass
+                    connection.close()
                 return completed.value
-            step = None
-            if command == 'round' and isinstance(result, ModelRequest):
+            if isinstance(result, ModelRequest):
                 expected = 'model'
-                _send(connection, {'ready': True})
-            elif command == 'model' and isinstance(result, ModelReply):
-                pending = result.tool_count
-                expected = 'tool' if pending else 'round'
-                _send(connection, {'toolCount': pending})
-            elif command == 'tool' and isinstance(result, str):
-                pending -= 1
-                if not pending:
-                    expected = 'round'
+                _send(connection, result.frame(committed))
+                committed = len(result.history)
+            elif isinstance(result, ModelReply):
+                pending = list(reversed(result.message.get('tool_calls') or []))
+                expected = 'tool' if pending else 'finish'
+                parallel = result.parallel
+                committed += 1 + len(pending)
+                _send(connection, {'message': result.message, 'finishReason': result.finish_reason,
+                                   'usage': result.usage, 'parallel': parallel})
+            elif action == 'tool' and isinstance(result, str):
+                expected = 'tool' if pending else 'finish'
                 _send(connection, {'output': result})
             else:
                 raise _BridgeError('Pi and the worker disagreed on the next action')
 
 
-def run_pi(steps, deadline):
+def run_pi(turn, deadline, on_interruption):
     try:
-        first = next(steps)
-    except StopIteration as completed:
-        # Some AX roles resolve a scoped verification directly in the worker.
-        return completed.value
-
-    try:
-        node = shutil.which('node')
-        if not node:
+        if not _NODE:
             raise _BridgeError('Pi requires Node.js in the worker image')
         connection, child = socket.socketpair()
         with connection, child:
             try:
-                # Fixed source and minimal environment. Node never discovers
-                # workspace extensions or receives provider/role credentials.
-                process = subprocess.Popen([node, str(_BRIDGE)], cwd=_BRIDGE.parent,
+                process = subprocess.Popen([_NODE, str(_BRIDGE)], cwd=_BRIDGE.parent,
                     env={'PATH': os.defpath}, stdin=child, stdout=child, stderr=subprocess.DEVNULL)
             except OSError as exc:
                 raise _BridgeError('Pi process could not start') from exc
             child.close()
             try:
-                answer = _drive(steps, first, connection, deadline)
+                return _drive(turn, connection, deadline)
+            finally:
+                connection.close()
                 try:
                     process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    pass
-                return answer
-            finally:
-                process.kill()
-                process.wait()
+                    process.kill()
+                    process.wait()
     except _BridgeError as exc:
-        return first.on_interruption(str(exc))
-    finally:
-        steps.close()
+        return on_interruption(str(exc))

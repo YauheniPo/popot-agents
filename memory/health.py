@@ -165,6 +165,11 @@ class HealthStore:
         return {'dataset': dataset, 'project': project, 'items': items,
                 'counts': dict(Counter(r['status'] for r in rows.values()))}
 
+    def archived(self, owner, dataset):
+        with self.db() as db:
+            return [doc for doc, row in self._current(db, owner, dataset).items()
+                    if row['status'] == 'archived']
+
     def history(self, owner, dataset, doc):
         with self.db() as db:
             return [dict(row) for row in db.execute(

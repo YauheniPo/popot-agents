@@ -23,7 +23,7 @@ FIELDS = {
     "sessions": {"default_idle_seconds", "retention_days", "prune_interval_seconds"},
     "timeouts": {"model_request_seconds", "mcp_discovery_seconds", "mcp_tool_seconds",
                  "mcp_http_seconds", "mcp_sse_read_seconds",
-                 "mcp_upstream_seconds", "tool_command_seconds", "git_clone_seconds",
+                 "mcp_upstream_seconds", "network_wait_seconds", "tool_command_seconds", "git_clone_seconds",
                  "file_action_seconds", "file_download_seconds", "postgres_connect_seconds",
                  "turn_seconds", "max_turn_seconds", "min_turn_seconds", "turn_response_margin_seconds"},
     "workflow": {"max_turns", "total_seconds", "turn_seconds", "max_no_progress", "max_concurrent", "verification_reserve_seconds", "max_child_recoveries"},
@@ -162,6 +162,8 @@ def _validate_field_value(field, value, settings):
         return _validate_model_field(field, value, settings)
     if field in {"timeouts.turn_seconds", "timeouts.max_turn_seconds", "timeouts.turn_response_margin_seconds"}:
         return type(value) is int and value > 0
+    if field == "timeouts.network_wait_seconds":
+        return type(value) is int and 0 < value <= 86400
     if field.split(".")[0] == "timeouts" or field == "mcp.discovery_backoff_seconds":
         return type(value) in (int, float) and math.isfinite(value) and value > 0
     return type(value) is int and value > 0
@@ -190,6 +192,9 @@ def load_runtime_config(path: str | Path | None = None) -> dict:
     if settings["limits"]["socket_message_bytes"] <= max(
             settings["limits"]["history_bytes"], settings["limits"]["request_bytes"]) + 1024:
         raise ValueError("runtime config limits.socket_message_bytes must exceed history_bytes and request_bytes")
+    required_seconds = settings["timeouts"]["network_wait_seconds"] + settings["workflow"]["total_seconds"]
+    if settings["timeouts"]["mcp_upstream_seconds"] < required_seconds:
+        raise ValueError("MCP upstream timeout must cover workflow and network wait")
     if settings["timeouts"]["turn_seconds"] > settings["timeouts"]["max_turn_seconds"]:
         raise ValueError("runtime config timeouts.turn_seconds must not exceed role timeout cap")
     if settings['timeouts']['min_turn_seconds'] >= settings['timeouts']['turn_seconds']:
