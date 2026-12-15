@@ -394,6 +394,7 @@ class TurnMemory:
 
     def save(self, result: dict, *, task_status: str = 'completed') -> int:
         accepted = []
+        seen = set()
         items = result.get('memories', [])
         if not isinstance(items, list):
             return 0
@@ -408,12 +409,17 @@ class TurnMemory:
                     or not quote.strip() or len(quote) > MEMORY["quote_chars"] or quote not in self.evidence[source]
                     or (source == 'user' and kind not in {'decision', 'constraint'})):
                 continue
+            if task_status != 'completed' and source != 'user' and kind not in {'fix', 'failure'}:
+                continue
             provenance = self.evidence_sources[source]
             if provenance['source_type'] == 'analysis' or (provenance['source_type'] == 'error' and kind != 'failure'):
                 continue
             clean_text, clean_quote = scrub(text), scrub(quote)
             if '[REDACTED]' in clean_text or '[REDACTED]' in clean_quote:
                 continue
+            if clean_text.strip() in seen:
+                continue
+            seen.add(clean_text.strip())
             accepted.append({'kind': kind, 'text': clean_text, 'source': source,
                              'evidence_quote': clean_quote, 'provenance': provenance})
         if accepted:

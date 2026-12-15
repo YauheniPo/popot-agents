@@ -1809,7 +1809,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertLessEqual(len(submitted['task']), RUNTIME['limits']['message_chars'])
         self.assertEqual(state['failed_delegations'], [])
 
-    def test_implementation_routes_full_suite_through_checkpoint_checks(self):
+    def test_implementation_can_run_full_suite_with_either_tool(self):
         def call(name, arguments):
             return {'tool_calls': [{'id': name, 'function': {
                 'name': name, 'arguments': json.dumps(arguments)}}]}
@@ -1817,18 +1817,16 @@ class AgentReliabilityTests(unittest.TestCase):
         full = ['python', '-m', 'coverage', 'run', '-m', 'pytest', '-q']
         with patch('popot_agents.worker.turn_request.read_repository_context', return_value=None), \
              patch('popot_agents.tools.execute_tool', return_value='{}') as execute:
-            _, _, bodies = self.run_sequence([
+            self.run_sequence([
                 call('bash', {'command': 'cd repo && ' + ' '.join(full)}),
                 call('run_checks', {'directory': 'repo', 'command': full}),
                 self.result('partial', remaining=['Verify the commit'])],
                 role={'_ax_role': 'backend_engineer', 'tools': ['bash', 'run_checks'],
                       'permissions': {'shell': True}}, run_context={'authorization': ['Fix the tests.']})
-        error = json.loads(next(message['content'] for message in bodies[1]['messages']
-                                if message.get('tool_call_id') == 'bash'))
-        self.assertIn('Use run_checks', error['error'])
-        execute.assert_called_once()
-        self.assertEqual(execute.call_args.args[0], 'run_checks')
-        self.assertTrue(execute.call_args.kwargs['checkpoint_required'])
+        self.assertEqual([c.args[:2] for c in execute.call_args_list], [
+            ('bash', {'command': 'cd repo && ' + ' '.join(full)}),
+            ('run_checks', {'directory': 'repo', 'command': full}),
+        ])
 
     def test_terminal_worker_failure_does_not_repeat_coordinator_turn(self):
         from unittest.mock import Mock

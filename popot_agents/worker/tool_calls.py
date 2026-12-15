@@ -25,12 +25,10 @@ from popot_agents.tools import (
 )
 from popot_agents.work_evidence import (
     comparable_tool_output,
-    executed_commands,
     observe_tool_result,
 )
 
 from . import child_tasks, mcp_client, turn_result
-from .checks import full_pytest
 from .child_tasks import _LOOP_REASONS, _ChildRecoveryDenied
 from .context import model_tool_output
 from .delegation_policy import check_publication_owner
@@ -292,11 +290,6 @@ class ToolBatch:
                     and same_clone_origin(call.arguments['url'], 'https://github.com/' + session.checkout['repository'])):
                 call.arguments['commit_sha'] = session.checkout['pr_head_at_setup']
             check_publication_owner(call.name, call.arguments, session.run_context, needs_readback=session.needs_readback)
-            if session.checkpoint_checks and call.name == 'bash' and any(
-                    full_pytest(command) for command in executed_commands(call.arguments.get('command'))):
-                raise ToolInputError('No part of this command ran. Submit any intended edit separately. '
-                                     'Use run_checks for full pytest runs after committing intended changes '
-                                     'locally. Run focused tests while repairing a failure.')
             if session.tool_seconds() <= 0:
                 raise ToolInputError('Tool not executed: time reserved for the final answer.')
             progress.trace_event("tool_call", round=self.round_number, name=call.name,
@@ -484,7 +477,7 @@ class ToolBatch:
                                         network_recovery=True)
         elif call.name == 'run_checks':
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds(),
-                                  check_cache=session.check_cache, checkpoint_required=session.checkpoint_checks)
+                                        check_cache=session.check_cache)
         else:
             output = (self.futures[call.call_id].result() if self.reads else
                       tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds()))

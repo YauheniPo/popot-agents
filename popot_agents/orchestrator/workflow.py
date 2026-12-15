@@ -205,6 +205,9 @@ class WorkflowRun:
                 'outcome': outcome}
 
     def continuation(self, *, compact=False):
+        outcome = self.meta['outcome']
+        checkpoint = self.meta.get('checkpoint') or {}
+        repair = checkpoint.get('pr_repair') and outcome.get('reason') == 'work_budget_exhausted'
         prefix = (_turn_prefix(self) +
                   f'{max(0, self.policy["max_turns"] - self.meta["turns"])} coordinator turns remain; '
                   f'{int(self.remaining())} seconds remain before the workflow deadline.\n' +
@@ -213,13 +216,16 @@ class WorkflowRun:
                   'before any write. Finish missing review/QA and read back requested publication/CI results. '
                   'Use ask_user when available for unresolved user decisions. Do not ask again for answered '
                   'questions. Return blocked for missing permission or unsafe recovery. Respond in the original user language.\n' +
+                  ('The previous repair turn ran out of budget. Use the saved findings to address one '
+                   'remaining item within your authorization, then run its focused check. Avoid repeating '
+                   'the baseline on unchanged code. If unable to proceed, report the specific blocker.\n'
+                   if repair else '') +
                   ('Original authorization remains in the server-provided scope and saved checkpoint.\n'
                    if compact else 'Original task and authorization (unchanged):\n' + self.meta['original_task']) +
                   '\nSaved reported evidence and remaining work (verify before relying on it):\n')
         space = RUNTIME['limits']['message_chars'] - len(prefix)
         if space < 200:
             raise ValueError('workflow continuation context exceeds the message limit')
-        outcome = self.meta['outcome']
         if compact:
             # The worker has the full checkpoint and tool history on resume.
             outcome = {key: outcome[key] for key in ('status', 'reason', 'revision', 'remaining_work',

@@ -232,7 +232,6 @@ class PiSession:
         self.output_read_loop = None
         self.rejected_final_formats = set()
         self.check_cache = {}
-        self.checkpoint_checks = self.repository_handoff and self.run_context is not None and 'run_checks' in self.allowed
         self.max_tool_rounds = self.role_config.get('max_tool_rounds', RUNTIME['model']['default_max_tool_rounds'])
         self.submission_budget = 10 if self.run_context is not None else 60
 

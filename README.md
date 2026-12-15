@@ -353,14 +353,20 @@ The gateway exposes `run_task`, `send_message`, `answer_questions`, `list_chats`
 The script prints the complete `curl` command, streams progress, then reports the
 task outcome. For multiline requests in Bash or Zsh, the quoted heredoc below
 fills `TASK` with the pasted text. Quotes, Markdown and `$()` in the request are
-passed literally:
+passed literally.
+
+The first example starts a new session with only `backend_engineer`.
+`PROGRESS_TOKEN=''` turns off progress notifications. The terminal still
+shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
 https://github.com/YauheniPo/popot-agents/pull/91 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
 TASK_TEXT
-)" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
+)" ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true PROGRESS_TOKEN='' \
+  bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
+
 ```bash
 TASK="$(cat <<'TASK_TEXT'
 https://github.com/YauheniPo/popot-bot-2.0/pull/101 sonarqube test coverage 100% должен быть для нового кода в PR и порезолвь комменты
@@ -430,7 +436,7 @@ For example:
 TASK='Проверь PR #92 самостоятельно' ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
-The script generates `CALL_ID` and `PROGRESS_TOKEN` for each new request. After
+The script generates `CALL_ID` and uses it as the default `PROGRESS_TOKEN`. After
 an uncertain response, reuse the printed `curl` command with the same IDs and
 payload; generating a new `CALL_ID` would start another request. You may also
 set `CALL_ID` and `PROGRESS_TOKEN` in the command's environment. A `blocked` or
@@ -533,8 +539,10 @@ reuse with different input is rejected. This is not an unlimited request history
 Set the client's tool timeout above the workflow budget (4500 seconds in Codex)
 and reconnect after changing MCP settings or tool descriptions.
 
-A nonempty `progressToken` enables MCP progress notifications carrying harness
-and delegated-agent events. An empty or omitted token disables those notifications;
+For a direct MCP request, set `params._meta.progressToken` to `""` or omit
+the field to disable progress notifications and keep the final response.
+In `run-mcp-task.sh`, set `PROGRESS_TOKEN=''` to disable notifications.
+Leave it unset or supply a nonempty token to receive progress updates.
 SSE keepalive `ping` comments may still appear. The final result includes the
 answer, `sessionId` and activity. Continue with `send_message` and that `sessionId`.
 Upstream HTTP failures return `isError=true` with the HTTP status and redacted

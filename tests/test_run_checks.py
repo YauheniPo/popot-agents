@@ -75,7 +75,7 @@ def test_success_receipt_is_bound_to_clean_git_head():
     assert result['dirty'] == result['dirty_after'] == 0
 
 
-def test_full_suite_requires_checkpoint_and_reuses_unchanged_result(tmp_path):
+def test_full_suite_runs_before_commit_and_reuses_only_clean_results(tmp_path):
     from popot_agents.worker import checks
 
     directory = tools.WORKSPACE_ROOT / 'repo'
@@ -91,25 +91,27 @@ def test_full_suite_requires_checkpoint_and_reuses_unchanged_result(tmp_path):
     script.chmod(0o700)
     arguments = {'directory': 'repo', 'command': [str(script), '-q']}
     test_file.write_text('uncommitted edit')
-    blocked = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True)
-    assert blocked['code'] == 'check_checkpoint_required'
-    assert not (tmp_path / 'calls').exists()
+    edited = run(arguments['command'])
+    assert edited['exit_code'] == 0
+    assert edited['dirty'] == edited['dirty_after'] == 1
+    assert 'cache_key' not in edited
+    assert (tmp_path / 'calls').read_text() == 'x'
     subprocess.run(commit[:8] + ['-a'] + commit[8:], check=True)
-    first = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True)
-    second = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True, cached=[first])
+    first = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[edited])
+    second = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[first])
     assert first['exit_code'] == second['exit_code'] == 0
     assert second['reused'] is True
     assert second['output_path'] == first['output_path']
-    assert (tmp_path / 'calls').read_text() == 'x'
+    assert (tmp_path / 'calls').read_text() == 'xx'
     fresh = checks.run_checks({**arguments, 'fresh': True}, tools.WORKSPACE_ROOT, 5, cached=[second])
     assert not fresh.get('reused')
-    assert (tmp_path / 'calls').read_text() == 'xx'
+    assert (tmp_path / 'calls').read_text() == 'xxx'
     test_file.write_text('next revision')
     subprocess.run(commit[:8] + ['-a'] + commit[8:], check=True)
     changed = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[fresh])
     assert changed['revision'] != first['revision']
     assert not changed.get('reused')
-    assert (tmp_path / 'calls').read_text() == 'xxx'
+    assert (tmp_path / 'calls').read_text() == 'xxxx'
 
 
 def test_reused_check_does_not_create_new_evidence():

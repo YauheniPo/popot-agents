@@ -175,12 +175,12 @@ class GitRevisionTests(unittest.TestCase):
             return {'tool_calls': [{'id': str(index), 'function': {
                 'name': name, 'arguments': json.dumps(args)}}]}
 
-        def run(last):
+        def run(*steps):
             script = 'echo repaired >> version.txt'
             replies = [call(1, 'write_file', path='scratch/apply.sh', content=script),
-                       call(2, command='sh ../scratch/apply.sh && python -m pytest -q'),
+                       call(2, command='cat ../scratch/apply.sh'),
                        *[call(i, command=f"awk 'NR <= {i}' version.txt") for i in range(3, 16)],
-                       last, helper.result('partial', remaining=['Check edits'])]
+                       *steps, helper.result('partial', remaining=['Check edits'])]
             return helper.run_sequence(replies, role=role, run_context=context, env={'PATH': os.environ['PATH']})
 
         checkout = self.root / 'pr-42.example.repo'
@@ -190,14 +190,24 @@ class GitRevisionTests(unittest.TestCase):
         self.assertEqual((checkout / 'version.txt').read_text(), 'review')
         results = {m['tool_call_id']: m['content'] for m in requests[2]['messages'] if m['role'] == 'tool'}
         self.assertIn('../scratch/apply.sh', results['1'])
-        self.assertIn('No part of this command ran', results['2'])
+        self.assertIn('echo repaired >> version.txt', results['2'])
         self.assertIn('../another.txt', next(m['content'] for m in requests[-1]['messages']
                                               if m.get('tool_call_id') == '16'))
 
-        _, state, requests = run(call(16, command='sh ../scratch/apply.sh'))
-        self.assertEqual(len(requests), 17)
+        pytest = self.root / 'scratch' / 'pytest'
+        pytest.write_text('#!/bin/sh\ncat version.txt\n')
+        pytest.chmod(0o700)
+        _, state, requests = run(call(16, command='sh ../scratch/apply.sh && ../scratch/pytest -q'),
+                                 call(17, 'run_checks', directory=checkout.name, command=['../scratch/pytest', '-q']))
+        self.assertEqual(len(requests), 18)
         self.assertNotEqual(state['outcome']['reason'], 'inspection_loop')
         self.assertEqual((checkout / 'version.txt').read_text(), 'reviewrepaired\n')
+        self.assertIn('reviewrepaired', next(m['content'] for m in requests[-1]['messages']
+                                             if m.get('tool_call_id') == '16'))
+        check = json.loads(next(m['content'] for m in requests[-1]['messages'] if m.get('tool_call_id') == '17'))
+        self.assertEqual(check['exit_code'], 0)
+        self.assertEqual(check['dirty'], 1)
+        self.assertIn('reviewrepaired', check['output_tail'])
 
     def test_repair_keeps_prior_inspection_visible_when_memory_leaves_little_history_space(self):
         from tests.test_agent_reliability import AgentReliabilityTests

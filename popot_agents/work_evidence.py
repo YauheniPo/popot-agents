@@ -60,7 +60,9 @@ def pr_progress_keys(receipts):
                                  '<duration>', summary)
             value = [kind, revision, receipt.get('repository'), receipt.get('pullRequest'),
                      receipt.get('status'), summary, receipt.get('exitCode')]
-            if kind == 'checks':
+            # A different wrapper or coverage flag is not a new test result.
+            # Keep command identity for checks without a recognizable test summary.
+            if kind == 'checks' and not _check_summary(summary):
                 value.append(receipt.get('commandSha256'))
             if kind in {'commit', 'publication'}:
                 value.append(receipt.get('outputSha256'))

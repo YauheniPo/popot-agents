@@ -26,13 +26,38 @@ def _digest(text):
 ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})')
 
 
-def _dated_check(record):
+def _dated_check(record, days=30):
     try:
         date = datetime.fromisoformat(str(record.get('recorded_at', '')).replace('Z', '+00:00'))
     except ValueError:
         return False
-    return (date.tzinfo and (datetime.now(timezone.utc) - date).days >= 30
-            and any(isinstance(m, dict) and m.get('kind') == 'check' for m in record.get('memories') or []))
+    items = record.get('memories')
+    return (date.tzinfo and (datetime.now(timezone.utc) - date).days >= days and items
+            and all(isinstance(m, dict) and m.get('kind') == 'check' for m in items))
+
+
+def _unchanged(doc, row):
+    return row and row['signature'].startswith(hashlib.sha256(doc['text'].encode()).hexdigest() + '.')
+
+
+def _candidate(doc, row):
+    record = doc['record']
+    if (not row or row['action'] != 'scan' or row['status'] not in {'active', 'stale'}
+            or not doc.get('attributable') or record.get('task_status') not in ('completed', 'partial', 'blocked')
+            or not record.get('project') or not _unchanged(doc, row)):
+        return False
+    items = record.get('memories')
+    return isinstance(items, list) and bool(items) and all(
+        isinstance(m, dict) and m.get('kind') in ('fact', 'check', 'rule', 'fix', 'failure')
+        and isinstance(m.get('text'), str) and m['text'].strip() for m in items)
+
+
+def _review_item(doc, row, scope):
+    record = doc['record']
+    protected = {_digest(m['kind'] + ':' + m['text']) for m in record['memories']
+                 if m['kind'] not in ('fact', 'check')}
+    return {'revision': row['revision'], 'text': doc['text'], 'scope': scope,
+            'protected': protected, 'date': str(record.get('recorded_at', ''))[:40]}
 
 
 def _verified(doc, sources):
@@ -101,6 +126,7 @@ class HealthStore:
                     owner TEXT, dataset TEXT, revision INTEGER, status TEXT, at INTEGER,
                     PRIMARY KEY(owner,dataset));
                 CREATE TABLE IF NOT EXISTS budget (last_call INTEGER);
+                CREATE TABLE IF NOT EXISTS curated (revision INTEGER PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS inventory (
                     owner TEXT PRIMARY KEY, snapshot TEXT, missing TEXT, documents INTEGER, notes INTEGER, at INTEGER,
                     created INTEGER, deleted INTEGER, replaced INTEGER, edited INTEGER);
@@ -139,12 +165,19 @@ class HealthStore:
             db.execute('BEGIN IMMEDIATE')
             previous = self._current(db, owner, dataset)
             evidence = (sources or {}) if project in self.local_projects else {}
-            for doc, status, reason, replacement in classify(documents, conflicts or {}, evidence):
+            visible = []
+            for doc in documents:
+                old = previous.get(doc['id'])
+                if _unchanged(doc, old) and old['status'] == 'archived':
+                    previous.pop(doc['id'])
+                else:
+                    visible.append(doc)
+            for doc, status, reason, replacement in classify(visible, conflicts or {}, evidence):
                 key = doc['id']
                 old = previous.pop(key, None)
                 digest = hashlib.sha256(doc['text'].encode()).hexdigest()
                 if old and old['signature'].startswith(digest + '.'):
-                    if old['status'] == 'archived' or old['action'] == 'hold':
+                    if old['action'] == 'hold':
                         continue
                     if status == 'active' and (old['status'] in {'corrected', 'verified'}
                                                or old['reason'] == 'Source requires confirmation'):
@@ -164,6 +197,59 @@ class HealthStore:
                               **{k: row[k] for k in ('revision','status','reason','replacement','action','at')}})
         return {'dataset': dataset, 'project': project, 'items': items,
                 'counts': dict(Counter(r['status'] for r in rows.values()))}
+
+    def curate(self, owner, dataset, documents):
+        """Archive unambiguous cases first. Return one bounded project for semantic review."""
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._current(db, owner, dataset)
+            seen = set()
+            batch = {}
+            reviewed = {r[0] for r in db.execute(
+                'SELECT revision FROM current JOIN curated USING(revision) WHERE owner=? AND dataset=?',
+                (owner, dataset))}
+            candidates = [d for d in documents if _candidate(d, rows.get(d['id']))]
+            for doc in sorted(candidates, key=lambda d: (str(d['record'].get('recorded_at')), d['id']), reverse=True):
+                key, record = doc['id'], doc['record']
+                row = rows[key]
+                scope = _digest(json.dumps(record.get('references', []), sort_keys=True))
+                identity = (doc['text'], scope)
+                if _dated_check(record, 7):
+                    reason = 'Check at least seven days old'
+                elif identity in seen:
+                    reason = 'Duplicate document'
+                else:
+                    seen.add(identity)
+                    if len(doc['text']) <= 2500 and not record.get('curated_from'):
+                        batch[key] = _review_item(doc, row, scope)
+                    continue
+                self._append(db, owner, dataset, key, row['signature'], 'archived', reason, '', 'archive')
+        fresh = [k for k in batch if batch[k]['revision'] not in reviewed]
+        if not fresh or len(batch) < 2:
+            return {}
+        keys = fresh[:12] + [k for k in batch if k not in fresh[:12]][:12]
+        return {k: batch[k] for k in keys}
+
+    def apply_review(self, owner, dataset, batch, pairs):
+        """Only hide a whole document if the retained version is still present."""
+        drops = dict(pairs)
+        if (len(drops) != len(pairs) or set(drops).intersection(drops.values())
+                or not (set(drops) | set(drops.values())) <= batch.keys()):
+            return 0
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = self._current(db, owner, dataset)
+            if any(rows.get(k, {}).get('revision') != item['revision'] for k, item in batch.items()):
+                return 0
+            drops = {key: keep for key, keep in drops.items()
+                     if batch[key]['scope'] == batch[keep]['scope']
+                     and batch[key]['date'] <= batch[keep]['date']
+                     and batch[key]['protected'] <= batch[keep]['protected']}
+            for key, keep in drops.items():
+                self._append(db, owner, dataset, key, rows[key]['signature'], 'archived',
+                             'Covered or superseded by ' + keep, '', 'archive')
+            db.executemany('INSERT OR IGNORE INTO curated VALUES(?)', [(b['revision'],) for b in batch.values()])
+        return len(drops)
 
     def archived(self, owner, dataset):
         with self.db() as db:

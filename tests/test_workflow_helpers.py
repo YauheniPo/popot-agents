@@ -194,3 +194,47 @@ def test_repeated_failed_suite_with_different_timings_cannot_renew_repair_budget
         if i < 3:
             assert terminal is None
     assert terminal and terminal['outcome']['reason'] == 'workflow_no_progress'
+
+
+def test_repeated_passing_suite_on_same_tree_does_not_renew_repair_budget():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.work_evidence import observe_tool_result, pr_progress_keys
+    from tests.test_workflow import POLICY, result
+
+    workflow = WorkflowRun(POLICY, 'Improve patch coverage')
+    report = result('partial', remaining=['Add tests'])
+    report['outcome']['reason'] = 'work_budget_exhausted'
+    keys = set()
+    commands = set()
+    for i, flags in enumerate(([], ['--branch'], ['--parallel-mode'])):
+        argv = ['python', '-m', 'coverage', 'run', *flags, '-m', 'pytest', '-q']
+        output = json.dumps({'exit_code': 0, 'dirty': 0, 'dirty_after': 0,
+            'revision': 'a' * 40, 'revision_after': 'a' * 40,
+            'summary': f'2392 passed, 57 skipped, 1 warning, 1329 subtests passed in 16{i}.77s (0:02:4{i})'})
+        receipt = observe_tool_result('run_checks', {'command': argv}, output, str(i))
+        assert receipt['status'] == 'passed'
+        commands.add(receipt['commandSha256'])
+        keys.update(pr_progress_keys([receipt]))
+        workflow.begin()
+        terminal = workflow.record(report, {'messages': [], 'pr_tree': 'unchanged',
+            'pr_repair': True, 'tool_evidence': [receipt], 'pr_observations': sorted(keys)})
+        if i < 2:
+            assert terminal is None
+            prompt = workflow.continuation(compact=True)
+            assert 'Avoid repeating the baseline' in prompt
+            assert 'Add tests' in prompt
+    assert len(commands) == 3
+    assert terminal and terminal['outcome']['reason'] == 'workflow_no_progress'
+
+
+def test_pr_progress_distinguishes_changed_results_and_unsummarized_commands():
+    from popot_agents.work_evidence import pr_progress_keys
+
+    check = {'source': 'tool_result', 'kind': 'checks', 'status': 'passed',
+             'commandSha256': 'a' * 64, 'summary': 'ℹ pass 52'}
+    original = pr_progress_keys([check])
+    assert original == pr_progress_keys([{**check, 'commandSha256': 'b' * 64}])
+    for change in ({'summary': 'ℹ pass 53'}, {'status': 'failed'}, {'revision': 'b' * 40}):
+        assert original != pr_progress_keys([{**check, **change}])
+    generic = {**check, 'summary': 'Check completed'}
+    assert pr_progress_keys([generic]) != pr_progress_keys([{**generic, 'commandSha256': 'b' * 64}])

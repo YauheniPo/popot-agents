@@ -579,6 +579,9 @@ class TurnMemoryTests(unittest.TestCase):
                         'evidence': ['4'], 'remaining_work': ['publish'], 'errors': []})},
                     {'content': json.dumps({'memories': [
                         {'kind': 'check', 'text': 'Calculation returned 4', 'source': 'proof', 'quote': '4'},
+                        {'kind': 'fact', 'text': 'Intermediate result 4', 'source': 'proof', 'quote': '4'},
+                        {'kind': 'fix', 'text': 'Corrected expression returned 4', 'source': 'proof', 'quote': '4'},
+                        {'kind': 'fix', 'text': 'Corrected expression returned 4', 'source': 'proof', 'quote': '4'},
                         {'kind': 'fact', 'text': 'Invented', 'source': 'proof', 'quote': 'not observed'}]})}]
                 with patch.dict(os.environ, ENV, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
@@ -590,6 +593,7 @@ class TurnMemoryTests(unittest.TestCase):
                 record = json.loads(client.remember.call_args.args[0])
                 self.assertEqual(record['task_status'], status)
                 self.assertEqual(len(record['memories']), 1)
+                self.assertEqual(record['memories'][0]['kind'], 'fix')
                 self.assertEqual(state['outcome']['status'], status)
                 self.assertEqual(client.session_event.call_args.args[0]['memories_saved'], 1)
 

@@ -84,7 +84,7 @@ TOOL_SCHEMAS.update({
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
-        "Use for full pytest runs. Repository implementation workflows require a clean local commit for a full run. "
+        "Full suites can run before committing changes, here or in bash. "
         "A reused result reports reused=true with its original log. Use focused tests to investigate failures. "
         "Set fresh=true when a new full execution is needed to verify a suspected flaky check. "
         "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
@@ -468,7 +468,7 @@ def _evaluate(node):
 
 def execute_tool(name: str, arguments: dict, allowed: list[str],
                  *, timeout_seconds: float | None = None, check_cache: dict | None = None,
-                 checkpoint_required: bool = False, network_recovery: bool = False) -> str:
+                 network_recovery: bool = False) -> str:
     if name not in allowed or name not in TOOL_SCHEMAS:
         raise ValueError(f"tool is not allowed: {name}")
     if not isinstance(arguments, dict):
@@ -517,8 +517,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             try:
                 stdout, stderr = process.communicate(
                     json.dumps({'arguments':arguments, 'timeout':timeout,
-                                'cached': list(check_cache.values()) if check_cache is not None else [],
-                                'checkpoint_required':checkpoint_required}),
+                                'cached': list(check_cache.values()) if check_cache is not None else []}),
                     timeout=timeout + 15)
             except BaseException:
                 process.terminate()

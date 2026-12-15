@@ -298,8 +298,10 @@ Requests for a different project remain rejected. Worker events report
 Warming-up notices are not injected as project knowledge. Capture skipped for lack
 of remaining time emits `memory_skipped` with `insufficient_time`.
 A successful task answer alone does not prove indexing
-completed. Capture also runs for `partial` and `blocked` results, preserving verified intermediate
-findings with the task status in their provenance. Evidence checks still apply;
+completed. For `partial` and `blocked` results, AX keeps only evidence-backed
+fixes, failure diagnoses and explicit user decisions or constraints. The session
+journal retains intermediate observations. AX drops repeated text within a write.
+Evidence checks still apply;
 unfinished work must not be described as completed. Explicit `failed` results and
 unhandled exceptions do not trigger capture. There is no automatic backfill of
 past tasks. Start new sessions after rebuilding workers.
@@ -401,8 +403,9 @@ requests and enables AX turn analysis. Set it to `"false"` in
 AX turn analysis also requires `AUTO_FEEDBACK=true`. AX sends
 `self_improvement=false` on individual note uploads to avoid a second,
 dataset-wide run. Instead, AX schedules one `improve` run after a terminal
-event with task tools, scoped to this dataset and turn ID. It skips partial
-turns, cancellations and memory-only turns. No old AX turns are replayed.
+event with task tools, scoped to this dataset and turn ID. Only completed
+turns without an AX memory write qualify. It skips cancellations and
+memory-only turns. No old AX turns are replayed.
 Other clients that enable improvement on upload can incur additional calls.
 
 A provider can receive trace metadata including tool names, status, counts,
@@ -444,7 +447,7 @@ record for the reason, original preview, proposed replacement and last 20 change
 
 - AX hides documents with conflicting literal `KEY=value` assignments within
   one dataset, unresolved Cognee conflicts with document evidence, rejected
-  alternatives and checks at least 30 days old. One disputed statement can
+  alternatives and check-only records at least 30 days old. One disputed statement can
   quarantine a whole document. Native records without AX metadata have limited
   text checks. **Active** means no matching rule, not proof of correctness.
 - For datasets listed in `x-local-source-datasets` in [config.json](config.json), a single fact explicitly
@@ -461,13 +464,25 @@ record for the reason, original preview, proposed replacement and last 20 change
   endpoint. Existing session context and direct Cognee searches are unchanged.
 
 Checks run on startup, every six hours, when opening this view and before AX
-recall. The scheduled job alone requests native graph review for changed
-datasets or initial disputes. It requires a key, `IMPROVE_AUTO_ENABLED=true`
-and `IMPROVE_REVIEW_CONFLICTS=true`. No clean historical dataset is submitted
-on installation. A graph review can send source facts to Ollama. The pinned
-reviewer allows one prompt per rolling 24 hours across projects, including
-failed attempts. Batches can remain incomplete. Failed versions wait for
-new evidence. The limit excludes normal turn feedback and other model calls.
+recall. Only the scheduled job performs automatic archiving. With
+`IMPROVE_AUTO_ENABLED=true`, it archives exact duplicate AX turn documents
+with matching references and check-only turn documents after seven days.
+Decisions, user constraints, manual reviews and mixed documents with useful
+findings are protected from age-based archival. Undo restores an archived
+version and prevents automated archival of that unchanged version.
+
+With an API key and `IMPROVE_REVIEW_CONFLICTS=true`, the scheduler can send
+AX turn notes to the configured model for semantic comparison. Each batch
+contains up to 24 documents of at most 2,500 characters from one dataset.
+It requires unreviewed content. A replacement must have matching references,
+be at least as recent and preserve every rule, fix and failure verbatim.
+The store checks both revisions before archiving. Native Cognee session
+lessons and manual imports remain outside this comparison.
+
+Semantic review shares one prompt per rolling 24 hours across projects with
+native graph review of changed datasets or initial disputes, including
+failed attempts. Graph disputes take priority. Batches can remain incomplete.
+The limit excludes normal turn feedback and other model calls.
 The local service sets `COGNEE_SKIP_CONNECTION_TEST=true` to avoid a separate
 paid probe. First use tests the actual model and embedding requests.
 The review history and daily limit live in `popot-health.sqlite` on the
