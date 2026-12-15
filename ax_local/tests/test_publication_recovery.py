@@ -97,6 +97,70 @@ def post(api, path, body):
         return json.load(response)
 
 
+def test_wrapped_push_uses_approved_commit_and_real_git_status(tmp_path):
+    from popot_agents.worker import publication_journal as api
+
+    root = tools.WORKSPACE_ROOT / 'repo'
+    remote = tmp_path / 'remote.git'
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+    git('init', '--bare', str(remote))
+    git('init', '-b', 'topic')
+    git('remote', 'add', 'origin', str(remote))
+    git('-c', 'user.email=test@example.test', '-c', 'user.name=Fixture', 'commit', '--allow-empty', '-m', 'test')
+    sha = git('rev-parse', 'HEAD')
+    args = {'directory': str(root), 'command': f'cd {root} && git push origin HEAD:fix/topic 2>&1 | tail -3'}
+    calls = []
+
+    def execute(params):
+        calls.append(params)
+        return tools.execute_tool('bash', params, ['bash'])
+
+    with patch.object(api, 'journal', side_effect=api.PublicationBlocked('pending approval')), \
+            pytest.raises(api.PublicationBlocked, match='pending approval'):
+        api.shell_publication(args, execute)
+    assert not calls
+    with patch.object(api, 'journal', side_effect=['execute', 'confirmed', 'confirmed']) as journal:
+        relative = {'command': 'cd repo && git push origin HEAD:fix/topic 2>&1 | tail -n 3'}
+        assert api.shell_publication(relative, execute).startswith('exit_code=0')
+        assert journal.call_args_list[0].args[0]['sha'] == sha
+        assert 'No push executed' in api.shell_publication(args, execute)
+    push, = calls
+    assert push['directory'] == str(root.resolve())
+    assert push['command'] == f'git push --porcelain origin {sha}:refs/heads/fix/topic'
+    assert git('--git-dir', str(remote), 'rev-parse', 'fix/topic') == sha
+
+
+@pytest.mark.parametrize('command', [
+    'cd ../other && git push origin HEAD:topic',
+    'git push origin HEAD:topic | tail -3; echo done',
+    'git push origin HEAD:topic | tail -3 another-file',
+    'git push --force origin HEAD:topic',
+    'git commit -am changes && git push origin HEAD:topic',
+])
+def test_ambiguous_push_never_claims_or_executes(command):
+    from popot_agents.worker import publication_journal as api
+
+    with patch.object(api, 'journal') as journal, pytest.raises(tools.ToolInputError):
+        api.shell_publication({'command': command}, lambda _: pytest.fail('unexpected execution'))
+    journal.assert_not_called()
+
+
+@pytest.mark.parametrize('args', [
+    {'command': 'cd other && git push origin HEAD:topic', 'directory': 'repo'},
+    {'command': 'git push origin HEAD:topic', 'directory': 'repo', 'workdir': 'other'},
+])
+def test_push_rejects_conflicting_directories_before_git(args):
+    from popot_agents.worker import publication_journal as api
+
+    with patch.object(api, '_git') as git, pytest.raises(tools.ToolInputError, match='directory'):
+        api.shell_publication(args, lambda _: pytest.fail('unexpected execution'))
+    git.assert_not_called()
+
+
 def test_lost_push_ack_then_restart_and_continue_does_not_repeat_write(tmp_path, monkeypatch, request):
     monkeypatch.chdir(tmp_path)
     root = tools.WORKSPACE_ROOT

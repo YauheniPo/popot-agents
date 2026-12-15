@@ -74,16 +74,31 @@ def _repository(url):
     raise tools.ToolInputError('Use a single GitHub remote without credentials in its URL.')
 
 
+def _push_directory(arguments, checkout):
+    cwd = tools.workspace_path(arguments.get('directory', arguments.get('workdir', '.')), allow_root=True)
+    if 'workdir' in arguments and tools.workspace_path(arguments['workdir'], allow_root=True) != cwd:
+        raise tools.ToolInputError('bash directory and workdir refer to different workspace directories.')
+    if not checkout:
+        return cwd
+    target = tools.workspace_path(str(cwd / checkout), allow_root=True)
+    if checkout.startswith('-') or (target != cwd and ('directory' in arguments or 'workdir' in arguments)):
+        raise tools.ToolInputError('Use one checkout directory for git push. Omit cd and set directory.')
+    return target
+
+
 def _push_plan(arguments):
     command = arguments['command'].strip()
-    match = re.fullmatch(r'git +push +(?:(-u|--set-upstream) +)?([\w.-]+) +'
-                         r'([\w./-]+)(?::(?:refs/heads/)?([\w./-]+))?', command, re.ASCII)
+    # Accept a literal checkout and display-only tail, but never execute the wrapper.
+    match = re.fullmatch(r'(?:cd +([\w./-]+) +&& +)?git +push +(?:(-u|--set-upstream) +)?([\w.-]+) +'
+                         r'([\w./-]+)(?::(?:refs/heads/)?([\w./-]+))?'
+                         r'(?: +2>&1)?(?: *\| *tail(?: +-(?:n *)?\d+)?)?', command, re.ASCII)
     if not match:
-        raise tools.ToolInputError('Publish separately with git push origin HEAD:branch and the directory argument.')
-    upstream, remote, source, branch = match.groups()
+        raise tools.ToolInputError('Nothing ran. Send only git push origin HEAD:branch as command. '
+                                   'Set directory to the checkout path. Omit shell operators and other commands.')
+    checkout, upstream, remote, source, branch = match.groups()
     if remote.startswith('-') or source.startswith('-'):
         raise tools.ToolInputError('Use an explicit remote and source revision.')
-    cwd = tools.workspace_path(arguments.get('directory', arguments.get('workdir', '.')), allow_root=True)
+    cwd = _push_directory(arguments, checkout)
     if not branch:
         branch = _git(cwd, 'branch', '--show-current') if source == 'HEAD' else source.removeprefix('refs/heads/')
     _git(cwd, 'check-ref-format', 'refs/heads/' + branch)
@@ -169,7 +184,7 @@ def shell_publication(arguments, execute):
     if state != 'execute':
         raise PublicationBlocked('Previously claimed push differs from remote HEAD. Reconcile before publishing.')
     try:
-        result = execute({**arguments, 'command': pinned})
+        result = execute({**arguments, 'directory': str(cwd), 'command': pinned})
     except (tools.ToolExecutionError, OSError) as exc:
         raise PublicationBlocked('Push reply lost. Verify the remote revision on Continue.') from exc
     current = _remote_head(cwd, options, url, ref)

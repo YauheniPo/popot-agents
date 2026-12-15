@@ -426,8 +426,11 @@ MCP-клиенты можно открыть меню по ID вручную.
   отдельно. Журнал общий для корня, дочерних агентов и цепочки продолжений.
   Новое самостоятельное задание получает отдельный журнал.
 
-Выполняйте push отдельной командой `git push origin HEAD:feature` из каталога
-репозитория. Для HTTPS на GitHub AX использует `GITHUB_PERSONAL_ACCESS_TOKEN`,
+Для push передайте `git push origin HEAD:feature` и каталог репозитория в `directory`.
+AX также распознаёт `cd repo && git push origin HEAD:feature 2>&1 | tail -3`.
+Если указан и `directory`, путь в `cd` должен вести в тот же каталог.
+После подтверждения AX запускает только Git с одобренным SHA и сохраняет код
+возврата Git. Для HTTPS на GitHub AX использует `GITHUB_PERSONAL_ACCESS_TOKEN`,
 если он доступен роли. Git получает его через временную настройку для URL
 репозитория без записи токена в команду или конфигурацию на диске.
 Для merge укажите `gh pr merge NUMBER --repo OWNER/REPO --match-head-commit SHA --squash`
