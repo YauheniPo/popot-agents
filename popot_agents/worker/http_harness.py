@@ -74,12 +74,31 @@ _GIT_INSPECTIONS = {
 }
 
 
-def _shell_inspection_key(arguments):
-    """Recognize simple Git inspections without treating opaque shell work as a read."""
-    command = arguments.get('command')
-    directory = arguments.get('directory', '.')
-    if not isinstance(command, str) or not isinstance(directory, str) or re.search(r'[|<>$`\\&()]', command.replace('&&', '')):
+def _directory_change(words):
+    """Return the relative directory selected by a plain `cd` step, else None."""
+    if words[0] != 'cd' or len(words) != 2 or words[1].startswith(('-', '~')):
         return None
+    return words[1]
+
+
+def _git_inspection(words, directory):
+    """Return the (checkout, operation) pair for one `git` read step, or None when unsupported."""
+    checkout = directory
+    if words[1:2] == ['-C'] and len(words) >= 4:
+        checkout = posixpath.join(checkout, words[2])
+        words = [words[0], *words[3:]]
+    if len(words) < 2 or words[1] not in _GIT_INSPECTIONS:
+        return None
+    if not set(words[2:]) <= _GIT_INSPECTIONS[words[1]]:
+        return None
+    operation = tuple(words[1:])
+    if words[1] == 'rev-parse' and 'HEAD' in words and '--show-toplevel' not in words:
+        operation = ('rev-parse', 'HEAD')
+    return posixpath.normpath(checkout), operation
+
+
+def _inspection_steps(command, directory):
+    """Parse `command` into Git read steps, or return None when any step is not a pure read."""
     steps = []
     for source in re.split(r'&&|;|\n', command):
         try:
@@ -88,21 +107,28 @@ def _shell_inspection_key(arguments):
             return None
         if not words:
             continue
-        if words[0] == 'cd' and len(words) == 2 and not words[1].startswith(('-', '~')):
-            directory = posixpath.join(directory, words[1])
+        change = _directory_change(words)
+        if change is not None:
+            directory = posixpath.join(directory, change)
             continue
         if words[0] != 'git':
             return None
-        checkout = directory
-        if words[1:2] == ['-C'] and len(words) >= 4:
-            checkout = posixpath.join(checkout, words[2])
-            words = [words[0], *words[3:]]
-        if len(words) < 2 or words[1] not in _GIT_INSPECTIONS or not set(words[2:]) <= _GIT_INSPECTIONS[words[1]]:
+        inspection = _git_inspection(words, directory)
+        if inspection is None:
             return None
-        operation = tuple(words[1:])
-        if words[1] == 'rev-parse' and 'HEAD' in words and '--show-toplevel' not in words:
-            operation = ('rev-parse', 'HEAD')
-        steps.append((posixpath.normpath(checkout), operation))
+        steps.append(inspection)
+    return steps
+
+
+def _shell_inspection_key(arguments):
+    """Recognize simple Git inspections without treating opaque shell work as a read."""
+    command = arguments.get('command')
+    directory = arguments.get('directory', '.')
+    if not isinstance(command, str) or not isinstance(directory, str):
+        return None
+    if re.search(r'[|<>$`\\&()]', command.replace('&&', '')):
+        return None
+    steps = _inspection_steps(command, directory)
     return ('bash_git_inspection', tuple(steps)) if steps else None
 
 

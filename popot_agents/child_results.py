@@ -312,23 +312,26 @@ class ChildResults:
         local_literals = {name: content for name, (content, delegated) in literals.items()
                           if not delegated or name in expected}
         for name in dict.fromkeys([*expected, *local_literals]):
-            receipt = expected.get(name)
-            content = local_literals.get(name)
-            if name in expected and receipt is None:
-                try:
-                    receipt = self._handoff_receipt(name)
-                except ValueError as exc:
-                    yield name, f'Obtain the exact child export for {name}. {exc}'
-                    continue
-            if content is not None:
-                error = self._handoff_literal_error(name, content, receipt, exported)
-                if error:
-                    yield name, error
-                    continue
-            if receipt:
-                error = self._handoff_receipt_error(name, receipt, exported)
-                if error:
-                    yield name, error
+            error = self._handoff_error(name, expected, local_literals, exported)
+            if error:
+                yield name, error
+
+    def _handoff_error(self, name, expected, local_literals, exported):
+        """Return the correction needed for one requested handoff, or None when it matches."""
+        receipt = expected.get(name)
+        content = local_literals.get(name)
+        if name in expected and receipt is None:
+            try:
+                receipt = self._handoff_receipt(name)
+            except ValueError as exc:
+                return f'Obtain the exact child export for {name}. {exc}'
+        if content is not None:
+            error = self._handoff_literal_error(name, content, receipt, exported)
+            if error:
+                return error
+        if receipt:
+            return self._handoff_receipt_error(name, receipt, exported)
+        return None
 
     def _handoff_literal_error(self, name, content, receipt, exported):
         """Return the correction for one requested exact literal, or None when it matches."""
