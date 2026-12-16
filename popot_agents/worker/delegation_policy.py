@@ -113,7 +113,16 @@ def delegation_instructions(role_config: dict, extra_tools: dict) -> str:
                          review_routing=review_routing, description=description)
 
 
-def handoff_task(task: str, messages: list[dict], role_config: dict) -> str:
+def _previous_attempt_context(previous_attempt):
+    report = {key: value for key, value in previous_attempt.items()
+              if key not in {'previous_failure', 'previous_recovery_receipts', 'observations', 'artifacts'}}
+    if isinstance(report.get('outcome'), dict):
+        report['outcome'] = {key: value for key, value in report['outcome'].items()
+                             if key not in {'artifacts', 'checks'}}
+    return render_prompt('delegation/previous_attempt') + '\n' + json.dumps(report, ensure_ascii=False)
+
+
+def handoff_task(task: str, messages: list[dict], role_config: dict, *, previous_attempt=None, checks=()) -> str:
     """Carry user authority independently of what the parent model remembered to pass."""
     context = [{'role': m['role'], 'content': scrub(m['content'])}
                for m in messages if m.get('role') in {'user', 'assigning_agent'}]
@@ -123,21 +132,33 @@ def handoff_task(task: str, messages: list[dict], role_config: dict) -> str:
     handoff = (render_prompt('delegation/latest_request')
                if task == latest_user else scrub(task))
     # Persisted conversation contains original user requests and prior answers, not tool evidence.
-    def render(items):
-        return render_prompt('delegation/handoff', handoff=handoff,
+    def render(items, assignment):
+        return render_prompt('delegation/handoff', handoff=assignment,
                              context=json.dumps(items, ensure_ascii=False)) + '\n' + publication_policy(role_config)
-    content = render(context)
+    content = render(context, handoff)
     limit = RUNTIME['limits']['message_chars']
     if len(content) > limit:
         raise DelegationContextError('Delegation authorization and assignment exceed the message limit. '
             'This cannot be retried by shrinking an optional prior answer; preserve restrictions and restructure the input.')
+    optional = []
+    if previous_attempt:
+        optional.append(_previous_attempt_context(previous_attempt))
+    if checks:
+        optional.append('Matching tool-observed checks (reported observations; verify provenance, '
+                        'scope and dirty working tree before reuse; parent-local artifacts are not shared):\n'
+                        + json.dumps(checks[-4:], ensure_ascii=False))
+    for section in optional:
+        assignment = handoff + '\n\n' + scrub(section)
+        candidate = render(context, assignment)
+        if len(candidate) <= limit:
+            content, handoff = candidate, assignment
     # Prior model prose is optional context, never authority. Fit its JSON
     # escaping within the remaining budget rather than displacing user scope.
     if previous_answer:
         text = scrub(previous_answer)[:8000]
         while text:
             candidate = render([*context, {'role':'assistant', 'content':text,
-                'note':'Unverified prior answer; explicitly shortened to fit the context budget.'}])
+                'note':'Unverified prior answer; explicitly shortened to fit the context budget.'}], handoff)
             if len(candidate) <= limit:
                 content = candidate
                 break

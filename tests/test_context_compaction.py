@@ -3,6 +3,34 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_request_archives_old_exchanges_with_large_assistant_arguments(self):
+        import io
+        from unittest.mock import patch
+        from popot_agents.worker import http_harness as harness
+
+        scope = {'role': 'user', 'content': 'Do not publish. Verify the current SHA.'}
+        policy = {'role': 'system', 'content': 'Preserve user authorization.'}
+        messages = [policy, scope]
+        for i in range(10):
+            messages.extend([{'role': 'assistant', 'tool_calls': [{'id': str(i), 'function': {
+                'name': 'write_file', 'arguments': json.dumps({'content': str(i) * 4000})}}]},
+                {'role': 'tool', 'tool_call_id': str(i), 'content': 'saved'}])
+        with patch.dict(harness.os.environ, {'HARNESS_BASE_URL': 'http://example.test/v1', 'HARNESS_MODEL': 'test'}), \
+             patch.object(harness, 'HISTORY_BUDGET_CHARS', 10000), \
+             patch.object(harness, 'save_tool_output', return_value='.tool-results/' + 'a' * 32 + '.txt') as save, \
+             patch.object(harness.request, 'urlopen',
+                          return_value=io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')) as opened:
+            self.assertEqual(harness.run_http(messages), 'ok')
+        sent = json.loads(opened.call_args.args[0].data)['messages']
+        self.assertIn(policy, sent)
+        self.assertIn(scope, sent)
+        self.assertEqual(sent[-2:], messages[-2:])
+        self.assertLessEqual(len(json.dumps(sent)), 10000)
+        archived = json.loads(save.call_args.args[0])
+        self.assertIn(messages[2], archived)
+        self.assertIn(messages[3], archived)
+        self.assertNotIn(messages[-1], archived)
+
     def test_historical_review_checkpoint_pairs_are_archived_with_latest_kept(self):
         from popot_agents.worker.context import compact_tool_results
         scope = {'role': 'user', 'content': 'Keep all acceptance criteria and do not publish'}
@@ -207,3 +235,72 @@ def test_model_output_rewrites_child_path_even_without_an_exported_artifact():
     answer = json.loads(model_tool_output(json.dumps(payload), None))
     assert answer['outcome']['evidence'] == [
         'read [child workspace output. Use read_child_artifact for exported files or verify at the source.]']
+
+
+def test_compact_history_keeps_the_budget_when_no_exchange_is_complete():
+    """A conversation with fewer than two agent exchanges is left untouched."""
+    from popot_agents.worker import context
+
+    messages = [{'role': 'user', 'content': 'x' * 2000}]
+
+    assert context.compact_history(messages, lambda text: 'archive.txt', budget_chars=100) == 0
+    assert messages == [{'role': 'user', 'content': 'x' * 2000}]
+
+
+def test_compact_history_keeps_the_revision_receipt_when_archiving():
+    """The revision receipt survives even when it is older than the last five observations."""
+    from popot_agents.worker import context
+
+    messages = [
+        {'role': 'system', 'content': 'policy'},
+        {'role': 'assistant', 'content': 'y' * 1200},
+        {'role': 'tool', 'content': 'z' * 1200},
+        {'role': 'tool', 'content': 'w' * 1200},
+        {'role': 'assistant', 'content': 'v' * 1200},
+        {'role': 'tool', 'content': 'u' * 1200},
+    ]
+    receipts = [
+        {'kind': 'checks', 'revision': 'r1', 'status': 'passed', 'summary': 'ok'},
+        {'kind': 'revision', 'revision': 'r2'},
+    ]
+    saved = []
+    original = list(messages)
+
+    def save_output(text):
+        saved.append(text)
+        return 'archive.txt'
+
+    count = context.compact_history(messages, save_output, budget_chars=1200, receipts=receipts)
+
+    assert count > 0
+    assert len(saved) == 1
+    assert json.loads(saved[0]) == original[1:4]
+    reminder = next(message for message in messages if message['role'] == 'system' and 'Archived conversation history' in message['content'])
+    assert '"revision": "r2"' in reminder['content']
+    assert messages[-2:] == original[4:6]
+
+
+def test_compact_history_can_keep_more_than_one_recent_exchange():
+    from popot_agents.worker import context
+
+    messages = [
+        {'role': 'system', 'content': 'policy'},
+        {'role': 'assistant', 'content': 'a' * 300},
+        {'role': 'tool', 'content': 'b' * 300},
+        {'role': 'assistant', 'content': 'c' * 300},
+        {'role': 'tool', 'content': 'd' * 300},
+        {'role': 'assistant', 'content': 'e' * 300},
+        {'role': 'tool', 'content': 'f' * 300},
+    ]
+    before = sum(len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages)
+    saved = []
+
+    def save_output(text):
+        saved.append(text)
+        return 'archive.txt'
+
+    count = context.compact_history(messages, save_output, budget_chars=before - 1)
+
+    assert count == 2
+    assert len(json.loads(saved[0])) == 2
+    assert [message['content'] for message in messages[2:]] == ['c' * 300, 'd' * 300, 'e' * 300, 'f' * 300]

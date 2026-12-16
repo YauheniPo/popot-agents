@@ -2,6 +2,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stderr
+from http.client import IncompleteRead
 from urllib.error import URLError
 from unittest.mock import Mock, patch
 
@@ -182,6 +183,21 @@ class ProviderProxyTests(unittest.TestCase):
                 self.assertNotIn('private-key', logs.getvalue())
                 self.assertNotIn('capability', logs.getvalue())
 
+    def test_interrupted_upstream_response_returns_retryable_gateway_error(self):
+        selected = resolve_provider('openrouter', 'example/model', self.profiles,
+                                    {'OPENROUTER_API_KEY': 'fixture-key'})
+        for failure in (IncompleteRead(b'{'), None):
+            response = io.BytesIO(b'{')
+            response.status = 200
+            response.length = 5  # HTTPResponse.read(size) can hit EOF without raising.
+            with self.subTest(failure=failure), \
+                 patch('ax_local.api.provider_proxy.request.urlopen', return_value=response,
+                       side_effect=failure), redirect_stderr(io.StringIO()) as logs:
+                result = dispatch_request({'capability': selected}, '/v1/chat/completions',
+                                          'Bearer capability', b'{"model":"example/model"}')
+                self.assertEqual(result, (502, b'{}'))
+                self.assertEqual(json.loads(logs.getvalue())['event'], 'model_upstream_error')
+
     def test_proxy_handles_disconnected_client_at_headers_or_body(self):
         with patch('ax_local.api.provider_proxy.ThreadingHTTPServer') as server, \
              patch('ax_local.api.provider_proxy.threading.Thread'):
@@ -279,6 +295,18 @@ class ProviderProxyTests(unittest.TestCase):
                 payload = {'model': model, 'messages': [], 'reasoning_effort': effort}
                 call = make_upstream_request(selected, json.dumps(payload).encode())
                 self.assertEqual(json.loads(call.data), {**payload, 'reasoning_effort': 'xhigh' if effort == 'max' else effort})
+
+    def test_sophea_qwen4_35b_omits_unsupported_reasoning_control(self):
+        from ax_local.api.provider_proxy import Provider
+        cases = [('sophea', 'qwen4-35b-a3b:free', 'https://platform.sophea.ai/api/v1'),
+                 ('omniroute_free', 'sophea/qwen4-35b-a3b:free', 'https://omniroute:20128/v1')]
+        for profile, model, url in cases:
+            with self.subTest(profile=profile):
+                selected = Provider(profile, model, url, 'test-key')
+                body = {'model': model, 'messages': [], 'max_tokens': 8192, 'tools': [{'type': 'function'}]}
+                call = make_upstream_request(selected, json.dumps({**body, 'reasoning_effort': 'high',
+                    'response_format': {'type': 'json_object'}}).encode())
+                self.assertEqual(json.loads(call.data), body)
 
     def test_other_http_providers_use_their_own_endpoints_and_keys(self):
         for name, key_name, endpoint in (

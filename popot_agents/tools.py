@@ -78,13 +78,17 @@ TOOL_SCHEMAS.update({
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
+        "Use for full pytest runs. Repository implementation workflows require a clean local commit for a full run. "
+        "A reused result reports reused=true with its original log. Use focused tests to investigate failures. "
+        "Set fresh=true when a new full execution is needed to verify a suspected flaky check. "
         "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
         "Provider/GitHub/Sonar credentials are excluded from the check environment.",
         {"directory":{"type":"string"}, "command":{"type":"array","minItems":1,
-         "items":{"type":"string"}}, "postgres":{"type":"boolean"}}, ['directory','command']),
+         "items":{"type":"string"}}, "postgres":{"type":"boolean"}, "fresh":{"type":"boolean"}}, ['directory','command']),
     "bash": _tool("bash", "Run a bash command (at most 4000 characters) in the writable workspace. "
                   "For larger scripts use write_file, then invoke the saved script with a short command.",
                   {"command": {"type": "string", "maxLength": 4000},
+                   "directory": {"type": "string", "description": "Optional existing directory inside this worker's workspace."},
                    "timeout_ms": {"type": "integer", "minimum": 1,
                        "description": "Optional timeout in milliseconds; capped by the runtime command limit "
                                       "and remaining turn deadline."}}, ["command"]),
@@ -102,14 +106,14 @@ TOOL_SCHEMAS.update({
     "git_clone": _tool("git_clone", "Clone a public HTTPS Git repository into the workspace at depth 1. "
                        "Use the GitHub compare API for PR ancestry when history is shallow. "
                        "For a PR or a pinned revision, pass its commit_sha to fetch, check out "
-                       "and verify that commit before reading source or running tests.",
+                       "and verify that commit before reading source or running tests. An existing checkout "
+                       "with matching origin and requested HEAD is reused without fetching or changing files.",
                        {"url": {"type": "string"}, "directory": {
                            "type": "string", "minLength": 1, "maxLength": 80,
                            "pattern": "^" + CLONE_DIRECTORY_PATTERN + "$",
-                           "description": "New folder name inside the workspace, e.g. popot-agents. "
+                           "description": "Folder name inside the workspace, e.g. popot-agents. "
                                           "Use only letters, digits, dots, underscores and hyphens; "
-                                          "start with a letter or digit. No absolute paths, slashes "
-                                          "or existing folders.",
+                                          "start with a letter or digit. No absolute paths or slashes.",
                        }, "commit_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$",
                            "description": "Full commit SHA from repository/PR metadata, not a file blob SHA. "
                                           "On failure, do not use the checkout as reviewed source."}},
@@ -191,10 +195,10 @@ def _public_url(value: str, https_only: bool = False) -> str:
 
 def _run_command(command: list[str],
                  timeout: float = RUNTIME["timeouts"]["tool_command_seconds"],
-                 *, save_output: bool = False) -> str:
+                 *, save_output: bool = False, cwd: Path | None = None) -> str:
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace", newline="") as output:
         timed_out = False
-        options = {"cwd": WORKSPACE_ROOT, "env": safe_tool_env(),
+        options = {"cwd": WORKSPACE_ROOT if cwd is None else cwd, "env": safe_tool_env(),
                    "stdout": output, "stderr": subprocess.STDOUT,
                    "start_new_session": True}
         if os.geteuid() == 0:
@@ -226,6 +230,40 @@ def _run_command(command: list[str],
     if timed_out:
         raise ToolExecutionError(f"command timed out; partial output:\n{snippet}")
     return f"exit_code={process.returncode}\n{snippet}"
+
+
+def _same_clone_origin(origin: str, url: str) -> bool:
+    if origin == url:
+        return True
+    pattern = r'https://github\.com/([a-z0-9-]+/[a-z0-9_.-]+)'
+    stored = re.fullmatch(pattern, origin, re.IGNORECASE | re.ASCII)
+    requested = re.fullmatch(pattern, url, re.IGNORECASE | re.ASCII)
+    return bool(stored and requested
+                and stored[1].lower().removesuffix('.git') == requested[1].lower().removesuffix('.git'))
+
+
+def _existing_checkout(destination: Path, url: str, commit: str | None, deadline: float) -> str:
+    def read_git(*args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolExecutionError('git_clone timed out; checkout is unverified')
+        result = _run_command(['git', '-C', str(destination), *args], timeout=remaining)
+        return result.partition('\n')[2].strip() if result.startswith('exit_code=0\n') else ''
+
+    use_another_directory = ' Choose a different directory name or inspect the existing checkout.'
+    if not destination.is_dir() or read_git('rev-parse', '--show-toplevel') != str(destination):
+        raise ToolInputError('Clone destination already exists and is not the root of a Git checkout.'
+                             + use_another_directory)
+    if not _same_clone_origin(read_git('config', '--local', '--get-all', 'remote.origin.url'), url):
+        raise ToolInputError('Clone destination already exists with a different origin.' + use_another_directory)
+    head = read_git('rev-parse', '--verify', 'HEAD')
+    if not re.fullmatch(r'[a-f0-9]{40}', head):
+        raise ToolInputError('Clone destination already exists without a verified HEAD.' + use_another_directory)
+    if commit and head != commit:
+        raise ToolInputError(f'Clone destination already exists with a different HEAD ({head}).'
+                             + use_another_directory)
+    actual = f'verified_commit={head}' if commit else f'local_head={head} (not fetched)'
+    return f'reused checkout at {destination}\n{actual}\nexit_code=0\n{head}\n'
 
 
 def _file_action(action: str, arguments: dict, timeout_seconds: float | None = None,
@@ -304,7 +342,8 @@ def _evaluate(node):
 
 
 def execute_tool(name: str, arguments: dict, allowed: list[str],
-                 *, timeout_seconds: float | None = None) -> str:
+                 *, timeout_seconds: float | None = None, check_cache: dict | None = None,
+                 checkpoint_required: bool = False) -> str:
     if name not in allowed or name not in TOOL_SCHEMAS:
         raise ValueError(f"tool is not allowed: {name}")
     if not isinstance(arguments, dict):
@@ -329,11 +368,11 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             raise ToolExecutionError('PR readiness could not read remote evidence')
         return result.stdout
     if name == 'run_checks':
-        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres'} \
+        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres', 'fresh'} \
                 or not isinstance(arguments['command'], list) or not arguments['command'] \
                 or not all(isinstance(item, str) and item and '\0' not in item for item in arguments['command']) \
-                or type(arguments.get('postgres', False)) is not bool:
-            raise ToolInputError('run_checks requires directory, command argv array and optional postgres boolean')
+                or any(type(arguments.get(flag, False)) is not bool for flag in ('postgres', 'fresh')):
+            raise ToolInputError('run_checks requires directory, command argv array and optional postgres and fresh booleans')
         if not workspace_path(arguments['directory']).is_dir():
             raise ToolInputError('run_checks directory must exist inside workspace')
         timeout = min(RUNTIME['timeouts']['tool_command_seconds'], timeout_seconds) \
@@ -349,7 +388,9 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                               **options) as process:
             try:
                 stdout, stderr = process.communicate(
-                    json.dumps({'arguments':arguments, 'timeout':timeout}),
+                    json.dumps({'arguments':arguments, 'timeout':timeout,
+                                'cached': list(check_cache.values()) if check_cache is not None else [],
+                                'checkpoint_required':checkpoint_required}),
                     timeout=timeout + 15)
             except BaseException:
                 process.terminate()
@@ -360,12 +401,19 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 raise
         if process.returncode:
             raise ToolExecutionError('Check runner failed: ' + stderr[-2000:])
+        if check_cache is not None:
+            report = json.loads(stdout)
+            key = report.get('cache_key')
+            if not report.get('reused'):
+                check_cache.clear()
+                if key:
+                    check_cache[key] = report
         return stdout
     if name == "bash":
-        unexpected = set(arguments) - {'command', 'timeout_ms'}
+        unexpected = set(arguments) - {'command', 'timeout_ms', 'directory', 'workdir'}
         if unexpected:
             raise ToolInputError('bash received unexpected arguments: ' + ', '.join(sorted(unexpected))
-                                 + '. Use command and optional timeout_ms.')
+                                 + '. Use command and optional directory or timeout_ms.')
         if not isinstance(arguments.get('command'), str):
             raise ToolInputError('bash command must be a string.')
         if len(arguments['command']) > 4000:
@@ -381,9 +429,13 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 raise ToolInputError('bash timeout_ms must be a positive integer in milliseconds; '
                                      'legacy decimal strings of up to 12 digits are accepted.')
             timeout = min(requested_timeout, timeout * 1000) / 1000
+        directories = [workspace_path(arguments[key], allow_root=True)
+                       for key in ('directory', 'workdir') if key in arguments]
+        if directories and (len(set(directories)) != 1 or not directories[0].is_dir()):
+            raise ToolInputError('bash directory and workdir must identify the same existing workspace directory.')
         return _run_command(["bash", "--noprofile", "--norc", "-c", arguments["command"]],
                             timeout=min(timeout, timeout_seconds) if timeout_seconds is not None else timeout,
-                            save_output=True)
+                            save_output=True, **({'cwd': directories[0]} if directories else {}))
     if name in {"read_file", "read_tool_output"}:
         if name == 'read_tool_output' and 'session_id' in arguments:
             raise ToolInputError('.tool-results paths belong to the current worker only. '
@@ -428,11 +480,10 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 "(1-80 letters, digits, dots, underscores or hyphens; start with a letter or digit). "
                 "Do not pass an absolute path or slashes.")
         destination = workspace_path(directory)
-        if destination.exists():
-            raise ToolInputError("clone destination already exists; use the existing checkout "
-                                 "or choose a different directory name")
         budget = RUNTIME["timeouts"]["git_clone_seconds"]
         deadline = time.monotonic() + (min(budget, timeout_seconds) if timeout_seconds is not None else budget)
+        if destination.exists():
+            return _existing_checkout(destination, url, commit, deadline)
         commands = [["git", "clone", "--depth", "1", *(['--no-checkout'] if commit else []),
                      "--", url, str(destination)]]
         if commit:

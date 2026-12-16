@@ -1,6 +1,6 @@
 Use review_checkpoint to keep covered files, accepted/rejected candidates with reasons, and concrete remaining work explicit.
-Every six work rounds the runtime requests only this checkpoint.
+The checkpoint is optional. Every six work rounds the runtime reminds you that you can record new notes and continue with the tools you need.
 Do not reopen rejected candidates without new evidence.
-If nothing remains, record remaining_work=[]; this ends tool use.
+When you record a checkpoint with remaining_work=[], the runtime ends tool use and asks for the final report.
 Include outstanding publication and verification for your assigned review in remaining_work. Verified defects belong in candidate decisions; corrections owned by the parent or implementation worker are findings to hand off.
 A successful CI job is not proof that a specific test ran without skips: inspect its test report/log, or state that execution is unverified.

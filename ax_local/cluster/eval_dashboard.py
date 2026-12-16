@@ -1,5 +1,5 @@
 """Provisioned experiment overview; Phoenix retains detailed task evidence."""
-from evals.metrics import METRICS
+from evals.metrics import DIAGNOSTIC_METRICS, METRICS
 
 
 METRIC_HELP = {
@@ -55,6 +55,9 @@ METRIC_HELP = {
         'Расчёт: среднее judge.tokens по прогонам; токены judge не добавляются к «Токены всего». '
         'Для Δ нужен одинаковый judge и его рубрика.',
 }
+
+
+EXPERIMENT_LABEL = 'Эксперимент'
 
 
 def dashboard():
@@ -204,6 +207,25 @@ def dashboard():
     ]:
         sections.append((title, [metric_panels[name] for name in metrics]))
     sections.append(('Параметры и ссылки', [[panels[-1]]]))
+    diagnostics = '|'.join(DIAGNOSTIC_METRICS)
+    problem_table = {
+        'id': 1021, 'type': 'table', 'title': 'Причины сбоев и ожиданий', 'datasource': datasource,
+        'description': 'Среднее число событий на прогон. Обрезание считается по finish_reason=length '
+            'и может совпасть с таймаутом одного запроса. При неполных трассах это нижняя оценка. '
+            'Пропуск данных в серии оставляет метрику неизвестной.',
+        'targets': [{'refId': 'A', 'instant': True, 'format': 'table',
+            'expr': unique(f'last_over_time(popot_eval_value{{{selected},metric=~"{diagnostics}"}}[$__range])')}],
+        'fieldConfig': {'defaults': {'noValue': 'нет данных'}, 'overrides': [
+            {'matcher': {'id': 'byName', 'options': 'Показатель'}, 'properties': [
+                {'id': 'mappings', 'value': [{'type': 'value', 'options': {
+                    key: {'text': value} for key, value in DIAGNOSTIC_METRICS.items()}}]}]},
+        ]},
+        'transformations': [{'id': 'organize', 'options': {
+            'includeByName': {'experiment': True, 'metric': True, 'Value': True},
+            'renameByName': {'experiment': EXPERIMENT_LABEL, 'metric': 'Показатель', 'Value': 'На прогон'},
+            'indexByName': {'experiment': 0, 'metric': 1, 'Value': 2}}}],
+    }
+    next(rows for title, rows in sections if title == 'Ошибки и повторы').append([problem_table])
     coverage = []
     for metric, label in [('judge', 'Полнота оценок judge'), ('self', 'Полнота самооценки')]:
         known = unique(f'last_over_time(popot_eval_progress{{{selected},metric="{metric}_scored_runs"}}[$__range])')
@@ -323,7 +345,7 @@ def dashboard():
             'overrides': [{'matcher': {'id': 'byName', 'options': 'phoenix_url'}, 'properties': [
                 {'id': 'links', 'value': [{'title': 'Открыть Phoenix', 'url': '${__value.raw}', 'targetBlank': True}]}]}] +
                 [{'matcher': {'id': 'byName', 'options': name}, 'properties': [{'id': 'custom.width', 'value': width}]}
-                 for name, width in [('Эксперимент', 280), ('Баллы · минимум', 100), ('Баллы · диапазон', 120),
+                 for name, width in [(EXPERIMENT_LABEL, 280), ('Баллы · минимум', 100), ('Баллы · диапазон', 120),
                                      ('Допуск', 190), ('Доверие к рейтингу', 130), ('Объяснение', 650),
                                      ('Неизвестные данные', 170), ('Reference · baseline', 260), ('Хеш reference', 160), ('Phoenix', 120)]]},
         'transformations': [{'id': 'organize', 'options': {
@@ -332,7 +354,7 @@ def dashboard():
                               'reference': True, 'phoenix_url': True},
             'indexByName': {'display_name': 0, 'Value': 1, 'rating': 2, 'status': 3, 'provisional': 4,
                             'summary': 5, 'missing': 6, 'baseline': 7, 'reference': 8, 'phoenix_url': 9},
-            'renameByName': {'display_name': 'Эксперимент', 'Value': 'Баллы · минимум', 'rating': 'Баллы · диапазон',
+            'renameByName': {'display_name': EXPERIMENT_LABEL, 'Value': 'Баллы · минимум', 'rating': 'Баллы · диапазон',
                 'status': 'Допуск', 'provisional': 'Доверие к рейтингу', 'summary': 'Объяснение',
                 'missing': 'Неизвестные данные', 'baseline': 'Reference · baseline',
                 'reference': 'Хеш reference', 'phoenix_url': 'Phoenix'}}}]}

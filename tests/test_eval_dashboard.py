@@ -11,7 +11,29 @@ class EvalDashboardTests(unittest.TestCase):
         configure_grafana(cluster, load_monitoring(ROOT))
         for row in cluster.apply.call_args.args[0]:
             if row['kind'] == 'ConfigMap':
-                self.assertLess(len(json.dumps(row).encode()), 262144, row['metadata']['name'])
+                # kubectl serializes the last-applied configuration as compact UTF-8 JSON.
+                serialized = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
+                self.assertLess(len(serialized.encode()), 262144, row['metadata']['name'])
+
+    def test_request_diagnostics_reach_prometheus_and_both_dashboards(self):
+        from unittest.mock import patch
+        from evals.metrics import DIAGNOSTIC_METRICS, publish_report
+        from ax_local.cluster.eval_dashboard import dashboard
+        from ax_local.cluster.trace_eval_dashboard import dashboard as trace_dashboard
+
+        metrics = dict.fromkeys(DIAGNOSTIC_METRICS, 1)
+        with patch('evals.metrics.emit', return_value={'ok': True}) as emit:
+            publish_report({'finished_at': 'done', 'planned_runs': 2, 'results': [
+                {'metrics': metrics}, {'metrics': {**metrics, 'truncated_responses': None}}]}, {})
+        values = emit.call_args_list[1].args[1]
+        self.assertEqual(values['model_timeouts'], 1)
+        self.assertIsNone(values['truncated_responses'])
+
+        evals = next(panel for panel in dashboard()['panels'] if panel['title'] == 'Причины сбоев и ожиданий')
+        traces = next(panel for panel in trace_dashboard()['panels'] if panel['title'].startswith('Ошибки ·'))
+        for name in DIAGNOSTIC_METRICS:
+            for panel in (evals, traces):
+                self.assertIn(name, panel['targets'][0]['expr'])
 
     def test_completed_capture_persists_trial_identity_and_verification_for_any_baseline(self):
         from copy import deepcopy

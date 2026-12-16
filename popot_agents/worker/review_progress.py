@@ -1,4 +1,4 @@
-"""Bound review work between explicit, model-reported progress checkpoints."""
+"""Keep optional, model-reported review progress alongside tool evidence."""
 
 import json
 
@@ -37,6 +37,27 @@ def _validate_checkpoint_field(arguments, key):
                                  f'at most {MAX_ITEM_LENGTH} characters.')
 
 
+def _decode_covered_files(value):
+    # Some review calls encode one or more JSON arrays as a string.
+    decoder = json.JSONDecoder()
+    items = []
+    remaining = value.strip()
+    if not remaining:
+        return value
+    while remaining:
+        try:
+            batch, end = decoder.raw_decode(remaining)
+        except (json.JSONDecodeError, RecursionError):
+            return value
+        if not isinstance(batch, list):
+            return value
+        items.extend(batch)
+        if len(items) > MAX_ITEMS:
+            return items
+        remaining = remaining[end:].lstrip()
+    return items
+
+
 class ReviewProgress:
     def __init__(self, previous=None):
         self.snapshot = previous
@@ -47,9 +68,12 @@ class ReviewProgress:
 
     @property
     def due(self):
-        return self.rounds >= INTERVAL
+        return self.rounds > 0 and self.rounds % INTERVAL == 0
 
     def record(self, arguments, *, timeout_seconds, call_id):
+        covered_files = arguments.get('covered_files')
+        if isinstance(covered_files, str):
+            arguments = {**arguments, 'covered_files': _decode_covered_files(covered_files)}
         if isinstance(arguments.get('decisions'), str):
             arguments = {**arguments, 'decisions': [arguments['decisions']]}
         for key in FIELDS:

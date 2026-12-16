@@ -303,19 +303,23 @@ def _pending_child_reports(checkpoint):
 def _progress_material(checkpoint, outcome, authorization):
     """Material that decides whether this checkpoint made new progress."""
     material = {key: sorted(outcome[key]) for key in ('evidence', 'remaining_work', 'errors')}
-    receipts, failures, used_tools = [], set(), False
-    for item in checkpoint.get('messages', []):
+    receipts, failures, used_tools = set(), set(), False
+    messages = checkpoint.get('messages', [])
+    calls = {call.get('id'): call.get('function', {}) for item in messages
+             if isinstance(item, dict) and item.get('role') == 'assistant'
+             for call in item.get('tool_calls') or [] if isinstance(call, dict)}
+    for item in messages:
         if not isinstance(item, dict) or item.get('role') != 'tool':
             continue
         used_tools = True
-        receipt = _tool_message_receipt(item)
+        receipt = _tool_message_receipt(item, calls.get(item.get('tool_call_id')))
         if receipt is None:
             continue
         kind, value = receipt
         if kind == 'failure':
             failures.add(value)
         else:
-            receipts.append(value)
+            receipts.add(value)
     children = checkpoint.get('completed_delegations', {})
     # A rewritten summary cannot substitute for new observations or child work.
     # Text-only assignments can still advance without invoking tools.
@@ -327,7 +331,7 @@ def _progress_material(checkpoint, outcome, authorization):
     return material
 
 
-def _tool_message_receipt(item):
+def _tool_message_receipt(item, operation=None):
     """`(kind, digest)` for a tool message, or None when it proves no work."""
     content = item.get('content', '')
     try:
@@ -342,7 +346,7 @@ def _tool_message_receipt(item):
     if failed:
         # A new failure can advance diagnosis; retrying the same failure cannot.
         return 'failure', hashlib.sha256(str(content).encode()).hexdigest()
-    digest = hashlib.sha256((str(item.get('tool_call_id', '')) + str(content)).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps([operation, content], sort_keys=True).encode()).hexdigest()
     return 'receipt', digest
 
 

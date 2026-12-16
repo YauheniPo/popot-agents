@@ -91,6 +91,32 @@ def test_manual_copy_is_checked_only_for_an_explicit_unchanged_handoff(instructi
     assert not list(children.handoff_errors(messages, {'result.txt': artifact}))
 
 
+def test_worker_checks_own_literal_against_fresh_export_and_uses_utf8_bytes():
+    children = ChildResults()
+    instruction = {'role': 'assigning_agent', 'content': 'Create artifacts/message.txt '
+                   'containing exactly the text "готово" followed by a single newline (6 bytes total).'}
+    data = 'готово'.encode()
+    current = {'message.txt': {'sha256': hashlib.sha256(data).hexdigest()}}
+    for local in ({}, current):
+        errors = dict(children.handoff_errors([instruction], local))
+        assert '13 bytes' in errors['message.txt']
+    current['message.txt']['sha256'] = hashlib.sha256(data + b'\n').hexdigest()
+    assert not list(children.handoff_errors([instruction], current))
+    verify = {'role': 'user', 'content': 'Verify artifacts/message.txt again.'}
+    assert list(children.handoff_errors([instruction, verify], {}))
+    changed = {'role': 'user', 'content': 'Replace artifacts/message.txt with a summary.'}
+    assert not list(children.handoff_errors([instruction, changed], {}))
+
+
+@pytest.mark.parametrize('instruction', [
+    'Ask the child to create artifacts/file.txt with exactly READY followed by one newline.',
+    'Do not create artifacts/file.txt with exactly READY followed by one newline.',
+    'Write artifacts/file.txt with exactly READY followed by a newline and a second line.',
+])
+def test_literal_check_leaves_unassigned_or_multiline_outputs_alone(instruction):
+    assert not list(ChildResults().handoff_errors([{'role': 'user', 'content': instruction}], {}))
+
+
 def test_binary_handoff_requires_the_permitted_file_tool():
     child = report()
     payload = b'\x00binary copy'
@@ -397,3 +423,15 @@ def test_durable_blocker_replaces_pending_status_and_keeps_its_evidence():
     assert saved['outcome'] == child['outcome']
     assert children.completed == {}
     assert children.resolved == []
+
+
+def test_requested_copy_of_invalid_child_export_reports_validation_failure():
+    artifact = {'name': 'QA_report.md', 'content': 'verified\n', 'sha256': '0' * 64}
+    child = report()
+    child['outcome']['artifacts'] = [artifact]
+    children = ChildResults({'completed_delegations': {SESSION: child}})
+
+    errors = dict(children.handoff_errors([
+        {'role': 'user', 'content': 'Copy the exact child file to artifacts/QA_report.md.'}], {}))
+
+    assert errors['QA_report.md'].startswith('Obtain the exact child export for QA_report.md.')

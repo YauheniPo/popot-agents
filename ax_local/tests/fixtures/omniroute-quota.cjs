@@ -28,7 +28,8 @@ require('node:module').syncBuiltinESMExports();
 
 globalThis.fetch = async function (input, init) {
   const url = new URL(typeof input === 'string' ? input : input.url ?? input.href);
-  if (!['ollama.com', 'api.ollama.com', 'openrouter.ai', 'integrate.api.nvidia.com'].includes(url.hostname)) {
+  if (!['ollama.com', 'api.ollama.com', 'openrouter.ai', 'integrate.api.nvidia.com',
+    'platform.sophea.ai'].includes(url.hostname)) {
     return originalFetch(input, init);
   }
   const body = JSON.parse(init?.body ?? '{}');
@@ -43,11 +44,15 @@ globalThis.fetch = async function (input, init) {
   }
   if (paid) paidCalls += 1;
   const prompt = JSON.stringify(body.messages ?? []);
+  if (url.hostname === 'platform.sophea.ai' && body.model === 'qwen4-35b-a3b:free' &&
+      'reasoning_effort' in body) {
+    return Response.json({error: {message: 'This model does not support reasoning controls'}}, {status: 400});
+  }
   if (prompt.includes('run-cooldown-primary-failure') && body.model === 'deepseek-v4.1-flash:1017') {
     return Response.json({error: 'temporary provider failure'}, {status: 503});
   }
-  if ((paid && !prompt.includes('paid-available')) ||
-      (url.hostname === 'integrate.api.nvidia.com' && prompt.includes('free-primary-unavailable'))) {
+  const primary = ['platform.sophea.ai', 'integrate.api.nvidia.com'].includes(url.hostname);
+  if ((paid && !prompt.includes('paid-available')) || (primary && prompt.includes('free-primary-unavailable'))) {
     return new Response(JSON.stringify({ error: 'you have reached your monthly usage limit' }), {
       status: 429, headers: { 'Content-Type': 'application/json' },
     });
@@ -59,7 +64,7 @@ globalThis.fetch = async function (input, init) {
       JSON.stringify({messages: body.messages, tools: body.tools}) : prompt.includes('run-cooldown-probe') ?
       body.model : prompt.includes('quota-repeat-probe') ?
       'OLLAMA_CALLS=' + paidCalls : paid ? 'PAID_OK' :
-      url.hostname === 'integrate.api.nvidia.com' ? 'FREE_PRIMARY_OK' : 'FREE_SECONDARY_OK' }, finish_reason: 'stop' }],
+      primary ? 'FREE_PRIMARY_OK' : 'FREE_SECONDARY_OK' }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
   }), { headers: { 'Content-Type': 'application/json' } });
 };

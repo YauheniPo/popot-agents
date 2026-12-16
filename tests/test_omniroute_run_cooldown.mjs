@@ -106,6 +106,42 @@ test('all excluded targets return without dispatch or waiting', async () => {
   assert.deepEqual(f.calls, []);
 });
 
+test('a combo skipped entirely by run cooldown reports the earliest retry time', async () => {
+  const f = fixture();
+  await f.dispatch();
+  f.advance(10000);
+  const failSecond = f.policy.wrap({...f.options, handleSingleModel: async () => new Response('{}', {status: 429})});
+  await failSecond.handleSingleModel({}, 'provider/second');
+  f.advance(45500);
+
+  const scoped = f.policy.wrap(f.options);
+  assert.equal(await scoped.isModelAvailable('provider/first'), false);
+  assert.equal(await scoped.isModelAvailable('provider/second'), false);
+  const unavailable = new Response('{}', {status: 503});
+  scoped.finishRoute?.(unavailable);
+  assert.equal(unavailable.headers.get('Retry-After'), '255');
+
+  const mixed = f.policy.wrap({...f.options, isModelAvailable: () => false});
+  assert.equal(await mixed.isModelAvailable('provider/first'), false);
+  assert.equal(await mixed.isModelAvailable('provider/other'), false);
+  const otherFailure = new Response('{}', {status: 503});
+  mixed.finishRoute?.(otherFailure);
+  assert.equal(otherFailure.headers.get('Retry-After'), null);
+});
+
+test('finishRoute runs the wrapped router before adding a cooldown Retry-After', async () => {
+  const f = fixture();
+  await f.dispatch();
+  f.advance(45500);
+  const forwarded = [];
+  const scoped = f.policy.wrap({...f.options, finishRoute: response => forwarded.push(response)});
+  assert.equal(await scoped.isModelAvailable('provider/first'), false);
+  const unavailable = new Response('{}', {status: 503});
+  scoped.finishRoute?.(unavailable);
+  assert.deepEqual(forwarded, [unavailable]);
+  assert.equal(unavailable.headers.get('Retry-After'), '255');
+});
+
 test('an already dispatched sibling can finish; calls after the error are blocked', async () => {
   const f = fixture();
   const pending = [];
@@ -235,6 +271,21 @@ test('cooldown wraps only pinned gateway chunks and keeps requests without run h
     handleSingleModel: async () => new Response(null, {status: 503})});
   assert.equal((await scoped.handleSingleModel({}, 'provider/first')).status, 503);
   assert.equal(scoped.isModelAvailable('provider/first'), false);
+
+  const sophea = 'sophea/qwen4-35b-a3b:free';
+  const body = {reasoning_effort: 'high', max_tokens: 8192, tools: []};
+  const target = {connectionId: 'connection'};
+  const dispatch = t.mock.fn(async () => new Response(null, {status: 200}));
+  const compatible = globalThis.__popotRunCooldown({handleSingleModel: dispatch});
+  await compatible.handleSingleModel(body, sophea, target);
+  await compatible.handleSingleModel(body, 'sophea/qwen4-max:free', target);
+  await compatible.handleSingleModel(body, 'nvidia/backup', target);
+  assert.deepEqual(dispatch.mock.calls.map(call => call.arguments), [
+    [{max_tokens: 8192, tools: []}, sophea, target],
+    [body, 'sophea/qwen4-max:free', target],
+    [body, 'nvidia/backup', target],
+  ]);
+  assert.equal(body.reasoning_effort, 'high');
 });
 
 test('route trace leaves unrecognized models alone and bounds displayed attempts', async () => {

@@ -265,7 +265,7 @@ def test_blocked_qa_keeps_checks_and_rejected_command_identity():
     helper = reliability.AgentReliabilityTests()
     command = 'git push origin feature'
     replies = [{'tool_calls': [tool_call('suite', 'bash', {'command': 'python3 -m pytest -q'})]}]
-    replies += [{'tool_calls': [tool_call(f'read-{i}', 'read_file', {'path': 'README.md'})]}
+    replies += [{'tool_calls': [tool_call(f'read-{i}', 'read_file', {'path': f'docs/chapter-{i}.md'})]}
                 for i in range(14)]
     replies += [{'tool_calls': [tool_call(f'blocked-{i}', 'bash', {'command': command})]}
                 for i in range(2)]

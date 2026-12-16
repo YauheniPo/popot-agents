@@ -33,12 +33,13 @@ class SecurityRoleTests(unittest.TestCase):
 
     def test_security_delegation_matches_team_responsibilities(self):
         roles = self.roles()
-        for parent in ('planner', 'tech_lead', 'backend_engineer', 'frontend_engineer',
+        for parent in ('planner', 'tech_lead', 'frontend_engineer',
                        'code_reviewer', 'qa_engineer', 'project_operator'):
             self.assertIn('security_engineer', roles[parent]['allowed_roles'], parent)
         self.assertEqual(set(roles['security_engineer']['allowed_roles']),
                          {'backend_engineer', 'qa_engineer', 'code_reviewer', 'project_operator'})
         self.assertNotIn('security_engineer', roles['chat']['allowed_roles'])
+        self.assertNotIn('security_engineer', roles['backend_engineer']['allowed_roles'])
 
     def test_security_review_is_not_automatically_routed_away_to_general_reviewer(self):
         tools = {'delegate_task': {'schema': {'function': {'description': 'Team delegation',

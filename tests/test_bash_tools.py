@@ -49,6 +49,38 @@ class BashToolTests(unittest.TestCase):
         self.assertEqual(schema['properties']['timeout_ms']['type'], 'integer')
         self.assertEqual(schema['properties']['timeout_ms']['minimum'], 1)
 
+    def test_bash_executes_in_the_requested_workspace_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout = root / 'checkout with spaces'
+            checkout.mkdir()
+            if os.geteuid() == 0:
+                os.chown(root, 10001, 10001)
+                os.chown(checkout, 10001, 10001)
+            with patch.object(tools, 'WORKSPACE_ROOT', root):
+                for key in ('directory', 'workdir'):
+                    output = tools.execute_tool('bash', {'command': 'pwd -P', key: checkout.name}, ['bash'])
+                    self.assertEqual(output.splitlines()[1], str(checkout))
+
+    def test_bad_working_directory_never_starts_a_command(self):
+        with patch.object(tools, '_run_command') as run:
+            for args in ({'workdir': '..'}, {'directory': 'missing-checkout'},
+                         {'directory': '.', 'workdir': 'elsewhere'}):
+                with self.assertRaisesRegex(tools.ToolInputError, 'workspace|directory'):
+                    tools.execute_tool('bash', {'command': 'pwd', **args}, ['bash'])
+            run.assert_not_called()
+
+    def test_check_receipt_keeps_the_request_directory(self):
+        from popot_agents.work_evidence import observe_tool_result
+        sha = 'a' * 40
+        command = 'git rev-parse HEAD && python -m pytest -q'
+        output = f'exit_code=0\n{sha}\n12 passed\n'
+        root = observe_tool_result('bash', {'command': command}, output, 'root')
+        scoped = observe_tool_result('bash', {'command': command, 'directory': 'other checkout'}, output, 'scoped')
+        self.assertEqual(root['revision'], scoped['revision'])
+        self.assertNotEqual(root['commandSha256'], scoped['commandSha256'])
+        self.assertTrue(scoped['command'].startswith("cd -- 'other checkout' && "))
+
     def test_short_timeout_kills_the_process_and_retains_partial_output(self):
         hard_limit = RUNTIME['timeouts']['tool_command_seconds']
         for requested, caller, hard in ((50, 20, hard_limit), ('300000', .05, hard_limit),

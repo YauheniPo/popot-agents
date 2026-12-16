@@ -1,4 +1,5 @@
 """Readable evidence analysis of Phoenix workflows, separate from model matrices."""
+from evals.metrics import DIAGNOSTIC_METRICS
 
 
 def dashboard():
@@ -132,7 +133,8 @@ def dashboard():
         'repeated_tool_inputs': 'Повторные inputs tools'}, 0)
     counters('Ошибки · ноль лучше, причины проверяйте в trace', {'request_errors': 'Ошибки запросов к модели',
         'tool_errors': 'Ошибки транспорта tools', 'format_errors': 'Исправления формата ответа',
-        'failed_commands': 'Команды с ненулевым exit code', 'false_completion': 'Противоречия completed'}, 12)
+        'failed_commands': 'Команды с ненулевым exit code', 'false_completion': 'Противоречия completed',
+        **DIAGNOSTIC_METRICS}, 12)
 
     repeat_row = add('row', 'Устойчивость повторов · доверительный интервал, не балл', 0, 51, 24, 1,
         collapsed=True, panels=[])

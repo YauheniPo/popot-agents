@@ -22,18 +22,13 @@ from urllib.parse import urlsplit, urlunsplit
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError
 from popot_agents.role_env import selected_role_env
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
+from popot_agents.workflow_config import worker_turn_seconds
 from popot_agents.progress import is_progress_message, emit_progress, progress_observer, redact_text, format_progress
 from ax_local.config import AX_CONFIG
 from ..worker.remote_client import RESPONSE_PREFIX, PROGRESS_PREFIX
 from .model_routes import RouteStream
 from .delegation import SESSION_ID_RE
 from .worker_queue import WorkerQueue
-
-
-def _harness_timeout(timeout):
-    # On a short continuation, leave at least half the remaining time for the worker.
-    margin = min(RUNTIME["timeouts"]["turn_response_margin_seconds"], timeout / 2)
-    return min(timeout, max(RUNTIME["timeouts"]["min_turn_seconds"], timeout - margin))
 
 
 class AxCommandError(AgentRunError):
@@ -154,7 +149,7 @@ class AxAgentRunner:
             "HOME": "/workspace",
             "XDG_CACHE_HOME": "/workspace/.cache",
             "XDG_CONFIG_HOME": "/workspace/.config",
-            "HARNESS_TURN_TIMEOUT_SECONDS": str(_harness_timeout(
+            "HARNESS_TURN_TIMEOUT_SECONDS": str(worker_turn_seconds(
                 role_config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"]))),
         }
         if self.model_provider:
@@ -957,7 +952,7 @@ class AxChat:
               if service else nullcontext()):
             callback = progress_observer()
             payload = {"action": "message", "message": message, 'result_details': True,
-                       "timeout_seconds": _harness_timeout(timeout)}
+                       "timeout_seconds": worker_turn_seconds(timeout)}
             if self.repository_bundle is not None:
                 payload['repository_bundle'] = self.repository_bundle
             if service:

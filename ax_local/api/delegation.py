@@ -29,7 +29,9 @@ from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS
 from ax_local.config import AX_CONFIG
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
-from popot_agents.workflow_config import role_policy
+from popot_agents.workflow_config import (
+    final_answer_reserve, repository_handoff_reserve, role_policy, tool_round_threshold, worker_turn_seconds,
+)
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError, WorkerCapacityTimeout
 from popot_agents.progress import emit_progress, observe_progress, scoped_progress, forward_progress, ProgressModel
 
@@ -39,6 +41,7 @@ TRANSIENT_RESUME_PROBES = {'AX ssh failed', 'AX ssh timed out',
 SESSION_ID_RE = r'[0-9a-f]{16}'
 DELEGATION_CANCELED_ERROR = 'delegation canceled'
 
+
 COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 
 
@@ -46,20 +49,20 @@ def _publication_observation_fields(r, fields):
     push = (r.get('kind') == 'publication' and r.get('tool') == 'bash'
             and r.get('status') == 'observed' and r.get('exitCode') == 0)
     revision = r.get('revision')
-    valid_revision = isinstance(revision, str) and COMMIT_SHA.fullmatch(revision)
+    has_sha = isinstance(revision, str) and COMMIT_SHA.fullmatch(revision)
     head = (r.get('kind') == 'revision' and r.get('revisionSource') == 'pr_head'
-            and r.get('status') == 'observed')
-    readiness = (r.get('kind') == 'pr_readiness' and r.get('tool') == 'pr_readiness'
-                 and r.get('status') in {'passed', 'failed'})
+            and r.get('status') == 'observed' and has_sha)
     checks = (r.get('kind') == 'ci' and r.get('revisionSource') == 'pr_checks'
               and r.get('tool') == 'mcp__github__pull_request_read' and r.get('status') in {'observed', 'passed', 'failed'}
-              and ('revision' not in r or valid_revision))
-    repository = r.get('repository')
-    scoped = (isinstance(repository, str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository)
+              and ('revision' not in r or has_sha))
+    readiness = (r.get('kind') == 'pr_readiness' and r.get('tool') == 'pr_readiness'
+                 and r.get('status') in {'passed', 'failed'} and has_sha)
+    scoped = (isinstance(r.get('repository'), str)
+              and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
               and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
     if push or scoped and checks:
         return fields | {'exitCode', 'summary'}
-    if scoped and valid_revision and (head or readiness):
+    if scoped and (head or readiness):
         return fields
     return None
 
@@ -430,13 +433,19 @@ class DelegationService:
             job = self.jobs.get(session_id)
             return job.waiting_for if job else None
 
-    def setup_estimate(self, config):
+    def setup_estimate(self, config, *, measured_only=False):
         role = config.get('_ax_role')
+        total = 0
         with self.lock:
-            return sum(max(self.discovery_samples.get((role, alias),
-                [RUNTIME['timeouts']['mcp_discovery_seconds']])) * 1.5 + 1
-                for alias, server in config.get('mcpServers', {}).items()
-                if alias != 'cognee' and not server.get('optional', False))
+            for alias, server in config.get('mcpServers', {}).items():
+                if alias == 'cognee' or server.get('optional', False):
+                    continue
+                samples = self.discovery_samples.get((role, alias))
+                if samples:
+                    total += max(samples) * 1.5 + 1
+                elif not measured_only:
+                    total += RUNTIME['timeouts']['mcp_discovery_seconds'] * 1.5 + 1
+        return total
 
     @staticmethod
     def _is_transient_resume_probe(attempt, diagnostic):
@@ -1111,8 +1120,7 @@ class DelegationService:
                 parent_job = self.jobs.get(grant.session_id)
                 deadline = min(grant.run.deadline, parent_job.deadline if parent_job else grant.run.deadline)
                 parent_remaining = max(0, deadline-time.monotonic())
-                deadline -= min(RUNTIME['model']['final_answer_reserve_seconds'],
-                                parent_remaining / RUNTIME['model']['final_answer_reserve_divisor'])
+                deadline -= final_answer_reserve(parent_remaining)
                 prior_deadline = config['_ax_delegation'].get('deadlineAt')
                 if prior_deadline is not None:
                     child_remaining = prior_deadline - time.time()
@@ -1134,10 +1142,16 @@ class DelegationService:
                             'resume the existing implementation session for corrections within its original deadline.')
                     remaining = min(remaining, implementation_remaining)
                 estimate = self.setup_estimate(config)
-                reserve = min(RUNTIME['model']['final_answer_reserve_seconds'],
-                              remaining / RUNTIME['model']['final_answer_reserve_divisor'])
-                if remaining <= estimate + reserve:
+                if remaining <= estimate + final_answer_reserve(remaining):
                     raise A2AError('Insufficient workflow budget for measured MCP setup and final answer')
+                if role in {'backend_engineer', 'frontend_engineer'} and not assessment and not is_probe:
+                    turn = worker_turn_seconds(min(remaining, role_policy(config)['turn_seconds']))
+                    available = turn - self.setup_estimate(config, measured_only=True)
+                    if 'bash' in config.get('tools', ()) and config.get('permissions', {}).get('shell') is True:
+                        available -= repository_handoff_reserve(turn)
+                    if available <= tool_round_threshold(turn, final_answer_reserve(turn)):
+                        raise A2AError('Insufficient workflow budget for a tool round after setup. '
+                                       'Preserve the checkpoint and schedule corrective work with time to execute.')
                 config['_ax_delegation']['setupEstimateSeconds'] = estimate
                 config['_ax_delegation']['deadlineAt'] = time.time() + max(0, deadline-time.monotonic())
             elif call_timeout is not None:

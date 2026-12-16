@@ -7,6 +7,9 @@ _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pul
                           re.IGNORECASE)
 _HTTPS_PULL_REQUEST = re.compile(r'(?<![\w./:@-])https://(?:www\.)?' + _PULL_REQUEST.pattern + r'(?![\w-])',
                                  re.IGNORECASE)
+_GITHUB_REPOSITORY_REFERENCE = re.compile(r'github\.com/([\w.-]+/[\w.-]+)', re.IGNORECASE)
+_GITHUB_REPOSITORY_READS = {'get_commit', 'actions_list', 'list_branches', 'get_code_scanning_alert',
+                            'list_code_scanning_alerts'}
 # Several requested pull requests: acceptance must not trust any pr_head receipt.
 COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 AMBIGUOUS = object()
@@ -94,37 +97,92 @@ def requested_pull_request(messages, *, https_only=False):
     return {'repository': f'{owner}/{repo}', 'pullRequest': number}
 
 
-def pr_read_repository_after_not_found(native_tool, arguments, messages):
-    """Find the repository named by a single PR link after a close misspelling."""
+def _mentions_other_repository(messages, expected):
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
+            continue
+        content = message.get('content')
+        if not isinstance(content, str):
+            continue
+        if _content_names_other_repository(content, expected):
+            return True
+    return False
+
+
+def _content_names_other_repository(content, expected):
+    """Report whether one message body links a different GitHub repository."""
+    for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
+        reference = match[1].lower()
+        if reference == expected:
+            continue
+        # A bare link can end a sentence. Preserve dots inside explicit URL paths.
+        if (match.end() == len(content) or content[match.end()].isspace()) \
+                and reference.rstrip('.') == expected:
+            continue
+        return True
+    return False
+
+
+def _scoped_repository_names(arguments, target):
+    """Return the requested repository name and the expected one for a well-formed scoped read."""
+    expected_owner, expected_repo = target['repository'].split('/')
+    owner, repo = arguments.get('owner'), arguments.get('repo')
+    if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
+            or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
+            or expected_repo in {'.', '..'}):
+        return None, expected_repo
+    return repo.lower(), expected_repo
+
+
+def _has_observed_head(receipts, target):
+    """Report whether this turn already observed the scoped pull request head."""
+    return any(
+        r.get('source') == 'tool_result' and r.get('tool') == 'mcp__github__pull_request_read'
+        and _observed_pr_head(r, r.get('revision')) and r.get('repository') == target['repository']
+        and r.get('pullRequest') == target['pullRequest'] for r in receipts)
+
+
+def _matching_pull_number(arguments, expected):
+    """Report whether the scoped read names a positive pull request number that matches."""
+    number = arguments.get('pullNumber')
+    return type(number) is int and number == expected and number > 0
+
+
+def github_read_repository_correction(native_tool, arguments, messages, *, receipts=None):
+    """Resolve a close typo in a scoped read. Before dispatch, require an observed PR head."""
+    if native_tool != 'pull_request_read' and native_tool not in _GITHUB_REPOSITORY_READS:
+        return None
     target = requested_pull_request(messages, https_only=True)
     if not isinstance(target, dict):
         return None
-    owner, repo = arguments.get('owner'), arguments.get('repo')
-    if native_tool == 'pull_request_read':
-        number = arguments.get('pullNumber')
-        if type(number) is not int or number != target['pullRequest'] or number <= 0:
-            return None
-    elif native_tool in {'get_commit', 'actions_list', 'list_branches', 'get_code_scanning_alert',
-                         'list_code_scanning_alerts'}:
-        # A repository-level read can legitimately target a second repository referenced in the task.
-        if any(repo.lower() != target['repository']
-               for message in messages if message.get('role') in {'user', 'assigning_agent'}
-               and isinstance(message.get('content'), str)
-               for repo in re.findall(r'github\.com/([\w.-]+/[\w.-]+)', message['content'], re.I)):
-            return None
-    else:
+    repo, expected_repo = _scoped_repository_names(arguments, target)
+    if repo is None or repo == expected_repo:
         return None
-    expected_owner, expected_repo = target['repository'].split('/')
-    if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
-            or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
-            or expected_repo in {'.', '..'}
-            or len(repo) != len(expected_repo)):
+    if receipts is not None and not _has_observed_head(receipts, target):
         return None
-    differences = [(actual, expected) for actual, expected in zip(repo.lower(), expected_repo)
-                   if actual != expected]
-    if len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]:
+    if native_tool == 'pull_request_read' and not _matching_pull_number(arguments, target['pullRequest']):
+        return None
+    if (native_tool != 'pull_request_read' or receipts is not None) \
+            and _mentions_other_repository(messages, target['repository']):
+        return None
+    if _is_repository_typo(repo, expected_repo):
         return expected_repo
     return None
+
+
+
+
+def _is_repository_typo(repo, expected_repo):
+    """Report whether a scoped read names a close typo of the expected repository."""
+    if len(repo) != len(expected_repo):
+        shorter, longer = sorted((repo, expected_repo), key=len)
+        extra = len(longer) - len(shorter)
+        start = next((i for i, (a, b) in enumerate(zip(shorter, longer)) if a != b), len(shorter))
+        prefix, repeated, suffix = longer[:start], longer[start:start + extra], longer[start + extra:]
+        return prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated))
+    differences = [(actual, expected) for actual, expected in zip(repo, expected_repo)
+                   if actual != expected]
+    return len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]
 
 
 def observed_revision(report, receipts, target=None):
@@ -281,7 +339,8 @@ def _coverage_target(text):
     if match:
         percent = float(match[1].replace(',', '.'))
         if percent <= 100:
-            patch = re.search(r'\bpatch\b|new code|changed (?:code|lines)|измен[её]нн|ново(?:го|м) код', text, re.I)
+            patch = re.search(r'\b(?:patch|new[ -](?:code|cov[ea]rage))\b|changed (?:code|lines)|'
+                              r'измен[её]нн|ново(?:го|м) код', text, re.I)
             return ('patch' if patch else 'project', percent)
     return None
 
@@ -301,9 +360,20 @@ def requested_coverage(messages):
 def requires_issue_check(messages):
     pattern = (r'\b(?:no|zero|0|без|ноль|не должно быть|не было)\s+(?:никаких\s+)?'
                r'(?:(?:failures?|падени[а-яё]*|ошибок)\s+(?:и|and)\s+)?'
-               r'(?:(?:open|unresolved|открытых)\s+)?(?:issues?\b|замечани[йя])')
+               r'(?:(?:open|unresolved|открытых)\s+)?(?:issues?\b|замечани[йя])'
+               r'|\bissues?(?:\s*[:=]\s*|\s+)0\b(?![.,]\d)')
     return any(re.search(pattern, m['content'], re.I) for m in messages
                if m.get('role') in {'user', 'assigning_agent'} and isinstance(m.get('content'), str))
+
+
+def _prepares_pr_checks(message):
+    text = _HTTPS_PULL_REQUEST.sub('', message['content'])
+    prepare = re.search(r'\b(?:prepare|подготовь(?:те)?)\b\s*(?:,\s*)?(?:(?:the|this|этот)\s+)?'
+                        r'(?:PR|pull request|пул[л]?[- ]реквест|so that|чтобы)\b', text, re.I)
+    return bool(prepare and (
+        _coverage_target(text) or requires_issue_check([message])
+        or re.search(r'\b(?:green|passing)\s+(?:ci|checks)\b|(?:без|не было)\s+(?:никаких\s+)?'
+                     r'(?:падени[а-яё]*|ошибок)\s+(?:в\s+)?CI\b', text, re.I)))
 
 
 _COVERAGE_MARKER = re.compile(r'(?:покрыти|cov[ea]rage)', re.IGNORECASE)
@@ -326,7 +396,7 @@ def pr_requirements(messages):
     """Freeze the user's acceptance criteria independently of specialist assignments."""
     users = [m for m in messages if m.get('role') == 'user' and isinstance(m.get('content'), str)]
     target = requested_pull_request(users)
-    if not isinstance(target, dict) or not merge_assessment(users):
+    if not isinstance(target, dict) or not (merge_assessment(users) or any(map(_prepares_pr_checks, users))):
         return None
     coverage = requested_coverage(users)
     invalid_threshold = any(_mentions_coverage_threshold(m['content']) for m in users)
@@ -336,9 +406,10 @@ def pr_requirements(messages):
         text = message['content']
         if re.search(r"\b(?:do not|don't|never) (?:change|fix|edit)|\bне (?:исправляй|меняй|правь|вноси)", text, re.I):
             repair = False
-        elif re.search(r'\b(?:prepare|подготовь(?:те)?)\b.{0,75}(?:merge|мердж|мерж|слияни)|'
-                       r'\b(?:исправь(?:те)?|почини(?:те)?)\b|\bfix (?:the |any |all )?(?:failures?|issues?|checks?|tests?|coverage)\b',
-                       text, re.I):
+        elif _prepares_pr_checks(message) or re.search(
+                r'\b(?:prepare|подготовь(?:те)?)\b.{0,75}(?:merge|мердж|мерж|слияни)|'
+                r'\b(?:исправь(?:те)?|почини(?:те)?)\b|\bfix (?:the |any |all )?(?:failures?|issues?|checks?|tests?|coverage)\b',
+                text, re.I):
             repair = True
     return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
             'issues': requires_issue_check(users), 'repair': repair}

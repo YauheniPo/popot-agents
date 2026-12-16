@@ -254,6 +254,17 @@ def test_initial_budget_must_cover_response_margin_before_worker_creation(helper
         assert run.calls == 0
 
 
+def test_late_implementation_is_rejected_if_setup_leaves_only_finalization(helper):
+    helper.roles['backend_engineer']['permissions'] = {'shell': True}
+    helper.roles['backend_engineer']['tools'] = ['bash']
+    with workflow(helper) as run, patch.object(helper.service, 'setup_estimate', return_value=7):
+        save_verification(helper, run)
+        run.deadline = time.monotonic() + 132
+        with pytest.raises(A2AError, match='tool round'):
+            helper.send()
+        assert helper.runner.chats == []
+        assert run.calls == 0
+
 def test_disabled_delegation_does_not_reserve_time_for_inaccessible_verification(helper):
     root = 'b' * 16
     config = {**helper.roles['backend_engineer'], '_disable_delegation': True}

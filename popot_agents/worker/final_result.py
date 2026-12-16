@@ -41,29 +41,67 @@ def without_format_repairs(messages):
         and message['content'].startswith(prefix) and suffix in message['content'][len(prefix):])]
 
 
-def evidence_transcript(messages, context=()):
+def evidence_transcript(messages, context=(), *, budget_chars=None):
     """Keep ordered receipts and scope, excluding the model's self-confirming prose."""
     names = {call.get('id'): call.get('function', {}).get('name', 'unknown')
              for message in messages for call in message.get('tool_calls', [])}
-    transcript = []
-    for message in messages:
-        role = message.get('role')
-        if role == 'assistant' and message not in context:
-            if message.get('tool_calls'):
-                transcript.append({'source': 'tool_calls_not_proof_of_execution',
-                                   'tool_calls': message['tool_calls']})
-        elif role == 'tool':
-            name = names.get(message.get('tool_call_id'), 'unknown')
-            source = ('model_reported_progress' if name == 'review_checkpoint' else
-                      'historical_memory' if name.startswith('mcp__cognee__') else
-                      'delegated_report' if name == 'delegate_task' else 'tool_result')
-            transcript.append({'source': source, 'tool': name,
-                               'call_id': message.get('tool_call_id'),
-                               'content': message.get('content')})
-        else:
-            transcript.append({'source': 'scope_or_context_not_execution_evidence',
-                               'role': role, 'content': message.get('content')})
-    return transcript
+    transcript = [item for message in messages
+                  if (item := _transcript_item(message, context, names)) is not None]
+    if budget_chars is None or len(json.dumps(transcript, ensure_ascii=False)) <= budget_chars:
+        return transcript
+    return _bounded_transcript(transcript, context, messages, budget_chars)
+
+
+def _bounded_transcript(transcript, context, messages, budget_chars):
+    """Return scope entries plus the newest receipts that fit the character budget."""
+    scope = context or [message for message in messages if message.get('role') in {'user', 'assigning_agent'}]
+    required = [{'source': 'scope_or_context_not_execution_evidence', 'role': message.get('role'),
+                 'content': message.get('content')} for message in scope]
+    required.append({'source': 'runtime_notice',
+                     'content': 'This transcript includes excerpts of recent tool results. The full history is retained.'})
+    available = budget_chars - len(json.dumps(required, ensure_ascii=False))
+    recent = []
+    for item in reversed(transcript):
+        if 'call_id' not in item:
+            continue
+        entry = dict(item)
+        content = entry.get('content')
+        if isinstance(content, str) and len(content) > 1024:
+            entry.update(content=content[:768] + '\n…\n' + content[-256:], truncated=True)
+        size = len(json.dumps(entry, ensure_ascii=False)) + 2
+        if size > available:
+            break
+        recent.append(entry)
+        available -= size
+    return [*required, *reversed(recent)]
+
+
+def _transcript_item(message, context, names):
+    """Map one message to its evidence transcript entry, or None when it carries no evidence."""
+    role = message.get('role')
+    if role == 'assistant' and message not in context:
+        if not message.get('tool_calls'):
+            return None
+        return {'source': 'tool_calls_not_proof_of_execution',
+                'tool_calls': [_report_tool_call(call) for call in message['tool_calls']]}
+    if role == 'tool':
+        name = names.get(message.get('tool_call_id'), 'unknown')
+        source = ('model_reported_progress' if name == 'review_checkpoint' else
+                  'historical_memory' if name.startswith('mcp__cognee__') else
+                  'delegated_report' if name == 'delegate_task' else 'tool_result')
+        return {'source': source, 'tool': name, 'call_id': message.get('tool_call_id'),
+                'content': message.get('content')}
+    return {'source': 'scope_or_context_not_execution_evidence',
+            'role': role, 'content': message.get('content')}
+
+
+def _report_tool_call(call):
+    function = call.get('function', {})
+    arguments = function.get('arguments')
+    if not isinstance(arguments, str) or len(arguments) <= 1024:
+        return call
+    return {**call, 'function': {**function, 'arguments': arguments[:512],
+                                 'arguments_truncated': True}}
 
 
 def _quoted_step(char, escaped):
@@ -102,7 +140,7 @@ def _without_trailing_commas(text):
     return ''.join(result)
 
 
-def _normalize_list_fields(report):
+def _normalize_list_fields(report, repair_evidence):
     """Require string lists for the report list fields and trim their items."""
     missing = [key for key in REPORT_LIST_FIELDS if key not in report]
     if missing:
@@ -111,6 +149,10 @@ def _normalize_list_fields(report):
     evidence = report.get('evidence')
     if isinstance(evidence, str) and evidence.strip():
         report['evidence'] = [evidence]
+    elif (repair_evidence is not None and report['status'] != 'completed'
+          and isinstance(evidence, list) and any(not isinstance(item, str) for item in evidence)):
+        report['evidence'] = list(dict.fromkeys([*(item for item in evidence if isinstance(item, str)),
+                                                *repair_evidence()]))
     for key in REPORT_LIST_FIELDS:
         items = report.get(key)
         if not isinstance(items, list):
@@ -121,7 +163,7 @@ def _normalize_list_fields(report):
         report[key] = [item.strip() for item in items if item.strip()]
 
 
-def _validate_report(report):
+def _validate_report(report, repair_evidence):
     """Validate the normalized report fields; raise ValueError on violation."""
     if not isinstance(report, dict):
         raise ValueError('expected_object')
@@ -129,7 +171,7 @@ def _validate_report(report):
         raise ValueError('invalid_status')
     if not isinstance(report.get('answer'), str) or not report['answer'].strip():
         raise ValueError('missing_answer')
-    _normalize_list_fields(report)
+    _normalize_list_fields(report, repair_evidence)
     if report['status'] == 'completed' and (report['remaining_work'] or report['errors']):
         report['status'] = 'partial'
     if 'revision' in report and (not isinstance(report['revision'], str) or not re.fullmatch(r'[a-f0-9]{40}', report['revision'])):
@@ -141,7 +183,7 @@ def _validate_report(report):
     return report
 
 
-def parse_result(content, finish_reason=None):
+def parse_result(content, finish_reason=None, *, repair_evidence=None):
     if finish_reason not in (None, 'stop'):
         raise ValueError('truncated_result' if finish_reason == 'length' else 'unexpected_finish_reason')
     if not isinstance(content, str) or not content.strip():
@@ -162,7 +204,7 @@ def parse_result(content, finish_reason=None):
             report = json.loads(text, strict=False)
         except ValueError:
             raise ValueError('invalid_json') from None
-    return _validate_report(report)
+    return _validate_report(report, repair_evidence)
 
 
 def _tool_receipt(message, name, chars):

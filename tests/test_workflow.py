@@ -379,11 +379,25 @@ class WorkflowTests(unittest.TestCase):
     def test_new_tool_observation_prevents_false_no_progress_stop(self):
         from popot_agents.orchestrator.workflow import WorkflowRun
         workflow = WorkflowRun(POLICY, 'task')
-        for observations in (1, 2):
+        for observations in (1, 2, 3):
             workflow.begin()
-            checkpoint = {'messages': [{'role': 'tool', 'content': 'CI observation'}] * observations}
+            checkpoint = {'messages': [{'role': 'tool', 'content': f'CI observation {i}'}
+                                       for i in range(observations)]}
             self.assertIsNone(workflow.record(result('partial', remaining=('wait for CI',)), checkpoint))
         self.assertEqual(workflow.meta['no_progress'], 0)
+
+    def test_repeated_successful_read_with_new_call_ids_is_not_progress(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        workflow = WorkflowRun(POLICY, 'task')
+        messages = []
+        for i in range(3):
+            identifier = f'tool-{i}'
+            messages.extend([{'role': 'assistant', 'tool_calls': [{'id': identifier, 'function': {
+                'name': 'read_file', 'arguments': '{"path": "source.py"}'}}]},
+                {'role': 'tool', 'tool_call_id': identifier, 'content': 'same contents'}])
+            workflow.begin()
+            outcome = workflow.record(result('partial', remaining=('edit',)), {'messages': messages})
+        self.assertEqual(outcome['outcome']['reason'], 'workflow_no_progress')
 
     def test_policy_rejects_unbounded_limits(self):
         from popot_agents.orchestrator.workflow import validate_policy

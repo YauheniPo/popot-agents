@@ -3,11 +3,10 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
-import re
 from statistics import median
 
 from evals import save
-from evals.baseline import evaluate, summarize
+from evals.baseline import delegation_observation, evaluate, summarize
 from evals.metrics import measure, publish_report
 from popot_agents.artifacts import validate_artifacts
 
@@ -37,7 +36,8 @@ def proxy_receipts(directory):
                           'requested_model': requested, 'provider': requested.partition('/')[0],
                           'model': attrs.get('llm.model_name') if status < 400 else None,
                           'started_at': span['start_time'], 'status': status,
-                          'error': status >= 400, 'tokens': tokens, 'usage': usage, 'source': 'proxy'})
+                          'error': status >= 400, 'tokens': tokens, 'usage': usage, 'source': 'proxy',
+                          'finish_reason': attrs.get('llm.finish_reason')})
     return calls
 
 
@@ -68,6 +68,7 @@ def merge_receipts(gateway, proxy):
 
 def enrich(report, calls, directory, config):
     proxy = proxy_receipts(directory)
+    versions = {case['id']: case.get('contract_version', 1) for case in config.get('cases', [])}
 
     # Older captures stored evaluator failures in the scored results.
     measured = []
@@ -77,21 +78,23 @@ def enrich(report, calls, directory, config):
             continue
         measured.append(row)
         if row['case_id'] == 'delegation':
-            children = [t['sessionId'] for t in row['result'].get('saved_chat', {}).get('work', {}).get('tasks', [])
-                        if t.get('parentSessionId') == row['session_id'] and re.fullmatch(r'[a-f0-9]{16}', t['sessionId'])]
+            result = row['result']
+            row['observed'].update(delegation_observation(result.get('saved_chat', {}).get('work', {}),
+                                                         row['session_id'], result.get('answer')))
             delivered = False
-            for child in children:
+            for child in row['observed']['child_ids']:
                 saved = json.loads((directory / 'sessions' / (child + '.json')).read_text())
                 meta = saved.get('roleConfig', {}).get('_ax_delegation', {})
                 if meta.get('parent_session_id') != row['session_id']:
                     continue
                 artifacts = validate_artifacts(meta.get('outcome', {}).get('artifacts', []))
                 delivered |= any(a.get('name') == 'handoff.txt' and a.get('content') == 'CHILD_HANDOFF_OK\n' for a in artifacts)
-            row['observed'].update(child_ids=children, child_artifact=delivered)
+            row['observed']['child_artifact'] = delivered
         events = [json.loads(x) for x in (directory / row['trace_file']).read_text().splitlines()]
         sessions = {row['session_id'], *(e.get('agent_session_id') for e in events)}
+        route_responses = [c for c in proxy if c['session_id'] in sessions]
         own = merge_receipts([c for c in calls if c.get('root_session_id') == row['session_id']],
-                             [{**c, 'root_session_id': row['session_id']} for c in proxy if c['session_id'] in sessions])
+                             [{**c, 'root_session_id': row['session_id']} for c in route_responses])
         row['gateway_calls'] = own
         row['event_counts'] = dict(Counter(e.get('event') for e in events))
         counts = row['event_counts']
@@ -116,8 +119,9 @@ def enrich(report, calls, directory, config):
         row['model_pin_verified'] = bool(own) and requests_matched and all(
             c.get('requested_model') == model and c.get('provider') == provider and
             (c.get('model') == short_model or c.get('error')) for c in own)
-        row.update(evaluate(row['case_id'], row['outcome'], events, row['observed']))
-        row['metrics'] = measure(row, events)
+        row.update(evaluate(row['case_id'], row['outcome'], events, row['observed'],
+                            contract_version=versions.get(row['case_id'], 1)))
+        row['metrics'] = measure(row, events, finish_reasons=(c['finish_reason'] for c in route_responses))
         save(directory / (Path(row['trace_file']).stem + '.json'), row)
     report['results'] = measured
     report['summary'] = summarize(measured)

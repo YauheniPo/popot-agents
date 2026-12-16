@@ -41,6 +41,7 @@ class LiveProvisionTests(unittest.TestCase):
             'OPENROUTER_API_KEY': 'sk-test-' + secrets.token_hex(16),
             'NVIDIA_API_KEY': 'nvapi-test-' + secrets.token_hex(16),
             'OLLAMA_API_KEY': 'ollama-test-' + secrets.token_hex(16),
+            'SOPHEA_API_KEY': 'fixture-sophea-' + secrets.token_hex(16),
         }
         cls.docker('run', '-d', '--name', cls.name, '--network', 'none', '-e', 'INITIAL_PASSWORD',
                    '-e', 'REQUIRE_API_KEY=true',
@@ -97,17 +98,19 @@ class LiveProvisionTests(unittest.TestCase):
                      'executed inside the disposable gateway network namespace')
 class InnerProvisionTests(unittest.TestCase):
     def test_combo_run_cooldown_keeps_fallback_order_and_isolates_runs(self):
-        def dispatch(run, fail=False):
+        def completion(run, fail=False):
             prompt = 'paid-available run-cooldown-probe'
             if fail:
                 prompt += ' run-cooldown-primary-failure'
-            call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
+            return request.Request('http://127.0.0.1:20128/v1/chat/completions',
                 headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
                          'Content-Type': 'application/json', 'X-Popot-Run-Id': run * 32,
                          'X-Popot-Root-Session-Id': 'a' * 16},
                 data=json.dumps({'model': 'ax-ollama', 'max_tokens': 32,
                     'messages': [{'role': 'user', 'content': prompt}]}).encode())
-            with request.urlopen(call, timeout=30) as response:
+
+        def dispatch(run, fail=False):
+            with request.urlopen(completion(run, fail), timeout=30) as response:
                 model = json.load(response)['choices'][0]['message']['content']
                 self.assertEqual(response.headers.get('X-OmniRoute-Model'), model)
                 self.assertEqual(response.headers.get('X-Popot-Model'), 'ollama-cloud/' + model)
@@ -122,6 +125,25 @@ class InnerProvisionTests(unittest.TestCase):
         time.sleep(config['resilience']['connectionCooldown']['apikey']['baseCooldownMs'] / 1000 + 0.2)
         self.assertEqual(dispatch('b'), 'glm-5.3-flash')
         self.assertEqual(dispatch('c'), 'deepseek-v4.1-flash:1017')
+
+        api = Api('http://127.0.0.1:20128')
+        api.request('POST', '/api/auth/login', {'password': os.environ['OMNIROUTE_INITIAL_PASSWORD']})
+        existing = next(c for c in api.request('GET', '/api/settings/export-json')['combos']
+                        if c['name'] == 'ax-ollama')
+        path = '/api/combos/' + existing['id']
+        api.request('PUT', path, {'models': existing['models'][:1]})
+        try:
+            blocked = completion('b')
+            with self.assertRaises(error.HTTPError) as failed:
+                request.urlopen(blocked, timeout=30)
+            with failed.exception as response:
+                response.close()
+                self.assertEqual(response.code, 503)
+                retry_after = int(response.headers.get('Retry-After', '0'))
+            self.assertGreater(retry_after, 0)
+            self.assertLessEqual(retry_after, config['routing']['failedTargetCooldownSeconds'])
+        finally:
+            api.request('PUT', path, {'models': existing['models']})
 
     def test_global_compression_mode_is_inherited_after_stale_override_cleanup(self):
         api = Api('http://127.0.0.1:20128')
@@ -150,6 +172,15 @@ class InnerProvisionTests(unittest.TestCase):
         finally:
             config['compression']['defaultMode'] = 'lite'
             provision(api, config, combos, dict(os.environ))
+
+    def test_free_combo_omits_unsupported_sophea_reasoning_control(self):
+        call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
+            headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
+                     'Content-Type': 'application/json'},
+            data=json.dumps({'model': 'ax-free', 'max_tokens': 32, 'reasoning_effort': 'high',
+                'messages': [{'role': 'user', 'content': 'Verify Sophea reasoning compatibility'}]}).encode())
+        with request.urlopen(call, timeout=30) as response:
+            self.assertEqual(json.load(response)['model'], 'qwen4-35b-a3b:free')
 
     def test_z_monthly_exhaustion_is_not_retried_for_every_request(self):
         counts = []
@@ -202,12 +233,14 @@ class InnerProvisionTests(unittest.TestCase):
                              **({'X-Popot-Route-Ticket': 't' * 32} if 'live-route-probe' in prompt else {})},
                     data=json.dumps({'model': 'ax-free' if 'live-route-probe' in prompt else 'ax-ollama',
                                      'stream': False, 'max_tokens': 32,
+                                     **({'reasoning_effort': 'low'} if expected == 'FREE_PRIMARY_OK' else {}),
                         'messages': [{'role': 'user', 'content': prompt}]}).encode())
                 try:
                     with request.urlopen(call, timeout=30) as response:
                         result = json.load(response)
                         target = {'PAID_OK': 'ollama-cloud/',
-                                  'FREE_PRIMARY_OK': 'nvidia/', 'FREE_SECONDARY_OK': 'openrouter/'}[expected]
+                                  'FREE_PRIMARY_OK': 'sophea/qwen4-35b-a3b:free',
+                                  'FREE_SECONDARY_OK': 'openrouter/particle-ai/particle-1:free'}[expected]
                         self.assertTrue((response.headers.get('X-Popot-Model') or '').startswith(target),
                                         response.headers.get('X-Popot-Model'))
                         self.assertTrue(response.headers['X-Popot-Route'].split(',')[-1].startswith(target))
@@ -218,8 +251,9 @@ class InnerProvisionTests(unittest.TestCase):
                 content = result['choices'][0]['message']['content']
                 if 'live-route-probe' in prompt:
                     self.assertEqual(json.loads(content), [
-                        ['1', 'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b', 'initial'],
-                        ['2', 'openrouter/baidu/ernie-5.5-flash-preview:free', 'http_429']])
+                        ['1', 'sophea/qwen4-35b-a3b:free', 'initial'],
+                        ['2', 'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b', 'http_429'],
+                        ['3', 'openrouter/particle-ai/particle-1:free', 'http_429']])
                 else:
                     self.assertEqual(content, expected)
 
