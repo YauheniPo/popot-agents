@@ -63,7 +63,7 @@ def _wait_for_postgres(server, env, remaining):
 
 def _check_directory(root, directory):
     directory_arg = Path(directory)
-    if directory_arg.is_absolute() or '..' in directory_arg.parts:
+    if '..' in directory_arg.parts:
         raise ValueError('check directory must not escape the workspace')
     directory = (root / directory_arg).resolve()
     if not directory.is_relative_to(root) or not directory.is_dir():

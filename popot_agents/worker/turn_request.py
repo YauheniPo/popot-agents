@@ -27,7 +27,7 @@ from .final_result import RESULT_SCHEMA, evidence_transcript
 from .model_transport import _ModelRequestError
 from .pi_harness import ModelRequest
 
-_READ_WARNING_ROUNDS = 3
+_REPEAT_WARNING_THRESHOLD = 3
 
 
 def initialize(session):
@@ -199,13 +199,18 @@ def _sanitize_saved_delegations(session):
 def completion(session, round_number, final, plan_roles, plan_limit):
     session.include_interventions()
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
-    # Compact older tool results first. Only the current recall block gets
-    # a separate allowance before whole exchanges are archived.
-    history_budget = HISTORY_BUDGET_CHARS + min(len(session.recall_context), MEMORY['context_chars'])
-    changed = compact_tool_results(session.messages, save_tool_output,
-        budget_chars=RUNTIME['model']['context_tool_budget_chars'],
-        history_overflow=before_chars - HISTORY_BUDGET_CHARS,
-        recent_results=RUNTIME['model']['context_recent_tool_results'], receipts=session.tool_evidence)
+    # Keep Pi exchanges intact on the verified 1M-token route. Bound the
+    # serialized transcript too, since every request crosses the AX bridge.
+    direct_ollama = session.upstream_host == 'ollama.com'
+    wide_context = direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
+    history_budget = 512_000 if wide_context else HISTORY_BUDGET_CHARS
+    history_budget += min(len(session.recall_context), MEMORY['context_chars'])
+    changed = 0
+    if not wide_context:
+        changed = compact_tool_results(session.messages, save_tool_output,
+            budget_chars=RUNTIME['model']['context_tool_budget_chars'],
+            history_overflow=before_chars - HISTORY_BUDGET_CHARS,
+            recent_results=RUNTIME['model']['context_recent_tool_results'], receipts=session.tool_evidence)
     archived = 0
     if before_chars > history_budget:
         archived = compact_history(session.messages, save_tool_output,
@@ -213,7 +218,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):
     if changed or archived:
         progress.trace_event('context_compacted', tool_results=changed, archived_messages=archived, before_chars=before_chars,
                after_chars=len(json.dumps(session.messages, ensure_ascii=False)),
-               budget_chars=RUNTIME['model']['context_tool_budget_chars'],
+               budget_chars=history_budget if wide_context else RUNTIME['model']['context_tool_budget_chars'],
                history_budget_chars=history_budget)
     if not final:
         # Keep per-request guidance out of the saved conversation.
@@ -283,7 +288,8 @@ def completion(session, round_number, final, plan_roles, plan_limit):
                  for receipt in checks[-8:]]
         request_messages.append({'role': 'user', 'content':
             render_prompt('workflow/child_checks', checks=json.dumps(brief, ensure_ascii=False))})
-    if not final and session.unchanged_read_rounds and session.unchanged_read_rounds % _READ_WARNING_ROUNDS == 0:
+    if not final and session.repeated_results >= _REPEAT_WARNING_THRESHOLD:
+        session.repeated_results = 0
         request_messages.append({'role': 'system', 'content': render_prompt('tools/inspection_progress')})
     body = {"model": session.model, **session.model_parameters}
     effort = body.get('reasoning_effort')
@@ -301,7 +307,6 @@ def completion(session, round_number, final, plan_roles, plan_limit):
                                        final, session.sophea_qwen, bool(changed or archived))
     body['messages'] = wire_messages
     fallback_formats = []
-    direct_ollama = session.upstream_host == 'ollama.com'
     if final:
         body['tool_choice'] = 'none'
         if direct_ollama:

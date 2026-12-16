@@ -361,7 +361,7 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/91 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
+https://github.com/YauheniPo/popot-agents/pull/91 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
 TASK_TEXT
 )" ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true PROGRESS_TOKEN='' \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
@@ -508,20 +508,20 @@ receipts with verification specialists. Review focuses on source and findings;
 QA runs missing regression checks and verifies existing results against the
 exact revision, scope and working-tree state.
 
-Before a model request, AX archives large tool results and older whole exchanges
-under `.tool-results/`. `model.context_tool_budget_chars` (96000) and
-`model.context_recent_tool_results` (6) control tool output compaction. The
-base history budget is 160000 characters plus the current memory allowance.
-Once a budget is exceeded, AX aims to
-retain 75% of that budget to leave room for subsequent Pi rounds. User and system messages
-and the newest complete exchange can exceed the history budget. Use
-`read_tool_output` to recover archived details.
+For direct Ollama Cloud requests to DeepSeek V4.1 Flash, Pi keeps full tool
+results in a 512000-character history. Other routes use 160000 characters and
+compact older tool results using `model.context_tool_budget_chars` (96000)
+and `model.context_recent_tool_results` (6). The current memory allowance
+is added to both history budgets. When the history fills, AX archives whole
+exchanges under `.tool-results/` and aims to keep 75% of the budget. User and
+system messages and the newest exchange can exceed it. Use `read_tool_output`
+to recover archived details.
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
 
 [config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults of sixteen turns,
-1800 seconds per turn, 14400 seconds including startup, two unchanged partial
+3300 seconds per turn, 14400 seconds including startup, two unchanged partial
 outcomes without new tool receipts before stopping, and four concurrent workflows.
 Roles may override `max_turns`, `total_seconds`, `turn_seconds`, `max_no_progress`,
 `verification_reserve_seconds` and `max_child_recoveries`. The default verification
@@ -912,8 +912,10 @@ tool permissions and checkpoints. Pi restores the
 conversation from the AX checkpoint and handles user steering and follow-ups
 between turns. Batches of independent local `read_file` calls can run concurrently
 (up to four reads at a time). Mixed batches, writes and remote calls run in
-order. Results always retain their call order. Repeated successful inspections
-can trigger guidance while the model retains its tools and original work budget.
+order. Results always retain their call order. After three repeated results, AX sends a reminder to
+reuse evidence. Bash comparisons use the visible output, ignoring the archive
+path, and distinguish silent commands by their arguments. The reminder never
+skips a tool or ends the turn.
 The worker refreshes history after compaction. Python handles provider transport,
 permissions, deadlines, evidence and durable storage. It checks each call ID
 and name against the original response and uses the original arguments.

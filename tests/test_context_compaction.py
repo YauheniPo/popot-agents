@@ -21,6 +21,28 @@ class ContextCompactionTests(unittest.TestCase):
         self.assertEqual(requests[-1]['messages'][-1]['content'], 'x' * 4800)
         self.assertEqual(state['outcome']['status'], 'completed')
 
+    def test_large_context_keeps_complete_pi_exchanges_until_history_fills(self):
+        from unittest.mock import patch
+
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        helper = AgentReliabilityTests()
+        outputs = [f'{i}:' + 'x' * 31000 for i in range(20)]
+        calls = [{'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]}
+                 for i in range(len(outputs))]
+        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1214'}
+        with patch('popot_agents.tools.execute_tool', side_effect=outputs), \
+                patch('popot_agents.worker.turn_request.save_tool_output',
+                      return_value='.tool-results/' + 'a' * 32 + '.txt') as save:
+            _, _, requests = helper.run_sequence([*calls, helper.result()], env=env, role={'tools': ['read_file']})
+        self.assertEqual([m['content'] for m in requests[12]['messages'] if m['role'] == 'tool'], outputs[:12])
+        self.assertEqual(save.call_count, 1)
+        archived = json.loads(save.call_args.args[0])
+        retained = requests[-1]['messages']
+        self.assertEqual([m['content'] for m in archived + retained if m['role'] == 'tool'], outputs)
+        self.assertNotIn(outputs[0], [m.get('content') for m in retained])
+
     def test_context_retains_prior_tool_results_without_a_repository(self):
         from unittest.mock import patch
         from tests.test_agent_reliability import AgentReliabilityTests

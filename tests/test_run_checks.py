@@ -22,6 +22,14 @@ def repo(tool_workspace):
     (tools.WORKSPACE_ROOT / 'repo').mkdir()
 
 
+def test_absolute_checkout_matches_relative_directory():
+    checkout = tools.WORKSPACE_ROOT / 'repo'
+    command = [sys.executable, '-c', 'from pathlib import Path; print(Path.cwd())']
+    result = run(command, directory=str(checkout))
+    assert result['exit_code'] == 0
+    assert str(checkout.resolve()) in (tools.WORKSPACE_ROOT / result['output_path']).read_text()
+
+
 def test_failed_check_keeps_exit_code_and_log_without_role_credentials(monkeypatch):
     monkeypatch.setenv('SONAR_TOKEN', 'must-not-reach-tests')
     monkeypatch.setenv('HARNESS_TOOL_ENV_NAMES_JSON', '["SONAR_TOKEN"]')

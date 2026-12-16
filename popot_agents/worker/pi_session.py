@@ -227,8 +227,8 @@ class PiSession:
         self.structural_blocker = None
         self.requested_wait = None
         self.reconciliation_requested = False
-        self.read_results = {}
-        self.unchanged_read_rounds = 0
+        self.read_results = set()
+        self.repeated_results = 0
         self.output_read_loop = None
         self.rejected_final_formats = set()
         self.check_cache = {}

@@ -1270,7 +1270,7 @@ A2A ограничена; инструменты и внешние права с
 Если секции нет, применяются общие значения.
 
 `config/runtime.json → workflow` задаёт общие лимиты: четыре одновременных корневых workflow, шестнадцать ходов,
-1800 секунд на ход, 14400 секунд вместе со стартом и остановка после двух `partial`
+3300 секунд на ход, 14400 секунд вместе со стартом и остановка после двух `partial`
 без новых успешных tool receipts, новых диагностических ошибок, изменений результатов
 завершённых детей или включённых пользовательских требований. Переформулировка итогового отчёта при
 неизменных receipts не считается прогрессом. Для задач без инструментов и
@@ -2176,11 +2176,13 @@ discovery внутри живого worker откладывается на 60 с
 checkpoint не затирает этапы; PostgreSQL обновляет их под блокировкой строки.
 Список ограничен 16 наблюдениями, компактный статус показывает последние четыре.
 
-Старые большие tool outputs сохраняются целиком в `.tool-results/` перед
-заменой на краткий контекст. `model.context_tool_budget_chars=96000` и
-`model.context_recent_tool_results=6` задают бюджет вывода инструментов.
-При превышении бюджета истории в 300 000 символов AX архивирует
-также старые сообщения агента, аргументы и результаты вызовов целыми обменами.
+Для прямого подключения к DeepSeek V4.1 Flash через Ollama Cloud AX сохраняет
+полные результаты инструментов в истории до 512 000 символов. Для остальных
+маршрутов базовый бюджет истории составляет 160 000 символов, а сжатие старых
+результатов регулируют `model.context_tool_budget_chars=96000` и
+`model.context_recent_tool_results=6`. В обоих случаях отдельно учитывается
+текущий блок памяти. При переполнении истории AX архивирует старые сообщения
+агента вместе с аргументами и результатами вызовов в `.tool-results/`.
 Системные и пользовательские сообщения, состояние делегирования, последние
 квитанции и новейший обмен сохраняются. Они могут превышать бюджет истории.
 Архивы доступны через `read_tool_output`.
@@ -2549,7 +2551,7 @@ from `task_resources` in `ax_local/config.json`. It waits for the replacement
 pods and their registry entries before allowing tasks, so changing task resources
 also updates the workers that host the gVisor sandboxes.
 
-Code review turns inherit the shared 1800-second budget (within the AX 3600-second route
+Code review turns inherit the shared 3300-second budget (within the AX 3600-second route
 timeout). The AX worker reserves up to `model.final_answer_reserve_seconds`
 (currently 240 seconds) from `config/runtime.json` for a final answer, stops
 new tools before that reserve, and reports the verified outcome when the work

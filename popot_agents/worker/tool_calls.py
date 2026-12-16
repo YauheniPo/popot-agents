@@ -4,7 +4,6 @@ import hashlib
 import json
 import posixpath
 import re
-import shlex
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -52,45 +51,18 @@ _INSPECTION_TOOLS = {
     'mcp__github__list_dependabot_alerts', 'mcp__github__list_secret_scanning_alerts',
     'mcp__sonarqube__search_security_hotspots', 'mcp__sonarqube__search_sonar_issues_in_projects',
 }
-_GIT_INSPECTIONS = {
-    'branch': {'--show-current'},
-    'rev-parse': {'--verify', '--quiet', '-q', 'HEAD', '--show-toplevel'},
-    'status': {'-s', '-sb', '--short', '--branch', '--porcelain', '--porcelain=v1', '--porcelain=v2',
-               '-uno', '-uall', '--untracked-files=no', '--untracked-files=all'},
-    'diff': {'--stat', '--shortstat', '--name-only', '--name-status', '--cached', '--staged', '--no-ext-diff', 'HEAD'},
-}
 
 
-def _shell_inspection_key(arguments):
-    """Recognize simple Git inspections without treating opaque shell work as a read."""
-    command = arguments.get('command')
-    directory = arguments.get('directory', arguments.get('workdir', '.'))
-    if not isinstance(command, str) or not isinstance(directory, str) or re.search(r'[|<>$`\\&()]', command.replace('&&', '')):
+def _observation_digest(name, arguments, output):
+    """Compare visible output for guidance only. Never infer shell effects or skip calls."""
+    if name not in _INSPECTION_TOOLS and name != 'bash' and not (
+            name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get'):
         return None
-    steps = []
-    for source in re.split(r'&&|;|\n', command):
-        try:
-            words = shlex.split(source, comments=True)
-        except ValueError:
-            return None
-        if not words:
-            continue
-        if words[0] == 'cd' and len(words) == 2 and not words[1].startswith(('-', '~')):
-            directory = posixpath.join(directory, words[1])
-            continue
-        if words[0] != 'git':
-            return None
-        checkout = directory
-        if words[1:2] == ['-C'] and len(words) >= 4:
-            checkout = posixpath.join(checkout, words[2])
-            words = [words[0], *words[3:]]
-        if len(words) < 2 or words[1] not in _GIT_INSPECTIONS or not set(words[2:]) <= _GIT_INSPECTIONS[words[1]]:
-            return None
-        operation = tuple(words[1:])
-        if words[1] == 'rev-parse' and 'HEAD' in words and '--show-toplevel' not in words:
-            operation = ('rev-parse', 'HEAD')
-        steps.append((posixpath.normpath(checkout), operation))
-    return ('bash_git_inspection', tuple(steps)) if steps else None
+    content = comparable_tool_output(name, output)
+    if name != 'bash' or content.strip() in {'', 'exit_code=0'}:
+        # Keep distinct paths and silent commands separate even when their output matches.
+        content = json.dumps([arguments, content], sort_keys=True)
+    return hashlib.sha256((name + '\0' + content).encode()).digest()
 
 
 def _local_read_batch(calls):
@@ -110,14 +82,6 @@ def _local_read_batch(calls):
             return {}
         reads[call_id] = arguments
     return reads
-
-
-def _inspection_key(name, arguments):
-    if name == 'bash':
-        return _shell_inspection_key(arguments)
-    if name in _INSPECTION_TOOLS or name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get':
-        return name, json.dumps(arguments, sort_keys=True)
-    return None
 
 
 def _trace_payload(side, value, extra_secrets=()):
@@ -210,7 +174,6 @@ class ToolBatch:
         self.repeated_recovery_denial = False
         self.unavailable_blocker = None
         self.unavailable_calls = 0
-        self.round_reads = []
 
     def execute(self, reply, calls):
         session = self.session
@@ -363,8 +326,14 @@ class ToolBatch:
         if receipt:
             session.record_receipt(receipt)
         session.memory.observe(call.call_id, call.name, call.arguments, model_output)
-        if key := _inspection_key(call.name, call.arguments):
-            self.round_reads.append((key, hashlib.sha256(comparable_tool_output(call.name, output).encode()).digest()))
+        digest = _observation_digest(call.name, call.arguments, output)
+        if digest is None:
+            session.read_results.clear()
+            session.repeated_results = 0
+        elif digest in session.read_results:
+            session.repeated_results += 1
+        else:
+            session.read_results.add(digest)
         return model_output
 
     def call_mcp(self, call):
@@ -664,13 +633,6 @@ class ToolBatch:
                 'errors': [str(self.publication_stop)], 'remaining_work': [str(self.publication_stop)]})
         if self.offline:
             return turn_result.wait_for_network(session, self.round_number + 1, *self.offline)
-        if len(self.round_reads) == len(calls):
-            unchanged = all(session.read_results.get(key) == digest for key, digest in self.round_reads)
-            session.unchanged_read_rounds = session.unchanged_read_rounds + 1 if unchanged else 0
-            session.read_results.update(self.round_reads)
-        else:
-            session.unchanged_read_rounds = 0
-            session.read_results.clear()
         blocker = session.structural_blocker or (self.unavailable_blocker if self.unavailable_calls == len(calls) else None)
         if self.plan and any(v.get('pending') for v in session.child_results.failed.values()):
             return turn_result.wait_for_children(session)

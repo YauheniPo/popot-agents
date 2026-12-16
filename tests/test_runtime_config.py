@@ -109,6 +109,22 @@ class RuntimeConfigTests(unittest.TestCase):
             path.write_text(json.dumps(settings))
             self.assertEqual(load_ax_config(path, runtime=runtime)['route_timeout_seconds'], 2100)
 
+    def test_default_workflow_uses_the_available_worker_window(self):
+        from popot_agents.workflow_config import (
+            final_answer_reserve,
+            repository_handoff_reserve,
+            role_policy,
+            tool_round_threshold,
+            worker_turn_seconds,
+        )
+
+        policy = role_policy({})
+        turn = worker_turn_seconds(policy['turn_seconds'])
+        available = turn - repository_handoff_reserve(turn) - tool_round_threshold(turn, final_answer_reserve(turn))
+        self.assertGreater(available, 46 * 60)
+        self.assertEqual(policy['total_seconds'], 4 * 60 * 60)
+        self.assertEqual(role_policy({'coordination': {'turn_seconds': 480}})['turn_seconds'], 480)
+
     def test_configured_budget_reaches_worker_and_ax_transport(self):
         from popot_agents.runtime_config import RUNTIME
         from ax_local.api.ax_runner import AxAgentRunner

@@ -1129,14 +1129,39 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'artifact_export_failed')
         self.assertEqual(state['outcome']['handoff_error'], 'repository_dirty')
 
-    def test_bash_inspection_detection_preserves_commands_with_side_effects(self):
-        from popot_agents.worker.tool_calls import _shell_inspection_key
+    def test_repeated_shell_output_warns_without_parsing_or_blocking_commands(self):
+        commands = ["sed -n '1,140p' tests/sample.py", "cat tests/sample.py",
+                    "nl -ba tests/sample.py | cut -f2-", "cd tests && sed -n '1,150p' sample.py"]
+        replies = [{'tool_calls': [{'id': str(i), 'function': {
+            'name': 'bash', 'arguments': json.dumps({'command': cmd})}}]} for i, cmd in enumerate(commands)]
+        with patch('popot_agents.tools.execute_tool', return_value='exit_code=0\nclass Sample: pass') as execute:
+            _, state, bodies = self.run_sequence([*replies, self.result()], role={'tools': ['bash']})
+        self.assertEqual(execute.call_count, len(commands))
+        self.assertIn('Recent inspections', bodies[-1]['messages'][-1]['content'])
+        self.assertIn('tools', bodies[-1])
+        self.assertEqual(state['outcome']['status'], 'completed')
 
-        for command in ('git rev-parse HEAD > snapshot', 'git rev-parse HEAD && git add example.py',
-                        'git rev-parse HEAD; python fix.py', 'git -c core.pager=custom rev-parse HEAD',
-                        'git rev-parse $(touch example.py)', 'git status && git diff --ext-diff'):
-            with self.subTest(command=command):
-                self.assertIsNone(_shell_inspection_key({'command': command}))
+    def test_new_reads_between_duplicates_do_not_hide_repeated_output(self):
+        replies = [{'tool_calls': [{'id': str(i), 'function': {
+            'name': 'bash', 'arguments': json.dumps({'command': f"sed -n '1,{i+20}p' file.py"})}}]}
+            for i in range(7)]
+        results = ['A', 'B', 'A', 'C', 'B', 'D', 'A']
+        with patch('popot_agents.tools.execute_tool', side_effect=['exit_code=0\n' + r for r in results]):
+            _, _, bodies = self.run_sequence([*replies, self.result()], role={'tools': ['bash']})
+        self.assertEqual([i for i, body in enumerate(bodies)
+                          if 'Recent inspections' in str(body['messages'])], [7])
+
+    def test_bash_inspection_detection_preserves_commands_with_side_effects(self):
+        commands = ['git rev-parse HEAD > snapshot', 'git rev-parse HEAD && git add example.py',
+                    'git rev-parse HEAD; python fix.py', 'git -c core.pager=custom rev-parse HEAD',
+                    'git rev-parse $(touch example.py)', 'git status && git diff --ext-diff']
+        replies = [{'tool_calls': [{'id': str(i), 'function': {
+            'name': 'bash', 'arguments': json.dumps({'command': cmd})}}]} for i, cmd in enumerate(commands)]
+        with patch('popot_agents.tools.execute_tool', return_value='exit_code=0\n') as execute:
+            _, state, bodies = self.run_sequence([*replies, self.result()], role={'tools': ['bash']})
+        self.assertEqual([call.args[1]['command'] for call in execute.call_args_list], commands)
+        self.assertFalse(any('Recent inspections' in str(body['messages']) for body in bodies))
+        self.assertEqual(state['outcome']['status'], 'completed')
 
     def test_coordinator_can_inspect_between_file_batches(self):
         read = {'tool_calls': [{'id': 'inspect', 'function': {
