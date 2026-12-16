@@ -46,6 +46,36 @@ def _send(connection, payload):
         raise _BridgeError('Pi response could not be delivered') from exc
 
 
+def _next_step(steps, step, connection):
+    try:
+        # Fetch the next step only after Pi requests it; pending writes
+        # must never be driven again after a broken connection.
+        return step if step is not None else next(steps), False
+    except StopIteration as completed:
+        # The worker already committed its outcome. A lost shutdown
+        # notification cannot invalidate it or justify replay.
+        try:
+            _send(connection, {'done': True})
+        except _BridgeError:
+            pass
+        return completed.value, True
+
+
+def _advance(command, result, pending, connection):
+    if command == 'round' and isinstance(result, ModelRequest):
+        _send(connection, {'ready': True})
+        return pending, 'model'
+    if command == 'model' and isinstance(result, ModelReply):
+        pending = result.tool_count
+        _send(connection, {'toolCount': pending})
+        return pending, 'tool' if pending else 'round'
+    if command == 'tool' and isinstance(result, str):
+        pending -= 1
+        _send(connection, {'output': result})
+        return pending, 'round' if pending == 0 else 'tool'
+    raise _BridgeError('Pi and the worker disagreed on the next action')
+
+
 def _drive(steps, first, connection, deadline):
     pending = 0
     expected = 'round'
@@ -56,33 +86,11 @@ def _drive(steps, first, connection, deadline):
             command = _read(stream)
             if command != expected:
                 raise _BridgeError('Pi requested an action out of order')
-            try:
-                # Fetch the next step only after Pi requests it; pending writes
-                # must never be driven again after a broken connection.
-                result = step if step is not None else next(steps)
-            except StopIteration as completed:
-                # The worker already committed its outcome. A lost shutdown
-                # notification cannot invalidate it or justify replay.
-                try:
-                    _send(connection, {'done': True})
-                except _BridgeError:
-                    pass
-                return completed.value
+            result, complete = _next_step(steps, step, connection)
+            if complete:
+                return result
             step = None
-            if command == 'round' and isinstance(result, ModelRequest):
-                expected = 'model'
-                _send(connection, {'ready': True})
-            elif command == 'model' and isinstance(result, ModelReply):
-                pending = result.tool_count
-                expected = 'tool' if pending else 'round'
-                _send(connection, {'toolCount': pending})
-            elif command == 'tool' and isinstance(result, str):
-                pending -= 1
-                if not pending:
-                    expected = 'round'
-                _send(connection, {'output': result})
-            else:
-                raise _BridgeError('Pi and the worker disagreed on the next action')
+            pending, expected = _advance(command, result, pending, connection)
 
 
 def run_pi(steps, deadline):

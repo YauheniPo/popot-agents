@@ -46,8 +46,10 @@ def test_parent_and_child_share_one_dns_recovery(recovers):
         child = 'c' * 16
         assert send(child)[0] == send(child)[0] == 502
         status, headers = send(root)
-        assert status == 503 and int(headers['Retry-After']) > 0
-        assert send(child)[0] == 503 and upstream.call_count == 3
+        assert status == 503
+        assert int(headers['Retry-After']) > 0
+        assert send(child)[0] == 503
+        assert upstream.call_count == 3
         now[0] += int(headers['Retry-After'])
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(send, root)
@@ -59,9 +61,11 @@ def test_parent_and_child_share_one_dns_recovery(recovers):
                 release.set()
             status, headers = result.result(5)
         if recovers:
-            assert status == 200 and send(child)[0] == 200
+            assert status == 200
+            assert send(child)[0] == 200
         else:
-            assert status == 502 and headers['X-Popot-DNS'] == 'blocked'
+            assert status == 502
+            assert headers['X-Popot-DNS'] == 'blocked'
             assert send(child) == (502, headers)
             assert upstream.call_count == 4
         assert send(root, 'd' * 32)[0] == 200
@@ -100,7 +104,8 @@ def test_http_502_from_provider_does_not_spend_dns_budget():
             status, _ = proxy.dispatch_request({'token': provider}, '/v1/chat/completions',
                 'Bearer token', b'{"model":"model"}', dns_budget=budget, response_headers=headers,
                 correlation=correlation)
-            assert status == 502 and 'X-Popot-DNS' not in headers
+            assert status == 502
+            assert 'X-Popot-DNS' not in headers
     assert upstream.call_count == 5
 
 

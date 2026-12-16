@@ -38,7 +38,7 @@ export function providerFailureLabel(kind: string) {
     transport_error: "Transport error", unknown: "Cause unknown",
   };
   if (labels[kind]) return labels[kind];
-  const code = /^(upstream|unknown)_http_([0-9]{3})$/.exec(kind);
+  const code = /^(upstream|unknown)_http_(\d{3})$/.exec(kind);
   if (!code) return "Cause unknown";
   if (code[1] === "upstream" && code[2] === "502") return "Provider HTTP 502 · Cause unknown";
   return code[1] === "upstream" ? `Provider HTTP ${code[2]}` : `HTTP ${code[2]} · Cause unknown`;

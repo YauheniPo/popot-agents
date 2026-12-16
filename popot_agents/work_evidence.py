@@ -42,27 +42,33 @@ def tool_progress_receipt(content, operation=None):
     return 'receipt', digest
 
 
+def _progress_value(receipt):
+    kind = receipt.get('kind')
+    revision = receipt.get('revision')
+    if kind == 'revision' and revision:
+        return ['revision', revision]
+    if kind not in {'checks', 'ci', 'publication', 'commit', 'pr_readiness', 'sonar_issues'}:
+        return None
+    summary = receipt.get('summary', '')
+    if kind == 'checks':
+        summary = re.sub(r'\b\d+(?:\.\d+)?\s*(?:seconds?|s)\b', '<duration>', summary)
+    value = [kind, revision, receipt.get('repository'), receipt.get('pullRequest'),
+             receipt.get('status'), summary, receipt.get('exitCode')]
+    if kind == 'checks':
+        value.append(receipt.get('commandSha256'))
+    if kind in {'commit', 'publication'}:
+        value.append(receipt.get('outputSha256'))
+    return value
+
+
 def pr_progress_keys(receipts):
     """Stable observations across turns, child sessions and repeated PR polling."""
     keys = set()
     for receipt in receipts:
         if receipt.get('source') != 'tool_result' or receipt.get('outcomeUnknown'):
             continue
-        kind = receipt.get('kind')
-        revision = receipt.get('revision')
-        if kind == 'revision' and revision:
-            value = ['revision', revision]
-        elif kind in {'checks', 'ci', 'publication', 'commit', 'pr_readiness', 'sonar_issues'}:
-            summary = receipt.get('summary', '')
-            if kind == 'checks':
-                summary = re.sub(r'\b\d+(?:\.\d+)?\s*(?:seconds?|s)\b', '<duration>', summary)
-            value = [kind, revision, receipt.get('repository'), receipt.get('pullRequest'),
-                     receipt.get('status'), summary, receipt.get('exitCode')]
-            if kind == 'checks':
-                value.append(receipt.get('commandSha256'))
-            if kind in {'commit', 'publication'}:
-                value.append(receipt.get('outputSha256'))
-        else:
+        value = _progress_value(receipt)
+        if value is None:
             continue
         keys.add(hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest())
     return keys
