@@ -44,18 +44,21 @@ def compact_history(messages, save_output, *, budget_chars, receipts=()):
     # Leave space for several more rounds before rebasing the live Pi transcript.
     available = budget_chars * 3 // 4 - len(json.dumps(reminder, ensure_ascii=False)) - 200
     available -= sum(size for message, size in zip(messages, sizes) if message.get('role') not in conversational)
-    cutoff = len(messages)
-    for boundary in reversed(boundaries):
-        exchange_size = sum(size for message, size in zip(messages[boundary:cutoff], sizes[boundary:cutoff])
-                            if message.get('role') in conversational)
-        if cutoff < len(messages) and exchange_size > available:
-            break
+    cutoff = boundaries[-1]
+    available -= sum(size for message, size in zip(messages[cutoff:], sizes[cutoff:])
+                     if message.get('role') in conversational)
+    exchanges = [
+        (boundary, sum(size for message, size in zip(messages[boundary:upper], sizes[boundary:upper])
+                       if message.get('role') in conversational))
+        for boundary, upper in zip(boundaries[-2::-1], boundaries[:0:-1])
+    ]
+    index = 0
+    while index < len(exchanges) and exchanges[index][1] <= available:
+        cutoff, exchange_size = exchanges[index]
         available -= exchange_size
-        cutoff = boundary
+        index += 1
     archived = [message for message in messages[:cutoff]
                 if message.get('role') in conversational or _archive_notice(message)]
-    if not any(message.get('role') in conversational for message in archived):
-        return 0
     path = save_output(json.dumps(archived, ensure_ascii=False))
     retained = [message for message in messages[:cutoff]
                 if message.get('role') not in conversational and not _archive_notice(message)]

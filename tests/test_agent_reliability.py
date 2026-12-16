@@ -420,6 +420,29 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(bodies, [])
         self.assertEqual(state['outcome']['reason'], 'turn_work_budget_exhausted')
 
+    def test_short_delegated_edit_waits_for_a_pending_child_before_blocking(self):
+        clock = [0]
+        def discovery(*args, **kwargs):
+            clock[0] += 6
+            return {}
+        role = {'_ax_role': 'backend_engineer', 'tools': ['bash'], 'permissions': {'shell': True},
+                'mcpServers': {'github': {}}}
+        child_id = 'b' * 16
+        state = {
+            'run_id': 'run', 'outcome': {'status': 'partial'},
+            'messages': [{'role': 'user', 'content': 'Verify the checkpoint'}],
+            'failed_delegations': [[['qa_engineer', 'verify checkpoint'], {
+                'session_id': child_id, 'role': 'qa_engineer', 'state': 'TASK_STATE_WORKING',
+                'pending': True, 'outcome': {'status': 'partial', 'evidence': [],
+                    'remaining_work': ['verify'], 'errors': []}}]],
+        }
+        with patch.object(mcp_client, 'discover_tools', side_effect=discovery):
+            _, saved, bodies = self.run_sequence([], timeout=49.5, role=role, state=state,
+                run_context={'run_id': 'run', 'session_id': 'child', 'root_session_id': 'root'},
+                clock=clock)
+        self.assertEqual(bodies, [])
+        self.assertEqual(saved['outcome']['reason'], 'child_pending')
+
     def test_output_read_finalization_cannot_execute_model_tool_calls(self):
         read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
             'arguments': '{"path":".tool-results/not-a-returned-id.txt"}'}}]}
@@ -820,12 +843,16 @@ class AgentReliabilityTests(unittest.TestCase):
         mixed = {'tool_calls': [*denied['tool_calls'], *continuation['tool_calls'],
                                 {**denied['tool_calls'][0], 'id': 'denied-again'}]}
         for correction, recovers in ((continuation, True), (mixed, True),
-                                     (self.delegate_call(), False), (denied, False)):
+                                     (self.delegate_call(), False), (denied, False),
+                                     (self.result(), False)):
             with self.subTest(correction=correction, recovers=recovers):
                 delegate = Mock(side_effect=[json.dumps(pending), json.dumps(done)])
                 replies = [self.delegate_call(), denied, denied, correction]
                 if correction == self.delegate_call():
                     replies.append(denied)
+                if correction == self.result():
+                    # Pi rejects the unsupported completion once before reporting the blocked child.
+                    replies.append(self.result())
                 if recovers:
                     replies.append(self.result())
                 with patch('popot_agents.tools.execute_tool') as execute:
@@ -840,7 +867,9 @@ class AgentReliabilityTests(unittest.TestCase):
                     self.assertEqual(state['outcome']['status'], 'completed')
                 else:
                     delegate.assert_called_once()
-                    self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
+                    reason = 'delegated_task_blocked' if correction == self.result() else 'non_retryable_tool_input'
+                    self.assertEqual(state['outcome']['reason'], reason)
+                    self.assertEqual(state['outcome']['status'], 'blocked')
                     self.assertTrue(state['failed_delegations'][0][1]['resumable'])
 
     def test_repeated_denied_shell_allows_explicit_replacement_of_non_resumable_child(self):
@@ -1041,6 +1070,23 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'agent_reported')
         self.assertIn('Edit settings and run tests.', state['outcome']['remaining_work'])
         self.assertEqual(answer, 'Inspected settings.')
+
+    def test_unchanged_read_loop_waits_for_pending_child(self):
+        from unittest.mock import Mock
+        child_id = 'a' * 16
+        delegate = Mock(return_value=json.dumps({'sessionId': child_id, 'role': 'qa_engineer',
+            'state': 'TASK_STATE_WORKING', 'pending': True,
+            'outcome': {'status': 'partial', 'evidence': [], 'errors': [],
+                        'remaining_work': ['review in progress']}}))
+        reads = [{'tool_calls': [{'id': f'read-{i}', 'function': {'name': 'read_file',
+                   'arguments': '{"path":"settings.py"}'}}]} for i in range(4)]
+        with patch('popot_agents.tools.execute_tool', return_value='same file') as read:
+            _, saved, bodies = self.run_sequence(
+                [self.delegate_call(), *reads, self.result('partial', remaining=['Await the review'])],
+                delegate=delegate, role={'tools': ['read_file']})
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(saved['outcome']['reason'], 'child_pending')
+        self.assertEqual(saved['await_tasks'], {'session_ids': [child_id], 'wait_for': 'all'})
 
     def test_repeated_reads_do_not_stop_after_a_write_or_new_evidence(self):
         def read(index):

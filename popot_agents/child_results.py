@@ -243,30 +243,48 @@ class ChildResults:
             if 'literal' in item:
                 local_literals[name] = item['literal']
         for name in dict.fromkeys([*expected, *local_literals]):
-            receipt = expected.get(name)
-            content = local_literals.get(name)
-            if name in expected and receipt is None:
-                try:
-                    receipt = self._handoff_receipt(name)
-                except ValueError as exc:
-                    yield name, f'Obtain the exact child export for {name}. {exc}'
-                    continue
-            if content is not None:
-                suffix = ' including its final LF' if content.endswith('\n') else ''
-                data = content.encode('utf-8')
-                digest = hashlib.sha256(data).hexdigest()
-                if receipt and receipt['sha256'] != digest:
-                    yield name, (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
-                                 f'Correct the source to the requested UTF-8 literal{suffix} '
-                                 f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
-                    continue
-                if not receipt and exported.get(name, {}).get('sha256') != digest:
-                    yield name, (f'Write the requested UTF-8 literal{suffix} to artifacts/{name} '
-                                 f'and verify its {len(data)} bytes (SHA-256 {digest}).')
-            if receipt and exported.get(name, {}).get('sha256') != receipt['sha256']:
-                method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
-                yield name, (f"Restore artifacts/{name} from child {receipt['session_id']} "
-                             f"using {method}. Expected SHA-256 {receipt['sha256']}.")
+            error = self._handoff_error(name, expected, local_literals, exported)
+            if error:
+                yield name, error
+
+    def _handoff_error(self, name, expected, local_literals, exported):
+        """Return the correction needed for one requested handoff, or None when it matches."""
+        receipt = expected.get(name)
+        content = local_literals.get(name)
+        if name in expected and receipt is None:
+            try:
+                receipt = self._handoff_receipt(name)
+            except ValueError as exc:
+                return f'Obtain the exact child export for {name}. {exc}'
+        if content is not None:
+            error = self._handoff_literal_error(name, content, receipt, exported)
+            if error:
+                return error
+        if receipt:
+            return self._handoff_receipt_error(name, receipt, exported)
+        return None
+
+    def _handoff_literal_error(self, name, content, receipt, exported):
+        """Return the correction for one requested exact literal, or None when it matches."""
+        suffix = ' including its final LF' if content.endswith('\n') else ''
+        data = content.encode('utf-8')
+        digest = hashlib.sha256(data).hexdigest()
+        if receipt and receipt['sha256'] != digest:
+            return (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
+                    f'Correct the source to the requested UTF-8 literal{suffix} '
+                    f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
+        if not receipt and exported.get(name, {}).get('sha256') != digest:
+            return (f'Write the requested UTF-8 literal{suffix} to artifacts/{name} '
+                    f'and verify its {len(data)} bytes (SHA-256 {digest}).')
+        return None
+
+    def _handoff_receipt_error(self, name, receipt, exported):
+        """Return the correction when a copied artifact differs from its child export."""
+        if exported.get(name, {}).get('sha256') == receipt['sha256']:
+            return None
+        method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
+        return (f"Restore artifacts/{name} from child {receipt['session_id']} "
+                f"using {method}. Expected SHA-256 {receipt['sha256']}.")
 
     def artifact_catalog(self):
         """Text manifests available to the model-facing artifact reader."""

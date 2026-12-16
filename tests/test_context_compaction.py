@@ -329,3 +329,72 @@ def test_pi_replays_recorded_checks_and_assessment_after_archive():
         assert '2025-01-01T10:00:00Z' in text and '.tool-results/' in text
         assert 'private invocation' not in text and 'invented success' not in text
         assert text.count('head observed') == 1
+
+
+def test_compact_history_keeps_the_budget_when_no_exchange_is_complete():
+    """A conversation with fewer than two agent exchanges is left untouched."""
+    from popot_agents.worker import context
+
+    messages = [{'role': 'user', 'content': 'x' * 2000}]
+
+    assert context.compact_history(messages, lambda text: 'archive.txt', budget_chars=100) == 0
+    assert messages == [{'role': 'user', 'content': 'x' * 2000}]
+
+
+def test_compact_history_keeps_the_revision_receipt_when_archiving():
+    """The revision receipt survives even when it is older than the last five observations."""
+    from popot_agents.worker import context
+
+    messages = [
+        {'role': 'system', 'content': 'policy'},
+        {'role': 'assistant', 'content': 'y' * 1200},
+        {'role': 'tool', 'content': 'z' * 1200},
+        {'role': 'tool', 'content': 'w' * 1200},
+        {'role': 'assistant', 'content': 'v' * 1200},
+        {'role': 'tool', 'content': 'u' * 1200},
+    ]
+    receipts = [
+        {'source': 'tool_result', 'kind': 'checks', 'revision': 'r1', 'status': 'passed', 'summary': 'ok'},
+        {'source': 'tool_result', 'kind': 'revision', 'revision': 'r2'},
+    ]
+    saved = []
+    original = list(messages)
+
+    def save_output(text):
+        saved.append(text)
+        return 'archive.txt'
+
+    count = context.compact_history(messages, save_output, budget_chars=1200, receipts=receipts)
+
+    assert count > 0
+    assert len(saved) == 1
+    assert json.loads(saved[0]) == original[1:4]
+    reminder = next(message for message in messages if message['role'] == 'system' and 'Archived conversation history' in message['content'])
+    assert '"revision": "r2"' in reminder['content']
+    assert messages[-2:] == original[4:6]
+
+
+def test_compact_history_can_keep_more_than_one_recent_exchange():
+    from popot_agents.worker import context
+
+    messages = [
+        {'role': 'system', 'content': 'policy'},
+        {'role': 'assistant', 'content': 'a' * 1000},
+        {'role': 'tool', 'content': 'b' * 1000},
+        {'role': 'assistant', 'content': 'c' * 1000},
+        {'role': 'tool', 'content': 'd' * 1000},
+        {'role': 'assistant', 'content': 'e' * 1000},
+        {'role': 'tool', 'content': 'f' * 1000},
+    ]
+    before = sum(len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages)
+    saved = []
+
+    def save_output(text):
+        saved.append(text)
+        return 'archive.txt'
+
+    count = context.compact_history(messages, save_output, budget_chars=before - 1)
+
+    assert count == 2
+    assert len(json.loads(saved[0])) == 2
+    assert [message['content'] for message in messages[2:]] == ['c' * 1000, 'd' * 1000, 'e' * 1000, 'f' * 1000]

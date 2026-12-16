@@ -104,16 +104,48 @@ def _mentions_other_repository(messages, expected):
         content = message.get('content')
         if not isinstance(content, str):
             continue
-        for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
-            reference = match[1].lower()
-            if reference == expected:
-                continue
-            # A bare link can end a sentence. Preserve dots inside explicit URL paths.
-            if (match.end() == len(content) or content[match.end()].isspace()) \
-                    and reference.rstrip('.') == expected:
-                continue
+        if _content_names_other_repository(content, expected):
             return True
     return False
+
+
+def _content_names_other_repository(content, expected):
+    """Report whether one message body links a different GitHub repository."""
+    for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
+        reference = match[1].lower()
+        if reference == expected:
+            continue
+        # A bare link can end a sentence. Preserve dots inside explicit URL paths.
+        if (match.end() == len(content) or content[match.end()].isspace()) \
+                and reference.rstrip('.') == expected:
+            continue
+        return True
+    return False
+
+
+def _scoped_repository_names(arguments, target):
+    """Return the requested repository name and the expected one for a well-formed scoped read."""
+    expected_owner, expected_repo = target['repository'].split('/')
+    owner, repo = arguments.get('owner'), arguments.get('repo')
+    if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
+            or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
+            or expected_repo in {'.', '..'}):
+        return None, expected_repo
+    return repo.lower(), expected_repo
+
+
+def _has_observed_head(receipts, target):
+    """Report whether this turn already observed the scoped pull request head."""
+    return any(
+        r.get('source') == 'tool_result' and r.get('tool') == 'mcp__github__pull_request_read'
+        and _observed_pr_head(r, r.get('revision')) and r.get('repository') == target['repository']
+        and r.get('pullRequest') == target['pullRequest'] for r in receipts)
+
+
+def _matching_pull_number(arguments, expected):
+    """Report whether the scoped read names a positive pull request number that matches."""
+    number = arguments.get('pullNumber')
+    return type(number) is int and number == expected and number > 0
 
 
 def github_read_repository_correction(native_tool, arguments, messages, *, receipts=None):
@@ -123,40 +155,34 @@ def github_read_repository_correction(native_tool, arguments, messages, *, recei
     target = requested_pull_request(messages, https_only=True)
     if not isinstance(target, dict):
         return None
-    owner, repo = arguments.get('owner'), arguments.get('repo')
-    expected_owner, expected_repo = target['repository'].split('/')
-    if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
-            or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
-            or expected_repo in {'.', '..'}):
+    repo, expected_repo = _scoped_repository_names(arguments, target)
+    if repo is None or repo == expected_repo:
         return None
-    repo = repo.lower()
-    if repo == expected_repo:
+    if receipts is not None and not _has_observed_head(receipts, target):
         return None
-    if receipts is not None and not any(
-            r.get('source') == 'tool_result' and r.get('tool') == 'mcp__github__pull_request_read'
-            and _observed_pr_head(r, r.get('revision')) and r.get('repository') == target['repository']
-            and r.get('pullRequest') == target['pullRequest'] for r in receipts):
+    if native_tool == 'pull_request_read' and not _matching_pull_number(arguments, target['pullRequest']):
         return None
-    if native_tool == 'pull_request_read':
-        number = arguments.get('pullNumber')
-        if type(number) is not int or number != target['pullRequest'] or number <= 0:
-            return None
     if (native_tool != 'pull_request_read' or receipts is not None) \
             and _mentions_other_repository(messages, target['repository']):
         return None
+    if _is_repository_typo(repo, expected_repo):
+        return expected_repo
+    return None
+
+
+
+
+def _is_repository_typo(repo, expected_repo):
+    """Report whether a scoped read names a close typo of the expected repository."""
     if len(repo) != len(expected_repo):
         shorter, longer = sorted((repo, expected_repo), key=len)
         extra = len(longer) - len(shorter)
         start = next((i for i, (a, b) in enumerate(zip(shorter, longer)) if a != b), len(shorter))
         prefix, repeated, suffix = longer[:start], longer[start:start + extra], longer[start + extra:]
-        if prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated)):
-            return expected_repo
-        return None
+        return prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated))
     differences = [(actual, expected) for actual, expected in zip(repo, expected_repo)
                    if actual != expected]
-    if len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]:
-        return expected_repo
-    return None
+    return len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]
 
 
 def observed_revision(report, receipts, target=None):
