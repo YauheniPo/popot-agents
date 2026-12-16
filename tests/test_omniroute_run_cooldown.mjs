@@ -129,6 +129,19 @@ test('a combo skipped entirely by run cooldown reports the earliest retry time',
   assert.equal(otherFailure.headers.get('Retry-After'), null);
 });
 
+test('finishRoute runs the wrapped router before adding a cooldown Retry-After', async () => {
+  const f = fixture();
+  await f.dispatch();
+  f.advance(45500);
+  const forwarded = [];
+  const scoped = f.policy.wrap({...f.options, finishRoute: response => forwarded.push(response)});
+  assert.equal(await scoped.isModelAvailable('provider/first'), false);
+  const unavailable = new Response('{}', {status: 503});
+  scoped.finishRoute?.(unavailable);
+  assert.deepEqual(forwarded, [unavailable]);
+  assert.equal(unavailable.headers.get('Retry-After'), '255');
+});
+
 test('an already dispatched sibling can finish; calls after the error are blocked', async () => {
   const f = fixture();
   const pending = [];
