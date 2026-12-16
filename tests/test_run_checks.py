@@ -319,3 +319,37 @@ def test_file_reader_offsets_past_a_character_and_end_of_file(monkeypatch, capsy
         monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps({'path': 'text', 'offset': offset, 'limit': 2})))
         file_worker.main()
         assert capsys.readouterr().out.split('\n')[0] == expected
+
+
+def test_run_checks_replaces_shared_cache_only_with_fresh_reports(monkeypatch):
+    class Process:
+        returncode = 0
+
+        def __init__(self, report):
+            self.stdout = json.dumps(report)
+            self.payload = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def communicate(self, payload, timeout=None):
+            self.payload = payload
+            return self.stdout, ''
+
+    cache = {'stale': {'cache_key': 'stale'}}
+    cases = [
+        ({'cache_key': 'fresh', 'reused': False}, {'fresh': {'cache_key': 'fresh', 'reused': False}}),
+        ({'cache_key': 'ignored', 'reused': True}, {'fresh': {'cache_key': 'fresh', 'reused': False}}),
+        ({'reused': False}, {}),
+    ]
+    for report, expected in cases:
+        process = Process(report)
+        monkeypatch.setattr(tools.subprocess, 'Popen', lambda *args, _process=process, **kwargs: _process)
+        result = json.loads(tools.execute_tool(
+            'run_checks', {'directory': 'repo', 'command': ['true']}, ['run_checks'],
+            timeout_seconds=5, check_cache=cache))
+        assert result == report
+        assert cache == expected

@@ -103,3 +103,27 @@ def test_decode_covered_files_returns_items_once_the_cap_is_exceeded():
     decoded = review_progress._decode_covered_files(payload)
 
     assert decoded == [f'file{index}.py' for index in range(review_progress.MAX_ITEMS + 1)]
+
+
+def test_compact_history_can_keep_more_than_one_recent_exchange():
+    messages = [
+        {'role': 'system', 'content': 'policy'},
+        {'role': 'assistant', 'content': 'a' * 300},
+        {'role': 'tool', 'content': 'b' * 300},
+        {'role': 'assistant', 'content': 'c' * 300},
+        {'role': 'tool', 'content': 'd' * 300},
+        {'role': 'assistant', 'content': 'e' * 300},
+        {'role': 'tool', 'content': 'f' * 300},
+    ]
+    before = sum(len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages)
+    saved = []
+
+    def save_output(text):
+        saved.append(text)
+        return 'archive.txt'
+
+    count = context.compact_history(messages, save_output, budget_chars=before - 1)
+
+    assert count == 2
+    assert len(json.loads(saved[0])) == 2
+    assert [message['content'] for message in messages[2:]] == ['c' * 300, 'd' * 300, 'e' * 300, 'f' * 300]
