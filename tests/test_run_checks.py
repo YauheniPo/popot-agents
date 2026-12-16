@@ -353,3 +353,21 @@ def test_run_checks_replaces_shared_cache_only_with_fresh_reports(monkeypatch):
             timeout_seconds=5, check_cache=cache))
         assert result == report
         assert cache == expected
+
+
+@pytest.mark.parametrize('command', [
+    ['coverage', 'run', '-m'],
+    ['coverage', 'run', '--bogus', '-m', 'pytest'],
+])
+def test_malformed_coverage_run_is_not_a_full_pytest_run(command):
+    from popot_agents.worker.checks import full_pytest
+
+    assert full_pytest(command) is False
+
+
+def test_check_cache_key_needs_an_executable_that_still_exists(monkeypatch, tmp_path):
+    from popot_agents.worker import checks
+
+    assert checks._check_key(tmp_path, 'revision', ['definitely-not-a-real-binary'], {'PATH': ''}) is None
+    monkeypatch.setattr(checks.shutil, 'which', lambda *args, **kwargs: str(tmp_path / 'vanished'))
+    assert checks._check_key(tmp_path, 'revision', ['pytest'], {'PATH': str(tmp_path)}) is None
