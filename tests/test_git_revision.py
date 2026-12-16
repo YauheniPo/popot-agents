@@ -98,6 +98,34 @@ class GitRevisionTests(unittest.TestCase):
         self.assertIn(local_head, str(resumed[0]['messages']))
         self.assertEqual((checkout / 'version.txt').read_text(), 'unfinished edit')
 
+    def test_missing_report_can_be_read_from_the_checkout_after_repeated_errors(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash', 'read_file'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 90, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+        path = 'pr-90.example.repo/report.txt'
+        calls = [
+            tool_call('generate', 'bash', {'command': 'printf verified > report.txt'}),
+            tool_call('read', 'read_file', {'path': 'report.txt'}),
+            tool_call('inspect', 'bash', {'command': 'git status --porcelain'}),
+            tool_call('repeat', 'read_file', {'path': 'report.txt'}),
+            tool_call('correct', 'read_file', {'path': path}),
+        ]
+        replies = [{'tool_calls': [call]} for call in calls]
+        _, state, bodies = helper.run_sequence([*replies, helper.result('partial', remaining=['Run tests'])],
+            role=role, run_context=context, env={'PATH': os.environ['PATH']})
+        self.assertNotEqual(state['outcome']['reason'], 'output_read_loop')
+        outputs = {m['tool_call_id']: m['content'] for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
+        for key in ('read', 'repeat'):
+            self.assertIn(path, json.loads(outputs[key])['next_step'])
+        self.assertEqual(outputs['correct'], 'verified')
+
     def test_checkout_remains_editable_after_fifteen_shell_inspections(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 

@@ -349,15 +349,19 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertTrue(saved['outcome']['errors'])
         self.assertIn('.tool-results', saved['outcome']['errors'][0])
 
-    def test_repeated_missing_source_file_forces_a_checkpoint(self):
+    def test_missing_source_file_does_not_disable_other_tools(self):
+        from tests.test_harness_loops import tool_call
+
         replies = [{'tool_calls': [{'id': f'file-{offset}', 'function': {'name': 'read_file',
             'arguments': json.dumps({'path': 'missing/source.py', 'offset': offset})}}]}
             for offset in (0, 100)]
-        _, state, bodies = self.run_sequence([*replies, self.result('partial')],
-                                             role={'tools': ['read_file']})
+        replies[-1]['tool_calls'].append(tool_call('list', 'read_file', {'path': '.'}))
+        _, state, bodies = self.run_sequence([*replies, self.result()], role={'tools': ['read_file']})
         self.assertIn('source.py', bodies[1]['messages'][-1]['content'])
-        self.assertEqual(bodies[-1]['tool_choice'], 'none')
-        self.assertEqual(state['outcome']['reason'], 'output_read_loop')
+        self.assertEqual(bodies[-1]['messages'][-1]['tool_call_id'], 'list')
+        self.assertNotIn('isError', bodies[-1]['messages'][-1]['content'])
+        self.assertIn('tools', bodies[-1])
+        self.assertEqual(state['outcome']['status'], 'completed')
 
     def test_short_delegated_edit_does_not_send_a_final_only_model_request(self):
         clock = [0]

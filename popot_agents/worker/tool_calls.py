@@ -488,13 +488,9 @@ class ToolBatch:
                     output += ('\nOutside the checkout. Path from the default Bash directory: '
                                + json.dumps(relative) + '. Saving a script does not execute it. '
                                'Apply intended edits separately from checks.')
-            if call.name in {'read_file', 'read_tool_output'}:
-                read_path = posixpath.normpath(call.arguments['path']).removeprefix('/workspace/')
+            if call.name == 'read_tool_output':
                 for key in session.input_errors.copy():
-                    fixed_output = call.name == 'read_tool_output' and key[:2] == (call.name, 'ToolInputError')
-                    fixed_file = (call.name == 'read_file' and key[0] == call.name
-                                  and isinstance(key[2], tuple) and key[2][0] == read_path)
-                    if fixed_output or fixed_file:
+                    if key[:2] == (call.name, 'ToolInputError'):
                         del session.input_errors[key]
                         self.round_input_errors.discard(key)
         return output
@@ -542,9 +538,13 @@ class ToolBatch:
             next_step = ('Use the saved report or read_child_artifact for an exported child artifact. '
                          'Verify any missing details at their source without repeating writes.')
         elif failed_file_read:
-            next_step = ('Verify the path ' + repr(redact_text(call.arguments['path'])) +
-                         ' against the checkout or list its parent directory. '
-                         'Changing only the offset will not fix a missing file.')
+            path = posixpath.normpath(call.arguments['path'])
+            next_step = (f'Check {redact_text(path)!r} or list its parent directory. '
+                         'Continue independent work if the file is unavailable.')
+            if session.checkout and path.split('/')[0] not in {'', '.', '..', session.checkout['directory']}:
+                candidate = posixpath.join(session.checkout['directory'], path)
+                next_step += (' For a file created in the default Bash directory, '
+                              f'use read_file path={redact_text(candidate)!r}.')
         elif recovery_denied:
             next_step = ('Use the retained child report and any exported artifacts. Continue independent work '
                          'within your capabilities, then report remaining work and the blocked child.')
@@ -625,24 +625,20 @@ class ToolBatch:
             self.repeated_recovery_denial |= exc.session_id in self.prior_recovery_denials
             session.child_recovery_errors[exc.session_id] = str(exc)
         elif not invalid_review_checkpoint and (
-                missing_output or failed_file_read or isinstance(exc, ToolInputError)
+                missing_output or isinstance(exc, ToolInputError)
                 or isinstance(exc, mcp_client.MCPToolError)
                 and not isinstance(exc, mcp_client.MCPTransportError) and not optional_mcp):
             detail = str(exc)[:400]
-            if failed_file_read:
-                path = posixpath.normpath(call.arguments['path']).removeprefix('/workspace/')
-                detail = (path, detail)
-            elif missing_output:
+            if missing_output:
                 detail = call.arguments['path']
             fingerprint = (call.name, type(exc).__name__, detail)
             if fingerprint not in self.round_input_errors:
                 session.input_errors[fingerprint] = session.input_errors.get(fingerprint,0)+1
                 self.round_input_errors.add(fingerprint)
             if (getattr(exc, 'retryable', None) is not False
-                    and (failed_file_read or call.name in {'read_tool_output', 'read_child_artifact'})
+                    and call.name in {'read_tool_output', 'read_child_artifact'}
                     and session.input_errors[fingerprint] >= RUNTIME['workflow']['max_no_progress']):
-                session.output_read_loop = ('Repeated read_file failure for ' + repr(redact_text(call.arguments['path']))
-                                    if failed_file_read else str(exc))
+                session.output_read_loop = str(exc)
                 progress.trace_event('tool_loop_detected', reason='output_read_errors', name=call.name)
             elif getattr(exc,'retryable',None) is False or session.input_errors[fingerprint] >= RUNTIME['workflow']['max_no_progress']:
                 if call.unavailable_tool:
