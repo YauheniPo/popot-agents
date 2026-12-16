@@ -28,7 +28,10 @@ class ModelRequest:
 
     def frame(self, committed):
         reset = self.compacted or not committed or committed > len(self.history)
-        return {'model': self.model, 'tools': [s['function'] for s in self.schemas],
+        # The bridge schedules named calls. AX sends the full schemas to the provider.
+        tools = [{'name': f['name'], 'description': f.get('description', '')}
+                 for f in (schema['function'] for schema in self.schemas)]
+        return {'model': self.model, 'tools': tools,
                 'history' if reset else 'append': self.history if reset else self.history[committed:],
                 'guidance': self.guidance, 'final': self.final, 'stripReasoning': self.strip_reasoning}
 

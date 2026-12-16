@@ -511,7 +511,9 @@ exact revision, scope and working-tree state.
 Before a model request, AX archives large tool results and older whole exchanges
 under `.tool-results/`. `model.context_tool_budget_chars` (96000) and
 `model.context_recent_tool_results` (6) control tool output compaction. The
-history budget is 300000 characters. User and system messages
+base history budget is 160000 characters plus the current memory allowance.
+Once a budget is exceeded, AX aims to
+retain 75% of that budget to leave room for subsequent Pi rounds. User and system messages
 and the newest complete exchange can exceed the history budget. Use
 `read_tool_output` to recover archived details.
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
@@ -628,9 +630,11 @@ Each role's `skills` list selects directories relative to the repository's
 }
 ```
 
-An omitted field or `[]` disables skills for that role. At worker startup, the
-harness loads the selected `SKILL.md` files and their Markdown references into
-the role instructions. AX passes these instructions to the Pi session.
+An omitted field or `[]` disables skills for that role. With or without delegation,
+roles with Bash receive skill descriptions and file paths. They read the selected
+instructions and references on demand. Skills without descriptions are included
+in full. Roles without Bash receive the selected Markdown documents in their
+initial instructions.
 The worker emits a `skills_loaded` event containing names and prompt size.
 Scripts are bundled but never executed by the loader; skills do not grant tools
 or change permissions. Unknown paths, duplicates, symlinks and oversized content
@@ -949,12 +953,12 @@ any failure leaves the destination unverified and requires inspection before reu
 Clone timeouts return a failed tool result so the agent can inspect partial effects;
 the runtime never retries the clone automatically.
 
-Limits use existing settings: role `max_tool_rounds` (otherwise
-`config/runtime.json → model.default_max_tool_rounds`) and role
-`timeout_seconds` (otherwise the shared turn timeout). Recovery consumes the same budget as ordinary steps; each new
-turn starts a fresh budget. These limits bound attempts, not guarantee completion.
+Pi uses the role's `timeout_seconds` or the shared turn timeout. A role can
+also set `max_tool_rounds` to cap tool rounds within each turn. The CLI
+placeholder `{max_turns}` still defaults to `model.default_max_tool_rounds`.
+Recovery consumes the same budget as ordinary steps.
 
-After the configured number of tool rounds, every HTTP role gets one final
+When a role reaches its explicit round limit, Pi makes one final
 model request with no tool schemas and `tool_choice=none`, within the remaining
 turn deadline. It receives the conversation as quoted evidence without provider
 reasoning blocks. A structured `completed` result is accepted only with nonempty

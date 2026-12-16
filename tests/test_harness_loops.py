@@ -182,19 +182,19 @@ class HttpRecoveryLoopTests(unittest.TestCase):
         self.assertEqual(requests[-1]['tool_choice'],'none')
         self.assertNotIn('tools',requests[-1])
 
-    def test_round_budget_uses_runtime_unless_role_overrides_it(self):
-        reply = {'choices': [{'message': {'tool_calls': [
-            tool_call('calc', 'calculate', {'expression': '1+1'})]}}]}
-        for role, expected in (({}, 2), ({'max_tool_rounds': 3}, 3)):
-            with self.subTest(role=role), \
-                 patch.dict(RUNTIME['model'], {'default_max_tool_rounds': 2}), \
-                 patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-                 patch('popot_agents.worker.model_transport.request.urlopen',
-                       side_effect=lambda *a, **k: io.BytesIO(json.dumps(reply).encode())) as model, \
-                 redirect_stderr(io.StringIO()):
-                answer = run_session('task', {'tools': ['calculate'], **role})
-                self.assertIn('Partial result', answer)
-                self.assertEqual(model.call_count, expected + 1)
+    def test_pi_uses_time_budget_unless_role_sets_round_limit(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        helper = AgentReliabilityTests()
+        calls = [{'tool_calls': [tool_call(str(i), 'calculate', {'expression': str(i)})]}
+                 for i in range(4)]
+        for role, expected in (({}, 4), ({'max_tool_rounds': 3}, 3)):
+            with self.subTest(role=role), patch.dict(RUNTIME['model'], default_max_tool_rounds=2):
+                _, saved, requests = helper.run_sequence([*calls, helper.result()],
+                    role={'tools': ['calculate'], **role})
+                self.assertEqual(len(requests), expected + 1)
+                self.assertEqual('tools' in requests[-1], not role)
+                self.assertEqual(saved['outcome']['status'], 'partial' if role else 'completed')
 
     def run_messages(self, messages, allowed):
         self.requests = []

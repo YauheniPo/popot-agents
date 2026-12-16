@@ -57,7 +57,7 @@
     {
       "name": "Ollama Cloud", "provider": "ollama", "route": "ollama-cloud",
       "base_url": "https://ollama.com/v1", "api_key_env": "OLLAMA_API_KEY",
-      "models": ["deepseek-v4.1-flash:1017", "glm-5.3-flash", "deepseek-v4-pro:0813", "mimo-v2.6-pro", "minimax-m3.1-flash", "mistral-large-4"]
+      "models": ["deepseek-v4.1-flash:1214", "glm-5.3-flash", "deepseek-v4-pro:0813", "mimo-v2.6-pro", "minimax-m3.1-flash", "mistral-large-4"]
     },
     {
       "name": "Nous Research", "provider": "nous",

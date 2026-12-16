@@ -128,6 +128,8 @@ class PiHarnessTests(unittest.TestCase):
                                                                 state=state))
         self.assertIn({'role': 'user', 'content': 'Calculate'}, frames[0]['history'])
         self.assertEqual(frames[0]['tools'][0]['name'], 'calculate')
+        self.assertNotIn('parameters', frames[0]['tools'][0])
+        self.assertIn('expression', requests[0]['tools'][0]['function']['parameters']['properties'])
         self.assertEqual(frames[1]['message']['tool_calls'], [call])
         continuation = next(frame for frame in frames if 'append' in frame)
         self.assertEqual(continuation['append'], [])

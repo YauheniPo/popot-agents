@@ -72,7 +72,8 @@ class SkillImportTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()):
                     prepared = prepare_role_config(role)
                 skill = ROOT / 'skills/engineering/code-simplifier'
-                self.assertIn((skill / 'SKILL.md').read_text(), prepared['instructions'])
+                self.assertIn(str(skill / 'SKILL.md'), prepared['instructions'])
+                self.assertNotIn((skill / 'SKILL.md').read_text(), prepared['instructions'])
                 self.assertIn(str(skill / 'references/behave-no-semantics-change.md'),
                               prepared['instructions'])
                 self.assertRegex(prepared['_skills_prompt_sha256'], r'^[0-9a-f]{64}$')

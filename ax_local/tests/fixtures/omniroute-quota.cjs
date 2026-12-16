@@ -48,7 +48,7 @@ globalThis.fetch = async function (input, init) {
       'reasoning_effort' in body) {
     return Response.json({error: {message: 'This model does not support reasoning controls'}}, {status: 400});
   }
-  if (prompt.includes('run-cooldown-primary-failure') && body.model === 'deepseek-v4.1-flash:1017') {
+  if (prompt.includes('run-cooldown-primary-failure') && body.model === 'deepseek-v4.1-flash:1214') {
     return Response.json({error: 'temporary provider failure'}, {status: 503});
   }
   const primary = url.hostname === 'openrouter.ai' &&

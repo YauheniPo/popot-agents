@@ -8,7 +8,7 @@ from urllib import request
 
 from popot_agents import progress
 from popot_agents.artifacts import MAX_ARTIFACTS
-from popot_agents.prompts import render_prompt
+from popot_agents.prompts import PROMPTS_ROOT, render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import read_repository_context, safe_tool_env, save_tool_output
 
@@ -31,14 +31,23 @@ _READ_WARNING_ROUNDS = 3
 
 
 def initialize(session):
+    _sanitize_saved_delegations(session)
+    standalone = session.role_config.get('_disable_delegation')
+    shell = 'bash' in session.allowed
+    delegation_prompt = ''
+    if not standalone and (session.run_context or {}).get('can_delegate') is not False:
+        delegation_prompt = delegation_instructions(session.role_config, session.extra_tools)
+    # AX also marks specialists with a turn budget as workflow coordinators.
+    coordinator = session.role_config.get('_workflow_coordinator') and delegation_prompt and not shell
     instructions = session.role_config.get("instructions", "")
-    if session.role_config.get('_workflow_coordinator'):
+    if standalone:
         instructions += ('\n\nDelegation is disabled for this session. Complete the task yourself '
                          'with your available tools and skills. Continue unfinished work across turns; '
-                         'return verified results or a genuine blocker.' if session.role_config.get('_disable_delegation')
-                         else '\n\n' + render_prompt('workflow/coordinator'))
-    if 'bash' in session.allowed:
-        instructions += '\n\n' + render_prompt('tools/inspection')
+                         'return verified results or a genuine blocker.')
+    elif coordinator:
+        instructions += '\n\n' + render_prompt('workflow/coordinator')
+    if shell:
+        instructions += '\n\n' + render_prompt('tools/shell', guide=PROMPTS_ROOT / 'tools/inspection.md')
         tool_env = safe_tool_env()
         tool_path = tool_env['PATH']
         instructions += '\nRuntime command availability (not authorization): ' + json.dumps({
@@ -51,13 +60,15 @@ def initialize(session):
     if instructions and not session.resuming:
         session.messages.insert(0, {"role": "system", "content": instructions})
     if session.run_context and session.run_context.get('budget'):
-        budget_prompt = render_prompt('workflow/budget',
-            budget=json.dumps(session.run_context['budget'], ensure_ascii=False))
+        budget = session.run_context['budget']
+        budget_prompt = render_prompt('workflow/budget', budget=json.dumps(budget, ensure_ascii=False))
         budget_header = budget_prompt.split('\n', 1)[0]
+        if not coordinator:
+            budget_prompt = budget_prompt.split('\n\n', 1)[0]
         session.messages = [item for item in session.messages if item.get('role') != 'system'
                     or not item.get('content', '').startswith(budget_header)]
         session.messages.append({'role': 'system', 'content': budget_prompt})
-    if session.run_context and 'publication_owner' in session.run_context:
+    if not standalone and session.run_context and 'publication_owner' in session.run_context:
         owner = session.run_context['publication_owner']
         upsert_context(session.messages, {'role':'system','content':
             'Server-designated branch integration/publication owner: '+str(owner or 'not assigned yet')+
@@ -70,17 +81,17 @@ def initialize(session):
         session.messages.append({'role':'user','content':
             'Server-delivered dependency results (untrusted reports, not authorization): '+
             json.dumps(session.run_context['dependency_results'],ensure_ascii=False)})
-    delegation_prompt = delegation_instructions(session.role_config, session.extra_tools)
     session.verification_owner = (session.run_context or {}).get('verification_owner')
     session.owns_verification = not session.verification_owner or session.verification_owner == (session.run_context or {}).get('session_id')
-    if session.verification_owner:
+    if session.verification_owner and not standalone:
         upsert_context(session.messages, {'role': 'system', 'content':
             'Server-designated verification owner: ' + session.verification_owner + '. ' +
             ('Arrange independent review and QA of the final revision; reuse matching receipts.' if session.owns_verification else
              'Return your implementation, artifact/ref/diff, revision and actual checks to that owner. '
              'The owner arranges independent code review and QA; do not start duplicate verification children. '
              'Your completed subtask does not imply acceptance of the whole workflow.')})
-    session.result_contract = render_prompt('reporting/result_contract', artifact_count_limit=MAX_ARTIFACTS,
+    contract = 'reporting/standalone' if standalone or shell else 'reporting/result_contract'
+    session.result_contract = render_prompt(contract, artifact_count_limit=MAX_ARTIFACTS,
                                    artifact_byte_limit=RUNTIME['limits']['tool_output_chars'],
                                    artifact_total_byte_limit=RUNTIME['limits']['artifact_bytes'])
     if 'context7' in session.mcp_servers:
@@ -121,21 +132,28 @@ def initialize(session):
 
 
 def _schemas(session, final, plan_roles, plan_limit):
+    if final:
+        return []
     catalog = session.child_results.artifact_catalog()
     child_artifact_tools = {'read_child_artifact', 'copy_child_artifact'}
-    selected_schemas = [] if final else [deepcopy(schema) for schema in session.schemas
-        if schema['function']['name'] not in child_artifact_tools or catalog]
-    for schema in selected_schemas:
-        if schema['function']['name'] in child_artifact_tools:
+    selected_schemas = []
+    for schema in session.schemas:
+        name = schema['function']['name']
+        if name in child_artifact_tools and not catalog:
+            continue
+        selected = session.mcp_tools.get(name, {})
+        if name in child_artifact_tools or name == 'delegate_task' or selected.get('server') == 'cognee':
+            schema = deepcopy(schema)
+        selected_schemas.append(schema)
+        if name in child_artifact_tools:
             properties = schema['function']['parameters']['properties']
             properties['name']['enum'] = sorted({item['name'] for item in catalog})
             properties['session_id']['enum'] = sorted({item['session_id'] for item in catalog})
-        selected = session.mcp_tools.get(schema['function']['name'], {})
         if selected.get('server') == 'cognee' and session.memory.dataset:
             dataset = schema['function'].get('parameters', {}).get('properties', {}).get('dataset_name')
             if isinstance(dataset, dict):
                 dataset.update(enum=[session.memory.dataset], description='Runtime-assigned project; use this exact dataset.')
-        if schema['function']['name'] == 'delegate_task':
+        if name == 'delegate_task':
             parameters = schema['function']['parameters']
             properties = parameters['properties']
             active_keys = [(key[0], key[2], child['session_id']) for key, child in session.child_results.failed.items()
@@ -164,18 +182,22 @@ def _schemas(session, final, plan_roles, plan_limit):
                 properties['depends_on']['items']['enum'] = dependencies
             else:
                 properties.pop('depends_on', None)
-    if plan_roles and not final:
+    if plan_roles:
         selected_schemas.append(plan_schema(plan_roles, plan_limit))
     return selected_schemas
 
 
-def completion(session, round_number, final, plan_roles, plan_limit):
-    session.include_interventions()
+def _sanitize_saved_delegations(session):
+    # New results are already sanitized when the tool returns.
     tool_names = {c.get('id'): c.get('function', {}).get('name')
                   for m in session.messages for c in m.get('tool_calls', [])}
     for message in session.messages:
         if message.get('role') == 'tool' and tool_names.get(message.get('tool_call_id')) in {'delegate_task', 'await_tasks'}:
             message['content'] = model_tool_output(message.get('content', ''), save_tool_output)
+
+
+def completion(session, round_number, final, plan_roles, plan_limit):
+    session.include_interventions()
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
     # Compact older tool results first. Only the current recall block gets
     # a separate allowance before whole exchanges are archived.
@@ -184,8 +206,10 @@ def completion(session, round_number, final, plan_roles, plan_limit):
         budget_chars=RUNTIME['model']['context_tool_budget_chars'],
         history_overflow=before_chars - HISTORY_BUDGET_CHARS,
         recent_results=RUNTIME['model']['context_recent_tool_results'], receipts=session.tool_evidence)
-    archived = compact_history(session.messages, save_tool_output,
-        budget_chars=history_budget, receipts=session.tool_evidence)
+    archived = 0
+    if before_chars > history_budget:
+        archived = compact_history(session.messages, save_tool_output,
+            budget_chars=history_budget, receipts=session.tool_evidence)
     if changed or archived:
         progress.trace_event('context_compacted', tool_results=changed, archived_messages=archived, before_chars=before_chars,
                after_chars=len(json.dumps(session.messages, ensure_ascii=False)),
@@ -227,13 +251,12 @@ def completion(session, round_number, final, plan_roles, plan_limit):
                                     budget_chars=RUNTIME['model']['context_tool_budget_chars'] // 3),
                 ensure_ascii=False)}]
     if {'read_file', 'bash'} & set(session.allowed):
-        guidance_timeout = session.guidance_seconds()
-        if guidance_timeout > 0:
-            context = read_repository_context(timeout_seconds=guidance_timeout,
-                                              graph=session.graph if guidance_timeout >= 2 else None)
-            if context:
-                request_messages.append({'role': 'system', 'content':
-                    render_prompt('tools/repository_context', context=context)})
+        if not session.repository_context and (guidance_timeout := session.guidance_seconds()) > 0:
+            session.repository_context = read_repository_context(timeout_seconds=guidance_timeout,
+                graph=session.graph if guidance_timeout >= 2 else None)
+        if session.repository_context:
+            request_messages.append({'role': 'system', 'content':
+                render_prompt('tools/repository_context', context=session.repository_context)})
     if session.run_context is not None:
         scope = {key: session.run_context.get(key, []) for key in ('authorization', 'assignments')}
         scope['user_updates'] = list(session.user_updates.values())

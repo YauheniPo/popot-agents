@@ -2,6 +2,20 @@
   "delegation/scope": {
     "sha256": "1906268ff6061d09e1970fd5547154dd479679576fc2e9841576b39d8c88cb3e"
   },
+  "tools/shell": {
+    "sha256": "98ec226910dd6341d5092b20d9bbefac3671a65279dfe699c5733e3c7cc14744",
+    "values": {
+      "guide": "/app/config/prompts/tools/inspection.md"
+    }
+  },
+  "reporting/standalone": {
+    "sha256": "6a2b84bccc9a28b9523a1b67fee69cc2fd6cbb38dc2717f40bfbc770d77c11b9",
+    "values": {
+      "artifact_count_limit": 16,
+      "artifact_byte_limit": 24000,
+      "artifact_total_byte_limit": 1000000
+    }
+  },
   "reporting/result_contract": {
     "sha256": "3fda1e55908b54a13b32ee2d0b326da445b3ac220f46c915a1cd88d48175f31b",
     "values": {
@@ -54,11 +68,10 @@
     "sha256": "675c26e2a2853c1c3d6c8ed7726c71994e70e393556d5052b59f00533ae9d71e"
   },
   "delegation/instructions": {
-    "sha256": "59fdd408eb365354e12039c2b7645ae745502311600c0f8198a2be9f998ca6db",
+    "sha256": "d460453a4d5db4078dc9946d69849fe11ff9fa2db8565c9766e38037b097527f",
     "values": {
       "role": "engineer",
-      "review_routing": "ROUTING ",
-      "description": "CAPABILITY"
+      "review_routing": "ROUTING "
     }
   },
   "delegation/latest_request": {
@@ -87,7 +100,7 @@
     }
   },
   "skills/references": {
-    "sha256": "adb0486f368f71a35eaca7597110593bfd9f1ee08245ac9890c9be75e89fa4d6"
+    "sha256": "d1598267c6c1ca320246c73ebb04addf3ec218b654b5fe72551ba5073cbf7199"
   },
   "delegation/tool": {
     "sha256": "eca5b24eb07e8dae5da233e6e5a14cd8a2b84e33264fb5fac0791dcf57b78816"

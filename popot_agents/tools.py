@@ -75,6 +75,12 @@ def _tool(name, description, properties, required):
     }}
 
 
+_COMMAND_TIMEOUT = {
+    "type": "integer", "minimum": 1,
+    "description": "Optional timeout in milliseconds capped by the runtime command limit and remaining turn deadline.",
+}
+
+
 TOOL_SCHEMAS.update({
     "pr_readiness": _tool("pr_readiness", "Read GitHub, SonarCloud and coverage evidence for one PR head. "
         "Use none and an empty sonar_project for a merge check without numerical quality requirements.",
@@ -90,14 +96,13 @@ TOOL_SCHEMAS.update({
         "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
         "Provider/GitHub/Sonar credentials are excluded from the check environment.",
         {"directory":{"type":"string"}, "command":{"type":"array","minItems":1,
-         "items":{"type":"string"}}, "postgres":{"type":"boolean"}, "fresh":{"type":"boolean"}}, ['directory','command']),
+         "items":{"type":"string"}}, "postgres":{"type":"boolean"}, "fresh":{"type":"boolean"},
+         "timeout_ms": _COMMAND_TIMEOUT}, ['directory','command']),
     "bash": _tool("bash", "Run a bash command (at most 4000 characters) in the writable workspace. "
                   "For larger scripts use write_file, then invoke the saved script with a short command.",
                   {"command": {"type": "string", "maxLength": 4000},
                    "directory": {"type": "string", "description": "Optional existing directory inside this worker's workspace."},
-                   "timeout_ms": {"type": "integer", "minimum": 1,
-                       "description": "Optional timeout in milliseconds; capped by the runtime command limit "
-                                      "and remaining turn deadline."}}, ["command"]),
+                   "timeout_ms": _COMMAND_TIMEOUT}, ["command"]),
     "read_file": _tool("read_file", "Read a UTF-8 file or list a directory's immediate entries. "
                        "Use path='.' to inspect this worker's workspace; it is separate from other workers. "
                        "Paths must stay inside the workspace. Offset and limit count characters from zero.",
@@ -466,6 +471,21 @@ def _evaluate(node):
     return value
 
 
+def _command_timeout(name, arguments, remaining):
+    timeout = RUNTIME['timeouts']['tool_command_seconds']
+    if remaining is not None:
+        timeout = min(timeout, remaining)
+    if 'timeout_ms' not in arguments:
+        return timeout
+    requested = arguments['timeout_ms']
+    # Saved calls from some models encode this numeric argument as text.
+    if isinstance(requested, str) and re.fullmatch(r'\d{1,12}', requested):
+        requested = int(requested)
+    if type(requested) is not int or requested <= 0:
+        raise ToolInputError(f'{name} timeout_ms must be a positive integer in milliseconds.')
+    return min(requested, timeout * 1000) / 1000
+
+
 def execute_tool(name: str, arguments: dict, allowed: list[str],
                  *, timeout_seconds: float | None = None, check_cache: dict | None = None,
                  network_recovery: bool = False) -> str:
@@ -496,15 +516,14 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             raise ToolExecutionError('PR readiness could not read remote evidence')
         return result.stdout
     if name == 'run_checks':
-        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres', 'fresh'} \
+        if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres', 'fresh', 'timeout_ms'} \
                 or not isinstance(arguments['command'], list) or not arguments['command'] \
                 or not all(isinstance(item, str) and item and '\0' not in item for item in arguments['command']) \
                 or any(type(arguments.get(flag, False)) is not bool for flag in ('postgres', 'fresh')):
-            raise ToolInputError('run_checks requires directory, command argv array and optional postgres and fresh booleans')
+            raise ToolInputError('run_checks requires directory and command as an argv array. Optional fields are timeout_ms, postgres and fresh.')
         if not workspace_path(arguments['directory']).is_dir():
             raise ToolInputError('run_checks directory must exist inside workspace')
-        timeout = min(RUNTIME['timeouts']['tool_command_seconds'], timeout_seconds) \
-            if timeout_seconds is not None else RUNTIME['timeouts']['tool_command_seconds']
+        timeout = _command_timeout(name, arguments, timeout_seconds)
         env = {key:value for key,value in safe_tool_env().items() if key in {
             'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
         env['TOOL_WORKSPACE_ROOT'] = str(WORKSPACE_ROOT.resolve())
@@ -546,16 +565,6 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         if len(arguments['command']) > 4000:
             raise ToolInputError(f"bash command has {len(arguments['command'])} characters; the limit is 4000. "
                                  'Use write_file for a larger script, then run it with a short command.')
-        timeout = RUNTIME["timeouts"]["tool_command_seconds"]
-        if 'timeout_ms' in arguments:
-            requested_timeout = arguments['timeout_ms']
-            # Saved calls from some models encode this numeric argument as text.
-            if isinstance(requested_timeout, str) and re.fullmatch(r'\d{1,12}', requested_timeout):
-                requested_timeout = int(requested_timeout)
-            if type(requested_timeout) is not int or requested_timeout <= 0:
-                raise ToolInputError('bash timeout_ms must be a positive integer in milliseconds; '
-                                     'legacy decimal strings of up to 12 digits are accepted.')
-            timeout = min(requested_timeout, timeout * 1000) / 1000
         directories = [workspace_path(arguments[key], allow_root=True)
                        for key in ('directory', 'workdir') if key in arguments]
         if len(set(directories)) > 1:
@@ -563,7 +572,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         if directories and not directories[0].is_dir():
             raise ToolInputError(f'bash working directory does not exist: {directories[0].relative_to(WORKSPACE_ROOT.resolve())}')
         return _run_command(["bash", "--noprofile", "--norc", "-c", arguments["command"]],
-                            timeout=min(timeout, timeout_seconds) if timeout_seconds is not None else timeout,
+                            timeout=_command_timeout(name, arguments, timeout_seconds),
                             save_output=True, **({'cwd': directories[0]} if directories else {}))
     if name in {"read_file", "read_tool_output"}:
         if name == 'read_tool_output' and 'session_id' in arguments:

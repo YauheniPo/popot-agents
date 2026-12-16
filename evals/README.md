@@ -563,7 +563,7 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output report
 
 Каталог должен быть новым. Можно повторять `--case`, выбирать `--variant` и
 переопределять `--baseline`, сохраняя его среди выбранных вариантов. Один запуск
-тоже принимает флаги: `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh" flash-low-check --model ollama-cloud/deepseek-v4.1-flash:1017 --parameters '{"max_tokens":65536,"reasoning_effort":"low"}'`.
+тоже принимает флаги: `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh" flash-low-check --model ollama-cloud/deepseek-v4.1-flash:1214 --parameters '{"max_tokens":65536,"reasoning_effort":"low"}'`.
 
 Сравнение локальной Qwen4 с обеими моделями Nemotron на всех сценариях
 

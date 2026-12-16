@@ -3,6 +3,24 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_compaction_leaves_room_for_subsequent_exchanges(self):
+        from unittest.mock import patch
+
+        from popot_agents.worker import turn_request
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        helper = AgentReliabilityTests()
+        calls = [{'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]} for i in range(28)]
+        with patch('popot_agents.tools.execute_tool', return_value='x' * 4800), \
+                patch.object(turn_request.progress, 'trace_event') as trace:
+            _, state, requests = helper.run_sequence([*calls, helper.result()], role={'tools': ['read_file']})
+        events = [c for c in trace.call_args_list if c.args and c.args[0] == 'context_compacted']
+        self.assertGreater(len(events), 0)
+        self.assertLess(len(events), 5)
+        self.assertEqual(requests[-1]['messages'][-1]['content'], 'x' * 4800)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
     def test_context_retains_prior_tool_results_without_a_repository(self):
         from unittest.mock import patch
         from tests.test_agent_reliability import AgentReliabilityTests

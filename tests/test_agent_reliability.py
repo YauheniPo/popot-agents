@@ -323,6 +323,50 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(sum(m.get('role') == 'user' and m.get('content') == 'Verify the requested work'
                              for m in messages), 3)
 
+    def test_standalone_worker_gets_no_coordinator_or_handoff_instructions(self):
+        role = {'tools': ['bash'], '_workflow_coordinator': True, '_disable_delegation': True}
+        context = {'session_id': 'solo', 'publication_owner': 'solo', 'verification_owner': 'solo',
+                   'budget': {'workflow_seconds_remaining': 900}, 'authorization': ['Keep the original scope.']}
+        _, _, bodies = self.run_sequence([self.result()], role=role, run_context=context)
+        prompt = '\n'.join(m['content'] for m in bodies[0]['messages'])
+        self.assertIn('Keep the original scope.', prompt)
+        self.assertIn('workflow_seconds_remaining', prompt)
+        self.assertIn('git push origin HEAD:branch', prompt)
+        self.assertNotIn('Arrange independent review', prompt)
+        self.assertNotIn('implementation owner', prompt)
+        self.assertNotIn('Server-designated branch integration', prompt)
+
+    def test_engineer_keeps_delegation_and_ownership_without_planner_instructions(self):
+        role = {'tools': ['bash'], '_workflow_coordinator': True, '_ax_role': 'backend_engineer'}
+        for session_id in ('parent', 'child'):
+            with self.subTest(session_id=session_id):
+                context = {'root_session_id': 'parent', 'session_id': session_id,
+                           'publication_owner': 'parent', 'verification_owner': 'parent',
+                           'budget': {'workflow_seconds_remaining': 900, 'implementation_seconds_remaining': 300}}
+                _, _, bodies = self.run_sequence([self.result()], role=role, run_context=context,
+                                                 delegate=lambda: None)
+                prompt = '\n'.join(m['content'] for m in bodies[0]['messages'])
+                self.assertIn('delegate_task', [t['function']['name'] for t in bodies[0]['tools']])
+                schema = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')
+                self.assertIn('qa_engineer', schema['description'])
+                self.assertNotIn(schema['description'], prompt)
+                self.assertIn('Server-designated branch integration/publication owner: parent', prompt)
+                self.assertIn('Server-designated verification owner: parent', prompt)
+                self.assertIn('"implementation_seconds_remaining": 300', prompt)
+                self.assertIn('git push origin HEAD:branch', prompt)
+                self.assertNotIn('Select specialists yourself', prompt)
+                self.assertNotIn('Delegation is disabled', prompt)
+                self.assertNotIn('For a coordinator, implementation_limited', prompt)
+                self.assertEqual('Arrange independent review' in prompt, session_id == 'parent')
+
+    def test_only_coordinator_with_available_specialists_gets_routing(self):
+        for delegate in (None, lambda: None):
+            with self.subTest(available=bool(delegate)):
+                role = {'tools': [], '_workflow_coordinator': True, '_ax_role': 'planner'}
+                _, _, bodies = self.run_sequence([self.result()], role=role, delegate=delegate)
+                prompt = '\n'.join(m['content'] for m in bodies[0]['messages'])
+                self.assertEqual('Select specialists yourself' in prompt, bool(delegate))
+
     def test_decimal_timeout_from_model_does_not_block_short_bash_calls(self):
         calls = [{'tool_calls': [{'id': 'bash-' + str(i), 'function': {'name': 'bash',
             'arguments': json.dumps({'command': 'printf verified', 'timeout_ms': '300000'})}}]}
@@ -1231,7 +1275,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertNotIn(f"{RUNTIME['limits']['tool_output_chars']} bytes", remaining)
 
     def test_fileless_coordinator_delegates_artifact_handling(self):
-        _, _, bodies = self.run_sequence([self.result()],
+        _, _, bodies = self.run_sequence([self.result()], delegate=lambda: None,
             role={'name': 'tech_lead', '_workflow_coordinator': True, 'tools': []})
         instructions = '\n'.join(message['content'] for message in bodies[0]['messages']
                                  if message['role'] == 'system')
@@ -1241,6 +1285,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertIn('delegate_task/await_tasks', instructions)
         self.assertNotIn('get_chat(', instructions)
         tool_names = {item['function']['name'] for item in bodies[0].get('tools', [])}
+        self.assertIn('delegate_task', tool_names)
         self.assertFalse({'bash', 'read_file', 'write_file'} & tool_names)
 
     def test_new_run_does_not_reuse_previous_run_child_failure(self):

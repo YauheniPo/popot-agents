@@ -48,10 +48,26 @@ def test_timeout_stops_descendants_before_returning():
     assert not marker.exists()
 
 
+def test_check_timeout_is_capped_by_the_remaining_turn():
+    schema = tools.TOOL_SCHEMAS['run_checks']['function']['parameters']['properties']
+    assert schema['timeout_ms']['minimum'] == 1
+    result = json.loads(tools.execute_tool('run_checks', {
+        'directory': 'repo', 'command': [sys.executable, '-c', 'import time; time.sleep(2)'],
+        'timeout_ms': 900000}, ['run_checks'], timeout_seconds=.3))
+    assert result['timed_out'] is True
+
+
+def test_check_can_request_a_shorter_timeout():
+    result = run([sys.executable, '-c', 'import time; time.sleep(2)'], timeout_ms=300)
+    assert result['timed_out'] is True
+
+
 @pytest.mark.parametrize('arguments', [
     {'directory': '../escape', 'command': ['true']},
     {'directory': 'repo', 'command': 'true'},
     {'directory': 'repo', 'command': ['true'], 'postgres': 'yes'},
+    {'directory': 'repo', 'command': ['true'], 'timeout_ms': False},
+    {'directory': 'repo', 'command': ['true'], 'timeout_ms': -1},
 ])
 def test_invalid_checks_do_not_execute(arguments):
     with pytest.raises(tools.ToolInputError):

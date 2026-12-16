@@ -232,7 +232,8 @@ class PiSession:
         self.output_read_loop = None
         self.rejected_final_formats = set()
         self.check_cache = {}
-        self.max_tool_rounds = self.role_config.get('max_tool_rounds', RUNTIME['model']['default_max_tool_rounds'])
+        # Pi yields at the turn deadline unless the role explicitly limits rounds.
+        self.max_tool_rounds = self.role_config.get('max_tool_rounds', math.inf)
         self.submission_budget = 10 if self.run_context is not None else 60
 
     def _restore(self, task):
@@ -252,6 +253,7 @@ class PiSession:
         self.auto_checkout = self.resuming and self.state.get('auto_pr_checkout') is True
         self.network_pause = self.state.get('network_pause') if self.resuming else None
         self.checkout = None
+        self.repository_context = ''
         self.repairing_checkpoint = bool(self.resuming and self.state.get('outcome', {}).get('reason') == 'invalid_final_result')
         self.included_intervention_ids = set(self.state.get('included_intervention_ids', [])) if self.resuming else set()
         self.delivered_intervention_ids = set(self.state.get('intervention_ids', [])) if self.resuming else set()

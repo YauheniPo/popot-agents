@@ -41,7 +41,8 @@ def compact_history(messages, save_output, *, budget_chars, receipts=()):
     reminder = ('\nRead the archive with read_tool_output when needed. It may link to earlier archives. '
                 'Verify external effects before repeating a write. Recent observations: '
                 + json.dumps(recent_observations(receipts), ensure_ascii=False))
-    available = budget_chars - len(json.dumps(reminder, ensure_ascii=False)) - 200
+    # Leave space for several more rounds before rebasing the live Pi transcript.
+    available = budget_chars * 3 // 4 - len(json.dumps(reminder, ensure_ascii=False)) - 200
     available -= sum(size for message, size in zip(messages, sizes) if message.get('role') not in conversational)
     cutoff = len(messages)
     for boundary in reversed(boundaries):
@@ -150,6 +151,8 @@ def model_tool_output(output, save_output):
 def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=(), history_overflow=0):
     tools = [m for m in messages if m.get('role') == 'tool']
     total = sum(len(m.get('content', '')) for m in tools)
+    if total > budget_chars:
+        budget_chars = budget_chars * 3 // 4
     if history_overflow > 0:
         # Preserve the last complete exchange. Compact older observations before
         # compact_history has to remove their calls and results altogether.

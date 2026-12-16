@@ -37,16 +37,40 @@ class SkillTests(unittest.TestCase):
     def model_response(self):
         return io.BytesIO(b'{"choices":[{"message":{"content":"done"}}]}')
 
-    def test_shell_roles_get_reference_paths_without_eager_reference_content(self):
+    def test_delegating_shell_role_gets_skill_metadata_and_paths(self):
         from popot_agents.skills import prepare_role_config
-        prepared = prepare_role_config(dict(self.role, tools=['bash']))
-        self.assertIn('Unique skill instruction.', prepared['instructions'])
+        prepared = prepare_role_config(dict(self.role, tools=['bash'], allowed_roles=['qa_engineer']))
+        self.assertIn('description: Test behavior', prepared['instructions'])
+        self.assertIn(str(self.skill.resolve() / 'SKILL.md'), prepared['instructions'])
+        self.assertNotIn('Unique skill instruction.', prepared['instructions'])
         self.assertIn(str(self.skill.resolve() / 'references.md'), prepared['instructions'])
         self.assertNotIn('Unique reference example.', prepared['instructions'])
         self.assertNotIn('references below are already loaded', prepared['instructions'])
         self.assertIn('cat --', prepared['instructions'])
         self.assertIn('read-only', prepared['instructions'])
         self.assertEqual(prepared, prepare_role_config(prepared))
+
+    def test_standalone_shell_loads_only_skill_metadata_until_needed(self):
+        from popot_agents.skills import prepare_role_config
+
+        role = dict(self.role, _disable_delegation=True)
+        self.assert_instructions(prepare_role_config(role)['instructions'])
+        prepared = prepare_role_config(dict(role, tools=['bash']))
+        instructions = prepared['instructions']
+        self.assertIn('description: Test behavior', instructions)
+        self.assertIn(str(self.skill.resolve() / 'SKILL.md'), instructions)
+        self.assertIn(str(self.skill.resolve() / 'references.md'), instructions)
+        self.assertNotIn('Unique skill instruction.', instructions)
+        self.assertNotIn('Unique reference example.', instructions)
+        self.assertNotIn('Unselected private skill.', instructions)
+        self.assertEqual(prepared, prepare_role_config(prepared))
+
+    def test_shell_retains_instructions_without_a_skill_description(self):
+        from popot_agents.skills import prepare_role_config
+
+        (self.skill / 'SKILL.md').write_text('Read this instruction.')
+        role = dict(self.role, tools=['bash'])
+        self.assertIn('Read this instruction.', prepare_role_config(role)['instructions'])
 
     def test_http_shell_policy_groups_reads_without_parallelizing_writes(self):
         role = dict(self.role, tools=['bash'], permissions={'shell': True})

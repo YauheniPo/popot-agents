@@ -481,6 +481,8 @@ class ToolBatch:
         else:
             output = (self.futures[call.call_id].result() if self.reads else
                       tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds()))
+            if call.name in {'git_clone', 'write_file'}:
+                session.repository_context = ''
             if session.checkout and call.name == 'write_file':
                 relative = posixpath.relpath(workspace_path(call.arguments['path']),
                                             workspace_path(session.checkout['directory']))

@@ -9,11 +9,11 @@ JSON-экранирования и дополнительных библиоте
 | `delegation/` | Выбор специалиста, передача контекста, продолжение задачи | [instructions.md](delegation/instructions.md), [handoff.md](delegation/handoff.md), [review_routing.md](delegation/review_routing.md) |
 | `workflow/` | Координация и использование общего бюджета реализации и проверок | [task_contract.md](workflow/task_contract.md), [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md) |
 | `review/` | Проверка исходников, публикация, checkpoint и продолжение ревью | [source_and_publication.md](review/source_and_publication.md), [verification.md](review/verification.md), [checkpoint_instructions.md](review/checkpoint_instructions.md), [focus.md](review/focus.md) |
-| `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md) |
+| `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [standalone.md](reporting/standalone.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md) |
 | `memory/` | Использование исторической памяти и извлечение новых записей | [lifecycle.md](memory/lifecycle.md), [extract.md](memory/extract.md) |
 | `harness2/` | Планирование, улучшение инструкций и выбор результата | [planning.md](harness2/planning.md), [improver.md](harness2/improver.md), [selection.md](harness2/selection.md) |
 | `skills/` | Общие правила использования подключённых skills | [references.md](skills/references.md) |
-| `tools/` | Осмотр исходников, документация, контекст репозитория и восстановление после недоступного инструмента | [inspection.md](tools/inspection.md), [documentation.md](tools/documentation.md), [repository_context.md](tools/repository_context.md), [unavailable.md](tools/unavailable.md) |
+| `tools/` | Осмотр исходников, документация, контекст репозитория и восстановление после недоступного инструмента | [shell.md](tools/shell.md), [inspection.md](tools/inspection.md), [documentation.md](tools/documentation.md), [repository_context.md](tools/repository_context.md), [unavailable.md](tools/unavailable.md) |
 | `holmes/` | Диагностика AX и финальный отчёт Holmes | [diagnosis.md](holmes/diagnosis.md), [final_report.md](holmes/final_report.md) |
 
 Инструкции конкретной роли по-прежнему находятся в `config/roles/<role>.json`.
@@ -35,8 +35,7 @@ JSON-экранирования и дополнительных библиоте
 
 ```markdown
 You are {{role}}.
-Available delegation capability:
-{{description}}
+{{review_routing}}
 ```
 
 Имена чувствительны к регистру и должны совпадать с аргументами в месте вызова
@@ -46,18 +45,19 @@ Available delegation capability:
 
 | Шаблон | Параметры |
 | --- | --- |
-| `delegation/instructions` | `role`, `review_routing`, `description` |
+| `delegation/instructions` | `role`, `review_routing` |
 | `delegation/handoff` | `handoff`, `context` |
 | `workflow/budget` | `budget` — JSON серверного остатка времени и состояния проверки |
 | `workflow/child_checks` | `checks` — результаты команд в дочерних сессиях с SHA и сводкой тестов |
 | `workflow/published_pr` | `observation` — HEAD и результат чтения проверок PR после push |
 | `workflow/scope` | `scope` — JSON исходных пользовательских требований, назначения роли и новых сообщений пользователя |
-| `reporting/result_contract` | `artifact_count_limit`, `artifact_byte_limit` (UTF-8-текст), `artifact_total_byte_limit` (все исходные байты) |
+| `reporting/result_contract`, `reporting/standalone` | `artifact_count_limit`, `artifact_byte_limit` (UTF-8-текст), `artifact_total_byte_limit` (все исходные байты) |
 | `reporting/final` | `result_contract` |
 | `reporting/repair` | `reason`, `result_contract` |
 | `memory/extract` | `max_memories` |
 | `harness2/improver` | `comparison` |
 | `harness2/selection` | `subject` |
+| `tools/shell` | `guide` — путь к справочнику по проверкам в образе worker |
 | `tools/repository_context` | `context` |
 | [`tools/pr_checkout`](tools/pr_checkout.md) | `checkout` — путь и SHA на момент подготовки PR |
 

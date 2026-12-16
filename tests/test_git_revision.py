@@ -251,8 +251,9 @@ class GitRevisionTests(unittest.TestCase):
                   'arguments': json.dumps({'command': f"printf '{name}%09000d' 1"})}}]}
                  for name in ('first', 'second')]
         memory = 'project evidence ' * 1000
+        # Leave space for one full result and the compacted preview of its predecessor.
         with patch('popot_agents.worker.pi_session.TurnMemory.context', return_value=memory), \
-             patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', 43000):
+             patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', len(memory) + 14000):
             _, _, requests = helper.run_sequence([*calls, helper.result('partial', remaining=['Run tests'])],
                 role=role, run_context=context, env={'PATH': os.environ['PATH']})
         sent = requests[-1]['messages']

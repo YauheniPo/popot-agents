@@ -142,7 +142,7 @@ class PromptConfigTests(unittest.TestCase):
 
     def test_cached_child_reconciliation_requires_an_explicit_assignment_link(self):
         from popot_agents.prompts import render_prompt
-        instructions = render_prompt('delegation/instructions', role='planner', review_routing='', description='')
+        instructions = render_prompt('delegation/instructions', role='planner', review_routing='')
         self.assertIn('completed replacement', instructions)
         self.assertIn('replaces_session_id', instructions)
         self.assertIn('exact original task', instructions)
@@ -273,11 +273,11 @@ class PromptConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(prompts, 'PROMPTS_ROOT', Path(directory)):
             folder = Path(directory, 'delegation')
             folder.mkdir()
-            (folder / 'instructions.md').write_text('Configured {{role}}; {{review_routing}}; {{description}}')
+            (folder / 'instructions.md').write_text('Configured {{role}}; {{review_routing}}')
             tools = {'delegate_task': {'schema': {'function': {'description': 'QA capability',
                 'parameters': {'properties': {'role': {'enum': ['qa_engineer']}}}}}}}
             self.assertEqual(delegation_instructions({'name': 'engineer'}, tools),
-                             'Configured engineer; ; QA capability')
+                             'Configured engineer; ')
 
     def test_completion_prompts_keep_actionable_findings_in_the_workflow(self):
         from popot_agents.prompts import render_prompt
@@ -356,8 +356,7 @@ class PromptConfigTests(unittest.TestCase):
 
     def test_delegation_distinguishes_reused_results_and_startup_failures(self):
         from popot_agents.prompts import render_prompt
-        prompt = render_prompt('delegation/instructions', role='planner',
-                               review_routing='', description='Specialists')
+        prompt = render_prompt('delegation/instructions', role='planner', review_routing='')
         self.assertIn('continuation_skipped=true', prompt)
         self.assertIn('new task without session_id', prompt)
         self.assertIn('rejected before a child session exists', prompt)

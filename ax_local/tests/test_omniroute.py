@@ -26,7 +26,7 @@ class OmniRouteTests(unittest.TestCase):
             'HARNESS2_IMPROVER_MODEL': 'ax-free',
             'OPENROUTER_MODEL': 'direct-provider-model',
             'OPENROUTER_API_KEY': 'direct-provider-key',
-            'OLLAMA_CLOUD_MODEL': 'deepseek-v4.1-flash:1017', 'OLLAMA_API_KEY': 'test-ollama-key',
+            'OLLAMA_CLOUD_MODEL': 'deepseek-v4.1-flash:1214', 'OLLAMA_API_KEY': 'test-ollama-key',
         }
         with patch.dict(os.environ, environment, clear=True), \
              patch('ax_local.api.server.create_server') as create:

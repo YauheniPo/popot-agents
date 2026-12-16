@@ -1,4 +1,4 @@
-"""Workers receive guidance from their own checkout at the time of each request."""
+"""Workers receive guidance from their own checkout during each turn."""
 import io
 import json
 import os
@@ -76,6 +76,28 @@ class RepositoryContextTests(unittest.TestCase):
         self.assertNotIn('UNRELATED_ADR_BODY', context)
         self.assertIn('Keep the role permissions.', context)
         self.assertEqual([tool['function']['name'] for tool in self.requests[0]['tools']], ['read_file'])
+
+    def test_stable_checkout_is_loaded_once_per_turn(self):
+        from tests.test_harness_loops import tool_call
+
+        self.repository(**{'AGENTS.md': 'WORKSPACE_RULES'})
+        reads = [{'tool_calls': [tool_call(str(i), 'read_file', {'path': '.'})]} for i in range(2)]
+        with patch('popot_agents.worker.turn_request.read_repository_context',
+                   wraps=tools.read_repository_context) as discover:
+            self.run_turn([*reads, {'content': 'done'}])
+        discover.assert_called_once()
+        for body in self.requests:
+            self.assertEqual(self.context(body).count('WORKSPACE_RULES'), 1)
+
+    def test_writing_guidance_refreshes_the_checkout_in_the_same_turn(self):
+        from tests.test_harness_loops import tool_call
+
+        self.repository(**{'AGENTS.md': 'ORIGINAL_RULES'})
+        write = tool_call('rules', 'write_file', {'path': 'repo/AGENTS.md', 'content': 'UPDATED_RULES'})
+        self.run_turn([{'tool_calls': [write]}, {'content': 'done'}], allowed=['read_file', 'write_file'])
+        self.assertIn('ORIGINAL_RULES', self.context(self.requests[0]))
+        self.assertNotIn('ORIGINAL_RULES', self.context(self.requests[1]))
+        self.assertIn('UPDATED_RULES', self.context(self.requests[1]))
 
     def test_clone_guidance_is_available_on_the_next_model_request(self):
         clone = {'tool_calls': [{'id': 'clone', 'type': 'function', 'function': {
