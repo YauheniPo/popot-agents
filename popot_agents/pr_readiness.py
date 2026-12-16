@@ -207,6 +207,24 @@ def sonar_project_at(root, sha):
     return keys[0] if len(keys) == 1 else None
 
 
+def _assessment_criteria(repository, number, sha, project, scope, minimum, *,
+                         full_assessment, guardian, root, revisions):
+    """Build the optional readiness criteria around the CI verdict."""
+    criteria = {}
+    if guardian or full_assessment:
+        criteria['gitguardian'] = criterion(lambda: security_result(guardian), lambda clean: clean is True)
+    if scope != 'none':
+        criteria['coverage_' + scope] = criterion(
+            lambda: coverage(repository, number, sha, scope, project), lambda v: v['percent'] >= minimum)
+    if full_assessment:
+        criteria['sonar_open_issues'] = (criterion(lambda: sonar_issues(project, number, sha), lambda n: n == 0)
+                                         if project else {'state': 'unknown', 'error': 'Sonar project key unavailable'})
+    criteria['open_review_threads'] = criterion(lambda: remaining_threads(repository, number), lambda n: n == 0)
+    if full_assessment:
+        criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions), lambda n: n == 0)
+    return criteria
+
+
 def readiness(repository, number, project, scope, minimum, *, discover_sonar_project=False):
     root = 'repos/' + repository
     pr = f'{root}/pulls/{number}'
@@ -221,17 +239,10 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
     combined = github(f'{root}/commits/{sha}/status?per_page=100')
     criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
-    if guardian or full_assessment:
-        criteria['gitguardian'] = criterion(lambda: security_result(guardian), lambda clean: clean is True)
-    if scope != 'none':
-        criteria['coverage_' + scope] = criterion(lambda: coverage(repository, number, sha, scope, project), lambda v: v['percent'] >= minimum)
-    if full_assessment:
-        criteria['sonar_open_issues'] = (criterion(lambda: sonar_issues(project, number, sha), lambda n: n == 0)
-                                         if project else {'state': 'unknown', 'error': 'Sonar project key unavailable'})
-    criteria['open_review_threads'] = criterion(lambda: remaining_threads(repository, number), lambda n: n == 0)
-    if full_assessment:
-        revisions = {sha, initial.get('merge_commit_sha')} - {None}
-        criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions), lambda n: n == 0)
+    revisions = {sha, initial.get('merge_commit_sha')} - {None}
+    criteria.update(_assessment_criteria(repository, number, sha, project, scope, minimum,
+                                         full_assessment=full_assessment, guardian=guardian,
+                                         root=root, revisions=revisions))
     current = github(pr)
     stable = (current['head']['sha'] == sha and initial.get('base', {}).get('sha') == current.get('base', {}).get('sha'))
     criteria['mergeable'] = mergeability(current)

@@ -133,9 +133,11 @@ class InnerProvisionTests(unittest.TestCase):
         path = '/api/combos/' + existing['id']
         api.request('PUT', path, {'models': existing['models'][:1]})
         try:
+            blocked = completion('b')
             with self.assertRaises(error.HTTPError) as failed:
-                request.urlopen(completion('b'), timeout=30).close()
+                request.urlopen(blocked, timeout=30)
             with failed.exception as response:
+                response.close()
                 self.assertEqual(response.code, 503)
                 retry_after = int(response.headers.get('Retry-After', '0'))
             self.assertGreater(retry_after, 0)

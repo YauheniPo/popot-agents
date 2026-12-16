@@ -61,13 +61,29 @@ def _literal_lines(messages):
             continue
         # A later instruction for the same path can replace the original literal.
         for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
-            if re.match(r'(?:replace|rewrite|change|update|delete|remove)\b', clause, re.I):
-                for path in _ARTIFACT_PATH.finditer(clause):
-                    lines.pop(path[1].removesuffix('.'), None)
+            for path in _superseded_paths(clause):
+                lines.pop(path, None)
         for match in _LITERAL_LINE.finditer(text):
             value = match['quoted'] or match['code'] or match['token']
             lines[match['name']] = (value + '\n', bool(match['delegated']))
     return lines
+
+
+def _superseded_paths(clause):
+    """Yield artifact names that one replacement instruction retires."""
+    if not re.match(r'(?:replace|rewrite|change|update|delete|remove)\b', clause, re.I):
+        return ()
+    return (path[1].removesuffix('.') for path in _ARTIFACT_PATH.finditer(clause))
+
+
+def _exact_copy_request(clause):
+    """Return the single artifact a clause asks to copy verbatim, if any."""
+    action = _COPY_ACTION.search(clause)
+    if (not action or action['negated'] or not _CHILD_SOURCE.search(clause)
+            or not _EXACT_COPY.search(clause)):
+        return None
+    paths = {m[1] for m in _ARTIFACT_PATH.finditer(clause)}
+    return paths.pop() if len(paths) == 1 else None
 
 
 def _requested_copies(messages, exported_names):
@@ -76,14 +92,12 @@ def _requested_copies(messages, exported_names):
         if message.get('role') not in {'user', 'assigning_agent'} or not isinstance(text, str):
             continue
         for clause in re.split(r'(?<=[.!?])\s+|[;\n]', text):
-            action = _COPY_ACTION.search(clause)
-            if action and not action['negated'] and _CHILD_SOURCE.search(clause) and _EXACT_COPY.search(clause):
-                paths = {m[1] for m in _ARTIFACT_PATH.finditer(clause)}
-                if len(paths) == 1:
-                    path = paths.pop()
-                    name = path if path in exported_names else path.removesuffix('.')
-                    if name in exported_names:
-                        yield name
+            path = _exact_copy_request(clause)
+            if path is None:
+                continue
+            name = path if path in exported_names else path.removesuffix('.')
+            if name in exported_names:
+                yield name
 
 
 def _outage_receipt(item):
@@ -280,6 +294,14 @@ class ChildResults:
             raise ValueError('The artifact reader supports exported text artifacts only.')
         return source, deepcopy(artifact)
 
+    def _handoff_receipt(self, name):
+        """Resolve the expected export for one name or raise ValueError."""
+        source, artifact = self.artifact(name, text_only=False)
+        receipt = {'session_id': source, 'sha256': artifact['sha256']}
+        if 'encoding' in artifact:
+            receipt['encoding'] = artifact['encoding']
+        return receipt
+
     def handoff_errors(self, messages, exported):
         """Compare exact handoffs with this turn's verified parent export."""
         expected = dict(self.copied_artifacts)
@@ -290,32 +312,47 @@ class ChildResults:
         local_literals = {name: content for name, (content, delegated) in literals.items()
                           if not delegated or name in expected}
         for name in dict.fromkeys([*expected, *local_literals]):
-            receipt = expected.get(name)
-            content = local_literals.get(name)
-            if name in expected and receipt is None:
-                try:
-                    source, artifact = self.artifact(name, text_only=False)
-                except ValueError as exc:
-                    yield name, f'Obtain the exact child export for {name}. {exc}'
-                    continue
-                receipt = {'session_id': source, 'sha256': artifact['sha256']}
-                if 'encoding' in artifact:
-                    receipt['encoding'] = artifact['encoding']
-            if content is not None:
-                data = content.encode('utf-8')
-                digest = hashlib.sha256(data).hexdigest()
-                if receipt and receipt['sha256'] != digest:
-                    yield name, (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
-                                 f'Correct the source to the requested UTF-8 literal including its final LF '
-                                 f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
-                    continue
-                if not receipt and exported.get(name, {}).get('sha256') != digest:
-                    yield name, (f'Write the requested UTF-8 literal including its final LF to artifacts/{name} '
-                                 f'and verify its {len(data)} bytes (SHA-256 {digest}).')
-            if receipt and exported.get(name, {}).get('sha256') != receipt['sha256']:
-                method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
-                yield name, (f"Restore artifacts/{name} from child {receipt['session_id']} "
-                             f"using {method}. Expected SHA-256 {receipt['sha256']}.")
+            error = self._handoff_error(name, expected, local_literals, exported)
+            if error:
+                yield name, error
+
+    def _handoff_error(self, name, expected, local_literals, exported):
+        """Return the correction needed for one requested handoff, or None when it matches."""
+        receipt = expected.get(name)
+        content = local_literals.get(name)
+        if name in expected and receipt is None:
+            try:
+                receipt = self._handoff_receipt(name)
+            except ValueError as exc:
+                return f'Obtain the exact child export for {name}. {exc}'
+        if content is not None:
+            error = self._handoff_literal_error(name, content, receipt, exported)
+            if error:
+                return error
+        if receipt:
+            return self._handoff_receipt_error(name, receipt, exported)
+        return None
+
+    def _handoff_literal_error(self, name, content, receipt, exported):
+        """Return the correction for one requested exact literal, or None when it matches."""
+        data = content.encode('utf-8')
+        digest = hashlib.sha256(data).hexdigest()
+        if receipt and receipt['sha256'] != digest:
+            return (f"Child {receipt['session_id']} exported incorrect bytes for {name}. "
+                    f'Correct the source to the requested UTF-8 literal including its final LF '
+                    f'({len(data)} bytes, SHA-256 {digest}) before copying it.')
+        if not receipt and exported.get(name, {}).get('sha256') != digest:
+            return (f'Write the requested UTF-8 literal including its final LF to artifacts/{name} '
+                    f'and verify its {len(data)} bytes (SHA-256 {digest}).')
+        return None
+
+    def _handoff_receipt_error(self, name, receipt, exported):
+        """Return the correction when a copied artifact differs from its child export."""
+        if exported.get(name, {}).get('sha256') == receipt['sha256']:
+            return None
+        method = 'permitted binary file tools' if 'encoding' in receipt else 'copy_child_artifact'
+        return (f"Restore artifacts/{name} from child {receipt['session_id']} "
+                f"using {method}. Expected SHA-256 {receipt['sha256']}.")
 
     def artifact_catalog(self):
         """Text manifests available to the model-facing artifact reader."""

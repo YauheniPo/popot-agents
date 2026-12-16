@@ -136,13 +136,35 @@ def run_checks(arguments, root, timeout, *, cached=(), checkpoint_required=False
         raise ValueError('check output directory must not be a symlink')
     output_path = output_dir / (uuid.uuid4().hex + '.txt')
     result['output_path'] = str(output_path.relative_to(root))
+    _run_command(arguments, result, directory=directory, env=env, output_path=output_path,
+                 deadline=deadline, timeout=timeout)
+    result['revision_after'], result['dirty_after'] = git_state(directory, env)
+    result['elapsed_seconds'] = round(time.monotonic() - started, 3)
+    with output_path.open(encoding='utf-8', errors='replace') as output:
+        tail = ''
+        for chunk in iter(lambda: output.read(8192), ''):
+            tail = (tail + chunk)[-12000:]
+    result['output_tail'] = tail
+    summary_pattern = r'(?:\b\d+ (?:passed|failed|skipped|errors?)\b|^[#ℹ] pass \d+|^OK(?:\s|$))'
+    summaries = [line for line in tail.splitlines() if re.search(summary_pattern, line)]
+    result['summary'] = summaries[-1].strip('= ') if summaries else None
+    if (key and result['revision_after'] == revision and result['dirty_after'] == 0
+            and result['exit_code'] in (0, 1) and result['summary'] and 'error' not in result):
+        result['cache_key'] = key
+    return result
+
+
+def _run_command(arguments, result, *, directory, env, output_path, deadline, timeout):
+    """Execute one check command, recording its exit code, timeout and failure text."""
     server = None
     process = None
+
     def remaining():
         value = deadline - time.monotonic()
         if value <= 0:
             raise subprocess.TimeoutExpired(arguments['command'], timeout)
         return value
+
     with output_path.open('x', encoding='utf-8') as output, tempfile.TemporaryDirectory(prefix='pc-') as temp:
         try:
             if arguments.get('postgres', False):
@@ -166,20 +188,6 @@ def run_checks(arguments, root, timeout, *, cached=(), checkpoint_required=False
                     server.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     stop(server)
-    result['revision_after'], result['dirty_after'] = git_state(directory, env)
-    result['elapsed_seconds'] = round(time.monotonic() - started, 3)
-    with output_path.open(encoding='utf-8', errors='replace') as output:
-        tail = ''
-        for chunk in iter(lambda: output.read(8192), ''):
-            tail = (tail + chunk)[-12000:]
-    result['output_tail'] = tail
-    summary_pattern = r'(?:\b\d+ (?:passed|failed|skipped|errors?)\b|^[#ℹ] pass \d+|^OK(?:\s|$))'
-    summaries = [line for line in tail.splitlines() if re.search(summary_pattern, line)]
-    result['summary'] = summaries[-1].strip('= ') if summaries else None
-    if (key and result['revision_after'] == revision and result['dirty_after'] == 0
-            and result['exit_code'] in (0, 1) and result['summary'] and 'error' not in result):
-        result['cache_key'] = key
-    return result
 
 
 if __name__ == '__main__':

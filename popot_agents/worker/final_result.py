@@ -45,27 +45,15 @@ def evidence_transcript(messages, context=(), *, budget_chars=None):
     """Keep ordered receipts and scope, excluding the model's self-confirming prose."""
     names = {call.get('id'): call.get('function', {}).get('name', 'unknown')
              for message in messages for call in message.get('tool_calls', [])}
-    transcript = []
-    for message in messages:
-        role = message.get('role')
-        if role == 'assistant' and message not in context:
-            if message.get('tool_calls'):
-                transcript.append({'source': 'tool_calls_not_proof_of_execution',
-                                   'tool_calls': [_report_tool_call(call) for call in message['tool_calls']]})
-        elif role == 'tool':
-            name = names.get(message.get('tool_call_id'), 'unknown')
-            source = ('model_reported_progress' if name == 'review_checkpoint' else
-                      'historical_memory' if name.startswith('mcp__cognee__') else
-                      'delegated_report' if name == 'delegate_task' else 'tool_result')
-            transcript.append({'source': source, 'tool': name,
-                               'call_id': message.get('tool_call_id'),
-                               'content': message.get('content')})
-        else:
-            transcript.append({'source': 'scope_or_context_not_execution_evidence',
-                               'role': role, 'content': message.get('content')})
+    transcript = [item for message in messages
+                  if (item := _transcript_item(message, context, names)) is not None]
     if budget_chars is None or len(json.dumps(transcript, ensure_ascii=False)) <= budget_chars:
         return transcript
+    return _bounded_transcript(transcript, context, messages, budget_chars)
 
+
+def _bounded_transcript(transcript, context, messages, budget_chars):
+    """Return scope entries plus the newest receipts that fit the character budget."""
     scope = context or [message for message in messages if message.get('role') in {'user', 'assigning_agent'}]
     required = [{'source': 'scope_or_context_not_execution_evidence', 'role': message.get('role'),
                  'content': message.get('content')} for message in scope]
@@ -86,6 +74,25 @@ def evidence_transcript(messages, context=(), *, budget_chars=None):
         recent.append(entry)
         available -= size
     return [*required, *reversed(recent)]
+
+
+def _transcript_item(message, context, names):
+    """Map one message to its evidence transcript entry, or None when it carries no evidence."""
+    role = message.get('role')
+    if role == 'assistant' and message not in context:
+        if not message.get('tool_calls'):
+            return None
+        return {'source': 'tool_calls_not_proof_of_execution',
+                'tool_calls': [_report_tool_call(call) for call in message['tool_calls']]}
+    if role == 'tool':
+        name = names.get(message.get('tool_call_id'), 'unknown')
+        source = ('model_reported_progress' if name == 'review_checkpoint' else
+                  'historical_memory' if name.startswith('mcp__cognee__') else
+                  'delegated_report' if name == 'delegate_task' else 'tool_result')
+        return {'source': source, 'tool': name, 'call_id': message.get('tool_call_id'),
+                'content': message.get('content')}
+    return {'source': 'scope_or_context_not_execution_evidence',
+            'role': role, 'content': message.get('content')}
 
 
 def _report_tool_call(call):

@@ -203,8 +203,9 @@ class GitRevisionTests(unittest.TestCase):
 
     def test_existing_checkout_is_rejected_if_origin_or_revision_differs(self):
         self.clone(self.sha)
+        main_sha = self.git('rev-parse', 'main').strip()
         with self.assertRaisesRegex(tools.ToolInputError, 'different HEAD'):
-            self.clone(self.git('rev-parse', 'main').strip())
+            self.clone(main_sha)
         with patch.object(tools, '_public_url', return_value='https://example.com/another.git'):
             with self.assertRaisesRegex(tools.ToolInputError, 'different origin'):
                 self.clone(self.sha)

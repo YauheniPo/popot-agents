@@ -63,34 +63,64 @@ def observe(method, *args, **kwargs):
               file=sys.stderr, flush=True)
 
 
-def make_upstream_request(selected: Provider, body: bytes, *, correlation=None) -> request.Request:
+def _model_payload(body: bytes, selected: Provider) -> dict:
+    """Decode the worker's request body and confirm it targets the selected model."""
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("model request must contain JSON") from exc
     if not isinstance(payload, dict) or payload.get("model") != selected.model:
         raise ValueError("model request does not match the selected model")
+    return payload
+
+
+def _sophea_without_reasoning(selected: Provider, gateway: bool) -> bool:
+    """Report whether this profile rejects a reasoning-effort field outright."""
+    return ((selected.name == 'sophea' and selected.model == 'qwen4-35b-a3b:free')
+            or (gateway and selected.model == 'sophea/qwen4-35b-a3b:free'))
+
+
+def _needs_payload_rewrite(selected: Provider) -> bool:
+    """Report whether this profile needs schema or reasoning fields corrected."""
     gateway = selected.name.startswith('omniroute_')
-    sophea_without_reasoning = ((selected.name == 'sophea' and selected.model == 'qwen4-35b-a3b:free') or
-                                (gateway and selected.model == 'sophea/qwen4-35b-a3b:free'))
-    if selected.name == 'sophea' or sophea_without_reasoning or (gateway and selected.model == 'ax-free'):
-        # The worker validates its JSON report locally.
-        payload.pop('response_format', None)
-        if sophea_without_reasoning:
-            payload.pop('reasoning_effort', None)
-        elif selected.model in {'qwen4-max:free', 'ax-free'} and payload.get('reasoning_effort') == 'max':
-            # Sessions saved before the profile correction still send "max".
-            payload['reasoning_effort'] = 'xhigh'
-        body = json.dumps(payload).encode()
-    headers = {"Content-Type": "application/json"}
+    return (selected.name == 'sophea' or _sophea_without_reasoning(selected, gateway)
+            or (gateway and selected.model == 'ax-free'))
+
+
+def _normalized_payload(selected: Provider, payload: dict) -> dict:
+    """Strip or correct the fields the selected upstream profile does not accept."""
+    # The worker validates its JSON report locally.
+    payload.pop('response_format', None)
+    if _sophea_without_reasoning(selected, selected.name.startswith('omniroute_')):
+        payload.pop('reasoning_effort', None)
+    elif selected.model in {'qwen4-max:free', 'ax-free'} and payload.get('reasoning_effort') == 'max':
+        # Sessions saved before the profile correction still send "max".
+        payload['reasoning_effort'] = 'xhigh'
+    return payload
+
+
+def _correlation_headers(correlation) -> dict:
+    """Keep only correlation identifiers that arrive in the documented shape."""
+    headers = {}
     for name, size in CORRELATION_HEADERS.items():
         value = (correlation or {}).get(name)
-        if isinstance(value,str) and re.fullmatch(r'[a-f0-9]{'+str(size)+'}',value):
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{' + str(size) + '}', value):
             headers[name] = value
+    return headers
+
+
+def make_upstream_request(selected: Provider, body: bytes, *, correlation=None) -> request.Request:
+    payload = _model_payload(body, selected)
+    if _needs_payload_rewrite(selected):
+        body = json.dumps(_normalized_payload(selected, payload)).encode()
+    headers = {"Content-Type": "application/json"}
+    headers.update(_correlation_headers(correlation))
     if selected.api_key:
         headers["Authorization"] = f"Bearer {selected.api_key}"
     return request.Request(f"{selected.base_url}/chat/completions", data=body,
                            headers=headers, method="POST")
+
+
 
 
 def network_address_toward(host: str, port: int) -> str:

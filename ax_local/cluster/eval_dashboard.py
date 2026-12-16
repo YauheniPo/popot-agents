@@ -57,6 +57,9 @@ METRIC_HELP = {
 }
 
 
+EXPERIMENT_LABEL = 'Эксперимент'
+
+
 def dashboard():
     datasource = {'type': 'prometheus', 'uid': 'popot-prometheus'}
     # Let the Prometheus datasource escape regex values inside PromQL strings.
@@ -219,7 +222,7 @@ def dashboard():
         ]},
         'transformations': [{'id': 'organize', 'options': {
             'includeByName': {'experiment': True, 'metric': True, 'Value': True},
-            'renameByName': {'experiment': 'Эксперимент', 'metric': 'Показатель', 'Value': 'На прогон'},
+            'renameByName': {'experiment': EXPERIMENT_LABEL, 'metric': 'Показатель', 'Value': 'На прогон'},
             'indexByName': {'experiment': 0, 'metric': 1, 'Value': 2}}}],
     }
     next(rows for title, rows in sections if title == 'Ошибки и повторы').append([problem_table])
@@ -342,7 +345,7 @@ def dashboard():
             'overrides': [{'matcher': {'id': 'byName', 'options': 'phoenix_url'}, 'properties': [
                 {'id': 'links', 'value': [{'title': 'Открыть Phoenix', 'url': '${__value.raw}', 'targetBlank': True}]}]}] +
                 [{'matcher': {'id': 'byName', 'options': name}, 'properties': [{'id': 'custom.width', 'value': width}]}
-                 for name, width in [('Эксперимент', 280), ('Баллы · минимум', 100), ('Баллы · диапазон', 120),
+                 for name, width in [(EXPERIMENT_LABEL, 280), ('Баллы · минимум', 100), ('Баллы · диапазон', 120),
                                      ('Допуск', 190), ('Доверие к рейтингу', 130), ('Объяснение', 650),
                                      ('Неизвестные данные', 170), ('Reference · baseline', 260), ('Хеш reference', 160), ('Phoenix', 120)]]},
         'transformations': [{'id': 'organize', 'options': {
@@ -351,7 +354,7 @@ def dashboard():
                               'reference': True, 'phoenix_url': True},
             'indexByName': {'display_name': 0, 'Value': 1, 'rating': 2, 'status': 3, 'provisional': 4,
                             'summary': 5, 'missing': 6, 'baseline': 7, 'reference': 8, 'phoenix_url': 9},
-            'renameByName': {'display_name': 'Эксперимент', 'Value': 'Баллы · минимум', 'rating': 'Баллы · диапазон',
+            'renameByName': {'display_name': EXPERIMENT_LABEL, 'Value': 'Баллы · минимум', 'rating': 'Баллы · диапазон',
                 'status': 'Допуск', 'provisional': 'Доверие к рейтингу', 'summary': 'Объяснение',
                 'missing': 'Неизвестные данные', 'baseline': 'Reference · baseline',
                 'reference': 'Хеш reference', 'phoenix_url': 'Phoenix'}}}]}
