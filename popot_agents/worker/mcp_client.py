@@ -33,10 +33,35 @@ async def _response_received(_response):
     state = _discovery_state.get()
     if state is not None and state['stage'] == 'https':
         state['stage'] = 'initialize'
+    await asyncio.sleep(0)
 
 
 class CatalogMismatch(RuntimeError):
     """The role requires tools missing from the negotiated catalog."""
+
+
+_ERROR_CODES = {'ConnectTimeout': 'connect_timeout', 'ConnectError': 'connect_error',
+                'ReadTimeout': 'read_timeout', 'RemoteProtocolError': 'protocol_error'}
+
+
+def _immediate_reason(error):
+    for error_type, reason in ((CatalogMismatch, 'catalog_mismatch'),
+                               (socket.gaierror, 'dns_error'), (ssl.SSLError, 'tls_error')):
+        if isinstance(error, error_type):
+            return reason
+    status = getattr(getattr(error, 'response', None), 'status_code', None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        return f'http_{status}'
+    return None
+
+
+def _error_reason(error, stage, reason):
+    code = _ERROR_CODES.get(type(error).__name__)
+    if code:
+        return code
+    if isinstance(error, TimeoutError) and reason == 'discovery_error':
+        return {'dns': 'dns_timeout', 'https': 'connect_timeout'}.get(stage, 'deadline_exceeded')
+    return reason
 
 
 def _discovery_reason(exc, stage):
@@ -48,21 +73,10 @@ def _discovery_reason(exc, stage):
         if id(error) in visited:
             continue
         visited.add(id(error))
-        if isinstance(error, CatalogMismatch):
-            return 'catalog_mismatch'
-        if isinstance(error, socket.gaierror):
-            return 'dns_error'
-        if isinstance(error, ssl.SSLError):
-            return 'tls_error'
-        status = getattr(getattr(error, 'response', None), 'status_code', None)
-        if isinstance(status, int) and 100 <= status <= 599:
-            return f'http_{status}'
-        code = {'ConnectTimeout': 'connect_timeout', 'ConnectError': 'connect_error',
-                'ReadTimeout': 'read_timeout', 'RemoteProtocolError': 'protocol_error'}.get(type(error).__name__)
-        if code:
-            reason = code
-        elif isinstance(error, TimeoutError) and reason == 'discovery_error':
-            reason = {'dns': 'dns_timeout', 'https': 'connect_timeout'}.get(stage, 'deadline_exceeded')
+        immediate = _immediate_reason(error)
+        if immediate:
+            return immediate
+        reason = _error_reason(error, stage, reason)
         pending.extend(getattr(error, 'exceptions', ()))
         if error.__cause__ or error.__context__:
             pending.append(error.__cause__ or error.__context__)
@@ -282,7 +296,10 @@ def discover_tools(servers: dict, *, timeout_seconds: float | None = None,
     return discovered
 
 
-async def probe_github(config, *, timeout=20):
+_GITHUB_PROBE_TIMEOUT = 20
+
+
+async def probe_github(config):
     """One bounded, read-only probe using the role's own endpoint, token and allowlist."""
     state = {'stage': 'dns', 'attempt': 1}
     token = _discovery_state.set(state)
@@ -298,7 +315,8 @@ async def probe_github(config, *, timeout=20):
         return await _discover_one('github', config)
 
     try:
-        tools = await asyncio.wait_for(probe(), timeout)
+        async with asyncio.timeout(_GITHUB_PROBE_TIMEOUT):
+            tools = await probe()
         result = {'ok': True, 'reason': 'ok', 'tool_count': len(tools)}
     except Exception as exc:
         result = {'ok': False, 'reason': _discovery_reason(exc, state['stage'])}

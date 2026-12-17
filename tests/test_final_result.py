@@ -784,3 +784,14 @@ def test_remote_observation_receipt_keeps_child_attribution():
     receipt = {'kind': 'ci', 'tool': 'mcp__github__pull_request_read',
                'sourceSessionId': 'child-1', 'status': 'passed'}
     assert 'child_session=child-1' in _observation_receipt(receipt, 400)
+
+
+def test_bounded_evidence_transcript_stops_at_the_first_receipt_that_does_not_fit():
+    from popot_agents.worker.final_result import evidence_transcript
+
+    messages = [{'role': 'user', 'content': 'scope'},
+                {'role': 'tool', 'tool_call_id': 'old', 'content': 'x' * 4000},
+                {'role': 'tool', 'tool_call_id': 'new', 'content': 'small'}]
+    bounded = evidence_transcript(messages, budget_chars=600)
+    assert [item['call_id'] for item in bounded if 'call_id' in item] == ['new']
+    assert bounded[0]['content'] == 'scope'

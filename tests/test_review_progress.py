@@ -3,6 +3,8 @@ import json
 import unittest
 from unittest.mock import Mock
 
+import pytest
+
 from tests import test_agent_reliability as helpers
 
 
@@ -230,3 +232,15 @@ class ReviewProgressTests(unittest.TestCase):
                    if message['role'] == 'tool'}
         self.assertEqual(json.loads(outputs['second-rejection'])['code'], 'invalid_review_checkpoint')
         self.assertEqual(outputs['check-after-rejection'], '7')
+
+
+def test_string_encoded_covered_files_are_rejected_when_blank_or_over_the_item_cap():
+    from popot_agents.tools import ToolInputError
+    from popot_agents.worker.review_progress import MAX_ITEMS, ReviewProgress
+
+    oversized = json.dumps([f'file{index}.py' for index in range(MAX_ITEMS + 1)])
+    # Decoding stops at the cap, so trailing text after an oversized array is never parsed.
+    for covered_files, reason in (('   ', 'must be an array'), (oversized + ' trailing text', 'too many items')):
+        with pytest.raises(ToolInputError, match=reason):
+            ReviewProgress().record({'covered_files': covered_files, 'decisions': [], 'remaining_work': []},
+                                    timeout_seconds=10, call_id='checkpoint')

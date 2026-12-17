@@ -63,34 +63,64 @@ def observe(method, *args, **kwargs):
               file=sys.stderr, flush=True)
 
 
-def make_upstream_request(selected: Provider, body: bytes, *, correlation=None) -> request.Request:
+def _model_payload(body: bytes, selected: Provider) -> dict:
+    """Decode the worker's request body and confirm it targets the selected model."""
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("model request must contain JSON") from exc
     if not isinstance(payload, dict) or payload.get("model") != selected.model:
         raise ValueError("model request does not match the selected model")
+    return payload
+
+
+def _sophea_without_reasoning(selected: Provider, gateway: bool) -> bool:
+    """Report whether this profile rejects a reasoning-effort field outright."""
+    return ((selected.name == 'sophea' and selected.model == 'qwen4-35b-a3b:free')
+            or (gateway and selected.model == 'sophea/qwen4-35b-a3b:free'))
+
+
+def _needs_payload_rewrite(selected: Provider) -> bool:
+    """Report whether this profile needs schema or reasoning fields corrected."""
     gateway = selected.name.startswith('omniroute_')
-    sophea_without_reasoning = ((selected.name == 'sophea' and selected.model == 'qwen4-35b-a3b:free') or
-                                (gateway and selected.model == 'sophea/qwen4-35b-a3b:free'))
-    if selected.name == 'sophea' or sophea_without_reasoning or (gateway and selected.model == 'ax-free'):
-        # The worker validates its JSON report locally.
-        payload.pop('response_format', None)
-        if sophea_without_reasoning:
-            payload.pop('reasoning_effort', None)
-        elif selected.model in {'qwen4-max:free', 'ax-free'} and payload.get('reasoning_effort') == 'max':
-            # Sessions saved before the profile correction still send "max".
-            payload['reasoning_effort'] = 'xhigh'
-        body = json.dumps(payload).encode()
-    headers = {"Content-Type": "application/json"}
+    return (selected.name == 'sophea' or _sophea_without_reasoning(selected, gateway)
+            or (gateway and selected.model == 'ax-free'))
+
+
+def _normalized_payload(selected: Provider, payload: dict) -> dict:
+    """Strip or correct the fields the selected upstream profile does not accept."""
+    # The worker validates its JSON report locally.
+    payload.pop('response_format', None)
+    if _sophea_without_reasoning(selected, selected.name.startswith('omniroute_')):
+        payload.pop('reasoning_effort', None)
+    elif selected.model in {'qwen4-max:free', 'ax-free'} and payload.get('reasoning_effort') == 'max':
+        # Sessions saved before the profile correction still send "max".
+        payload['reasoning_effort'] = 'xhigh'
+    return payload
+
+
+def _correlation_headers(correlation) -> dict:
+    """Keep only correlation identifiers that arrive in the documented shape."""
+    headers = {}
     for name, size in CORRELATION_HEADERS.items():
         value = (correlation or {}).get(name)
-        if isinstance(value,str) and re.fullmatch(r'[a-f0-9]{'+str(size)+'}',value):
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{' + str(size) + '}', value):
             headers[name] = value
+    return headers
+
+
+def make_upstream_request(selected: Provider, body: bytes, *, correlation=None) -> request.Request:
+    payload = _model_payload(body, selected)
+    if _needs_payload_rewrite(selected):
+        body = json.dumps(_normalized_payload(selected, payload)).encode()
+    headers = {"Content-Type": "application/json"}
+    headers.update(_correlation_headers(correlation))
     if selected.api_key:
         headers["Authorization"] = f"Bearer {selected.api_key}"
     return request.Request(f"{selected.base_url}/chat/completions", data=body,
                            headers=headers, method="POST")
+
+
 
 
 def network_address_toward(host: str, port: int) -> str:
@@ -156,45 +186,58 @@ class ProviderDnsBudget:
             observe(observer, {'kind': 'suppressed', 'stage': 'dns_budget'})
         return (502 if blocked else 503), b'{}'
 
+    def _prune_stale(self, now):
+        cutoff = now - RUNTIME['workflow']['total_seconds']
+        stale = [key for key, state in self.states.items()
+                 if not state.active and state.last_used < cutoff]
+        for key in stale:
+            del self.states[key]
+
+    def _reserve(self, key, headers, observer):
+        now = self.clock()
+        state = self.states.setdefault(key, _DnsState())
+        state.last_used = now
+        if state.blocked:
+            return self._reply(headers, observer, True), None, False
+        recovering = state.failures >= self.threshold
+        if recovering and (state.active or now < state.retry_at):
+            return self._reply(headers, observer, False, state.retry_at - now), None, False
+        if recovering or state.active + state.failures < self.threshold:
+            state.active += 1
+            return None, state, recovering
+        return None, None, False
+
+    def _finish_send(self, state, headers, recovering, result, dns_failed):
+        with self.changed:
+            if dns_failed:
+                state.failures += 1
+                if recovering:
+                    state.blocked = True
+                    headers['X-Popot-DNS'] = 'blocked'
+                elif state.failures == self.threshold:
+                    state.retry_at = self.clock() + self.pause_seconds
+                    headers.update({'X-Popot-DNS': 'waiting', 'Retry-After': str(self.pause_seconds)})
+                    return 503, b'{}'
+            else:
+                state.failures = 0
+            return result
+
     def dispatch(self, key, headers, observer, send):
         # Reserve a failure slot before sending. Concurrent roles cannot spend
         # the same slot, including the single request after the pause.
         with self.changed:
-            now = self.clock()
-            for stale in [k for k, v in self.states.items() if not v.active and
-                          now - v.last_used > RUNTIME['workflow']['total_seconds']]:
-                del self.states[stale]
+            self._prune_stale(self.clock())
             while True:
-                now = self.clock()
-                state = self.states.setdefault(key, _DnsState())
-                state.last_used = now
-                if state.blocked:
-                    return self._reply(headers, observer, True)
-                recovering = state.failures >= self.threshold
-                if recovering and (state.active or now < state.retry_at):
-                    return self._reply(headers, observer, False, state.retry_at - now)
-                if recovering or state.active + state.failures < self.threshold:
-                    state.active += 1
+                reply, state, recovering = self._reserve(key, headers, observer)
+                if reply is not None:
+                    return reply
+                if state is not None:
                     break
                 if not self.changed.wait(timeout=RUNTIME['timeouts']['model_request_seconds']):
                     return self._reply(headers, observer, False)
-
         try:
-            result = send()
-            dns_failed = headers.get('X-Popot-DNS') == 'failure'
-            with self.changed:
-                if dns_failed:
-                    state.failures += 1
-                    if recovering:
-                        state.blocked = True
-                        headers['X-Popot-DNS'] = 'blocked'
-                    elif state.failures == self.threshold:
-                        state.retry_at = self.clock() + self.pause_seconds
-                        headers.update({'X-Popot-DNS': 'waiting', 'Retry-After': str(self.pause_seconds)})
-                        return 503, b'{}'
-                else:
-                    state.failures = 0
-                return result
+            return self._finish_send(state, headers, recovering, send(),
+                                     headers.get('X-Popot-DNS') == 'failure')
         finally:
             with self.changed:
                 state.active -= 1

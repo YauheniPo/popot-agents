@@ -423,3 +423,15 @@ def test_durable_blocker_replaces_pending_status_and_keeps_its_evidence():
     assert saved['outcome'] == child['outcome']
     assert children.completed == {}
     assert children.resolved == []
+
+
+def test_requested_copy_of_invalid_child_export_reports_validation_failure():
+    artifact = {'name': 'QA_report.md', 'content': 'verified\n', 'sha256': '0' * 64}
+    child = report()
+    child['outcome']['artifacts'] = [artifact]
+    children = ChildResults({'completed_delegations': {SESSION: child}})
+
+    errors = dict(children.handoff_errors([
+        {'role': 'user', 'content': 'Copy the exact child file to artifacts/QA_report.md.'}], {}))
+
+    assert errors['QA_report.md'].startswith('Obtain the exact child export for QA_report.md.')
