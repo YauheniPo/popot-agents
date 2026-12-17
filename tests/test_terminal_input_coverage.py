@@ -158,8 +158,9 @@ def test_follow_approval_errors_and_publication_uncertain(monkeypatch):
 
 
 def test_main_validation_tty_interrupt_and_errors(monkeypatch, capsys):
+    terminal = _Terminal()
     with pytest.raises(SystemExit):
-        ti.main('bad', None, _Terminal())
+        ti.main('bad', None, terminal)
 
     fake_stderr = SimpleNamespace(isatty=lambda: True, write=lambda s: None, flush=lambda: None)
     monkeypatch.setattr(ti.sys, 'stderr', fake_stderr)

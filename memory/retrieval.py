@@ -98,7 +98,7 @@ def context_factor(record, role, query, now):
     return factor
 
 
-async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,  # NOSONAR (S3776)
+async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,  # NOSONAR
                    rerank=None, lexical=None, adjust=None):
     deadline = time.monotonic() + timeout
     channels = {'CHUNKS': [('chunks', chunks)], 'GRAPH_COMPLETION': [('graph', graph)],

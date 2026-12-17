@@ -216,8 +216,9 @@ def test_health_api_limit_vendor_review(health_api):
     module.store.reserve_review = Mock(return_value=False)
     module.limit_vendor_review()
     bounded = deps.reviewer._ask_llm
+    bounded_call = bounded('prompt', 'system')
     with pytest.raises(RuntimeError):
-        asyncio.run(bounded('prompt', 'system'))
+        asyncio.run(bounded_call)
     module.store.reserve_review = Mock(return_value=True)
     assert asyncio.run(bounded('prompt', 'system')) == 'answer'
     assert deps.metrics.add.call_count == 0
@@ -318,28 +319,33 @@ def test_health_api_loops(health_api, monkeypatch):
     monkeypatch.setattr(module.asyncio, 'sleep', _stop_sleep)
     module.get_default_user = AsyncMock(return_value=SimpleNamespace(id='owner'))
     module.refresh_inventory = AsyncMock()
+    loop_call = module.inventory_loop()
     with pytest.raises(_StopLoop):
-        asyncio.run(module.inventory_loop())
+        asyncio.run(loop_call)
     assert module.owner_id == 'owner'
     module.refresh_inventory.assert_awaited_once()
 
     module.get_default_user = AsyncMock(return_value=None)
+    loop_call = module.inventory_loop()
     with pytest.raises(_StopLoop):
-        asyncio.run(module.inventory_loop())
+        asyncio.run(loop_call)
 
     module.get_default_user = AsyncMock(side_effect=RuntimeError('down'))
     before = module.stats['inventory_errors']
+    loop_call = module.inventory_loop()
     with pytest.raises(_StopLoop):
-        asyncio.run(module.inventory_loop())
+        asyncio.run(loop_call)
     assert module.stats['inventory_errors'] == before + 1
 
     module.scheduled_scan = AsyncMock()
+    loop_call = module.periodic()
     with pytest.raises(_StopLoop):
-        asyncio.run(module.periodic())
+        asyncio.run(loop_call)
     module.scheduled_scan = AsyncMock(side_effect=RuntimeError('fail'))
     before = module.stats['errors']
+    loop_call = module.periodic()
     with pytest.raises(_StopLoop):
-        asyncio.run(module.periodic())
+        asyncio.run(loop_call)
     assert module.stats['errors'] == before + 1
 
 
@@ -423,8 +429,9 @@ def test_health_api_scheduled_scan_improve_outcomes(health_api, monkeypatch):
 
     improve_module.improve = AsyncMock(side_effect=RuntimeError('boom'))
     module.store.finish.reset_mock()
+    scan_call = module.scheduled_scan()
     with pytest.raises(RuntimeError):
-        asyncio.run(module.scheduled_scan())
+        asyncio.run(scan_call)
     module.store.finish.assert_called_once_with('owner', key, 'v1', 'failed')
 
 
@@ -519,8 +526,9 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
     decide = app.routes['post', '/api/v1/popot/memory-health']
     user = SimpleNamespace(id='owner')
     deps.session._local_dashboard.return_value = False
+    call = overview(None, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(overview(None, user=user))
+        asyncio.run(call)
     assert exc.value.status_code == 404
 
     deps.session._local_dashboard.return_value = True
@@ -536,13 +544,15 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
     document = UUID('22345678-1234-5678-1234-567812345678')
     decision = SimpleNamespace(dataset=dataset, document=document, revision=1, action='verify')
     deps.session._local_dashboard.return_value = False
+    call = decide(decision, None, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(decide(decision, None, user=user))
+        asyncio.run(call)
     assert exc.value.status_code == 404
     deps.session._local_dashboard.return_value = True
     deps.get_datasets.return_value = []
+    call = decide(decision, None, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(decide(decision, None, user=user))
+        asyncio.run(call)
     assert exc.value.status_code == 404
 
     deps.get_datasets.return_value = [SimpleNamespace(id=dataset)]
@@ -551,8 +561,9 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
     assert asyncio.run(decide(decision, None, user=user)) == {'ok': True}
     module.scan_dataset.assert_awaited_once()
     module.store.decide.side_effect = ValueError('stale revision')
+    call = decide(decision, None, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(decide(decision, None, user=user))
+        asyncio.run(call)
     assert (exc.value.status_code, exc.value.detail) == (409, 'stale revision')
 
 
@@ -632,20 +643,23 @@ def test_health_api_recall_route_guards(health_api, monkeypatch):
     payload = SimpleNamespace(query='plain', role='agent', datasets=['proj'],
                               search_type='CHUNKS', top_k=1, details=False, budget_seconds=30)
     module.get_datasets = AsyncMock(return_value=[])
+    call = route(payload, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(route(payload, user=user))
+        asyncio.run(call)
     assert exc.value.status_code == 404
 
     module.get_datasets = AsyncMock(return_value=[ds])
     monkeypatch.setattr(module, 'time', SimpleNamespace(time=time_module.time,
                                                        monotonic=Mock(side_effect=[0.0, 100.0])))
+    call = route(payload, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(route(payload, user=user))
+        asyncio.run(call)
     assert exc.value.status_code == 504
 
     monkeypatch.setattr(module, 'time', SimpleNamespace(time=time_module.time,
                                                        monotonic=Mock(side_effect=[0.0, 1.0])))
     module.retrieve = AsyncMock(side_effect=RuntimeError('down'))
+    call = route(payload, user=user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(route(payload, user=user))
+        asyncio.run(call)
     assert exc.value.status_code == 503

@@ -73,8 +73,9 @@ def test_multilingual_ranker_load_rank_and_context_factor(monkeypatch):
     assert ranker.model is not None
     assert loaded == {'model': 'model-name', 'threads': 2, 'cache_dir': '/tmp/cache', 'local_files_only': True}
 
+    unavailable = retrieval.MultilingualRanker()
     with pytest.raises(RuntimeError):
-        retrieval.MultilingualRanker().rank('query', ['a'])
+        unavailable.rank('query', ['a'])
     assert ranker.rank('query', ['a', 'b']) == ['b', 'a']
     assert not ranker.lock.locked()
 

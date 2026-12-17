@@ -18,14 +18,11 @@ from memory import feedback
 from popot_agents.worker import turn_memory as tm
 
 
-def test_feedback_package_import_and_status_branches():
+def test_feedback_package_import_and_status_branches(monkeypatch):
     source = Path(feedback.__file__).read_text()
     namespace = {'__package__': None, '__file__': feedback.__file__, '__name__': 'feedback_probe'}
-    sys.path.insert(0, str(Path(feedback.__file__).parent))
-    try:
-        exec(compile(source, feedback.__file__, 'exec'), namespace)
-    finally:
-        sys.path.pop(0)
+    monkeypatch.syspath_prepend(str(Path(feedback.__file__).parent))
+    exec(compile(source, feedback.__file__, 'exec'), namespace)
     assert 'feedback_status' in namespace
 
     class Cache:

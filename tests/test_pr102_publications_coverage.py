@@ -48,8 +48,10 @@ def test_validate_rejects_descriptor_fields_and_identity():
 
 
 def test_publication_request_requires_workflow_scope():
+    store = _Store()
+    grant = _grant({'publication_owner': 'worker-1'})
     with pytest.raises(ValueError, match='workflow required'):
-        publications.publication_request(_Store(), _grant({'publication_owner': 'worker-1'}), {'method': 'claim', 'operation': PUSH})
+        publications.publication_request(store, grant, {'method': 'claim', 'operation': PUSH})
 
 
 def test_publication_request_observed_reconciles_pr_lookup_only():
@@ -60,19 +62,25 @@ def test_publication_request_observed_reconciles_pr_lookup_only():
     assert result == {'id': result['id'], 'state': 'confirmed'}
     assert store.calls == [('root-1', 'run-1')]
 
+    store = _Store()
+    grant = _grant()
     with pytest.raises(ValueError, match='only PR lookups'):
         publications.publication_request(
-            _Store(), _grant(), {'method': 'observed', 'operation': PUSH})
+            store, grant, {'method': 'observed', 'operation': PUSH})
 
 
 def test_publication_request_confirm_and_limit_errors():
+    store = _Store()
+    grant = _grant()
     with pytest.raises(ValueError, match='publication not claimed'):
-        publications.publication_request(_Store(), _grant(), {'method': 'confirm', 'operation': PUSH})
+        publications.publication_request(store, grant, {'method': 'confirm', 'operation': PUSH})
 
     details = {'publications': {f'op-{i}': {'state': 'confirmed'} for i in range(256)}}
+    store = _Store(details=details)
+    grant = _grant()
     with pytest.raises(ValueError, match='publication limit reached'):
         publications.publication_request(
-            _Store(details=details), _grant(), {'method': 'claim', 'operation': PUSH})
+            store, grant, {'method': 'claim', 'operation': PUSH})
 
 
 def test_approve_publication_rejects_wrong_run_and_missing_item():

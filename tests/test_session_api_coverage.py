@@ -214,16 +214,19 @@ def test_memory_metrics_and_provider_diagnostics(session_env):
     assert asyncio.run(module.session_provider_diagnostics('a' * 16, user=user, at=1700000000000)) == {'trace': 'ok'}
     call_args = deps.provider_diagnostics.call_args.args
     assert call_args[:3] == ('a' * 16, None, datetime.fromtimestamp(1700000000, timezone.utc))
+    call = module.session_provider_diagnostics('a' * 16, user=user, at=0)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.session_provider_diagnostics('a' * 16, user=user, at=0))
+        asyncio.run(call)
     assert exc.value.status_code == 422
+    call = module.session_provider_diagnostics('a' * 16, user=user, at=None)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.session_provider_diagnostics('a' * 16, user=user, at=None))
+        asyncio.run(call)
     assert exc.value.status_code == 422
 
     other = SimpleNamespace(id='u2', email='other@example.com')
+    call = module.session_provider_diagnostics('a' * 16, user=other, at=1)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.session_provider_diagnostics('a' * 16, user=other, at=1))
+        asyncio.run(call)
     assert exc.value.status_code == 404
 
 
@@ -272,26 +275,30 @@ def test_workflow_request_and_routes(session_env, monkeypatch):
 
     module._workflow = AsyncMock(return_value={'ok': True})
     request = SimpleNamespace()
+    call = module.continue_workflow('s', 'bad', request, user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.continue_workflow('s', 'bad', request, user))
+        asyncio.run(call)
     assert exc.value.status_code == 422
     assert asyncio.run(module.continue_workflow('s', 'b' * 32, request, user)) == {'ok': True}
     module._workflow.assert_awaited_with('s', request, user, resume='b' * 32)
 
+    call = module.workflow_artifact('s', 'bad', 'bad', request, user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.workflow_artifact('s', 'bad', 'bad', request, user))
+        asyncio.run(call)
     assert exc.value.status_code == 422
     assert asyncio.run(module.workflow_artifact('s', 'a' * 16, 'c' * 64, request, user)) == {'ok': True}
     module._workflow.assert_awaited_with('s', request, user, artifact=['a' * 16, 'c' * 64])
 
+    call = module.approve_workflow_publication('s', 'bad', 'bad', request, user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.approve_workflow_publication('s', 'bad', 'bad', request, user))
+        asyncio.run(call)
     assert exc.value.status_code == 422
     assert asyncio.run(module.approve_workflow_publication('s', 'b' * 32, 'c' * 64, request, user)) == {'ok': True}
     module._workflow.assert_awaited_with('s', request, user, run='b' * 32, approve='c' * 64)
 
+    call = module._memory_owner('bad', user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module._memory_owner('bad', user))
+        asyncio.run(call)
     assert exc.value.status_code == 404
 
 
@@ -324,9 +331,11 @@ def test_document_status_and_rate_passage_branches(session_env):
     module._local_dashboard = lambda _request: True
     module._memory_owner = AsyncMock(return_value=(SimpleNamespace(ended_at=None, dataset_id='ds-id'), 'key'))
     deps.cache.get_value.return_value = 'raw'
+    vote = SimpleNamespace(rank=1, id='x', vote='helpful')
+    vote_request = SimpleNamespace()
+    call = module.rate_passage('s', vote, vote_request, user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.rate_passage('s', SimpleNamespace(rank=1, id='x', vote='helpful'),
-                                        SimpleNamespace(), user))
+        asyncio.run(call)
     assert exc.value.status_code == 409
 
 
@@ -335,8 +344,9 @@ def test_memory_progress_route_branches(session_env):
     user = SimpleNamespace(id='u1', email=module.DEFAULT_USER_EMAIL)
     request = SimpleNamespace()
     module._local_dashboard = lambda _request: False
+    call = module.memory_progress('popot-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb', request, user)
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(module.memory_progress('popot-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb', request, user))
+        asyncio.run(call)
     assert exc.value.status_code == 404
 
     class ScalarSession:

@@ -211,9 +211,10 @@ def test_merge_and_revision_helpers(monkeypatch):
     with pytest.raises(pj.PublicationBlocked, match='Merge result unverified'):
         pj._merge({'command': f'gh pr merge 12 --repo Owner/Repo --match-head-commit {SHA} --merge'},
                   Mock(side_effect=['', bad_view]))
+    execute = Mock(side_effect=[OSError('down')])
     with pytest.raises(pj.PublicationBlocked, match='Merge result unverified'):
         pj._merge({'command': f'gh pr merge 12 --repo Owner/Repo --match-head-commit {SHA} --merge'},
-                  Mock(side_effect=[OSError('down')]))
+                  execute)
 
     call = Mock(return_value='not json')
     with pytest.raises(pj.PublicationBlocked, match='Cannot verify current GitHub revision'):
