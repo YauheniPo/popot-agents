@@ -11,6 +11,7 @@ from urllib.parse import quote, urlsplit
 
 TRACING_CONFIG = Path(__file__).resolve().parents[1] / 'evals' / 'config.json'
 LIMIT = 4096
+INVALID_ENDPOINT = 'Invalid Phoenix diagnostics endpoint'
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -78,18 +79,18 @@ def summarize_failures(rows):
 def _safe_origin(settings):
     endpoint = settings.get('endpoint')
     if not isinstance(endpoint, str):
-        raise ValueError('Invalid Phoenix diagnostics endpoint')
+        raise ValueError(INVALID_ENDPOINT)
     parsed = urlsplit(endpoint)
     if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username
             or parsed.password or parsed.query or parsed.fragment or parsed.path not in {'', '/'}):
-        raise ValueError('Invalid Phoenix diagnostics endpoint')
+        raise ValueError(INVALID_ENDPOINT)
     host = quote(parsed.hostname, safe='.-')
     if not re.fullmatch(r'[A-Za-z0-9.-]{1,253}', host):
-        raise ValueError('Invalid Phoenix diagnostics endpoint')
+        raise ValueError(INVALID_ENDPOINT)
     port = parsed.port
     if port is not None:
         if not 1 <= port <= 65535:
-            raise ValueError('Invalid Phoenix diagnostics endpoint')
+            raise ValueError(INVALID_ENDPOINT)
         host = f'{host}:{int(port)}'
     scheme = 'https' if parsed.scheme == 'https' else 'http'
     return f'{scheme}://{host}'

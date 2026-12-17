@@ -57,9 +57,9 @@ def test_provider_diagnostics_redirect_classify_and_failure_summary():
     from memory import provider_diagnostics as diagnostics
 
     request = diagnostics.request.Request('http://example.test')
+    redirect = diagnostics._NoRedirect()
     with pytest.raises(diagnostics.error.HTTPError) as raised:
-        diagnostics._NoRedirect().redirect_request(
-            request, None, 302, 'Found', {}, 'http://redirect.test')
+        redirect.redirect_request(request, None, 302, 'Found', {}, 'http://redirect.test')
     assert raised.value.code == 302
 
     assert diagnostics._classify({'status': 503}, 500) == 'upstream_http_503'
@@ -261,14 +261,16 @@ def test_session_api_tool_details_memory_degradation_and_completed_session():
 def test_session_api_provider_diagnostics_endpoint_guards_and_fallbacks():
     with _session_api_env() as (module, deps):
         user = SimpleNamespace(id='user-id', email='other@example.com')
+        call = module.session_provider_diagnostics('popot-test-123', user)
         with pytest.raises(deps['HTTPException']) as denied:
-            asyncio.run(module.session_provider_diagnostics('popot-test-123', user))
+            asyncio.run(call)
         assert denied.value.status_code == 404
 
         user = SimpleNamespace(id='user-id', email='default_user@example.com')
         deps['get_session_row'].return_value = None
+        call = module.session_provider_diagnostics('popot-test-123', user)
         with pytest.raises(deps['HTTPException']) as missing:
-            asyncio.run(module.session_provider_diagnostics('popot-test-123', user))
+            asyncio.run(call)
         assert missing.value.status_code == 404
 
         row = SimpleNamespace(started_at='start', ended_at=None, last_activity_at='last')
@@ -281,8 +283,9 @@ def test_session_api_provider_diagnostics_endpoint_guards_and_fallbacks():
             deps['provider_diagnostics'], 'popot-test-123', 'start', 'last')
 
         with patch.object(module.asyncio, 'to_thread', new=AsyncMock(side_effect=OSError('down'))):
+            call = module.session_provider_diagnostics('popot-test-123', user)
             with pytest.raises(deps['HTTPException']) as unavailable:
-                asyncio.run(module.session_provider_diagnostics('popot-test-123', user))
+                asyncio.run(call)
         assert unavailable.value.status_code == 503
 
 
@@ -346,12 +349,15 @@ def test_pi_harness_transport_error_paths_and_process_lifecycle():
                 raise self.error
             return self.line
 
+    no_newline = Stream(b'no newline')
     with pytest.raises(pi_harness._BridgeError):
-        pi_harness._read(Stream(b'no newline'))
+        pi_harness._read(no_newline)
+    closed_stream = Stream(error=OSError('closed'))
     with pytest.raises(pi_harness._BridgeError):
-        pi_harness._read(Stream(error=OSError('closed')))
+        pi_harness._read(closed_stream)
+    invalid_json = Stream(b'not-json\n')
     with pytest.raises(pi_harness._BridgeError):
-        pi_harness._read(Stream(b'not-json\n'))
+        pi_harness._read(invalid_json)
 
     connection = Mock()
     connection.sendall.side_effect = OSError('broken')
@@ -388,8 +394,11 @@ def test_pi_harness_transport_error_paths_and_process_lifecycle():
         def makefile(self, mode):
             return StreamContext(b'"model"\n')
 
+    empty_iterator = iter([])
+    empty_connection = Connection()
+    drive_deadline = time.monotonic() + 10
     with pytest.raises(pi_harness._BridgeError, match='out of order'):
-        pi_harness._drive(iter([]), None, Connection(), time.monotonic() + 10)
+        pi_harness._drive(empty_iterator, None, empty_connection, drive_deadline)
 
     def interrupted(message):
         return message
@@ -450,15 +459,19 @@ def test_pr_tree_digest_and_checkout_guard_paths(tmp_path):
     with pytest.raises(tools.ToolInputError):
         tools._validate_pr_target('owner/repo', 1, 'short')
 
+    missing_tree = tmp_path / 'missing'
+    expired_deadline = time.monotonic() - 1
     with pytest.raises(tools.ToolExecutionError, match='timed out'):
-        tools._prepare_pr_tree(tmp_path / 'missing', 'file:///repo', 'refs/pull/1/head',
-                               None, time.monotonic() - 1, False)
+        tools._prepare_pr_tree(missing_tree, 'file:///repo', 'refs/pull/1/head',
+                               None, expired_deadline, False)
 
+    unverified_tree = tmp_path / 'missing2'
+    verify_deadline = time.monotonic() + 10
     with patch.object(tools, '_run_command', side_effect=[
             'exit_code=0\n', 'exit_code=0\n', 'exit_code=0\n', 'exit_code=0\ninvalid']) as command:
         with pytest.raises(tools.ToolExecutionError, match='Could not verify'):
-            tools._prepare_pr_tree(tmp_path / 'missing2', 'file:///repo', 'refs/pull/1/head',
-                                   None, time.monotonic() + 10, False)
+            tools._prepare_pr_tree(unverified_tree, 'file:///repo', 'refs/pull/1/head',
+                                   None, verify_deadline, False)
     assert command.call_count == 4
 
     head, base, checkout = 'a' * 40, 'b' * 40, 'd' * 40
@@ -484,11 +497,12 @@ def test_pr_tree_digest_and_checkout_guard_paths(tmp_path):
 
     worktree = tmp_path / 'worktree'
     worktree.mkdir()
+    checkout_deadline = time.monotonic() + 10
     with patch.object(tools, '_checkout_head', return_value=head), \
             patch.object(tools, '_run_command', side_effect=git_results):
         with pytest.raises(tools.ToolExecutionError, match='Checkout HEAD'):
             tools._prepare_pr_tree(worktree, 'file:///repo', 'refs/pull/1/head',
-                                   None, time.monotonic() + 10, True)
+                                   None, checkout_deadline, True)
 
 
 def test_work_evidence_progress_variants_and_sonar_total_fallback():
@@ -587,9 +601,11 @@ def test_memory_summary_failure_and_deadline_helpers():
     except ValueError as exc:
         with pytest.raises(ValueError):
             http_harness._memory_summary_failure(exc)
+    summary_client = Mock()
+    summary_deadline = time.monotonic() - 1
     with pytest.raises(TimeoutError, match='deadline'):
         http_harness._request_memory_summary(
-            Mock(), 'model', 'dataset', 'attempt', time.monotonic() - 1)
+            summary_client, 'model', 'dataset', 'attempt', summary_deadline)
 
 
 def test_http_harness_rejects_unexpected_pi_scheduling_without_use_pi():

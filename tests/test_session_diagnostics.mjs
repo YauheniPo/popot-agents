@@ -14,6 +14,13 @@ test('AX turn outcome and memory health are independent, including historical tu
   });
   assert.equal(sessionDiagnostics(traces.slice(0, 1)), null);
   assert.equal(sessionDiagnostics([]), null);
+  assert.equal(sessionDiagnostics([{ method_return_value: { outcome: 'completed' } }]), null);
+  assert.equal(sessionDiagnostics([
+    { origin_function: 'popot.planner.completed', method_return_value: null }
+  ]), null);
+  assert.equal(sessionDiagnostics([
+    { origin_function: 'popot.planner.completed', method_return_value: [] }
+  ]), null);
 });
 
 test('memory failures and missing legacy data remain distinguishable', () => {
@@ -35,10 +42,26 @@ test('show the recorded capture phase and exception together with separate AX fi
   assert.deepEqual(info.taskErrors, ['Child has an unresolved finding']);
 });
 
+test('malformed tool batches and steps are ignored while matching failures keep details', () => {
+  const traces = [{ origin_function: 'popot.tools', method_return_value: { tool_batches: [
+    [null, 'step', { name: 'memory.capture', status: 'ok' },
+      { name: 42, status: 'error' }, { name: 'memory.other', status: 'error' }],
+    [{ name: 'memory.capture', status: 'error' },
+      { name: 'memory.search', status: 'error', phase: 'recall', error_type: 'ConnectionError' }]
+  ] } }, { origin_function: 'popot.planner.failed', method_return_value: {
+    memory_status: 'degraded', memory_errors: ['memory.capture', 'memory.search']
+  } }];
+  const info = sessionDiagnostics(traces);
+  assert.deepEqual(info.errors, ['memory.capture', 'memory.search (recall, ConnectionError)']);
+});
+
 test('transport errors have distinct labels including a legacy 502 with no known cause', async () => {
   const { providerFailureLabel } = await import('../memory/ui/sessionDiagnostics.ts');
   assert.equal(providerFailureLabel('dns_error'), 'DNS lookup failed');
   assert.equal(providerFailureLabel('connection_closed'), 'Connection closed');
   assert.equal(providerFailureLabel('upstream_http_502'), 'Provider HTTP 502 · Cause unknown');
   assert.equal(providerFailureLabel('unknown_http_502'), 'HTTP 502 · Cause unknown');
+  assert.equal(providerFailureLabel('upstream_http_500'), 'Provider HTTP 500');
+  assert.equal(providerFailureLabel('unknown_http_418'), 'HTTP 418 · Cause unknown');
+  assert.equal(providerFailureLabel('unexpected_kind'), 'Cause unknown');
 });
