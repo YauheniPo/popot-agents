@@ -2291,6 +2291,36 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertTrue(error['outcome_unknown'])
         self.assertEqual(state['outcome']['status'], 'completed')
 
+    def test_readback_that_evicts_an_earlier_push_receipt_still_reaches_the_model(self):
+        from popot_agents.work_evidence import MAX_RECEIPTS
+        sha, earlier_run, run = '1' * 40, 'a' * 32, 'b' * 32
+        def receipt(index, **fields):
+            return {'callId': f'call_{index}', 'observedAt': f'2026-12-16T21:{index:02d}:00+00:00',
+                    'source': 'tool_result', 'tool': 'bash', 'runId': earlier_run, **fields}
+        evidence = [receipt(0, kind='publication', status='observed', exitCode=0,
+                            repository='acme/widgets', pullRequest=7, summary='pushed')]
+        evidence += [receipt(index, kind='blocker', status='failed', summary='failed')
+                     for index in range(1, MAX_RECEIPTS)]
+        state = {'run_id': run, 'messages': [{'role': 'user', 'content': 'Fix it'}], 'tool_evidence': evidence,
+                 'outcome': {'status': 'blocked', 'reason': 'publication_approval_required'}}
+        name = 'mcp__github__pull_request_read'
+        discovered = {name: {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}}
+        def read(server, native, arguments, **kwargs):
+            if arguments['method'] == 'get':
+                return json.dumps({'number': 7, 'state': 'open', 'head': {'sha': sha}})
+            return json.dumps({'check_runs': [{'name': 'CI', 'status': 'completed', 'conclusion': 'success'}]})
+        with patch.object(mcp_client, 'discover_tools', return_value=discovered), \
+                patch.object(mcp_client, 'call_tool', side_effect=read) as reads:
+            _, saved, bodies = self.run_sequence(
+                [self.result('partial', remaining=['Publish the fix'])], state=state,
+                role={'tools': ['calculate'], 'mcpServers': {'github': {}}},
+                run_context={'run_id': run, 'authorization': ['https://github.com/acme/widgets/pull/7 fix it']})
+        self.assertEqual([call.args[2]['method'] for call in reads.call_args_list][:2], ['get', 'get_check_runs'])
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn('publication', [item['kind'] for item in saved['tool_evidence']])
+        self.assertEqual(saved['published_pr'], {'repository': 'acme/widgets', 'pullRequest': 7})
+
     def test_last_round_can_report_verified_completion_but_not_unverified_completion(self):
         for evidence, expected in ((['result=4'], 'completed'), ([], 'partial')):
             with self.subTest(evidence=evidence):

@@ -10,13 +10,14 @@ import socketserver
 import subprocess
 import sys
 import time
+import traceback
 
 from .agent_worker import run_harness
 from .context import REPOSITORY_HANDOFF_PREFIX
 from .pi_session import NetworkSetupUnavailable, run_session
 from .mcp_client import DiscoveryCache, probe_github
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, worker_model_scope
+from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, redact_text, worker_model_scope
 from popot_agents.skills import prepare_role_config
 
 
@@ -205,6 +206,11 @@ def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
             except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
                 _trace("worker_error", error_type=type(exc).__name__)
                 result = {"error": str(exc)}
+                if isinstance(exc, (TypeError, KeyError)):
+                    frame = traceback.extract_tb(exc.__traceback__)[-1]
+                    result["error_type"] = type(exc).__name__
+                    result["error"] = (f"{type(exc).__name__}: {redact_text(str(exc))[:160]} "
+                                       f"({os.path.basename(frame.filename)}:{frame.lineno} in {frame.name})")
             reply = (json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8")
             if cache_reply:
                 # Save immutable bytes before delivery: a lost observer cannot

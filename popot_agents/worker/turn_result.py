@@ -32,7 +32,6 @@ from .verification import (
     acceptance_revision,
     latest_verification,
     observed_revision,
-    published_pr_state,
     requested_pull_request,
     unresolved_findings,
     verification_failed,
@@ -250,6 +249,8 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):
                 checkpoint['pr_tree'] = digest
             elif not network_pause and session.resuming and session.state.get('pr_tree'):
                 checkpoint['pr_tree'] = session.state['pr_tree']
+    if session.published_pr and status != 'completed':
+        checkpoint['published_pr'] = session.published_pr
     if session.auto_checkout:
         checkpoint['auto_pr_checkout'] = True
     if session.sonar_report and status != 'completed':
@@ -266,11 +267,13 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):
     session.state.update(checkpoint)
 
 
-def _assess_requirements(session, target, report):
+def _assess_requirements(session, target, report, *, published):
     receipts = [*session.tool_evidence, *session.child_results.observations()]
     scope = session.requirements['coverage_scope']
     evidence = session.scoped_assessment(receipts, target)
-    negative_assessment = (not session.requirements['repair'] and report.get('verification_status') == 'failed'
+    # A failed verdict can finish a read-only assessment, never a published change.
+    negative_assessment = (not published and not session.requirements['repair']
+                           and report.get('verification_status') == 'failed'
                            and evidence and evidence.get('revisionSource') == 'pr_assessment'
                            and evidence['status'] == 'failed')
     if not evidence or (evidence['status'] != 'passed' and not negative_assessment):
@@ -311,7 +314,7 @@ def _outcome(session, status, reason, report):
     # A scoped assessment stays bound to its assignment when the PR moves.
     # The verification owner still requires review and QA of the current head.
     target = pinned_revision or session.current_revision()
-    publication = published_pr_state([*session.tool_evidence, *session.child_results.observations()], pull_request)
+    publication = session.publication_state(pull_request)
     if session.assessment_stage and status == 'completed':
         revision = target = report['revision']
     published_checks = None
@@ -337,8 +340,9 @@ def _outcome(session, status, reason, report):
             report['remaining_work'].append(published_checks['summary'])
     owner = (session.run_context or {}).get('root_session_id')
     root_assessment = not owner or owner == (session.run_context or {}).get('session_id')
+    published = bool(pull_request and session.published_pr == pull_request)
     if (session.requirements and root_assessment and not session.assessment_stage and claimed_completed
-            and not _assess_requirements(session, target, report)):
+            and not _assess_requirements(session, target, report, published=published)):
         status, reason = 'partial', 'publication_checks_unverified'
     findings = list(report.get('findings', []))
     if session.owns_verification:

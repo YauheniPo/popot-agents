@@ -151,6 +151,18 @@ class ResultDetailsProtocolTests(unittest.TestCase):
         self.assertEqual(replied['interventionIds'], ['d' * 32])
         self.assertEqual(replied['checkpoint']['outcome']['remaining_work'], ['finish'])
 
+    def test_programming_error_names_where_the_turn_failed(self):
+        self._serve(mode='http')
+
+        def broken(*args, **kwargs):
+            return {[]}
+
+        with patch.object(session_worker, 'run_session', side_effect=broken):
+            result = self._request({'action': 'message', 'message': 'continue'})
+        self.assertEqual(result['error_type'], 'TypeError')
+        self.assertRegex(result['error'], r"^TypeError: unhashable type: 'list' "
+                                          r"\(test_session_worker_protocol\.py:\d+ in broken\)$")
+
     def test_real_subprocess_timeout_returns_an_error_without_replaying_the_turn(self):
         self._serve(mode='http')
 

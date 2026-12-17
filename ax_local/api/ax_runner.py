@@ -1011,7 +1011,7 @@ class AxChat:
                                         **({'on_progress': callback} if callback else {}))
         if isinstance(result.get("error"), str):
             failure = AgentRunError(result["error"])
-            if result.get('error_type') in {'TimeoutExpired', 'RecoveryUnavailable'}:
+            if result.get('error_type') in {'TimeoutExpired', 'RecoveryUnavailable', 'KeyError', 'TypeError'}:
                 failure.diagnostic = {'task': self.container_name,
                                       'operation': 'worker_message', 'reason': result['error_type']}
             raise failure

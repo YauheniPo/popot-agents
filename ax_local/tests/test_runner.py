@@ -512,6 +512,13 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual(remote.call_args_list[0].args[1]["action"], "restore")
         self.assertEqual(remote.call_args_list[1].args[1]["message"], "again")
 
+    def test_worker_programming_error_keeps_its_type(self):
+        chat = AxChat(self.runner, "popot-chat-0123456789abcdef", 12)
+        with patch.object(self.runner, "remote", return_value={"error": "failed", "error_type": "TypeError"}), \
+                self.assertRaises(AgentRunError) as caught:
+            chat.send("continue")
+        self.assertEqual(caught.exception.diagnostic['reason'], 'TypeError')
+
     def test_worker_timeout_keeps_its_cause_without_replaying_the_message(self):
         from ax_local.api.delegation import _worker_failure
         chat = AxChat(self.runner, "popot-chat-0123456789abcdef", 12)

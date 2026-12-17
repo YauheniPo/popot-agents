@@ -261,6 +261,10 @@ class _RootExecution:
         answer = 'Worker execution interrupted; reconcile effects before retrying'
         next_step = 'Reconcile interrupted execution and external effects before continuing'
         detail = f'{failure["error_type"]} at {self.stage}'
+        diagnostic = failure.get('diagnostic', {})
+        if diagnostic.get('operation') == 'worker_message' and diagnostic.get('reason') in ('TypeError', 'KeyError'):
+            failure['message'] = redact_text(str(exc))[:320]
+            detail += ': ' + failure['message']
         if children:
             reason = 'delegated_task_blocked'
             detail = ', '.join(child['sessionId'] + ' ' + child['code'] +
@@ -278,8 +282,8 @@ class _RootExecution:
                 next_step = 'Restore model access and resume the existing session; verify existing effects before continuing'
         return workflow.stop({'answer': answer,
             'outcome': {**prior, 'failure': failure,
-                        'errors': [*errors, detail],
-                        'remaining_work': [next_step, *remaining]}}, reason)
+                        'errors': list(dict.fromkeys([*errors, detail])),
+                        'remaining_work': list(dict.fromkeys([next_step, *remaining]))}}, reason)
 
 
 def run_root(server, session_id, record, message, workflow=None, *, role_config=None, delegation=None):

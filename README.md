@@ -361,9 +361,9 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/91 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
+https://github.com/YauheniPo/popot-agents/pull/101 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
 TASK_TEXT
-)" ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true PROGRESS_TOKEN='' \
+)" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 

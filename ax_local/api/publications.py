@@ -34,6 +34,14 @@ def _validate(grant, op):
         raise ValueError('publication outside worker scope')
 
 
+def _continues_approved_push(records, op, base):
+    """A push onto a revision this workflow already published to the same branch needs no second approval."""
+    return op['action'] == 'push' and bool(base) and any(
+        item['state'] == 'confirmed' and item['sha'] == base
+        and all(item[field] == op[field] for field in ('action', 'repo', 'target'))
+        for item in records.values())
+
+
 def publication_request(store, grant, body):
     """Claim before sending. A crash after claim leaves an uncertain effect, never a new permit."""
     if not isinstance(body, dict) or body.get('method') not in ('claim', 'confirm', 'observed', 'reject'):
@@ -77,7 +85,8 @@ def publication_request(store, grant, body):
         elif not item:
             if len(records) >= 256:
                 raise ValueError('publication limit reached')
-            approved = op['action'] in REVIEW or meta.get('authorization', [])[-1:] == [approval]
+            approved = (op['action'] in REVIEW or meta.get('authorization', [])[-1:] == [approval]
+                        or _continues_approved_push(records, op, base))
             item = records[key] = {**op, 'id': key, 'updated': now,
                                    'state': 'approved' if approved else 'pending_approval'}
         elif item['state'] == 'approved' and op['action'] == 'push' and item.get('base') != base:

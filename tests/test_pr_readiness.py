@@ -304,6 +304,41 @@ def test_current_passed_readiness_can_finish_in_harness_without_push(remote):
     assert state['outcome']['status'] == 'completed'
 
 
+@pytest.mark.parametrize('publication,repair,expected', [
+    (None, False, 'completed'),
+    (None, True, 'partial'),
+    ('receipt', False, 'partial'),
+    (74, False, 'partial'),
+    (75, False, 'completed'),
+])
+def test_failed_readiness_only_completes_a_read_only_assessment(remote, publication, repair, expected):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    remote['issues'] = 1
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    assessment = observe_tool_result('pr_readiness', args, json.dumps(check()), 'read')
+    assert assessment['status'] == 'failed'
+    checks = {**assessment, 'callId': 'ci', 'revisionSource': 'pr_checks', 'kind': 'ci',
+              'tool': 'mcp__github__pull_request_read', 'status': 'passed',
+              'observedAt': '2099-01-01T00:00:00Z', 'summary': 'CI passed'}
+    evidence = [assessment, checks]
+    if publication == 'receipt':
+        push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                                   'exit_code=0\n   aaaaaa..bbbbbb  HEAD -> topic', 'push')
+        evidence.insert(0, {**push, 'observedAt': '2020-01-01T00:00:00Z'})
+    state = {'messages': [{'role': 'user', 'content': INCIDENT}], 'tool_evidence': evidence,
+             'outcome': {'status': 'partial'}}
+    if isinstance(publication, int):
+        state['published_pr'] = {'repository': 'team/repo', 'pullRequest': publication}
+    context = {'authorization': [INCIDENT], **criteria([INCIDENT], 'repair' if repair else 'assess', 'patch')}
+    helper = AgentReliabilityTests()
+    report = dict(json.loads(helper.result()['content']), verification_status='failed', revision=SHA)
+    _, saved, _ = helper.run_sequence([{'content': json.dumps(report)}], state=state, run_context=context)
+    assert saved['outcome']['status'] == expected
+    if expected == 'partial':
+        assert saved['outcome']['reason'] == 'publication_checks_unverified'
+
+
 def test_cli_entry_point_with_existing_credentials(remote, monkeypatch, capsys):
     import runpy
     monkeypatch.setenv('GH_TOKEN', 'test')

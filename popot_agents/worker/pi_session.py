@@ -384,6 +384,7 @@ class PiSession:
         self.child_recoveries = dict(self.state.get('child_recoveries', {})) if self.resuming else {}
         self.handoff_recoveries = set(self.state.get('handoff_recoveries', [])) if self.resuming else set()
         self.tool_evidence = list(self.state.get('tool_evidence', [])) if self.resuming else []
+        self.published_pr = self.state.get('published_pr') if self.resuming else None
         self.pr_observations = set(self.state.get('pr_observations', [])) if self.resuming else set()
         self.sonar_report = dict(self.state.get('sonar_report', {})) if self.resuming else {}
         self.saved_artifacts = {a['name']: a for a in self.state.get('outcome', {}).get('artifacts', [])} if self.resuming else {}
@@ -525,9 +526,16 @@ class PiSession:
         self.tool_evidence[:] = retain_evidence(self.tool_evidence, receipt)
         progress.trace_event('work_evidence', receipt={k:v for k,v in receipt.items() if k != 'command'})
 
+    def publication_state(self, target):
+        publication = published_pr_state([*self.tool_evidence, *self.child_results.observations()], target)
+        if publication:
+            # A read-back may evict the push. Keep its scope, never a cached verdict.
+            self.published_pr = target
+        return publication
+
     def refresh_publication(self):
         target = requested_pull_request(self.user_context)
-        publication = published_pr_state([*self.tool_evidence, *self.child_results.observations()], target)
+        publication = self.publication_state(target)
         reconcile = self.needs_readback and isinstance(self.recovery_target, dict)
         if not publication and not reconcile:
             return
@@ -572,7 +580,11 @@ class PiSession:
                 upsert_context(self.messages, {'role': 'system', 'content': 'Recovery PR head observation: ' +
                     json.dumps({**target, 'head': head['revision']})})
             return
-        _, head, checks = published_pr_state([*self.tool_evidence, *self.child_results.observations()], target)
+        publication = self.publication_state(target)
+        if not publication:
+            # Recording the read-back can evict an earlier run's push from the bounded evidence.
+            return
+        _, head, checks = publication
         upsert_context(self.messages, {'role': 'system', 'content': render_prompt('workflow/published_pr',
             observation=json.dumps({**target, 'head': head and head['revision'],
                                     'check_runs': checks and checks['status']}))})

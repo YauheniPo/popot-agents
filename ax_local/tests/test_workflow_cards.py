@@ -231,6 +231,36 @@ def test_push_approval_binds_remote_base_and_rejection_to_claiming_run(api):
     assert send('3' * 40)['state'] == 'unknown'
 
 
+def test_follow_up_push_onto_the_approved_revision_needs_no_second_approval(api):
+    from ax_local.api.publications import approve_publication, publication_request
+
+    meta = api.store.get(ROOT)['roleConfig']['_workflow']
+    meta.update(publication_owner=CHILD, publication_scope=RUN)
+    grant = SimpleNamespace(session_id=CHILD, root_id=ROOT, config={'tools': ['bash']},
+                            run=SimpleNamespace(metadata=meta))
+
+    def send(sha, base, method='claim', target='topic', action='push'):
+        op = {'action': action, 'repo': 'example/project', 'target': target, 'sha': sha}
+        return publication_request(api.store, grant, {'method': method, 'operation': op,
+                                                      **({'base': base} if action == 'push' else {})})
+
+    first = send('1' * 40, '0' * 40)
+    assert first['state'] == 'pending_approval'
+    assert approve_publication(api.store, ROOT, RUN, first['id'])
+    assert send('1' * 40, '0' * 40)['state'] == 'execute'
+    # An approved but unconfirmed push does not vouch for the next one.
+    assert send('2' * 40, '1' * 40)['state'] == 'pending_approval'
+    assert send('1' * 40, '0' * 40, 'confirm')['state'] == 'confirmed'
+
+    assert send('3' * 40, '1' * 40)['state'] == 'execute'
+    assert send('3' * 40, '1' * 40, 'confirm')['state'] == 'confirmed'
+    assert send('4' * 40, '3' * 40)['state'] == 'execute'
+    # The remote moved, the branch differs, or the action is not a push: ask again.
+    assert send('5' * 40, '9' * 40)['state'] == 'pending_approval'
+    assert send('6' * 40, '3' * 40, target='other')['state'] == 'pending_approval'
+    assert send('3' * 40, None, target='7:squash', action='merge')['state'] == 'pending_approval'
+
+
 def test_dashboard_socket_is_read_only_even_without_timestamp(api, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     api.delegation.retained_children.return_value = set()
