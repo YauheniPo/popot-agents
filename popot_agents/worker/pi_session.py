@@ -787,6 +787,9 @@ class PiSession:
         if calls and self.forced_final:
             progress.trace_event('turn_partial', reason='final_model_requested_tools', round=round_number)
             return turn_result.partial_answer(self)
+        for call in calls:
+            if not isinstance(call, dict) or not isinstance(call.get('id'), str) or not call['id']:
+                raise RuntimeError("invalid tool call: expected a nonempty call ID")
         plan = plan_error = None
         if (plan_roles and len(calls) == 1 and isinstance(calls[0], dict) and calls[0].get('id')
                 and (calls[0].get('function') or {}).get('name') == 'delegate_plan'):

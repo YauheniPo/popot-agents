@@ -74,40 +74,55 @@ def _retry_after_seconds(exc):
         return None
 
 
+def _memory_summary_failure(exc):
+    delay = 0.5
+    if isinstance(exc, error.HTTPError):
+        delay = max(delay, _retry_after_seconds(exc) or 0)
+        exc.close()
+        if (exc.headers or {}).get('X-Popot-DNS') == 'blocked' or exc.code not in {429, 502, 503, 504}:
+            raise
+        return f'http_{exc.code}', delay
+    cause = getattr(exc, 'reason', exc)
+    if not isinstance(cause, (ConnectionResetError, TimeoutError, IncompleteRead)):
+        raise
+    reason = 'connection_reset' if isinstance(cause, ConnectionResetError) else type(cause).__name__
+    return reason, delay
+
+
+def _memory_summary_attempt(call, model, attempt, deadline, transport_attempt):
+    timeout = min(MEMORY['timeouts']['memory_summary_seconds'], deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError('Memory summary deadline exceeded')
+    request_id = uuid.uuid4().hex
+    call.add_header('X-Popot-Request-Id', request_id)
+    select_worker_model(model)
+    progress.trace_event('memory_summary_request', attempt=attempt, transport_attempt=transport_attempt, request_id=request_id)
+    try:
+        with request.urlopen(call, timeout=timeout) as response:
+            extraction = json.load(response)
+            if isinstance(extraction, dict):
+                worker_model_response(getattr(response, 'headers', None), extraction.get('model'),
+                                      request_id=request_id)
+            return extraction, None
+    except (OSError, IncompleteRead) as exc:
+        reason, delay = _memory_summary_failure(exc)
+        return None, (reason, delay, exc)
+
+
 def _request_memory_summary(call, model, dataset, attempt, deadline):
     """Retry transient generation failures once, sharing one deadline across attempts."""
-    for transport_attempt in (1, 2):
-        timeout = min(MEMORY['timeouts']['memory_summary_seconds'], deadline - time.monotonic())
-        if timeout <= 0:
-            raise TimeoutError('Memory summary deadline exceeded')
-        request_id = uuid.uuid4().hex
-        call.add_header('X-Popot-Request-Id', request_id)
-        select_worker_model(model)
-        progress.trace_event('memory_summary_request', attempt=attempt, transport_attempt=transport_attempt, request_id=request_id)
-        try:
-            with request.urlopen(call, timeout=timeout) as response:
-                extraction = json.load(response)
-                if isinstance(extraction, dict):
-                    worker_model_response(getattr(response, 'headers', None), extraction.get('model'),
-                                          request_id=request_id)
-                return extraction
-        except (OSError, IncompleteRead) as exc:
-            delay = 0.5
-            if isinstance(exc, error.HTTPError):
-                reason = f'http_{exc.code}'
-                delay = max(delay, _retry_after_seconds(exc) or 0)
-                exc.close()
-                if (exc.headers or {}).get('X-Popot-DNS') == 'blocked' or exc.code not in {429, 502, 503, 504}:
-                    raise
-            elif isinstance(getattr(exc, 'reason', exc), (ConnectionResetError, TimeoutError, IncompleteRead)):
-                cause = getattr(exc, 'reason', exc)
-                reason = 'connection_reset' if isinstance(cause, ConnectionResetError) else type(cause).__name__
-            else:
-                raise
-            if transport_attempt == 2 or deadline - time.monotonic() - delay < RUNTIME['timeouts']['min_turn_seconds']:
-                raise
-            progress.trace_event('memory_summary_retry', dataset=dataset, reason=reason, delay_seconds=delay)
-            time.sleep(delay)
+    extraction, failure = _memory_summary_attempt(call, model, attempt, deadline, 1)
+    if failure is None:
+        return extraction
+    reason, delay, exc = failure
+    if deadline - time.monotonic() - delay < RUNTIME['timeouts']['min_turn_seconds']:
+        raise exc
+    progress.trace_event('memory_summary_retry', dataset=dataset, reason=reason, delay_seconds=delay)
+    time.sleep(delay)
+    extraction, failure = _memory_summary_attempt(call, model, attempt, deadline, 2)
+    if failure is None:
+        return extraction
+    raise failure[2]
 
 
 def _model_transport_failure(exc, timeout, started_at, configured_attempts, event):

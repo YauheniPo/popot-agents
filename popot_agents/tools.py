@@ -323,17 +323,25 @@ set -eo pipefail
     return match[1]
 
 
-def prepare_pr_checkout(repository: str, number: int, assigned: str | None, timeout: float) -> dict:
-    """Prepare a repair worker's checkout, preserving its unpublished work on resume."""
+def _validate_pr_target(repository, number, assigned):
     if (not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', repository)
             or repository.split('/')[1] in {'.', '..'} or type(number) is not int or number < 1):
         raise ToolInputError('Invalid GitHub PR repository or number.')
     if assigned is not None and (not isinstance(assigned, str) or not re.fullmatch(r'[a-fA-F0-9]{40}', assigned)):
         raise ToolInputError('Assigned PR revision must be a full commit SHA.')
+
+
+def _pr_checkout_directory(repository, number):
+    directory = f'pr-{number}.' + repository.lower().replace('/', '.')
+    return directory, workspace_path(directory)
+
+
+def prepare_pr_checkout(repository: str, number: int, assigned: str | None, timeout: float) -> dict:
+    """Prepare a repair worker's checkout, preserving its unpublished work on resume."""
+    _validate_pr_target(repository, number, assigned)
     url = _public_url(f'https://github.com/{repository}.git', https_only=True)
     ref = f'refs/pull/{number}/head'
-    directory = f'pr-{number}.' + repository.lower().replace('/', '.')
-    destination = workspace_path(directory)
+    directory, destination = _pr_checkout_directory(repository, number)
     deadline = time.monotonic() + min(timeout, RUNTIME['timeouts']['git_clone_seconds'])
 
     exists = destination.exists()
@@ -349,7 +357,7 @@ def prepare_pr_checkout(repository: str, number: int, assigned: str | None, time
             'pr_head_at_setup': base, 'local_head_at_setup': head}
 
 
-def _prepare_pr_tree(path, url, ref, assigned, deadline, exists):
+def _git_runner(path, ref, deadline):
     def git(*args, allow_missing=False):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -361,25 +369,23 @@ def _prepare_pr_tree(path, url, ref, assigned, deadline, exists):
         if status != 'exit_code=0':
             raise ToolExecutionError(f'Could not prepare {ref} ({status}): {output.strip()}')
         return output.strip()
+    return git
 
+
+def _pr_checkout_head(path, exists, url, deadline, git):
     if exists:
-        head = _checkout_head(path, url, deadline)
-    else:
-        git('init', '--quiet', str(path))
-        git('remote', 'add', 'origin', url)
-        head = None
+        return _checkout_head(path, url, deadline)
+    git('init', '--quiet', str(path))
+    git('remote', 'add', 'origin', url)
+    return None
 
-    fetched_ref = 'refs/ax/pr-head'
-    git('fetch', '--depth=1', '--no-tags', '--no-write-fetch-head', url, f'+{ref}:{fetched_ref}')
-    base = git('rev-parse', '--verify', fetched_ref)
-    if not re.fullmatch(r'[a-f0-9]{40}', base):
-        raise ToolExecutionError(f'Could not verify {ref}.')
-    has_local_commits = bool(head and head != base and
-                             git('merge-base', '--is-ancestor', base, head, allow_missing=True) is not None)
+
+def _validate_assigned_revision(base, head, assigned, has_local_commits):
     if assigned and assigned.lower() != base and not (has_local_commits and assigned.lower() == head):
         raise ToolExecutionError(f'Assigned revision {assigned} differs from PR head {base}. Refresh the assignment.')
-    if has_local_commits:
-        return base, head  # Continue from local commits based on the verified PR.
+
+
+def _reset_clean_pr_checkout(head, base, git):
     if head != base:
         if head and (git('rev-parse', '--verify', '--quiet', CLONE_BASE_REF, allow_missing=True) != head
                      or git('symbolic-ref', '--quiet', 'HEAD', allow_missing=True)
@@ -389,6 +395,23 @@ def _prepare_pr_tree(path, url, ref, assigned, deadline, exists):
         head = git('rev-parse', '--verify', 'HEAD')
         if head != base:
             raise ToolExecutionError(f'Checkout HEAD {head} differs from PR head {base}.')
+    return head
+
+
+def _prepare_pr_tree(path, url, ref, assigned, deadline, exists):
+    git = _git_runner(path, ref, deadline)
+    head = _pr_checkout_head(path, exists, url, deadline, git)
+    fetched_ref = 'refs/ax/pr-head'
+    git('fetch', '--depth=1', '--no-tags', '--no-write-fetch-head', url, f'+{ref}:{fetched_ref}')
+    base = git('rev-parse', '--verify', fetched_ref)
+    if not re.fullmatch(r'[a-f0-9]{40}', base):
+        raise ToolExecutionError(f'Could not verify {ref}.')
+    has_local_commits = bool(head and head != base and
+                             git('merge-base', '--is-ancestor', base, head, allow_missing=True) is not None)
+    _validate_assigned_revision(base, head, assigned, has_local_commits)
+    if has_local_commits:
+        return base, head  # Continue from local commits based on the verified PR.
+    head = _reset_clean_pr_checkout(head, base, git)
     git('update-ref', CLONE_BASE_REF, base)
     return base, head
 

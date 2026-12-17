@@ -188,45 +188,58 @@ class ProviderDnsBudget:
             observe(observer, {'kind': 'suppressed', 'stage': 'dns_budget'})
         return (502 if blocked else 503), b'{}'
 
+    def _prune_stale(self, now):
+        cutoff = now - RUNTIME['workflow']['total_seconds']
+        stale = [key for key, state in self.states.items()
+                 if not state.active and state.last_used < cutoff]
+        for key in stale:
+            del self.states[key]
+
+    def _reserve(self, key, headers, observer):
+        now = self.clock()
+        state = self.states.setdefault(key, _DnsState())
+        state.last_used = now
+        if state.blocked:
+            return self._reply(headers, observer, True), None, False
+        recovering = state.failures >= self.threshold
+        if recovering and (state.active or now < state.retry_at):
+            return self._reply(headers, observer, False, state.retry_at - now), None, False
+        if recovering or state.active + state.failures < self.threshold:
+            state.active += 1
+            return None, state, recovering
+        return None, None, False
+
+    def _finish_send(self, state, headers, recovering, result, dns_failed):
+        with self.changed:
+            if dns_failed:
+                state.failures += 1
+                if recovering:
+                    state.blocked = True
+                    headers['X-Popot-DNS'] = 'blocked'
+                elif state.failures == self.threshold:
+                    state.retry_at = self.clock() + self.pause_seconds
+                    headers.update({'X-Popot-DNS': 'waiting', 'Retry-After': str(self.pause_seconds)})
+                    return 503, b'{}'
+            else:
+                state.failures = 0
+            return result
+
     def dispatch(self, key, headers, observer, send):
         # Reserve a failure slot before sending. Concurrent roles cannot spend
         # the same slot, including the single request after the pause.
         with self.changed:
-            now = self.clock()
-            for stale in [k for k, v in self.states.items() if not v.active and
-                          now - v.last_used > RUNTIME['workflow']['total_seconds']]:
-                del self.states[stale]
+            self._prune_stale(self.clock())
             while True:
-                now = self.clock()
-                state = self.states.setdefault(key, _DnsState())
-                state.last_used = now
-                if state.blocked:
-                    return self._reply(headers, observer, True)
-                recovering = state.failures >= self.threshold
-                if recovering and (state.active or now < state.retry_at):
-                    return self._reply(headers, observer, False, state.retry_at - now)
-                if recovering or state.active + state.failures < self.threshold:
-                    state.active += 1
+                reply, state, recovering = self._reserve(key, headers, observer)
+                if reply is not None:
+                    return reply
+                if state is not None:
                     break
                 if not self.changed.wait(timeout=RUNTIME['timeouts']['model_request_seconds']):
                     return self._reply(headers, observer, False)
-
         try:
-            result = send()
-            dns_failed = headers.get('X-Popot-DNS') == 'failure'
-            with self.changed:
-                if dns_failed:
-                    state.failures += 1
-                    if recovering:
-                        state.blocked = True
-                        headers['X-Popot-DNS'] = 'blocked'
-                    elif state.failures == self.threshold:
-                        state.retry_at = self.clock() + self.pause_seconds
-                        headers.update({'X-Popot-DNS': 'waiting', 'Retry-After': str(self.pause_seconds)})
-                        return 503, b'{}'
-                else:
-                    state.failures = 0
-                return result
+            return self._finish_send(state, headers, recovering, send(),
+                                     headers.get('X-Popot-DNS') == 'failure')
         finally:
             with self.changed:
                 state.active -= 1

@@ -7,9 +7,11 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from urllib import error, request
+from urllib.parse import quote, urlsplit
 
 TRACING_CONFIG = Path(__file__).resolve().parents[1] / 'evals' / 'config.json'
 LIMIT = 4096
+INVALID_ENDPOINT = 'Invalid Phoenix diagnostics endpoint'
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -33,36 +35,76 @@ def _classify(detail, status):
     return f'unknown_http_{status}' if isinstance(status, int) else 'unknown'
 
 
+def _failure_detail(row):
+    try:
+        detail = json.loads(row.get('error') or '{}')
+    except (ValueError, TypeError):
+        return {}
+    return detail if isinstance(detail, dict) else {}
+
+
+def _failure_host(detail, row):
+    host = detail.get('host')
+    if not host and row.get('profile') == 'ollama_cloud':
+        host = 'ollama.com'  # The historical direct profile has a fixed origin.
+    if isinstance(host, str) and re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', host):
+        return host
+    return None
+
+
+def _failure_role(row):
+    role = row.get('role')
+    if isinstance(role, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', role):
+        return role
+    return None
+
+
 def summarize_failures(rows):
     counts, roles = defaultdict(int), defaultdict(set)
     for row in rows:
-        try:
-            detail = json.loads(row.get('error') or '{}')
-        except (ValueError, TypeError):
-            detail = {}
-        if not isinstance(detail, dict):
-            detail = {}
+        detail = _failure_detail(row)
         kind = _classify(detail, row.get('http'))
         if kind == 'suppressed':
             continue
-        host = detail.get('host')
-        if not host and row.get('profile') == 'ollama_cloud':
-            host = 'ollama.com'  # The historical direct profile has a fixed origin.
-        host = host if isinstance(host, str) and re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', host) else None
+        host = _failure_host(detail, row)
         key = host, kind
         counts[key] += 1
-        role = row.get('role')
-        if isinstance(role, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', role):
+        role = _failure_role(row)
+        if role:
             roles[key].add(role)
     return [{'host': host, 'kind': kind, 'count': count, 'roles': sorted(roles[host, kind])}
             for (host, kind), count in sorted(counts.items(), key=lambda item: -item[1])]
+
+
+def _safe_origin(settings):
+    endpoint = settings.get('endpoint')
+    if not isinstance(endpoint, str):
+        raise ValueError(INVALID_ENDPOINT)
+    parsed = urlsplit(endpoint)
+    if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment or parsed.path not in {'', '/'}):
+        raise ValueError(INVALID_ENDPOINT)
+    host = quote(parsed.hostname, safe='.-')
+    if not re.fullmatch(r'[A-Za-z0-9.-]{1,253}', host):
+        raise ValueError(INVALID_ENDPOINT)
+    port = parsed.port
+    if port is not None:
+        if not 1 <= port <= 65535:
+            raise ValueError(INVALID_ENDPOINT)
+        host = f'{host}:{int(port)}'
+    scheme = 'https' if parsed.scheme == 'https' else 'http'
+    return f'{scheme}://{host}'
 
 
 def provider_diagnostics(session_id, started, ended, api_key):
     if not re.fullmatch(r'[a-f0-9]{16}', session_id) or not api_key or not ended:
         return {'trace': None, 'failures': []}
     settings = json.loads(TRACING_CONFIG.read_text())['x-tracing']
-    endpoint, project_name = settings['endpoint'].rstrip('/'), settings['project']
+    endpoint = _safe_origin(settings)
+    project_name = settings.get('project')
+    if not isinstance(project_name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', project_name):
+        raise ValueError('Invalid Phoenix diagnostics project')
+    project_path = quote(project_name, safe='')
     opener = request.build_opener(_NoRedirect())
     headers = {'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json', 'Accept': 'application/json'}
 
@@ -97,7 +139,7 @@ def provider_diagnostics(session_id, started, ended, api_key):
                'outcome': 'popot.outcome', 'model_requests': 'popot.model_requests', 'mcp': 'popot.mcp_diagnostic'}
     # An AGENT span starts before Cognee records the turn. Use the end of the
     # window to find it, then check overlap to avoid a previous turn's failure.
-    project = json.loads(fetch('/v1/projects/' + project_name)[1])['data']['id']
+    project = json.loads(fetch('/v1/projects/' + project_path)[1])['data']['id']
     # AX workflow spans can start up to one workflow budget before the selected turn.
     runtime = json.loads((TRACING_CONFIG.parents[1] / 'config' / 'runtime.json').read_text())
     earliest = (started or ended) - timedelta(seconds=runtime['workflow']['total_seconds'])
