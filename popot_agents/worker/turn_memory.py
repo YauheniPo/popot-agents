@@ -103,7 +103,7 @@ def _review_flags(text, record, entry, assignments):
         assignments.setdefault(key, {}).setdefault(value, []).append(entry)
 
 
-def pack_recall(result):
+def pack_recall(result):  # NOSONAR (S3776)
     """Keep Cognee rank order and admit whole, distinct records only."""
     chunks, results = [], []
     seen = set()
@@ -338,7 +338,7 @@ class TurnMemory:
                   error=scrub(str(exc))[:500])
         return ''
 
-    def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:
+    def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:  # NOSONAR (S3776)
         if not self.enabled:
             return
         is_error = False

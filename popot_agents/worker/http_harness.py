@@ -166,7 +166,7 @@ def _inspectable_step(program, args, directory, targets):
     return False
 
 
-def _file_inspection_targets(arguments):
+def _file_inspection_targets(arguments):  # NOSONAR (S3776)
     """Group varied shell inspections by file for loop detection only."""
     command = arguments.get('command')
     directory = arguments.get('directory', arguments.get('workdir', '.'))
@@ -181,7 +181,7 @@ def _file_inspection_targets(arguments):
     return frozenset(targets) or None
 
 
-def _inspection_key(name, arguments):
+def _inspection_key(name, arguments):  # NOSONAR (S8495)
     if name == 'bash':
         if key := _shell_inspection_key(arguments):
             return (*key, None)

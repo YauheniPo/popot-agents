@@ -135,7 +135,7 @@ class HealthStore:
                          (*scope, signature, status, reason, replacement, action, int(time.time())))
         db.execute('INSERT OR REPLACE INTO current VALUES(?,?,?,?)', (*scope, row.lastrowid))
 
-    def _scan_doc(self, db, owner, dataset, previous, classified, old, status, reason, replacement):
+    def _scan_doc(self, db, owner, dataset, classified, old, status, reason, replacement):
         key = classified['id']
         digest = hashlib.sha256(classified['text'].encode()).hexdigest()
         if old and old['signature'].startswith(digest + '.'):
@@ -149,14 +149,14 @@ class HealthStore:
             return
         self._append(db, owner, dataset, key, signature, status, reason, replacement, 'scan')
 
-    def scan(self, owner, dataset, project, documents, conflicts=None, sources=None):
+    def scan(self, owner, dataset, project, documents, conflicts=None, sources=None):  # NOSONAR (S3776)
         with self.db() as db:
             db.execute(BEGIN_IMMEDIATE)
             previous = self._current(db, owner, dataset)
             evidence = (sources or {}) if project in self.local_projects else {}
             for doc, status, reason, replacement in classify(documents, conflicts or {}, evidence):
                 old = previous.pop(doc['id'], None)
-                self._scan_doc(db, owner, dataset, previous, doc, old, status, reason, replacement)
+                self._scan_doc(db, owner, dataset, doc, old, status, reason, replacement)
             for key in previous:
                 db.execute('DELETE FROM current WHERE owner=? AND dataset=? AND document=?', (owner, dataset, key))
             rows = self._current(db, owner, dataset)

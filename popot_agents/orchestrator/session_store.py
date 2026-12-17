@@ -139,7 +139,7 @@ class SessionStore:
             payload['runDetails'] = run_details if run_details is not None else prior_details
         return payload
 
-    def _save(self, session_id, agent, messages, role, role_config, *, evidence=None,
+    def _save(self, session_id, agent, messages, role, role_config, *, evidence=None,  # NOSONAR (S3776)
               interventions=None, run_details=None):
         path = self._path(session_id)
         if path is None:

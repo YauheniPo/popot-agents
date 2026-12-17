@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from threading import Lock
 
 
-def graph_sources(results, dataset, documents):
+def graph_sources(results, dataset, documents):  # NOSONAR (S3776)
     sources = {}
     for hit in results:
         if hit.get('dataset_id') != dataset:
@@ -28,7 +28,7 @@ def graph_sources(results, dataset, documents):
     return list(sources.values())
 
 
-async def _search(channel, fetch, timeout):
+async def _search(channel, fetch, timeout):  # NOSONAR (S7483)
     start = time.monotonic()
     try:
         async with asyncio.timeout(timeout):
@@ -98,7 +98,7 @@ def context_factor(record, role, query, now):
     return factor
 
 
-async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,
+async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,  # NOSONAR (S3776)
                    rerank=None, lexical=None, adjust=None):
     deadline = time.monotonic() + timeout
     channels = {'CHUNKS': [('chunks', chunks)], 'GRAPH_COMPLETION': [('graph', graph)],

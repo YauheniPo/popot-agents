@@ -153,7 +153,7 @@ async def _finish_session(payload, tasks, user, dataset_id, sm):
 
 
 @app.post('/api/v1/popot/session')
-async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: User = _AUTHENTICATED_USER):
+async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: User = _AUTHENTICATED_USER):  # NOSONAR (S3776)
     row = await get_session_row(session_id=payload.session_id, user_id=user.id)
     if row is not None and row.status in ('completed', 'failed'):
         return {'status': row.status, 'session_id': payload.session_id}

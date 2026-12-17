@@ -217,18 +217,29 @@ const fixedWrites: Record<string, string> = {
   save_unconfirmed: "Save failed · result unconfirmed",
 };
 
+function acceptedWrite(data: MemorySnapshot, count: number, notes: string) {
+  if (!data.document || !count) return writeLabel(count, false, null);
+  return notes + (data.indexed ? " saved and indexed" : " saved · indexing unconfirmed");
+}
+
+function savingWrite(data: MemorySnapshot, history: ReturnType<typeof sessionDiagnostics>, notes: string) {
+  if (data.active) return "Saving " + notes;
+  if (!history) return "Save result unconfirmed";
+  return history.memoryWrite;
+}
+
+function activeWrite(data: MemorySnapshot) {
+  if (!data.active) return null;
+  if (data.write === "pending") return "Not started";
+  if (data.write === "summarizing") return "Preparing notes";
+  return null;
+}
+
 function writeState(data: MemorySnapshot, history: ReturnType<typeof sessionDiagnostics>, count: number, notes: string) {
-  if (data.write === "accepted") {
-    if (data.document && count) return notes + (data.indexed ? " saved and indexed" : " saved · indexing unconfirmed");
-    return writeLabel(count, false, null);
-  }
-  if (data.write === "saving") {
-    if (data.active) return "Saving " + notes;
-    if (!history) return "Save result unconfirmed";
-    return history.memoryWrite;
-  }
-  if (data.write === "pending" && data.active) return "Not started";
-  if (data.write === "summarizing" && data.active) return "Preparing notes";
+  if (data.write === "accepted") return acceptedWrite(data, count, notes);
+  if (data.write === "saving") return savingWrite(data, history, notes);
+  const active = activeWrite(data);
+  if (active !== null) return active;
   if (data.write && data.write in fixedWrites) return fixedWrites[data.write];
   return history?.memoryWrite ?? "Not recorded";
 }

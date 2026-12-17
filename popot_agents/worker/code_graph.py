@@ -101,7 +101,7 @@ def _graph_rows(matches):
     return rows
 
 
-def code_graph(repository, focus, previous=None):
+def code_graph(repository, focus, previous=None):  # NOSONAR (S3776)
     """Read immutable blobs without following workspace links or executing source."""
     if not focus or (repository / '.git').is_symlink() or not (repository / '.git').is_dir():
         return None

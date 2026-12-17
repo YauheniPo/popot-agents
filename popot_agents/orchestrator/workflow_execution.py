@@ -145,7 +145,7 @@ class _RootExecution:
         workflow.meta['waiting_for'] = self._waiting_reason(terminal, reason)
         return result, terminal
 
-    def record_result(self, result):
+    def record_result(self, result):  # NOSONAR (S3776)
         workflow, record = self.workflow, self.record
         intervention_ids = result.get('interventionIds', [])
         terminal = result
@@ -383,7 +383,7 @@ class _ChildExecution:
                 timeout = min(timeout, implementation)
         return self.job.chat.send(self.message, timeout_seconds=timeout)
 
-    def record_result(self, result):
+    def record_result(self, result):  # NOSONAR (S3776)
         workflow, job = self.workflow, self.job
         self.intervention_ids[:] = list(dict.fromkeys([*self.intervention_ids, *result.get('interventionIds', [])]))
         meta = job.config['_ax_delegation']

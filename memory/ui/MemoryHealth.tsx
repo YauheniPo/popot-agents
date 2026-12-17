@@ -75,7 +75,7 @@ export default function MemoryHealth() {
         </div>
       </div>
       {data.projects.map(p => <div key={p.dataset} style={{paddingBlock:8, borderTop:"1px solid #494356"}}>
-        <strong>{p.project}</strong> · {Object.entries(p.counts).map(([k,n]) => String(n)+" "+k).join(" · ")}
+        <strong>{p.project}</strong> · {Object.entries(p.counts).map(([k,n]) => (typeof n === "number" ? String(n) : "")+" "+k).join(" · ")}
         {p.review && <div>Graph review · {p.review.status} · {date(p.review.at)}</div>}
         {p.items.map(item => <details key={item.id} style={{paddingBlock:4}}>
           <summary>{item.status} · {item.reason} · {item.text.slice(0,80)}</summary>

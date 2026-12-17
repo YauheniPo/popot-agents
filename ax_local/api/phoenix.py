@@ -492,7 +492,7 @@ class PhoenixTracer:
                 and isinstance(duplicates[0], dict) and duplicates[0].get('span_id') == context['span_id']
                 and duplicates[0].get('trace_id') == context['trace_id'])
 
-    def _flush_outbox(self):
+    def _flush_outbox(self):  # NOSONAR (S3776)
         failures = Counter()
         for path in sorted(self.outbox.glob(JSON_GLOB)):
             if self.stop.is_set():

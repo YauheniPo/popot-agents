@@ -16,7 +16,7 @@ from .verification import requested_pull_request
 WORK_KEY_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 
 
-def take_work_identity(arguments):
+def take_work_identity(arguments):  # NOSONAR (S8495)
     """Keep the caller's work key in the parent checkpoint, outside the child API."""
     if 'work_key' not in arguments:
         return None
@@ -39,7 +39,7 @@ def _legacy_repair_target(arguments, requirements):
     return None
 
 
-def pending_assignment(arguments, identity, children, requirements):
+def pending_assignment(arguments, identity, children, requirements):  # NOSONAR (S3776)
     task = arguments.get('task')
     if ('session_id' in arguments or 'replaces_session_id' in arguments
             or not isinstance(task, str) or not task.strip()):

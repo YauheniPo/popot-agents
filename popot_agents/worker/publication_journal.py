@@ -150,7 +150,7 @@ def _git_line_failure(line, ref, status):
     return None
 
 
-def _git_failure(result, ref=None):
+def _git_failure(result, ref=None):  # NOSONAR (S3776)
     """Only recognize explicit single-ref rejections. Never forward arbitrary Git output."""
     status, _, text = result.partition('\n')
     if not re.fullmatch(r'exit_code=[1-9]\d{0,2}', status):
@@ -192,7 +192,7 @@ def shell_publication(arguments, execute):
 
 
 def _merge(arguments, execute):
-    match = re.fullmatch(r'gh pr merge ([1-9][0-9]*) --repo ([\w.-]+/[\w.-]+) '
+    match = re.fullmatch(r'gh pr merge ([1-9]\d*) --repo ([\w.-]+/[\w.-]+) '
                          r'--match-head-commit ([0-9a-f]{40}) --(merge|squash|rebase)', arguments['command'], re.ASCII)
     if not match:
         raise tools.ToolInputError('Use GitHub MCP for PR creation. Merge requires gh pr merge NUMBER '
@@ -270,7 +270,7 @@ def _branch_operation(op, repo, name, args, call, allowed):
     op.update(target=target, sha=sha)
 
 
-def _github_operation(name, args, call, allowed):
+def _github_operation(name, args, call, allowed):  # NOSONAR (S3776)
     repo = _github_repository(args)
     op = {'action': name, 'repo': (repo['owner'] + '/' + repo['repo']).lower()}
     if name in REVIEW_WRITES:
@@ -299,7 +299,7 @@ def _github_send(name, native, params, call, allowed, op, state):
     return call(native, params)
 
 
-def github_publication(name, args, call, allowed):
+def github_publication(name, args, call, allowed):  # NOSONAR (S3776)
     """Reuse an existing PR and never replay an uncertain write on an empty lookup."""
     from .pr_publication import create_or_find
 

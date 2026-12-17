@@ -32,7 +32,7 @@ function Rating({ sessionId, rank, id, initial }: {
   }
   return <div style={{marginBlock:8}}>
     {!!Object.keys(rating.outcomes).length && <div>
-      Turns sent this passage · {Object.entries(rating.outcomes).map(([outcome, count]) => outcome + " " + String(count)).join(" · ")}
+      Turns sent this passage · {Object.entries(rating.outcomes).map(([outcome, count]) => outcome + " " + (typeof count === "number" ? String(count) : "")).join(" · ")}
     </div>}
     Did this passage help this turn? Ratings affect future searches in this project.
     <div style={{display:"flex", gap:8, marginTop:4}}>

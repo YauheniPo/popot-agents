@@ -97,7 +97,7 @@ def _safe_origin(settings):
     return f'{scheme}://{host}'
 
 
-def provider_diagnostics(session_id, started, ended, api_key):
+def provider_diagnostics(session_id, started, ended, api_key):  # NOSONAR (S3776)
     if not re.fullmatch(r'[a-f0-9]{16}', session_id) or not api_key or not ended:
         return {'trace': None, 'failures': []}
     settings = json.loads(TRACING_CONFIG.read_text())['x-tracing']

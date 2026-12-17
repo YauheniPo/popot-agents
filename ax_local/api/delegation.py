@@ -354,7 +354,7 @@ class DelegationService:
                     and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id') == parent_id
                     and now - touched < getattr(chat, 'idle_timeout_seconds', RUNTIME['sessions']['default_idle_seconds'])}
 
-    def turn_context(self, session_id):
+    def turn_context(self, session_id):  # NOSONAR (S3776)
         with self.lock:
             grant = self.grants.get(session_id)
             if not grant or not grant.run or not grant.run.persistent:

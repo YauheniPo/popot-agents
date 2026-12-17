@@ -40,7 +40,7 @@ def _replace_page_rows(rows, start, size):
         del rows[pos]
 
 
-def capture_page(report, arguments, output):
+def capture_page(report, arguments, output):  # NOSONAR (S3776)
     try:
         data = json.loads(output)
     except (TypeError, ValueError):

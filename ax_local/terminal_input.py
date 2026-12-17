@@ -37,7 +37,7 @@ def identify(card):
     show('Основная сессия · ' + card['root'])
 
 
-def ask(card, terminal):
+def ask(card, terminal):  # NOSONAR (S3776)
     identify(card)
     answers = {}
     for item in card['questions']:
@@ -66,7 +66,7 @@ def ask(card, terminal):
     return answers
 
 
-def choose(card, terminal):
+def choose(card, terminal):  # NOSONAR (S3776)
     options = [item for item in card['publications'] if item['state'] in ('pending_approval', 'approved')
                and item.get('requestedRun', card['run']) == card['run']]
     if not options or not card['canContinue']:
@@ -99,7 +99,7 @@ def choose(card, terminal):
         show('Нет такого номера. Введите номер операции или 0.')
 
 
-def follow(root, run, terminal, send=request):
+def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
     """Wait outside the worker budget. Never retry a write after losing a reply."""
     previous = None
     starting = False

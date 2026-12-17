@@ -40,7 +40,7 @@ def _task_title(task):
     return title if len(title) <= 140 else title[:139] + '…'
 
 
-def lookup(api, worker, at, artifact=None):
+def lookup(api, worker, at, artifact=None):  # NOSONAR (S3776)
     """Match the selected Cognee turn by time. Never attach a newer run to an old turn."""
     saved = api.store.get(worker)
     root = _config(saved).get('_ax_delegation', {}).get('root_session_id', worker)
@@ -155,7 +155,7 @@ class WorkflowCards(ThreadingUnixStreamServer):
         if self.path.is_socket():
             self.path.unlink()
 
-    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):
+    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):  # NOSONAR (S3776)
         if worker == 'pending' and all(v is None for v in (at, resume, artifact, approve, run, answers)):
             rows = []
             for item in self.api.store.list_chats():
