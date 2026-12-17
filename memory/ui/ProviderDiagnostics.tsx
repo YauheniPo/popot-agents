@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { createElement, Fragment, useEffect, useState } from "react";
 import { useCogniInstance } from "@/modules/tenant/TenantProvider";
 import { providerFailureLabel } from "./sessionDiagnostics";
 
@@ -40,16 +40,18 @@ export default function ProviderDiagnostics({ sessionId, refreshNonce, unknown50
   const trace = report?.trace && report.project
     ? `http://127.0.0.1:6006/projects/${encodeURIComponent(report.project)}/traces/${encodeURIComponent(report.trace)}`
     : null;
-  return <section aria-label="Provider diagnostics">
-    {!!report?.failures.length && <div>Model request failures in this run</div>}
-    {report?.failures.map(f => <div key={JSON.stringify([f.host, f.kind])}>
-      <strong>{providerFailureLabel(f.kind)}</strong>
-      {f.host && <> · <code>{f.host}</code></>} · {f.count} {f.count === 1 ? "request" : "requests"}
-      {f.roles.length > 0 && <> · {f.roles.join(", ")}</>}
-    </div>)}
-    {!report?.failures.length && unknown502 && <div>HTTP 502 · Cause unknown</div>}
-    {report?.truncated && <div>Counts cover 4,096 sampled failures.</div>}
-    {unavailable && <div>Provider diagnostics unavailable</div>}
-    {trace && <a href={trace} target="_blank" rel="noreferrer">Open run trace in Phoenix</a>}
-  </section>;
+  const failures = report?.failures ?? [];
+  return createElement("section", { "aria-label": "Provider diagnostics" },
+    !!failures.length && createElement("div", null, "Model request failures in this run"),
+    failures.map((failure) => createElement("div", { key: JSON.stringify([failure.host, failure.kind]) },
+      createElement("strong", null, providerFailureLabel(failure.kind)),
+      failure.host && createElement(Fragment, null, " · ", createElement("code", null, failure.host)),
+      " · ", failure.count, " ", failure.count === 1 ? "request" : "requests",
+      failure.roles.length > 0 && createElement(Fragment, null, " · ", failure.roles.join(", ")),
+    )),
+    !failures.length && unknown502 && createElement("div", null, "HTTP 502 · Cause unknown"),
+    report?.truncated && createElement("div", null, "Counts cover 4,096 sampled failures."),
+    unavailable && createElement("div", null, "Provider diagnostics unavailable"),
+    trace && createElement("a", { href: trace, target: "_blank", rel: "noreferrer" }, "Open run trace in Phoenix"),
+  );
 }
