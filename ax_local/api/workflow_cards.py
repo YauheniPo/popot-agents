@@ -207,7 +207,10 @@ class WorkflowCards(ThreadingUnixStreamServer):
         with self.lock:
             if resume is None:
                 card['pending'] = root in self.pending
-                card['requestFailed'] = self.failures.get(root) == card['run']
+                failed_run, status = self.failures.get(root, (None, None))
+                card['requestFailed'] = failed_run == card['run']
+                if card['requestFailed']:
+                    card['requestStatus'] = status
                 return 200, card
             if resume != card['run'] or not card['canContinue'] or root in self.pending:
                 return 409, {}
@@ -220,7 +223,7 @@ class WorkflowCards(ThreadingUnixStreamServer):
         # Re-enter the normal admission path. The session lock checks run identity again.
         timeout = RUNTIME['workflow']['total_seconds'] + RUNTIME['timeouts']['network_wait_seconds'] + 60
         connection = HTTPConnection(*self.api.server_address[:2], timeout=timeout)
-        failed = True
+        status = None
         try:
             payload = {'sessionId': root, 'resumeRunId': run}
             if answers is not None:
@@ -228,13 +231,14 @@ class WorkflowCards(ThreadingUnixStreamServer):
             connection.request('POST', '/messages', json.dumps(payload),
                                {'Content-Type': 'application/json'})
             response = connection.getresponse()
-            failed = response.status >= 400
             response.read()
+            status = response.status
         except (OSError, HTTPException):
-            failed = True
+            # The request might already have reached the worker. Never replay it here.
+            status = None
         finally:
             connection.close()
             with self.lock:
                 self.pending.discard(root)
-                if failed:
-                    self.failures[root] = run
+                if status is None or status >= 400:
+                    self.failures[root] = (run, status)

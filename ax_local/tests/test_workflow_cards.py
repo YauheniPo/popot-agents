@@ -90,7 +90,8 @@ def test_socket_cannot_send_arbitrary_messages_or_replay_pending_run(api, tmp_pa
                 if not cards.pending:
                     break
                 time.sleep(.01)
-            assert call()[1]['requestFailed']
+            card = call()[1]
+            assert card['requestFailed'] and card['requestStatus'] == 409
             args = connect.return_value.request.call_args.args
             assert args[:2] == ('POST', '/messages')
             assert json.loads(args[2]) == {'sessionId': ROOT, 'resumeRunId': RUN}
@@ -100,6 +101,19 @@ def test_socket_cannot_send_arbitrary_messages_or_replay_pending_run(api, tmp_pa
     finally:
         cards.shutdown()
         cards.server_close()
+
+
+def test_lost_continuation_response_is_unknown_and_never_replayed(api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    api.delegation.retained_children.return_value = set()
+    with WorkflowCards('ax.sock', api) as cards, patch('ax_local.api.workflow_cards.HTTPConnection') as connect:
+        connection = connect.return_value
+        connection.getresponse.return_value.read.side_effect = ConnectionResetError('private detail')
+        cards._continue(ROOT, RUN)
+        card = cards.dispatch(ROOT)[1]
+        assert card['requestFailed'] and card['requestStatus'] is None
+        assert 'private detail' not in str(card)
+        connection.request.assert_called_once()
 
 
 def test_ax_counts_survive_phoenix_outage_and_api_recreation(api, tmp_path):

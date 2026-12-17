@@ -953,7 +953,11 @@ def create_server(
                 if record is not None and hasattr(record.worker, "resume"):
                     try:
                         # Resume must finish before any new model/tool execution.
-                        record.worker.resume()
+                        delegation = getattr(self.server, 'delegation', None)
+                        if 'resumeRunId' in payload and delegation:
+                            delegation.resume_parent(session_id, record.worker, self._workflow.deadline)
+                        else:
+                            record.worker.resume()
                     except AgentResumeError:
                         raise
                     except AgentRunError:

@@ -617,3 +617,44 @@ def test_terminal_resume_after_initial_network_outage(tmp_path, monkeypatch):
         assert card['resumedFrom'] == meta['run_id']
         assert task in requests[0][-1]['content']
         assert cards.dispatch(sid, resume=meta['run_id'])[0] == 409
+
+
+@pytest.mark.parametrize('operation,expected', [('wait_for_chat', 200), ('restore_history', 503)])
+def test_manual_resume_retries_only_a_transient_probe(tmp_path, monkeypatch, operation, expected):
+    from unittest.mock import Mock
+
+    from popot_agents.orchestrator.main import AgentResumeError, ChatRecord
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.workflow_config import POLICY
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('popot_agents.worker.mcp_client.discover_tools', lambda *a, **k: {})
+    sid = 'a' * 16
+    meta = WorkflowRun(POLICY, 'Describe the midnight sun').meta
+    meta.update(state='blocked', checkpoint={'messages': [{'role': 'user', 'content': meta['original_task']}]},
+                outcome={'status': 'blocked', 'reason': 'delegated_task_blocked', 'remaining_work': []})
+    config = {'agent': 'test', '_ax_role': 'backend_engineer', 'instructions': 'fixture', '_workflow': meta}
+    failure = AgentResumeError('private diagnostic')
+    failure.diagnostic = {'operation': operation, 'phase': 'Running', 'probe': 'AX ssh timed out'}
+    requests = []
+
+    def model(payload):
+        return {'content': json.dumps({'status': 'completed', 'answer': 'Polar daylight',
+                                      'evidence': ['polar daylight described'], 'remaining_work': [], 'errors': []})}
+
+    with local_api(tmp_path / 'sessions', requests, model) as api, WorkflowCards('terminal.sock', api) as cards:
+        api.store.save(sid, 'test', [], 'backend_engineer', config)
+        worker = api.delegation.runners['test'].start_chat(sid, config)
+        worker.resume = Mock(side_effect=[failure, None])
+        api.live[sid] = ChatRecord('test', worker, [], 'backend_engineer', config)
+        cards._continue(sid, meta['run_id'])
+        card = cards.dispatch(sid)[1]
+        if expected == 200:
+            assert card['rows'][0]['status'] == 'completed'
+            assert worker.resume.call_count == 2
+            assert len(requests) == 1
+        else:
+            assert card['requestFailed'] and card['requestStatus'] == expected
+            assert 'private diagnostic' not in str(card)
+            assert worker.resume.call_count == 1
+            assert not requests

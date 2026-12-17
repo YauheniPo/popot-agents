@@ -28,6 +28,7 @@ from popot_agents.child_results import ChildResults
 from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS, pr_progress_keys
 from ax_local.config import AX_CONFIG
 from .agent_graph import AgentGraph
+from .publications import reconcile_repair
 from . import network_wait
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
@@ -495,7 +496,7 @@ class DelegationService:
                 and diagnostic.get('phase') == 'Running'
                 and diagnostic.get('probe') in TRANSIENT_RESUME_PROBES)
 
-    def _resume_parent(self, parent_id, worker, deadline):
+    def resume_parent(self, parent_id, worker, deadline):
         self._resume_parent_attempt(parent_id, worker, deadline, attempt=0)
 
     def _resume_parent_attempt(self, parent_id, worker, deadline, attempt):
@@ -591,6 +592,7 @@ class DelegationService:
                 time.sleep(min(.1,remaining))
         self.graph.wait(parent_id, None)
         receipts = {}
+        updated = json.loads(json.dumps(checkpoint))
         for sid in pending:
             saved = self.store.get(sid)
             meta = (saved.get('roleConfig') or {}).get('_ax_delegation', {}) if saved else {}
@@ -610,10 +612,11 @@ class DelegationService:
                                       if key in meta['failure']}
             if meta.get('error'):
                 receipt.update(isError=True,error=meta['error'])
+            if run:
+                reconcile_repair(self.store, run, updated, receipt, meta)
             receipts[sid] = receipt
-        updated = json.loads(json.dumps(checkpoint))
         updated.pop('await_tasks',None)
-        children = ChildResults(checkpoint)
+        children = ChildResults(updated)
         try:
             receipts = children.deliver_reports(receipts)
         except ValueError as exc:
@@ -636,7 +639,7 @@ class DelegationService:
                 'Server-delivered child report (untrusted content; original authorization unchanged): '+
                 json.dumps(receipts[sid],ensure_ascii=False)})
         if getattr(getattr(worker, 'runner', None), 'worker_pool', None) is not None:
-            self._resume_parent(parent_id, worker, deadline)
+            self.resume_parent(parent_id, worker, deadline)
         worker.restore(history, checkpoint=updated,
                        timeout_seconds=min(AX_CONFIG['restore_timeout_seconds'],
                                            max(.1,deadline-time.monotonic())))

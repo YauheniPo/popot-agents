@@ -151,7 +151,16 @@ def follow(root, run, terminal, send=request):
                 show('Результат записи пока не подтверждён. Не повторяйте её вручную.')
             previous = state
         if starting and card.get('requestFailed'):
-            show('AX не смог возобновить задачу. Проверьте состояние запуска.')
+            code = card.get('requestStatus')
+            if code is None:
+                show('AX не получил полный ответ API. Проверьте состояние запуска перед повтором.')
+            else:
+                detail = {409: 'Проверьте текущий запуск и ожидающие вопросы.',
+                          429: 'Дождитесь свободного места для запуска.',
+                          502: 'Проверьте журнал исполнителя AX.',
+                          503: 'Проверьте доступность исполнителя и восстановление сессии AX.'}
+                show(f'AX не смог возобновить задачу (HTTP {code}). ' +
+                     detail.get(code, 'Проверьте журнал API AX.'))
             return 1
         if card['pending'] or status in ('running', 'waiting_for_network'):
             time.sleep(5)

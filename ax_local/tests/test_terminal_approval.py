@@ -182,3 +182,12 @@ def test_manual_resume_requires_explicit_choice(answer):
     send = Mock(return_value=card)
     assert follow(ROOT, RUN, io.StringIO(answer), send) == 2
     send.assert_called_once_with(ROOT)
+
+
+@pytest.mark.parametrize('status,detail', [(409, 'HTTP 409'), (503, 'HTTP 503'), (None, 'ответ API')])
+def test_manual_resume_reports_failure_without_replaying(status, detail, capsys):
+    card = {**CARD, 'rows': [{'role': 'planner', 'status': 'blocked', 'reason': 'delegated_task_blocked'}]}
+    send = Mock(side_effect=[card, {'status': 'accepted'}, dict(card, requestFailed=True, requestStatus=status)])
+    assert follow(ROOT, RUN, io.StringIO('1\n'), send) == 1
+    assert send.call_args_list == [call(ROOT), call(ROOT, resume=RUN), call(ROOT)]
+    assert detail in capsys.readouterr().err
