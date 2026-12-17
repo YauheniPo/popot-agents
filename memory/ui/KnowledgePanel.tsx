@@ -33,7 +33,7 @@ export default function KnowledgePanel({ instance, datasetId, entityId, graph }:
     <section aria-label="Saved knowledge" className="mt-4 border-t border-[#2A3652] pt-3">
       <h3 className="font-semibold text-[#43D9E8]">Saved knowledge · {records.length}</h3>
       <p className="mt-1 text-xs text-[#B0BDD4]">Source excerpts linked to this entity in the selected brain.</p>
-      {missing && details.isFetching && <p role="status">Loading source text…</p>}
+      {missing && details.isFetching && <output>Loading source text…</output>}
       {missing && details.isError && <p role="alert">Could not load source text.{' '}
         <button className="underline" onClick={() => details.refetch()}>Retry</button>
       </p>}

@@ -192,7 +192,8 @@ def test_revision_graph_maps_python_calls_and_js_imports_without_reading_worktre
     graph = result['code_graph']
     assert graph['revision'] == git('rev-parse', 'HEAD')
     assert 'uncommitted' not in str(graph)
-    assert 'helpers.py' in str(graph) and 'view.py' in str(graph)
+    assert 'helpers.py' in str(graph)
+    assert 'view.py' in str(graph)
     assert 'canvas' in str(graph)
     assert 'render_box' in str(graph)
     assert 'draw' in str(graph)

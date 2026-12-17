@@ -22,7 +22,7 @@ function Rating({ sessionId, rank, id, initial }: {
       const path = "/v1/popot/sessions/" + encodeURIComponent(sessionId) + "/memory/rating";
       const response = await cogniInstance.fetch(path, {method:"POST",
         headers:{"Content-Type":"application/json"}, body:JSON.stringify({id, rank, vote})});
-      if (!response.ok) throw new Error();
+      if (!response.ok) throw new Error("Rating unavailable");
       setRating(await response.json());
     } catch {
       setError(true);
@@ -32,7 +32,7 @@ function Rating({ sessionId, rank, id, initial }: {
   }
   return <div style={{marginBlock:8}}>
     {!!Object.keys(rating.outcomes).length && <div>
-      Turns sent this passage · {Object.entries(rating.outcomes).map(([outcome, count]) => outcome + " " + count).join(" · ")}
+      Turns sent this passage · {Object.entries(rating.outcomes).map(([outcome, count]) => outcome + " " + String(count)).join(" · ")}
     </div>}
     Did this passage help this turn? Ratings affect future searches in this project.
     <div style={{display:"flex", gap:8, marginTop:4}}>
@@ -95,7 +95,7 @@ export default function MemoryActivity({ sessionId, history, refreshNonce }: {
     async function update() {
       try {
         const response = await cogniInstance!.fetch("/v1/popot/sessions/" + encodeURIComponent(sessionId) + "/memory", {signal});
-        if (!response.ok) throw new Error();
+        if (!response.ok) throw new Error("Memory status unavailable");
         const data: MemorySnapshot = await response.json();
         if (signal.aborted) return;
         setSnapshot(data);
@@ -133,7 +133,7 @@ export default function MemoryActivity({ sessionId, history, refreshNonce }: {
     {!notes.length && history?.memoryWrite.includes("accepted") && <div>Note details unavailable for this turn.</div>}
     {!!notes.length && <details>
       <summary style={{cursor:"pointer"}}>{snapshot?.document ? "Stored notes" : "Notes submitted for storage"} ({notes.length})</summary>
-      {notes.map((note, i) => <div key={i} style={{marginTop:8, whiteSpace:"pre-wrap"}}>
+      {notes.map((note, i) => <div key={note.kind + "\u0000" + note.text} style={{marginTop:8, whiteSpace:"pre-wrap"}}>
         <strong>{i + 1}. {note.kind}</strong><br />{note.text}
       </div>)}
       {snapshot?.document && <div>Document · <code>{snapshot.document}</code></div>}

@@ -15,6 +15,7 @@ from popot_agents.progress import is_progress_message, redact_text
 
 MAX_LOG_BODY_BYTES = RUNTIME["logging"]["mcp_body_max_bytes"]
 _PR_LINK = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/\d+(?=$|[\s/#?)\]>,.!:])', re.I | re.ASCII)
+MESSAGE_PATH = "/messages"
 SECRET_NAMES = {"answers", "authorization", "proxy-authorization", "cookie", "set-cookie",
                 "mcp-session-id", "x-api-key", "api_key", "apikey", "password",
                 "secret", "token", "access_token", "refresh_token"}
@@ -238,7 +239,7 @@ class OrchestratorClient:
             payload["agent"] = agent
         if disable_delegation is not None:
             payload["disableDelegation"] = disable_delegation
-        return self._request("POST", "/messages", payload)
+        return self._request("POST", MESSAGE_PATH, payload)
 
     def list_chats(self) -> dict:
         return self._request("GET", "/chats")
@@ -417,7 +418,7 @@ def main() -> None:
         if disable_delegation is not None:
             payload['disableDelegation'] = disable_delegation
         return await _tool_call(asyncio.wait_for(
-            stream_call(client, '/messages' if selected else '/tasks', payload, ctx), timeout=client.timeout_seconds))
+            stream_call(client, MESSAGE_PATH if selected else '/tasks', payload, ctx), timeout=client.timeout_seconds))
 
     @server.tool()
     async def send_message(message: str, session_id: str | None = None,
@@ -446,7 +447,7 @@ def main() -> None:
             payload['role'] = role
         if agent is not None:
             payload['agent'] = agent
-        return await _tool_call(asyncio.wait_for(stream_call(client, '/messages', payload, ctx), timeout=client.timeout_seconds))
+        return await _tool_call(asyncio.wait_for(stream_call(client, MESSAGE_PATH, payload, ctx), timeout=client.timeout_seconds))
 
     @server.tool()
     async def answer_questions(session_id: str, run_id: str, answers: dict[str, str],
@@ -457,8 +458,8 @@ def main() -> None:
         """
         payload = {'sessionId': session_id, 'resumeRunId': run_id, 'answers': answers}
         if ctx is None:
-            return await _tool_call(asyncio.to_thread(client._request, 'POST', '/messages', payload))
-        return await _tool_call(asyncio.wait_for(stream_call(client, '/messages', payload, ctx),
+            return await _tool_call(asyncio.to_thread(client._request, 'POST', MESSAGE_PATH, payload))
+        return await _tool_call(asyncio.wait_for(stream_call(client, MESSAGE_PATH, payload, ctx),
                                                  timeout=client.timeout_seconds))
 
     @server.tool()

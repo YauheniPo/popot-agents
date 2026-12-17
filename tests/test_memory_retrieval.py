@@ -49,8 +49,9 @@ def test_hybrid_survives_timeout_and_preserves_warming_status():
     marker = {'source': 'system', 'status': 'memory_warming_up'}
     result = asyncio.run(retrieve('HYBRID', 3, AsyncMock(return_value=[marker]), AsyncMock(return_value=[]), list))
     assert result['hits'] == [marker]
+    retry = retrieve('HYBRID', 3, AsyncMock(side_effect=ValueError()), graph, list)
     with pytest.raises(RuntimeError):
-        asyncio.run(retrieve('HYBRID', 3, AsyncMock(side_effect=ValueError()), graph, list))
+        asyncio.run(retry)
 
 
 def test_hybrid_keeps_distinct_chunks_but_never_returns_same_text_twice():

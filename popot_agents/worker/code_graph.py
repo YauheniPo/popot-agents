@@ -39,21 +39,15 @@ def _summarize(path, relations, terms):
     return selected
 
 
-def code_graph(repository, focus, previous=None):
-    """Read immutable blobs without following workspace links or executing source."""
-    if not focus or (repository / '.git').is_symlink() or not (repository / '.git').is_dir():
-        return None
-    deadline = time.monotonic() + 1.5
-
+def _git_runner(repository, deadline):
     def git(*args, data=None):
         return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=repository,
             input=data, stderr=subprocess.DEVNULL, timeout=max(.01, deadline - time.monotonic()),
             env={'PATH': os.environ['PATH'], 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0'})
+    return git
 
-    revision = git('rev-parse', '--verify', 'HEAD').decode().strip()
-    if previous and previous.get('revision') == revision:
-        return previous
-    terms = {word.lower() for word in focus}
+
+def _tree_files(git, revision):
     files = []
     for entry in git('ls-tree', '-rlz', revision).split(b'\0'):
         if not entry.startswith(b'100'):
@@ -65,15 +59,20 @@ def code_graph(repository, focus, previous=None):
         _, _, oid, size = header.split()
         if int(size) <= 160_000:
             files.append((path, oid, int(size)))
+    return files
+
+
+def _batch_files(files, terms):
     files.sort(key=lambda f: PurePosixPath(f[0]).stem.lower() not in terms)
     batch, total = [], 0
     for entry in files[:128]:
         if total + entry[2] <= 2_000_000:
             batch.append(entry)
             total += entry[2]
-    if not batch:
-        return {'revision': revision, 'files': [], 'partial': True}
-    blobs = git('cat-file', '--batch', data=b''.join(oid + b'\n' for _, oid, _ in batch))
+    return batch
+
+
+def _match_blobs(blobs, batch, deadline, terms):
     offset, matches = 0, []
     for path, oid, size in batch:
         if time.monotonic() >= deadline:
@@ -84,15 +83,38 @@ def code_graph(repository, focus, previous=None):
         offset = start + size + 1
         try:
             edges = _relations(path, blobs[start:start+size])
-        except (UnicodeError, SyntaxError, RecursionError, ValueError):
+        except (SyntaxError, RecursionError, ValueError):
             continue
         symbols = {v.lower() for values in edges.values() for v in values}
         symbols.add(PurePosixPath(path).stem.lower())
         score = len(terms & symbols)
         if score:
             matches.append((score, _summarize(path, edges, terms)))
+    return matches
+
+
+def _graph_rows(matches):
     rows = []
     for _, row in sorted(matches, key=lambda match: -match[0])[:8]:
         if len(str(rows)) + len(str(row)) < 3200:
             rows.append(row)
+    return rows
+
+
+def code_graph(repository, focus, previous=None):
+    """Read immutable blobs without following workspace links or executing source."""
+    if not focus or (repository / '.git').is_symlink() or not (repository / '.git').is_dir():
+        return None
+    deadline = time.monotonic() + 1.5
+    git = _git_runner(repository, deadline)
+    revision = git('rev-parse', '--verify', 'HEAD').decode().strip()
+    if previous and previous.get('revision') == revision:
+        return previous
+    terms = {word.lower() for word in focus}
+    files = _tree_files(git, revision)
+    batch = _batch_files(files, terms)
+    if not batch:
+        return {'revision': revision, 'files': [], 'partial': True}
+    blobs = git('cat-file', '--batch', data=b''.join(oid + b'\n' for _, oid, _ in batch))
+    rows = _graph_rows(_match_blobs(blobs, batch, deadline, terms))
     return {'revision': revision, 'files': rows, 'partial': True}

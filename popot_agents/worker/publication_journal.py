@@ -13,6 +13,8 @@ from popot_agents.work_evidence import executed_commands
 from .delegation_policy import _publication_command
 from .mcp_client import MCPToolError
 
+REFS_HEADS = 'refs/heads/'
+
 
 class PublicationBlocked(tools.ToolInputError):
     def __init__(self, message, reason='publication_uncertain'):
@@ -66,9 +68,9 @@ def _git(cwd, *args):
 
 
 def _repository(url):
-    match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?', url, re.ASCII)
+    match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)', url, re.ASCII)
     if match:
-        return match[1].lower()
+        return match[1].removesuffix('.git').lower()
     if os.path.isabs(url) and os.path.isdir(url):
         return 'local/' + hashlib.sha256(url.encode()).hexdigest()[:24]
     raise tools.ToolInputError('Use a single GitHub remote without credentials in its URL.')
@@ -85,13 +87,13 @@ def _push_plan(arguments):
         raise tools.ToolInputError('Use an explicit remote and source revision.')
     cwd = tools.workspace_path(arguments.get('directory', arguments.get('workdir', '.')), allow_root=True)
     if not branch:
-        branch = _git(cwd, 'branch', '--show-current') if source == 'HEAD' else source.removeprefix('refs/heads/')
-    _git(cwd, 'check-ref-format', 'refs/heads/' + branch)
+        branch = _git(cwd, 'branch', '--show-current') if source == 'HEAD' else source.removeprefix(REFS_HEADS)
+    _git(cwd, 'check-ref-format', REFS_HEADS + branch)
     sha = _git(cwd, 'rev-parse', '--verify', source + '^{commit}')
     url = _git(cwd, 'remote', 'get-url', '--push', '--all', remote)
     repo = _repository(url)
     op = {'action': 'push', 'repo': repo, 'target': branch, 'sha': sha}
-    ref = 'refs/heads/' + branch
+    ref = REFS_HEADS + branch
     # Bind the actual push to the approved commit even if HEAD moves while awaiting approval.
     options = _git_options(url)
     pinned = shlex.join(['git', *options, 'push', '--porcelain', *([upstream] if upstream else []),
@@ -133,23 +135,30 @@ def _push_preview(cwd, base, op):
     return f'{heading}\n{diff}'[:3000]
 
 
+def _git_line_failure(line, ref, status):
+    if line.startswith(('fatal: Authentication failed for ', 'fatal: could not read Username for ',
+                        'fatal: could not read Password for ')):
+        return f'Git authentication failed ({status})'
+    if line.startswith('fatal: unable to access ') and line.endswith('The requested URL returned error: 403'):
+        return f'Git access denied (HTTP 403, {status})'
+    flag, _, fields = line.partition('\t')
+    refs, _, summary = fields.partition('\t')
+    if ref and flag == '!' and refs.endswith(':' + ref):
+        for reason in ('remote rejected', 'rejected'):
+            if summary.startswith(f'[{reason}]'):
+                return f'Git {reason} ({status})'
+    return None
+
+
 def _git_failure(result, ref=None):
     """Only recognize explicit single-ref rejections. Never forward arbitrary Git output."""
     status, _, text = result.partition('\n')
-    if not re.fullmatch(r'exit_code=[1-9][0-9]{0,2}', status):
+    if not re.fullmatch(r'exit_code=[1-9]\d{0,2}', status):
         return None
     for line in text.splitlines():
-        if line.startswith(('fatal: Authentication failed for ', 'fatal: could not read Username for ',
-                            'fatal: could not read Password for ')):
-            return f'Git authentication failed ({status})'
-        if line.startswith('fatal: unable to access ') and line.endswith('The requested URL returned error: 403'):
-            return f'Git access denied (HTTP 403, {status})'
-        flag, _, fields = line.partition('\t')
-        refs, _, summary = fields.partition('\t')
-        if ref and flag == '!' and refs.endswith(':' + ref):
-            for reason in ('remote rejected', 'rejected'):
-                if summary.startswith(f'[{reason}]'):
-                    return f'Git {reason} ({status})'
+        failure = _git_line_failure(line, ref, status)
+        if failure:
+            return failure
     return None
 
 
@@ -222,38 +231,72 @@ def _revision(call, name, args):
     raise PublicationBlocked('Invalid GitHub revision. No publication attempted.')
 
 
-def _github_operation(name, args, call, allowed):
+REVIEW_WRITES = {'add_comment_to_pending_review', 'pull_request_review_write'}
+DIGEST_WRITES = REVIEW_WRITES | {'create_or_update_file'}
+
+
+def _github_repository(args):
     repo = {field: args.get(field) for field in ('owner', 'repo')}
     if not all(isinstance(value, str) and value for value in repo.values()):
         raise tools.ToolInputError('Repository owner and name are required.')
+    return repo
+
+
+def _review_operation(op, repo, args, call, allowed):
+    if type(args.get('pullNumber')) is not int or not isinstance(args.get('method', ''), str):
+        raise tools.ToolInputError('A numeric pullNumber and valid review method are required.')
+    if 'pull_request_read' not in allowed:
+        raise tools.ToolInputError('PR read permission is required for review publication.')
+    sha = _revision(call, 'pull_request_read', {**repo, 'pullNumber': args.get('pullNumber'), 'method': 'get'})
+    if args.get('commitID', sha) != sha:
+        raise PublicationBlocked('Review revision differs from current PR head. Review the current revision.')
+    op.update(target=str(args['pullNumber']) + ':' + args.get('method', 'comment'), sha=sha)
+
+
+def _branch_operation(op, repo, name, args, call, allowed):
+    if 'get_commit' not in allowed:
+        raise tools.ToolInputError('Read the source commit before publication.')
+    field = {'create_branch': 'from_branch', 'create_pull_request': 'head', 'create_or_update_file': 'branch'}[name]
+    source = args.get(field)
+    if not isinstance(source, str) or not source:
+        raise tools.ToolInputError(f'Provide {field} to verify the source revision.')
+    target_field = 'base' if name == 'create_pull_request' else 'branch'
+    if not isinstance(args.get(target_field), str) or not args[target_field]:
+        raise tools.ToolInputError(f'Provide {target_field} for publication.')
+    if name == 'create_pull_request' and ':' in source:
+        repo['owner'], source = source.split(':', 1)
+    sha = _revision(call, 'get_commit', {**repo, 'sha': source})
+    target = args['head'] + ':' + args['base'] if name == 'create_pull_request' else args.get('branch')
+    op.update(target=target, sha=sha)
+
+
+def _github_operation(name, args, call, allowed):
+    repo = _github_repository(args)
     op = {'action': name, 'repo': (repo['owner'] + '/' + repo['repo']).lower()}
-    if name in {'add_comment_to_pending_review', 'pull_request_review_write'}:
-        if type(args.get('pullNumber')) is not int or not isinstance(args.get('method', ''), str):
-            raise tools.ToolInputError('A numeric pullNumber and valid review method are required.')
-        if 'pull_request_read' not in allowed:
-            raise tools.ToolInputError('PR read permission is required for review publication.')
-        sha = _revision(call, 'pull_request_read', {**repo, 'pullNumber': args.get('pullNumber'), 'method': 'get'})
-        if args.get('commitID', sha) != sha:
-            raise PublicationBlocked('Review revision differs from current PR head. Review the current revision.')
-        op.update(target=str(args['pullNumber']) + ':' + args.get('method', 'comment'), sha=sha)
+    if name in REVIEW_WRITES:
+        _review_operation(op, repo, args, call, allowed)
     else:
-        if 'get_commit' not in allowed:
-            raise tools.ToolInputError('Read the source commit before publication.')
-        field = {'create_branch': 'from_branch', 'create_pull_request': 'head', 'create_or_update_file': 'branch'}[name]
-        source = args.get(field)
-        if not isinstance(source, str) or not source:
-            raise tools.ToolInputError(f'Provide {field} to verify the source revision.')
-        target_field = 'base' if name == 'create_pull_request' else 'branch'
-        if not isinstance(args.get(target_field), str) or not args[target_field]:
-            raise tools.ToolInputError(f'Provide {target_field} for publication.')
-        if name == 'create_pull_request' and ':' in source:
-            repo['owner'], source = source.split(':', 1)
-        sha = _revision(call, 'get_commit', {**repo, 'sha': source})
-        target = args['head'] + ':' + args['base'] if name == 'create_pull_request' else args.get('branch')
-        op.update(target=target, sha=sha)
-    if name in {'add_comment_to_pending_review', 'pull_request_review_write', 'create_or_update_file'}:
+        _branch_operation(op, repo, name, args, call, allowed)
+    if name in DIGEST_WRITES:
         op['digest'] = hashlib.sha256(json.dumps(args, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     return op
+
+
+def _github_send(name, native, params, call, allowed, op, state):
+    if native != name:
+        return call(native, params)
+    preview = 'File: ' + str(params.get('path', ''))[:350] if name == 'create_or_update_file' else None
+    result = journal(op, preview=preview) if preview is not None else journal(op)
+    if result == 'unknown':
+        raise PublicationBlocked('Earlier GitHub write has an unknown outcome. Inspect remote state before retrying.')
+    if result == 'confirmed':
+        if name == 'create_pull_request':
+            raise PublicationBlocked('Previously created PR no longer appears open. Check its state.')
+        return json.dumps({'publication': 'confirmed', 'reused': True, 'revision': op['sha']})
+    if _github_operation(name, params, call, allowed) != op:
+        raise PublicationBlocked('GitHub revision changed after approval. Recheck the new revision.')
+    state['attempted'] = True
+    return call(native, params)
 
 
 def github_publication(name, args, call, allowed):
@@ -261,34 +304,18 @@ def github_publication(name, args, call, allowed):
     from .pr_publication import create_or_find
 
     op = _github_operation(name, args, call, allowed)
-    attempted = False
+    state = {'attempted': False}
 
     def send(native, params):
-        nonlocal attempted
-        if native != name:
-            return call(native, params)
-        if name == 'create_or_update_file':
-            state = journal(op, preview='File: ' + str(params.get('path', ''))[:350])
-        else:
-            state = journal(op)
-        if state == 'unknown':
-            raise PublicationBlocked('Earlier GitHub write has an unknown outcome. Inspect remote state before retrying.')
-        if state == 'confirmed':
-            if name == 'create_pull_request':
-                raise PublicationBlocked('Previously created PR no longer appears open. Check its state.')
-            return json.dumps({'publication': 'confirmed', 'reused': True, 'revision': op['sha']})
-        if _github_operation(name, params, call, allowed) != op:
-            raise PublicationBlocked('GitHub revision changed after approval. Recheck the new revision.')
-        attempted = True
-        return call(native, params)
+        return _github_send(name, native, params, call, allowed, op, state)
 
     try:
         result = create_or_find(args, send) if name == 'create_pull_request' else send(name, args)
     except MCPToolError as exc:
-        if not attempted:
+        if not state['attempted']:
             raise
         raise PublicationBlocked('GitHub write result uncertain. Reconcile remote state before retrying.') from exc
-    if attempted:
+    if state['attempted']:
         journal(op, 'confirm')
     elif name == 'create_pull_request':
         journal(op, 'observed')

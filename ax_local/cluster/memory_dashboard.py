@@ -1,5 +1,12 @@
 """Turn-level memory quality using bounded series from the Cognee bridge."""
 
+STATUS_LEGEND = '{{status}}'
+PER_MINUTE = '60 * '
+POSITIVE_SUFFIX = ' > 0)'
+ROUND_OPEN = 'round('
+CHANNEL_LEGEND = '{{channel}}'
+MODE_LEGEND = '{{mode}}'
+
 
 def dashboard():
     panels = []
@@ -21,7 +28,7 @@ def dashboard():
             'fieldConfig': {'defaults': {'unit': unit, 'min': 0}, 'overrides': []}})
 
     panel('Recall outcomes per minute', '60 * sum by(status) (rate(popot_memory_recalls_total[$__rate_interval]))',
-          legend='{{status}}')
+          legend=STATUS_LEGEND)
     panel('Recall latency · p95', 'histogram_quantile(0.95, sum by(le) (rate(popot_memory_recall_seconds_bucket[$__rate_interval])))', 's')
     panel('Recall without failure', ratio('recalls_total', 'status!="failed"'), 'percentunit')
     panel('Empty searches', ratio('recalls_total', 'status="empty"'), 'percentunit')
@@ -32,19 +39,19 @@ def dashboard():
           rate('context_chars_total') + ' / ' + rate('requests_total{context="included"}'))
     panel('Duplicate search hits', ratio('records_total', 'decision="duplicate"'), 'percentunit')
     panel('Capture outcomes per minute', '60 * sum by(status) (rate(popot_memory_writes_total[$__rate_interval]))',
-          legend='{{status}}')
-    panel('Notes accepted per minute', '60 * ' + rate('saved_notes_total'))
+          legend=STATUS_LEGEND)
+    panel('Notes accepted per minute', PER_MINUTE + rate('saved_notes_total'))
     panel('Feedback jobs per minute', '60 * sum by(status) (rate(popot_memory_feedback_total[$__rate_interval]))',
-          legend='{{status}}')
+          legend=STATUS_LEGEND)
     panel('Completed turns with memory', ratio('turns_total', 'status="completed"'), 'percentunit')
-    panel('Repeated errors within a turn per minute', '60 * ' + rate('repeated_errors_total'))
-    panel('Records flagged for review per minute', '60 * ' + rate('review_flags_total'))
+    panel('Repeated errors within a turn per minute', PER_MINUTE + rate('repeated_errors_total'))
+    panel('Records flagged for review per minute', PER_MINUTE + rate('review_flags_total'))
     panel('Memory Health · records by current status',
-          'sum by(status) (popot_health_documents)', legend='{{status}}')
+          'sum by(status) (popot_health_documents)', legend=STATUS_LEGEND)
     panel('Waiting for review · disputed and stale',
           'sum(popot_health_documents{status=~"disputed|stale"})')
     panel('Review decisions per hour · includes reversals',
-          'sum by(status) (increase(popot_health_decisions_total{status!="active"}[1h]))', legend='{{status}}')
+          'sum by(status) (increase(popot_health_decisions_total{status!="active"}[1h]))', legend=STATUS_LEGEND)
     panel('Search hits excluded per hour',
           'sum(increase(popot_health_events_total{event="filtered"}[1h]))')
     panel('Conflict review and scan events per hour',
@@ -77,33 +84,33 @@ def dashboard():
         return f'sum by(mode) (increase(popot_memory_mode_{metric}_total[1h]))'
 
     def per_turn(metric):
-        return by_mode(metric) + ' / (' + by_mode('turns') + ' > 0)'
+        return by_mode(metric) + ' / (' + by_mode('turns') + POSITIVE_SUFFIX
 
     def channel(metric):
         return f'sum by(channel) (increase(popot_memory_channel_{metric}_total[1h]))'
 
     requests = channel('requests')
-    panel('Searches by channel · last hour', 'round(' + requests + ')', legend='{{channel}}',
+    panel('Searches by channel · last hour', ROUND_OPEN + requests + ')', legend=CHANNEL_LEGEND,
           description='Includes MCP and automatic recall. Multilingual reorders eligible hybrid results.')
-    panel('Channel latency · average', channel('seconds') + ' / (' + requests + ' > 0)', 's', '{{channel}}')
-    panel('Searches returning eligible sources', channel('nonempty') + ' / (' + requests + ' > 0)',
-          'percentunit', '{{channel}}', 'After review filtering and before merging and context limits.')
-    panel('Channel errors · last hour', 'round(' + channel('errors') + ')', legend='{{channel}}')
-    panel('Recall modes · automatic searches per hour', 'round(' + by_mode('turns') + ')', legend='{{mode}}',
+    panel('Channel latency · average', channel('seconds') + ' / (' + requests + POSITIVE_SUFFIX, 's', CHANNEL_LEGEND)
+    panel('Searches returning eligible sources', channel('nonempty') + ' / (' + requests + POSITIVE_SUFFIX,
+          'percentunit', CHANNEL_LEGEND, 'After review filtering and before merging and context limits.')
+    panel('Channel errors · last hour', ROUND_OPEN + channel('errors') + ')', legend=CHANNEL_LEGEND)
+    panel('Recall modes · automatic searches per hour', ROUND_OPEN + by_mode('turns') + ')', legend=MODE_LEGEND,
           description='Terminal turns in the last hour by requested mode. Hybrid includes degraded searches.')
     panel('Selected sources · last hour', 'round(sum by(source) (increase(popot_memory_selected_total[1h])))',
           legend='{{source}}', description='Both means passage and graph search. All includes lexical BM25 as well.')
-    panel('Turns with context sent to the model', per_turn('included'), 'percentunit', '{{mode}}',
+    panel('Turns with context sent to the model', per_turn('included'), 'percentunit', MODE_LEGEND,
           'At least one request included selected evidence. This does not prove reliance on it.')
-    panel('Average recall latency', by_mode('seconds') + ' / (' + by_mode('timed') + ' > 0)', 's', '{{mode}}')
+    panel('Average recall latency', by_mode('seconds') + ' / (' + by_mode('timed') + POSITIVE_SUFFIX, 's', MODE_LEGEND)
     panel('Hybrid fallback · last hour', 'round(sum by(reason) (increase(popot_memory_fallback_total[1h])))',
           legend='{{reason}}', description='The named search returned no eligible data, timed out or failed.')
-    panel('Failed automatic searches', per_turn('failed'), 'percentunit', '{{mode}}')
-    panel('Average model tokens per turn', per_turn('tokens'), legend='{{mode}}',
+    panel('Failed automatic searches', per_turn('failed'), 'percentunit', MODE_LEGEND)
+    panel('Average model tokens per turn', per_turn('tokens'), legend=MODE_LEGEND,
           description='Reported input and output tokens for the entire turn, including work outside recall.')
-    panel('Repeated errors per turn', per_turn('repeats'), legend='{{mode}}',
+    panel('Repeated errors per turn', per_turn('repeats'), legend=MODE_LEGEND,
           description='Repeated error messages in the same recorded turn. Task mix varies by mode.')
-    panel('Completed turns by recall mode', per_turn('completed'), 'percentunit', '{{mode}}',
+    panel('Completed turns by recall mode', per_turn('completed'), 'percentunit', MODE_LEGEND,
           'Observed completion rate by requested mode over one hour. Workloads are not randomized.')
     panel('Inventory failures · last hour', 'round(sum(increase(popot_health_inventory_errors_total[1h])))',
           legend='Failures')

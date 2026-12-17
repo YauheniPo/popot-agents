@@ -130,7 +130,8 @@ def test_isolated_cognee_blocks_disputes_and_returns_only_current_settings():
             assert result['mode'] == mode
             hits = result['hits']
             assert len(hits) == 1
-            assert 'Python 0.1' not in str(hits) and 'CACHE_MODE' not in str(hits)
+            assert 'Python 0.1' not in str(hits)
+            assert 'CACHE_MODE' not in str(hits)
             assert hits[0]['raw']['external_metadata']['popot_memory']['record']['trust'] == 'source-corrected'
             if mode == 'HYBRID':
                 assert hits[0]['retrieval'] == 'all'
@@ -157,7 +158,8 @@ def test_inventory_distinguishes_replacements_from_unrelated_writes(tmp_path):
     for change, count in [('created', 3), ('deleted', 2), ('replaced', 1), ('edited', 1)]:
         assert f'popot_health_document_changes_total{{change="{change}"}} {count}\n' in report
     assert 'popot_health_unreplaced_documents 1\n' in report
-    assert 'repo' not in report and 'hash1' not in report
+    assert 'repo' not in report
+    assert 'hash1' not in report
     assert 'popot_health_inventory_documents' not in store.metrics('other')
 
 

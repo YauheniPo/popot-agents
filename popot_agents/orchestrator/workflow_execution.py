@@ -108,32 +108,49 @@ class _RootExecution:
             timeout = min(timeout, implementation)
         return self.record.worker.send(self.message.strip(), timeout_seconds=timeout)
 
+    def _await_child_questions(self, result, record, checkpoint):
+        workflow = self.workflow
+        asking = workflow.meta.get('childQuestions') or (result.get('outcome') or {}).get('questions')
+        if not asking or not self.delegation or not _pending_child_reports(checkpoint or {}):
+            return checkpoint
+        self.stage = 'waiting_for_children'
+        self.delegation.await_children(self.session_id, record.worker, record.messages, workflow.deadline)
+        self.stage = 'record_result'
+        return record.worker.get_checkpoint()
+
+    @staticmethod
+    def _waiting_reason(terminal, reason):
+        if reason in INPUT_REASONS:
+            return 'user'
+        if terminal is None and reason == 'child_pending':
+            return 'children'
+        return None
+
+    def _record_workflow_result(self, result, record, intervention_ids):
+        workflow = self.workflow
+        workflow.set_authorization(include_interventions(workflow.meta['authorization'],
+            self.server.store.recent_interventions(self.session_id), intervention_ids))
+        self.stage = 'record_result'
+        checkpoint = record.worker.get_checkpoint() if hasattr(record.worker, 'get_checkpoint') else None
+        checkpoint = self._await_child_questions(result, record, checkpoint)
+        yield_for_verification = _at_implementation_boundary(self.implementation_remaining())
+        terminal = workflow.record(result, checkpoint, yield_for_verification=yield_for_verification)
+        if terminal is not None:
+            result = terminal
+        if (yield_for_verification and terminal is not None
+                and terminal.get('outcome', {}).get('status') == 'partial'):
+            workflow.meta.update(state='running', awaiting_children=True, verificationPhaseStarted=True)
+            terminal = None
+        reason = result.get('outcome', {}).get('reason')
+        workflow.meta['waiting_for'] = self._waiting_reason(terminal, reason)
+        return result, terminal
+
     def record_result(self, result):
         workflow, record = self.workflow, self.record
         intervention_ids = result.get('interventionIds', [])
         terminal = result
         if workflow:
-            workflow.set_authorization(include_interventions(workflow.meta['authorization'],
-                self.server.store.recent_interventions(self.session_id), intervention_ids))
-            self.stage = 'record_result'
-            checkpoint = record.worker.get_checkpoint() if hasattr(record.worker, 'get_checkpoint') else None
-            asking = workflow.meta.get('childQuestions') or (result.get('outcome') or {}).get('questions')
-            if asking and self.delegation and _pending_child_reports(checkpoint or {}):
-                self.stage = 'waiting_for_children'
-                self.delegation.await_children(self.session_id, record.worker, record.messages, workflow.deadline)
-                checkpoint = record.worker.get_checkpoint()
-                self.stage = 'record_result'
-            yield_for_verification = _at_implementation_boundary(self.implementation_remaining())
-            terminal = workflow.record(result, checkpoint, yield_for_verification=yield_for_verification)
-            if terminal is not None:
-                result = terminal
-            if (yield_for_verification and terminal is not None
-                    and terminal.get('outcome', {}).get('status') == 'partial'):
-                workflow.meta.update(state='running', awaiting_children=True, verificationPhaseStarted=True)
-                terminal = None
-            reason = result.get('outcome', {}).get('reason')
-            workflow.meta['waiting_for'] = ('user' if reason in INPUT_REASONS else
-                                            'children' if terminal is None and reason == 'child_pending' else None)
+            result, terminal = self._record_workflow_result(result, record, intervention_ids)
         history = record.messages + [{'role': 'user', 'content': self.message.strip()},
                                      {'role': 'assistant', 'content': result['answer']}]
         emit_progress('saving')

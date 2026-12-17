@@ -142,6 +142,30 @@ def _shell_inspection_key(arguments):
     return ('bash_git_inspection', tuple(steps)) if steps else None
 
 
+def _sed_inspection(args):
+    return (len(args) >= 2 and args[0] == '-n'
+            and bool(re.fullmatch(r'\d+(?:,(?:\d+|\$))?p', args[1])))
+
+
+def _add_inspected_targets(args, directory, targets):
+    for arg in args:
+        if not arg.startswith('-') and re.fullmatch(r'[\w./-]+\.\w+', arg):
+            targets.add(posixpath.normpath(posixpath.join(directory, arg)))
+
+
+def _inspectable_step(program, args, directory, targets):
+    if program in {'cat', 'sed', 'grep', 'rg', 'nl', 'head', 'tail', 'wc', 'ls'}:
+        if (program == 'sed' and not _sed_inspection(args)) or any(arg.startswith('--pre') for arg in args):
+            return False
+        _add_inspected_targets(args, directory, targets)
+        return True
+    if program in {'echo', 'printf', 'pwd'}:
+        return '-v' not in args
+    if program == 'git':
+        return bool(_shell_inspection_key({'command': shlex.join([program, *args])}))
+    return False
+
+
 def _file_inspection_targets(arguments):
     """Group varied shell inspections by file for loop detection only."""
     command = arguments.get('command')
@@ -152,22 +176,7 @@ def _file_inspection_targets(arguments):
     for program, *args in executed_commands(command):
         if program == 'cd' and len(args) == 1:
             directory = posixpath.join(directory, args[0])
-        elif program == 'git':
-            if not _shell_inspection_key({'command': shlex.join([program, *args])}):
-                return None
-        elif program in {'echo', 'printf', 'pwd'}:
-            if '-v' in args:
-                return None
-        elif program in {'cat', 'sed', 'grep', 'rg', 'nl', 'head', 'tail', 'wc', 'ls'}:
-            if program == 'sed' and not (len(args) >= 2 and args[0] == '-n'
-                                        and re.fullmatch(r'\d+(?:,(?:\d+|\$))?p', args[1])):
-                return None
-            if any(arg.startswith('--pre') for arg in args):
-                return None
-            for arg in args:
-                if not arg.startswith('-') and re.fullmatch(r'[\w./-]+\.\w+', arg):
-                    targets.add(posixpath.normpath(posixpath.join(directory, arg)))
-        else:
+        elif not _inspectable_step(program, args, directory, targets):
             return None
     return frozenset(targets) or None
 
@@ -175,12 +184,12 @@ def _file_inspection_targets(arguments):
 def _inspection_key(name, arguments):
     if name == 'bash':
         if key := _shell_inspection_key(arguments):
-            return key
+            return (*key, None)
         if targets := _file_inspection_targets(arguments):
             return 'shell_files', targets, arguments['command']
         return None
     if name in _INSPECTION_TOOLS or name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get':
-        return name, json.dumps(arguments, sort_keys=True)
+        return name, json.dumps(arguments, sort_keys=True), None
     return None
 
 
@@ -2240,7 +2249,7 @@ def _run_http(task: str | list[dict[str, str]], role_config: dict | None = None,
                             # An explicit continuation owns that child's checkpoint even when
                             # the corrective instructions differ from the original assignment.
                             delegation_key = continued_key or ((arguments['role'], *assessment_key) if assessment_key
-                                                             else (arguments['role'], assignment, *identity))
+                                                             else (arguments['role'], assignment, *(identity or ())))
                             legacy_key = (arguments['role'], arguments['task'].strip())
                             if not assessment_key and not identity and delegation_key not in failed_delegations and legacy_key in failed_delegations:
                                 delegation_key = legacy_key

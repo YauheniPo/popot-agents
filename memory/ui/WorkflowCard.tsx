@@ -26,6 +26,22 @@ const actions = {
   collect: "Collect the child report before continuing",
 };
 
+function artifactContent(data: { encoding?: string; content: string }) {
+  return data.encoding === "base64"
+    ? Uint8Array.from(atob(data.content), c => c.codePointAt(0) ?? 0) : data.content;
+}
+
+function traceSummary(expected: Record<string, number> | undefined, traces: string[], coverage: string) {
+  if (expected) return "Trace completeness · " + coverage;
+  return traces.length ? "AX has records for this run. Matching Phoenix trace unavailable." : coverage;
+}
+
+function statusText(card: Card, notice: string) {
+  if (card.requestFailed) return "Continuation failed. Check AX before retrying.";
+  if (card.continuedBy) return "Continued in run " + card.continuedBy;
+  return card.pending ? "Starting continuation…" : notice;
+}
+
 export default function WorkflowCard({ sessionId, refreshNonce, models, trace, sample }: {
   sessionId: string; refreshNonce: number; models?: Record<string, string[]>; trace?: string | null; sample?: TraceSample;
 }) {
@@ -48,7 +64,7 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
           if (!signal.aborted) setCard(null);
           return;
         }
-        if (!response.ok) throw new Error();
+        if (!response.ok) throw new Error("Workflow unavailable");
         const data: Card = await response.json();
         if (signal.aborted) return;
         setCard(data);
@@ -101,10 +117,9 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
     if (!cogniInstance) return;
     try {
       const response = await cogniInstance.fetch(path + "/artifacts/" + id + "/" + file.sha256);
-      if (!response.ok) throw new Error();
+      if (!response.ok) throw new Error("Artifact unavailable");
       const data = await response.json();
-      const bytes = data.encoding === "base64"
-        ? Uint8Array.from(atob(data.content), c => c.charCodeAt(0)) : data.content;
+      const bytes = artifactContent(data);
       const link = document.createElement("a");
       link.download = file.name;
       link.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
@@ -115,7 +130,7 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
     }
   }
 
-  if (!card) return notice ? <div role="status">{notice}</div> : null;
+  if (!card) return notice ? <output>{notice}</output> : null;
   const root = card.rows[0];
   const traces = Object.keys(card.traces ?? {});
   const expected = trace ? card.traces?.[trace] : undefined;
@@ -129,9 +144,8 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
     <strong>{card.current ? "Workflow" : "Previous workflow"} · {card.rows.length} agents</strong>
     <div><code>{card.root}</code></div>
     <div style={{ marginBlock: 8 }} aria-label="Trace health">
-      <div>{expected ? "Trace completeness · " + coverage : traces.length
-        ? "AX has records for this run. Matching Phoenix trace unavailable." : coverage}</div>
-      {mismatch && <strong role="status">AX and Phoenix counts differ. Check the export queue.</strong>}
+      <div>{traceSummary(expected, traces, coverage)}</div>
+      {mismatch && <output style={{ fontWeight: "bold" }}>AX and Phoenix counts differ. Check the export queue.</output>}
       {card.export && <div>Export backlog · {card.export.backlog} queue records across AX<br />
         {!!card.export.quarantined && <div>Quarantined · {card.export.quarantined} invalid records · retries stopped</div>}
         Last successful export · {card.export.lastSuccess ? new Date(card.export.lastSuccess).toLocaleString()
@@ -160,7 +174,7 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
         {" · "}{Math.max(0, Math.round((Date.parse(row.ended) - Date.parse(row.started)) / 1000))} s</>}</div>
       {row.action && <div>{actions[row.action]}</div>}
       {row.errors.length > 0 && <details><summary>Errors ({row.errors.length})</summary>
-        {row.errors.map((error, i) => <div key={i}>{error}</div>)}</details>}
+        {row.errors.map(error => <div key={error}>{error}</div>)}</details>}
     </div>)}
     <details><summary>Artifacts ({files.length})</summary>
       {files.map(({ id, file }) => <div key={id + file.name}>
@@ -173,7 +187,6 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
       <a className="underline" target="_blank" rel="noreferrer"
         href={"http://127.0.0.1:3002/d/popot-resources/popot-e28094-cluster-and-sandbox-resources?" + params}>Grafana</a>
     </div>
-    <div role="status">{card.requestFailed ? "Continuation failed. Check AX before retrying."
-      : card.continuedBy ? "Continued in run " + card.continuedBy : card.pending ? "Starting continuation…" : notice}</div>
+    <output>{statusText(card, notice)}</output>
   </section>;
 }

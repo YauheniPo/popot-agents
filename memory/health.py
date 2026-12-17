@@ -10,6 +10,7 @@ import time
 
 
 HELD = {'stale', 'disputed', 'archived'}
+BEGIN_IMMEDIATE = 'BEGIN IMMEDIATE'
 
 
 def reviewable(info):
@@ -134,34 +135,34 @@ class HealthStore:
                          (*scope, signature, status, reason, replacement, action, int(time.time())))
         db.execute('INSERT OR REPLACE INTO current VALUES(?,?,?,?)', (*scope, row.lastrowid))
 
+    def _scan_doc(self, db, owner, dataset, previous, classified, old, status, reason, replacement):
+        key = classified['id']
+        digest = hashlib.sha256(classified['text'].encode()).hexdigest()
+        if old and old['signature'].startswith(digest + '.'):
+            if old['status'] == 'archived' or old['action'] == 'hold':
+                return
+            if status == 'active' and (old['status'] in {'corrected', 'verified'}
+                                       or old['reason'] == 'Source requires confirmation'):
+                status, reason = 'disputed', 'Source requires confirmation'
+        signature = digest + '.' + hashlib.sha256(json.dumps([status, reason, replacement]).encode()).hexdigest()
+        if old and old['signature'] == signature:
+            return
+        self._append(db, owner, dataset, key, signature, status, reason, replacement, 'scan')
+
     def scan(self, owner, dataset, project, documents, conflicts=None, sources=None):
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             previous = self._current(db, owner, dataset)
             evidence = (sources or {}) if project in self.local_projects else {}
             for doc, status, reason, replacement in classify(documents, conflicts or {}, evidence):
-                key = doc['id']
-                old = previous.pop(key, None)
-                digest = hashlib.sha256(doc['text'].encode()).hexdigest()
-                if old and old['signature'].startswith(digest + '.'):
-                    if old['status'] == 'archived' or old['action'] == 'hold':
-                        continue
-                    if status == 'active' and (old['status'] in {'corrected', 'verified'}
-                                               or old['reason'] == 'Source requires confirmation'):
-                        status, reason = 'disputed', 'Source requires confirmation'
-                signature = digest + '.' + hashlib.sha256(json.dumps([status, reason, replacement]).encode()).hexdigest()
-                if old and old['signature'] == signature:
-                    continue
-                self._append(db, owner, dataset, key, signature, status, reason, replacement, 'scan')
+                old = previous.pop(doc['id'], None)
+                self._scan_doc(db, owner, dataset, previous, doc, old, status, reason, replacement)
             for key in previous:
                 db.execute('DELETE FROM current WHERE owner=? AND dataset=? AND document=?', (owner, dataset, key))
             rows = self._current(db, owner, dataset)
-        items = []
-        for doc in documents:
-            row = rows[doc['id']]
-            if row['status'] != 'active':
-                items.append({'id': doc['id'], 'text': doc['text'][:600],
-                              **{k: row[k] for k in ('revision','status','reason','replacement','action','at')}})
+        items = [{'id': doc['id'], 'text': doc['text'][:600],
+                  **{k: rows[doc['id']][k] for k in ('revision','status','reason','replacement','action','at')}}
+                 for doc in documents if rows[doc['id']]['status'] != 'active']
         return {'dataset': dataset, 'project': project, 'items': items,
                 'counts': dict(Counter(r['status'] for r in rows.values()))}
 
@@ -174,7 +175,7 @@ class HealthStore:
 
     def decide(self, owner, dataset, doc, revision, action):
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             row = self._current(db, owner, dataset).get(doc)
             if not row or row['revision'] != revision:
                 raise ValueError('Review changed. Refresh first.')
@@ -264,7 +265,7 @@ class HealthStore:
     def inventory(self, owner, snapshot, notes, links):
         """Commit a complete owner snapshot. The first observation is a baseline."""
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             old = db.execute('SELECT * FROM inventory WHERE owner=?', (owner,)).fetchone()
             previous = json.loads(old['snapshot']) if old else snapshot
             missing = {tuple(key) for key in json.loads(old['missing'])} if old else set()
@@ -325,7 +326,7 @@ class HealthStore:
         # cause an unsolicited review of their full history.
         with self.db() as db:
             scope = (owner, dataset)
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             version = db.execute("SELECT max(revision) FROM events WHERE owner=? AND dataset=? AND action='scan'",
                                  scope).fetchone()[0]
             if not version:
@@ -353,7 +354,7 @@ class HealthStore:
     def reserve_review(self, now):
         """One vendor conflict prompt per rolling day, including retries and restarts."""
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             if db.execute('SELECT 1 FROM budget WHERE last_call>?', (now - 86400,)).fetchone():
                 return False
             db.execute('DELETE FROM budget')
