@@ -26,6 +26,8 @@ describe('Linked knowledge', () => {
     assert.deepEqual(result[0].summaries, ['Extracted summary']);
     assert.equal(linkedKnowledge('e', compact)[0].text, '');
     assert.deepEqual(linkedKnowledge('e', null, detailed), []);
+    const sparse = { nodes: nodes.filter(node => node.id !== 'unrelated'), links };
+    assert.equal(linkedKnowledge('e', compact, sparse).length, 1);
   });
 
   test('follows entity -> containing chunk -> source document, once, without semantic expansion', () => {

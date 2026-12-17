@@ -113,6 +113,7 @@ test('memory read and write report actual outcomes independently of session stat
   assert.equal(saved.memoryRead, 'No matches');
   assert.equal(saved.memoryWrite, '2 notes accepted · indexing unverified');
   assert.equal(info([{...recall, chunks: 0, recall_outcome: 'warming_up'}], {}).memoryRead, 'Index warming up');
+  assert.equal(info([{...recall, chunks: 0, recall_outcome: 'useful'}], {}).memoryRead, 'Recall succeeded · count unknown');
   assert.equal(info([], {memories_saved: 0}).memoryWrite, '0 saved');
   assert.equal(info([], {memory_errors: ['cognee.recall']}).memoryRead, 'Recall failed');
   assert.equal(info([{name:'memory.capture',status:'error',phase:'save'}],
@@ -138,6 +139,7 @@ test('live memory distinguishes a request, a pending write and indexing of that 
   assert.equal(memoryActivity({...accepted, document:'id', indexed:true}, null).write, '1 note saved and indexed');
   assert.match(memoryActivity({...accepted, document:'id', indexed:false}, null).write, /saved.*unconfirmed/);
   assert.match(memoryActivity({...saving, active:false}, null).write, /unconfirmed/);
+  assert.equal(memoryActivity({...saving, active:false}, {memoryWrite:'Summary failed'}).write, 'Summary failed');
   assert.equal(memoryActivity(null, {memoryRead:'8 chunks retrieved',memoryWrite:'Summary failed'}).write, 'Summary failed');
 });
 
