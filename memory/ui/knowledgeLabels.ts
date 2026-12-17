@@ -28,8 +28,14 @@ export function activeGraph<T extends { nodes: Node[]; links: Link[] }>(graph: T
     if (edge.relation === "contains") (hidden.has(edge.source) ? removed : kept).add(edge.target);
   }
   for (const id of removed) if (!kept.has(id)) hidden.add(id);
-  return { ...graph, nodes: graph.nodes.filter(node => !hidden.has(node.id)),
-    links: graph.links.filter(edge => !hidden.has(edge.source) && !hidden.has(edge.target)) };
+  const links = graph.links.filter(edge => !hidden.has(edge.source) && !hidden.has(edge.target));
+  const connected = new Set(links.flatMap(edge => [edge.source, edge.target]));
+  for (const edge of graph.links) {
+    if (edge.relation === 'belongs_to_set' && hidden.has(edge.source) && !connected.has(edge.target)) {
+      hidden.add(edge.target);
+    }
+  }
+  return { ...graph, nodes: graph.nodes.filter(node => !hidden.has(node.id)), links };
 }
 
 function metadata(node?: Node): Record<string, unknown> {

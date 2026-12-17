@@ -58,3 +58,13 @@ assert.deepEqual(visible.nodes.map(n => n.id), ['new', 'shared', 'active']);
 assert.equal(visible.links.length, 2);
 assert.equal(sample.nodes.length, 8);
 assert.equal(activeGraph(sample, []), sample);
+
+const sets = {
+  nodes: [...sample.nodes, ...['unused', 'common', 'independent'].map(id => ({ id, type: 'NodeSet' }))],
+  links: [...sample.links,
+    {source: 'exclusive', target: 'unused', relation: 'belongs_to_set'},
+    {source: 'frag', target: 'common', relation: 'belongs_to_set'},
+    {source: 'active', target: 'common', relation: 'belongs_to_set'}],
+};
+assert.deepEqual(activeGraph(sets, ['old']).nodes.map(n => n.id),
+  ['new', 'shared', 'active', 'common', 'independent']);

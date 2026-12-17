@@ -27,7 +27,7 @@ from cognee.modules.search.types import SearchType
 from cognee.modules.users.methods import get_authenticated_user, get_default_user
 from cognee.modules.users.models import User
 
-from health import HealthStore
+from health import HELD, HealthStore
 from retrieval import MultilingualRanker, context_factor, graph_sources, retrieve
 from session_api import _local_dashboard, metrics
 
@@ -361,8 +361,9 @@ def install(app):
         if not ds:
             raise HTTPException(404, 'Unknown project')
         sources = {}
-        await scan_dataset(user, ds, sources=sources)
-        params = {'query_text': payload.query, 'dataset_ids': [ds.id], 'user': user, 'top_k': payload.top_k + 12}
+        report = await scan_dataset(user, ds, sources=sources)
+        held = sum(report['counts'].get(status, 0) for status in HELD)
+        params = {'query_text': payload.query, 'dataset_ids': [ds.id], 'user': user}
         now = datetime.now(timezone.utc)
         weights = store.weights(str(user.id), str(ds.id))
         for source in sources.values():
@@ -370,18 +371,19 @@ def install(app):
             digest = hashlib.sha256(source['text'].encode()).hexdigest()
             weights[digest] = weights.get(digest, 1) * context_factor(record, payload.role, payload.query, now)
 
-        async def chunks(kind=SearchType.CHUNKS):
-            hits = jsonable_encoder(await recall(query_type=kind, **params))
+        async def chunks(window, kind=SearchType.CHUNKS):
+            hits = jsonable_encoder(await recall(query_type=kind, top_k=window, **params))
             return [hit for hit in hits if hit.get('dataset_id') == str(ds.id)
                     or hit.get('status') == 'memory_warming_up']
 
-        async def graph():
+        async def graph(window):
             result = await recall(query_type=SearchType.GRAPH_COMPLETION, only_context=True,
-                                  include_references=True, **params)
+                                  include_references=True, top_k=window, **params)
             return graph_sources(jsonable_encoder(result), str(ds.id), sources)
 
         def allowed(hits):
             kept = store.filter(str(user.id), str(ds.id), hits)
+            metrics.candidates(len(hits), len(kept))
             stats['filtered'] += len(hits) - len(kept)
             return kept
 
@@ -402,9 +404,9 @@ def install(app):
             result = await retrieve(payload.search_type, payload.top_k, chunks, graph, allowed,
                                     timeout=min(remaining * 0.9, 12), observe=metrics.channel,
                                     rerank=rerank if multilingual else None,
-                                    lexical=lambda: chunks(SearchType.CHUNKS_LEXICAL),
+                                    lexical=lambda window: chunks(window, SearchType.CHUNKS_LEXICAL), held=held,
                                     adjust=adjust if payload.search_type == 'HYBRID' else None,
-                                    weights=weights)
+                                    weights=weights, query=payload.query, sources=sources.values())
         except RuntimeError as exc:
             raise HTTPException(503, 'Memory search unavailable') from exc
         return result if payload.details else result['hits']

@@ -9,6 +9,25 @@ from datetime import datetime, timedelta, timezone
 from threading import Lock
 
 
+_PULL_REQUEST = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/\d+\b', re.I | re.ASCII)
+_MAX_WINDOW = 256
+
+
+def _reference_hits(query, sources):
+    """Match complete GitHub PR URLs in attributable records from this dataset."""
+    targets = {url.lower() for url in _PULL_REQUEST.findall(query)}
+    if not targets:
+        return []
+    matches = []
+    for source in sources:
+        record = source['raw']['external_metadata']['popot_memory']['record']
+        refs = record.get('references')
+        if isinstance(refs, list) and any(url.lower() in targets for ref in refs
+                                          if isinstance(ref, str) for url in _PULL_REQUEST.findall(ref)):
+            matches.append(source)
+    return matches
+
+
 def graph_sources(results, dataset, documents):
     sources = {}
     for hit in results:
@@ -98,21 +117,57 @@ def context_factor(record, role, query, now):
     return factor
 
 
+def _distinct(hits):
+    unique = {}
+    for hit in hits:
+        text = (hit.get('text') or '').strip()
+        if text or hit.get('status') == 'memory_warming_up':
+            unique.setdefault(text, hit)
+    return list(unique.values())
+
+
+async def _channel_search(name, fetch, filter_hits, limit, held, timeout):
+    # Cognee limits raw passages or edges. Cover known exclusions in the first
+    # request, then widen for multi-chunk documents inside the same budget.
+    start = time.monotonic()
+    target = limit + 12
+    window = min(_MAX_WINDOW, target + held)
+    eligible = []
+    while True:
+        remaining = timeout - (time.monotonic() - start)
+        hits, error, _ = await _search(name, lambda size=window: fetch(size), remaining)
+        if error:
+            break
+        eligible = _distinct(filter_hits(hits))
+        # Many edges can resolve to the same document, even on a full page.
+        more = len(eligible) < len(hits) if name == 'graph' else len(hits) >= window
+        if len(eligible) >= limit or not more or window == _MAX_WINDOW:
+            break
+        window = min(_MAX_WINDOW, window * 2)
+    return eligible[:target], error, time.monotonic() - start
+
+
 async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,
-                   rerank=None, lexical=None, adjust=None):
+                   rerank=None, lexical=None, adjust=None, held=0, query='', sources=()):
     deadline = time.monotonic() + timeout
     channels = {'CHUNKS': [('chunks', chunks)], 'GRAPH_COMPLETION': [('graph', graph)],
                 'HYBRID': [('chunks', chunks), ('graph', graph)]}[mode]
     if mode == 'HYBRID' and lexical:
         channels.append(('lexical', lexical))
-    results = await asyncio.gather(*(_search(name, fetch, timeout) for name, fetch in channels))
+    results = await asyncio.gather(*(_channel_search(name, fetch, filter_hits, limit, held, timeout)
+                                     for name, fetch in channels))
     # Reciprocal rank fusion. The short lists have incompatible raw scores.
     # Preserve chunk order on ties and count each text only once per channel.
     candidates, scores = {}, {}
     warming = fallback = None
+    referenced = set()
     for (name, _), (hits, error, elapsed) in zip(channels, results):
+        if name == 'lexical':
+            matches = _distinct(filter_hits(_reference_hits(query, sources)))[:limit]
+            referenced = {hit['text'].strip() for hit in matches}
+            hits = matches + hits
         seen = set()
-        for hit in filter_hits(hits):
+        for hit in hits:
             if hit.get('source') == 'system':
                 if hit.get('status') == 'memory_warming_up':
                     warming = hit
@@ -132,7 +187,7 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, obser
             observe(name, elapsed, len(seen), bool(error))
         if mode == 'HYBRID' and not seen and (error or (name != 'lexical' and not fallback)):
             fallback = error or name + '_empty'
-    if all(error for _, error, _ in results):
+    if not scores and all(error for _, error, _ in results):
         raise RuntimeError('No memory search completed')
     if adjust and scores:
         factors, error, elapsed = await _search('index', lambda: adjust(candidates),
@@ -153,6 +208,9 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, obser
     if weights:
         for text in scores:
             scores[text] *= weights.get(hashlib.sha256(text.encode()).hexdigest(), 1)
+    for text in referenced:
+        if text in scores:
+            scores[text] *= 2
     ranked = sorted(scores, key=scores.get, reverse=True)
     selected = [candidates[key] for key in ranked[:limit]]
     if not selected and warming:

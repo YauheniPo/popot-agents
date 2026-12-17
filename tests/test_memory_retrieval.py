@@ -190,3 +190,74 @@ def test_index_reorders_only_eligible_results_and_outages_leave_fusion_intact():
     assert set(adjust.await_args.args[0]) == {'one', 'two'}
     adjust.side_effect = TimeoutError()
     assert search() == 'one'
+
+
+def test_archived_prefix_does_not_consume_the_candidate_window(tmp_path):
+    from memory.health import HealthStore
+
+    store = HealthStore(tmp_path / 'ledger')
+    docs = [{'id': key, 'text': key, 'record': {}} for key in ('old', 'a', 'b')]
+    store.scan('user', 'ds', 'app', docs)
+    store.decide('user', 'ds', 'old', store.history('user', 'ds', 'old')[0]['revision'], 'archive')
+    hits = [chunk('old', str(i)) for i in range(25)] + [chunk('a', 'one'), chunk('b', 'two')]
+
+    async def fetch(top_k=14):
+        return hits[:top_k]
+
+    result = asyncio.run(retrieve('CHUNKS', 2, fetch, None, lambda h: store.filter('user', 'ds', h)))
+    assert [h['text'] for h in result['hits']] == ['one', 'two']
+
+
+def test_hybrid_finds_exact_pull_request_in_local_metadata_even_outside_bm25():
+    url = 'https://github.com/Team/App/pull/101'
+
+    def source(doc, ref):
+        hit = chunk(doc, doc)
+        hit['raw']['external_metadata'] = {'popot_memory': {'record': {'references': [ref]}}}
+        return hit
+
+    docs = [source('foreign', url.replace('App', 'Other')), source('near', url + '1'),
+            source('archived', url), source('match', url.lower())]
+    generic = [chunk('other', 'general advice')]
+    result = asyncio.run(retrieve('HYBRID', 2, AsyncMock(return_value=generic),
+        AsyncMock(return_value=[]), lambda hits: [h for h in hits if h['text'] != 'archived'],
+        lexical=AsyncMock(return_value=[]), query=f'Проверь {url}/files', sources=docs))
+    assert [h['text'] for h in result['hits']] == ['match', 'general advice']
+
+
+def test_graph_replenishes_filtered_evidence_even_when_edges_share_documents():
+    async def graph(top_k=13):
+        hits = [chunk('old', 'archived')]
+        if top_k >= 200:
+            hits.append(chunk('a', 'active'))
+        return hits
+
+    result = asyncio.run(retrieve('GRAPH_COMPLETION', 1, None, graph,
+                                 lambda hits: [h for h in hits if h['text'] != 'archived'], held=119))
+    assert [h['text'] for h in result['hits']] == ['active']
+
+
+def test_expansion_is_bounded_and_timeout_keeps_eligible_passages():
+    hits = [chunk('a', 'first')] + [chunk('held', 'old')] * 300
+
+    def allowed(rows):
+        return [r for r in rows if r['text'] != 'old']
+
+    async def timeout_on_expansion(top_k):
+        if top_k > 14:
+            raise TimeoutError
+        return hits[:top_k]
+
+    result = asyncio.run(retrieve('CHUNKS', 2, timeout_on_expansion, None, allowed))
+    assert [h['text'] for h in result['hits']] == ['first']
+    fetch = AsyncMock(side_effect=lambda size: hits[:size])
+    result = asyncio.run(retrieve('CHUNKS', 2, fetch, None, allowed, held=1000))
+    assert [h['text'] for h in result['hits']] == ['first']
+    fetch.assert_awaited_once_with(256)
+
+
+def test_duplicate_text_cannot_crowd_out_distinct_passages():
+    hits = [chunk(str(i), 'repeated') for i in range(20)] + [chunk('last', 'distinct')]
+    fetch = AsyncMock(side_effect=lambda size: hits[:size])
+    result = asyncio.run(retrieve('CHUNKS', 2, fetch, None, list))
+    assert [h['text'] for h in result['hits']] == ['repeated', 'distinct']

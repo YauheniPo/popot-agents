@@ -30,6 +30,7 @@ carry the native `ax_memory` source. Existing AX notes are labeled from their
 metadata. Untagged graph nodes display their type when available. These fallback
 labels do not modify stored provenance or affect retrieval. The canvas hides
 archived documents and their exclusive fragments, summaries and entities.
+It also hides sets that lose their last connection through archival.
 Use Undo decision in Memory Health to restore them and refresh the graph.
 The graph is initially empty; it appears after the first memory has finished
 indexing. Dataset processing status distinguishes queued work from a finished
@@ -180,11 +181,20 @@ mode for one query. All modes keep the same project and review scope.
   whose reconstructed text matches the stored content hash. Other documents
   can still appear in passage search.
 - **HYBRID** (default) runs passage, graph and lexical BM25 searches concurrently.
-  BM25 can find exact tool names, error codes and symbols. Memory Health checks
+  BM25 can find exact tool names, error codes and symbols. The lexical channel
+  also checks full GitHub pull request URLs against attributable AX references
+  in the selected dataset. An exact owner, repository and PR number match
+  doubles the final score of the eligible passage. Memory Health checks
   every result before identical trimmed text is merged. Each channel contributes
   `1 / (1 + rank)` once per text with ranks starting at 1. Passage order breaks
   ties unless the multilingual pass runs. The inspector retains the original
   passage score separately from the combined rank.
+
+Cognee applies its limit to raw passages or graph edges. AX requests 12 extra
+candidates plus one per held document, then filters and deduplicates before
+ranking. If too few remain and the channel can have more results, AX doubles
+the window up to 256 within the original deadline. A failed expansion keeps
+the previous eligible results. The requested final result limit is unchanged.
 
 Hybrid recall also consults the dataset's Global Context Index and Truth
 Subspace for up to two seconds inside the deadline. A matching document gets
@@ -240,7 +250,10 @@ The [memory dashboard](http://127.0.0.1:3002/d/popot-memory/agent-memory-quality
 shows the retrieval channels for manual and automatic searches. Comparisons by mode
 use finished AX turns with automatic recall in the last hour. Tokens and
 repeated error messages refer to the whole turn. A mode with no observations
-has no average. A hit or successful turn alone cannot establish causal benefit.
+has no average. The exclusion ratio counts each candidate review, including
+repeated candidates during expansion. Request counts distinguish selected
+context actually sent to the model from requests without it. Neither metric
+establishes that a particular fact influenced the answer.
 For a controlled comparison see [synthetic evaluation](../evals/README.md#качество-поиска-в-памяти).
 
 The adapter sends statement text as the document and stores the original record
