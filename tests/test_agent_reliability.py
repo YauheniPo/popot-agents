@@ -814,6 +814,47 @@ class AgentReliabilityTests(unittest.TestCase):
                     self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
                     self.assertTrue(state['failed_delegations'][0][1]['resumable'])
 
+    def test_repeated_denied_shell_allows_explicit_replacement_of_non_resumable_child(self):
+        from unittest.mock import Mock
+
+        old, new = 'a' * 16, 'b' * 16
+        denied = {'tool_calls': [{'id': 'denied', 'function': {
+            'name': 'bash', 'arguments': '{}'}}]}
+        replacement = self.delegate_call()
+        replacement['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'qa_engineer', 'task': 'Verify previous effects, then run remaining checks',
+            'replaces_session_id': old})
+        failed = {'sessionId': old, 'role': 'qa_engineer', 'state': 'TASK_STATE_FAILED',
+                  'resumable': False, 'answer': 'Worker unavailable',
+                  'outcome': {'status': 'failed', 'evidence': ['check logs retained'],
+                              'remaining_work': ['check current head'], 'errors': []}}
+        done = {'sessionId': new, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                'answer': 'Verified', 'outcome': {'status': 'completed', 'evidence': ['verified current head'],
+                                                'remaining_work': [], 'errors': []}}
+        for correction in (replacement, self.delegate_call(), denied):
+            with self.subTest(correction=correction):
+                delegate = Mock(side_effect=[json.dumps(failed), json.dumps(done)])
+                replies = [self.delegate_call(), denied, denied, correction]
+                if correction is replacement:
+                    replies.append(self.result())
+                with patch('popot_agents.worker.http_harness.execute_tool') as execute:
+                    _, state, bodies = self.run_sequence(replies, delegate=delegate,
+                        use_pi=correction is replacement, env={'PATH': os.environ['PATH']})
+                execute.assert_not_called()
+                self.assertEqual(len(bodies[3]['tools']), 1)
+                schema = bodies[3]['tools'][0]['function']
+                self.assertEqual(schema['name'], 'delegate_task')
+                self.assertIn('replaces_session_id', schema['parameters']['required'])
+                self.assertNotIn('session_id', schema['parameters']['properties'])
+                self.assertEqual(schema['parameters']['properties']['replaces_session_id']['enum'], [old])
+                if correction is replacement:
+                    self.assertEqual(delegate.call_count, 2)
+                    self.assertIn('check logs retained', delegate.call_args.args[0]['task'])
+                    self.assertEqual(state['outcome']['status'], 'completed')
+                else:
+                    delegate.assert_called_once()
+                    self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
+
     def test_unavailable_tool_repetition_keeps_bounded_guard_and_never_executes(self):
         denied = {'tool_calls': [{'id': 'denied', 'function': {
             'name': 'bash', 'arguments': '{"command":"touch forbidden"}'}}]}
@@ -859,6 +900,8 @@ class AgentReliabilityTests(unittest.TestCase):
                 delegate.assert_called_once()
                 correction = json.loads(bodies[1]['messages'][-1]['content'])
                 self.assertIn('Omit session_id', correction['error'])
+                self.assertEqual(correction['code'], 'invalid_child_session')
+                self.assertFalse(correction['executed'])
                 self.assertEqual(state['failed_delegations'], [])
                 self.assertEqual(state['outcome']['status'], 'completed')
 
@@ -883,11 +926,60 @@ class AgentReliabilityTests(unittest.TestCase):
         arguments = json.loads(call['tool_calls'][0]['function']['arguments'])
         call['tool_calls'][0]['function']['arguments'] = json.dumps({**arguments, 'session_id': 'a' * 16})
         delegate = Mock(side_effect=AssertionError('Wrong-role continuation must not be submitted'))
-        _, state, bodies = self.run_sequence([call, self.result()], delegate=delegate, state=state)
+        _, state, bodies = self.run_sequence([call, self.result()], delegate=delegate, state=state,
+                                             delegation_roles=('qa_engineer', 'backend_engineer'))
         delegate.assert_not_called()
         correction = json.loads(bodies[-1]['messages'][-1]['content'])
         self.assertIn('selected role', correction['error'])
         self.assertEqual(state['failed_delegations'], [])
+        initial, retry = [next(t['function']['parameters']['properties'] for t in body['tools']
+                              if t['function']['name'] == 'delegate_task') for body in bodies]
+        self.assertEqual(initial['session_id']['enum'], ['a' * 16])
+        self.assertEqual(retry['role']['enum'], ['qa_engineer'])
+        self.assertNotIn('session_id', retry)
+
+    def test_wrong_role_session_id_leads_to_an_explicit_replacement(self):
+        from unittest.mock import Mock
+
+        review, old, new = 'a' * 16, 'b' * 16, 'c' * 16
+        state = {'messages': [{'role': 'user', 'content': 'Verify the requested work'}],
+                 'outcome': {'status': 'partial'},
+                 'completed_delegations': {review: {'sessionId': review, 'role': 'code_reviewer',
+                     'stage': 'pr_readiness', 'outcome': {'status': 'completed', 'evidence': ['PR assessed']}}},
+                 'failed_delegations': [[['backend_engineer', 'Run the required tests'], {
+                     'session_id': old, 'role': 'backend_engineer', 'resumable': False,
+                     'continuation_unavailable': True, 'status': 'blocked',
+                     'error': 'Saved sandbox unavailable', 'outcome': {'evidence': ['saved test logs']}}]]}
+        invalid = self.delegate_call()
+        invalid['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'backend_engineer', 'task': 'Run the remaining tests', 'session_id': review})
+        replacement = self.delegate_call()
+        replacement['tool_calls'][0]['function']['arguments'] = json.dumps({
+            'role': 'backend_engineer', 'task': 'Inspect saved logs and run the remaining tests',
+            'replaces_session_id': old})
+        delegate = Mock(return_value=json.dumps({'sessionId': new, 'role': 'backend_engineer',
+            'state': 'TASK_STATE_COMPLETED', 'answer': 'Tests passed',
+            'outcome': {'status': 'completed', 'evidence': ['tests passed'], 'remaining_work': [], 'errors': []}}))
+
+        _, state, bodies = self.run_sequence([invalid, replacement, self.result(
+            'partial', remaining=['Independent verification remains'])], delegate=delegate, state=state,
+            delegation_roles=('backend_engineer', 'code_reviewer'), use_pi=True,
+            env={'PATH': os.environ['PATH']})
+
+        delegate.assert_called_once()
+        self.assertIn('saved test logs', delegate.call_args.args[0]['task'])
+        self.assertNotIn('session_id', delegate.call_args.args[0])
+        self.assertEqual(state['failed_delegations'], [])
+        self.assertEqual(state['outcome']['reason'], 'agent_reported')
+        self.assertIn(review, state['completed_delegations'])
+        initial, retry = [next(t['function']['parameters']['properties'] for t in body['tools']
+                              if t['function']['name'] == 'delegate_task') for body in bodies[:2]]
+        self.assertNotIn('session_id', initial)
+        self.assertNotIn('session_id', retry)
+        self.assertEqual(retry['replaces_session_id']['enum'], [old])
+        error = json.loads(bodies[1]['messages'][-1]['content'])
+        self.assertFalse(error['executed'])
+        self.assertEqual(error['required_arguments'], {'role': 'backend_engineer', 'replaces_session_id': old})
 
     @staticmethod
     def write_call(index):
@@ -970,6 +1062,22 @@ class AgentReliabilityTests(unittest.TestCase):
             _, state, bodies = self.run_sequence(replies, role={'tools': ['bash'], 'mcpServers': {'github': {}}})
         self.assertEqual(bodies[-1]['tool_choice'], 'none')
         self.assertEqual(state['outcome']['reason'], 'repeated_read_loop')
+
+    def test_saved_shell_output_paths_do_not_hide_repeated_inspections(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from popot_agents import tools
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(tools, 'WORKSPACE_ROOT', Path(temp)):
+            subprocess.run(['git', 'init', '-q', temp], check=True)
+            calls = [{'tool_calls': [{'id': str(n), 'function': {
+                'name': 'bash', 'arguments': '{"command":"git status --short --untracked-files=no"}'}}]} for n in range(4)]
+            _, state, bodies = self.run_sequence([*calls, self.result('partial', remaining=['Edit source'])],
+                                                  role={'tools': ['bash']})
+            self.assertEqual(len(list((Path(temp) / '.tool-results').glob('*.txt'))), 4)
+            self.assertEqual(state['outcome']['reason'], 'repeated_read_loop')
+            self.assertEqual(bodies[-1]['tool_choice'], 'none')
 
     def test_bash_inspection_detection_preserves_commands_with_side_effects(self):
         from popot_agents.worker.http_harness import _shell_inspection_key
@@ -1238,11 +1346,12 @@ class AgentReliabilityTests(unittest.TestCase):
             role={'name': 'code_reviewer', '_workflow_coordinator': True, 'tools': []})
         self.assertEqual(json.dumps(state['outcome']).count('Missing regression test'), 1)
 
-    def run_sequence(self, replies, *, delegate=None, clock=None, timeout=TEST_TURN_SECONDS, role=None, state=None, env=None, run_context=None):
+    def run_sequence(self, replies, *, delegate=None, clock=None, timeout=TEST_TURN_SECONDS, role=None, state=None,
+                     env=None, run_context=None, delegation_roles=('qa_engineer',), use_pi=False):
         from ax_local.worker.delegation import make_tools
         bodies = []
         tools = make_tools({'AX_DELEGATION_URL': 'http://fake', 'AX_DELEGATION_TOKEN': 'test',
-                            'AX_DELEGATION_ROLES': '["qa_engineer"]'}) if delegate else {}
+                            'AX_DELEGATION_ROLES': json.dumps(delegation_roles)}) if delegate else {}
         if delegate:
             tools['delegate_task']['call'] = delegate
         state = {} if state is None else state
@@ -1264,7 +1373,7 @@ class AgentReliabilityTests(unittest.TestCase):
              patch('popot_agents.worker.http_harness.request.urlopen', side_effect=response), \
              redirect_stderr(io.StringIO()):
             answer = run_http('Verify the requested work', role or {'tools': ['calculate']},
-                              extra_tools=tools, state=state, run_context=run_context)
+                              extra_tools=tools, state=state, run_context=run_context, use_pi=use_pi)
         return answer, state, bodies
 
     @staticmethod

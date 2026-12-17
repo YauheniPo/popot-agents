@@ -279,14 +279,19 @@ operations; standard session listing/detail routes remain upstream. It uses
 Cognee's SQLite cache in the persistent system volume, with the upstream
 seven-day default trace TTL. Session aggregate rows survive trace expiry.
 Journal failures are logged and do not discard a successful task result.
-Session status describes the execution of one turn, not completion of the whole
-workflow or the health of the memory service. A saved checkpoint or child wait
-without task errors closes the turn as `completed`; the lifecycle trace keeps
-`outcome=partial` and its `reason` (for example `child_pending`). Model/execution
-failures remain `failed` and include bounded, redacted `errors`. The same trace
-records `memory_status` (`available`, `degraded`, or `unused`) and `memory_errors`
-separately. Recall and capture failures include their exception type in tool
-metadata; a memory outage does not overwrite a successful task outcome.
+Session status describes the execution of one turn. Saving a checkpoint at the
+work limit (`work_budget_exhausted`) or while waiting for a child (`child_pending`)
+closes a partial turn as `completed`. Open findings remain in its AX errors.
+Blocked tasks and execution failures close as `failed`. Open a session to see
+the AX outcome, stop reason, and memory status (`available`, `degraded`, or
+`unused`). The detail view shows recorded memory errors with their exception
+type and capture phase when available. It lists bounded, redacted AX errors
+separately. Missing lifecycle details appear as `Not recorded`.
+For a failed AX turn, the authenticated local service user can open provider diagnostics.
+Cognee uses its server-side Phoenix viewer key to find the trace for that agent during
+the recorded turn. Counts and roles cover model failures across that trace. DNS errors
+and closed connections appear separately. A recorded HTTP 502 with no transport
+details displays an unknown cause. Historical turns can use traces already in Phoenix.
 An already recorded tool failure is not counted again by the terminal trace.
 Repeated terminal events leave usage and traces unchanged. Existing history is
 not reclassified: older records may still label checkpoints as failures.
@@ -298,9 +303,12 @@ The SDK dashboard counts failed traces, including a failed tool batch, rather
 than individual failed tools; individual outcomes remain in `tool_batches`.
 Lifecycle failures include a redacted error message and the start/finish phase.
 
-Optional memory summary requests are capped by `x-agent.timeouts.memory_summary_seconds`
-(in `memory/config.json`)
-(default 240 seconds per attempt, subject to remaining turn time and the capture margin).
-This allows for slower model fallback responses during extraction. Capture failures record `phase=summary` or `phase=save` and
-the exception type in `memory.capture`, so model extraction timeouts are distinguishable
-from writes to Cognee. They remain separate from the main task outcome.
+Each optional summary request is capped by `x-agent.timeouts.memory_summary_seconds`
+in `memory/config.json` (default 240 seconds). A reset, timeout, incomplete read,
+or HTTP 429, 502, 503 or 504 allows one transport retry per generation attempt.
+All requests share the remaining turn time after reserving the capture margin.
+The worker honors a provider's `Retry-After` on 429 and 503 and skips the retry
+if it would exceed the deadline. The retry repeats only summary generation.
+A failed capture records `summary` or `save` and its exception type in the
+session journal, even when the tool history is full. For HTTP failures the AX
+`memory_capture_failed` event also records the status code.

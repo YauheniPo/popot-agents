@@ -57,6 +57,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip==26.3
           python -m pip install --group ci
+          npm ci --prefix popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
       - name: Python and AX tests with coverage
         id: python-tests
         run: python -m coverage run -m pytest --junitxml=reports/python.xml

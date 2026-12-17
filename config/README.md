@@ -13,7 +13,7 @@
 | [roles/](roles/) | Роли, инструкции, инструменты, память, делегирование, Harness² и бюджеты выполнения |
 | [prompts/](prompts/) | Markdown-шаблоны общих инструкций: делегирование, ревью, отчёт, память, Harness2, skills и Holmes |
 | [runtime.json](runtime.json) | Роль MCP по умолчанию (`mcp.default_role`), лимиты координации (`workflow`), общие таймауты, ограничения сообщений/инструментов и доказательств, разрешённые имена env |
-| [../ax_local/config.json](../ax_local/config.json) | Контекст kind, namespace/workers, ресурсы AX Task, прокси и backend сессий |
+| [../ax_local/config.json](../ax_local/config.json) | Контекст kind, namespace/workers, ресурсы AX Task, глобальный режим инструментов `tool_mode`, прокси и backend сессий |
 | [../evals/config.json](../evals/config.json) | Phoenix, общие настройки и варианты `x-evals`; `x-tracing`: постоянный проект трейсов AX, endpoint, очередь и повторы доставки |
 | [../memory/config.json](../memory/config.json) | Сервисы Cognee, UI и шлюза; `x-agent`: recall/capture, summary, журнал и таймауты памяти |
 | [../pyproject.toml](../pyproject.toml) | Версии образов и зависимостей, включая Phoenix, OmniRoute, Cognee, Holmes, Grafana и kube-state-metrics |
@@ -25,17 +25,29 @@
 [Схема ролей](roles/index.html) показывает обязанности, инструменты, навыки и
 разрешённые связи делегирования. Откройте HTML в браузере и выберите роль.
 
+Глобальная настройка `tool_mode` в [ax_local/config.json](../ax_local/config.json)
+применяется при создании каждого AX worker, включая дочерние роли, задачи cron
+и сессии, которые создают воркер заново по сохранённой истории.
+
+- `true` использует список `tools` роли. Это значение по умолчанию.
+- `false` добавляет все встроенные локальные инструменты, допустимые
+  разрешениями роли на рабочий каталог и shell.
+
+Доступ к MCP, сетевые инструменты, права публикации и делегирование определяются
+прежними настройками ролей. Изолированные прогоны Harness² используют собственный
+набор инструментов, а evals выбирают режим через `--tool-mode`. Для применения
+настройки пересоберите и перезапустите AX API.
+
 В `.env.example` заданы `AX_PRIMARY_PROFILE=omniroute_free` и `OMNIROUTE_FREE_MODEL=ax-free`.
 Все новые сессии, делегирования и задачи cron используют это комбо. Порядок
-маршрутов — Sophea Qwen4 35B A3B, NVIDIA Nemotron 3.5 Super VL,
-OpenRouter Particle 1, NVIDIA Nemotron 3.5 Lightning.
+маршрутов — Muse Ember 1.1 и Nemotron 3 Ultra через OpenRouter, затем Nemotron
+3.5 Lightning напрямую через NVIDIA.
 Пустое значение `AX_PRIMARY_PROFILE` возвращает выбор профиля по полю `agent` роли.
 Сохранённые чаты продолжают использовать прежний профиль, пока настроены его
 модель и ключ.
 
-Для первого маршрута `ax-free` и варианта evals нужен `SOPHEA_API_KEY` в `.env`.
-Модель `sophea/qwen4-35b-a3b:free` закреплена в конфигурациях комбо и матрицы.
-Чтобы также использовать отдельный профиль `sophea` в AX, задайте `SOPHEA_MODEL`.
+Модель `sophea/qwen4-35b-a3b:free` закреплена в матрице evals и использует
+`SOPHEA_API_KEY` из `.env`. Для прямого профиля `sophea` в AX задайте `SOPHEA_MODEL`.
 Каталог Phoenix настраивается в `evals/config.json → x-providers`.
 
 По умолчанию оптимизатор Harness² использует профиль `omniroute_free` и берёт
@@ -235,7 +247,7 @@ bootstrap удаляет прежние переопределения из со
 блоке текущей задачи, чтобы они сохранялись при сокращении истории шлюзом.
 `quotaPreflight.enabled=true` позволяет пропускать известную исчерпанную квоту;
 это не восстанавливает баланс провайдера. У бесплатного комбо до 180 секунд на модель
-и до 480 секунд на весь каскад из четырёх моделей в пределах deadline worker.
+и до 480 секунд на весь каскад из трёх моделей в пределах deadline worker.
 Модели evals автоматически добавляются в разрешения ключа вместе с targets комбо
 и ручными `apiKey.permissions.allowedModels`. Дублировать варианты evals в этом
 списке не нужно. Провайдер модели должен быть настроен в `omniroute/settings.json`.

@@ -34,5 +34,6 @@
 !ax_local/cluster/build_versions.py
 !ax_local/worker/
 !ax_local/worker/**
+**/node_modules/
 **/__pycache__/
 **/*.pyc

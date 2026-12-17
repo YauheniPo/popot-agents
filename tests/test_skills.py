@@ -111,7 +111,7 @@ class SkillTests(unittest.TestCase):
 
         ax = AxAgentRunner(image="localhost:5001/popot-agent-ax@sha256:" + "a" * 64,
                            model="test", base_url="http://localhost:11434/v1",
-                           context="kind-popot-ax")
+                           context="kind-popot-ax", tool_mode=True)
         manifest = ax.task_manifest("0123456789abcdef", self.role)
         ax_json = next(item["value"] for item in manifest["spec"]["env"]
                        if item["name"] == "HARNESS_ROLE_JSON")

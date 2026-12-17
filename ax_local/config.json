@@ -3,6 +3,7 @@
   "atespace": "ate-demo-counter",
   "worker_pool_name": "popot-workers",
   "workspace_name": "popot-local",
+  "tool_mode": false,
   "task_resources": {
     "requests": {
       "cpu": "500m",

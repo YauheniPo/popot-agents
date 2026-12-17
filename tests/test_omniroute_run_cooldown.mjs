@@ -106,7 +106,7 @@ test('all excluded targets return without dispatch or waiting', async () => {
   assert.deepEqual(f.calls, []);
 });
 
-test('a combo skipped entirely by run cooldown reports the earliest retry time', async () => {
+test('a combo skipped before dispatch reports the earliest known run cooldown', async () => {
   const f = fixture();
   await f.dispatch();
   f.advance(10000);
@@ -124,9 +124,22 @@ test('a combo skipped entirely by run cooldown reports the earliest retry time',
   const mixed = f.policy.wrap({...f.options, isModelAvailable: () => false});
   assert.equal(await mixed.isModelAvailable('provider/first'), false);
   assert.equal(await mixed.isModelAvailable('provider/other'), false);
-  const otherFailure = new Response('{}', {status: 503});
-  mixed.finishRoute?.(otherFailure);
-  assert.equal(otherFailure.headers.get('Retry-After'), null);
+  const mixedFailure = new Response('{}', {status: 503});
+  mixed.finishRoute?.(mixedFailure);
+  assert.equal(mixedFailure.headers.get('Retry-After'), '255');
+
+  const nativeOnly = f.policy.wrap({...f.options, isModelAvailable: () => false});
+  assert.equal(await nativeOnly.isModelAvailable('provider/other'), false);
+  const nativeFailure = new Response('{}', {status: 503});
+  nativeOnly.finishRoute?.(nativeFailure);
+  assert.equal(nativeFailure.headers.get('Retry-After'), null);
+
+  const dispatched = f.policy.wrap(f.options);
+  assert.equal(await dispatched.isModelAvailable('provider/first'), false);
+  await dispatched.handleSingleModel({}, 'provider/other');
+  const dispatchFailure = new Response('{}', {status: 503});
+  dispatched.finishRoute?.(dispatchFailure);
+  assert.equal(dispatchFailure.headers.get('Retry-After'), null);
 });
 
 test('finishRoute runs the wrapped router before adding a cooldown Retry-After', async () => {

@@ -15,7 +15,7 @@ def _validate_ax_config(settings: dict, timeouts: dict) -> None:
     ax = settings
     if not isinstance(ax, dict) or set(ax) != {
             "delegation", "proxy",
-            "context", "atespace", "workspace_name", "task_resources", "task_debug",
+            "context", "atespace", "workspace_name", "tool_mode", "task_resources", "task_debug",
             "cli_timeout_seconds", "route_timeout_seconds", "startup_timeout_seconds",
             "startup_probe_interval_seconds", "session_backend", "probe_timeout_seconds",
             "restore_timeout_seconds", "response_margin_seconds", "delete_timeout_seconds",
@@ -38,6 +38,8 @@ def _validate_ax_config(settings: dict, timeouts: dict) -> None:
         raise ValueError("AX config has invalid task resources")
     if type(ax["task_debug"]) is not bool:
         raise ValueError("AX config task_debug must be boolean")
+    if type(ax['tool_mode']) is not bool:
+        raise ValueError('AX config tool_mode must be boolean')
     if ax['snapshot_mode'] not in ('data', 'full'):
         raise ValueError('AX config snapshot_mode must be data or full')
     for key in ("cli_timeout_seconds", "route_timeout_seconds", "startup_timeout_seconds",
@@ -87,6 +89,8 @@ def load_ax_config(path: str | Path | None = None, *, runtime: dict | None = Non
     config_path = Path(path or os.getenv("POPOT_AX_CONFIG", DEFAULT_PATH))
     with config_path.open(encoding="utf-8") as file:
         settings = json.load(file)
+    if isinstance(settings, dict):
+        settings.setdefault('tool_mode', True)
     _validate_ax_config(settings, (RUNTIME if runtime is None else runtime)["timeouts"])
     return settings
 

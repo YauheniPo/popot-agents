@@ -82,7 +82,8 @@ class BaselineTests(unittest.TestCase):
                         patch('builtins.print'), self.assertRaises(KeyboardInterrupt):
                     main()
                 parameters = {'max_tokens': 2000} if '--parameters' in flags else settings['variants'][0]['parameters']
-                start.assert_called_once_with(output, model, parameters=parameters)
+                start.assert_called_once_with(output, model, parameters=parameters, tool_mode='configured',
+                                              worker_image=None)
                 frozen = json.loads((output / 'config.json').read_text())
                 self.assertEqual(frozen['evals']['repetitions'], repetitions)
 
@@ -150,6 +151,7 @@ class BaselineTests(unittest.TestCase):
                     self.assertEqual(memory.context(10), '')
                     memory.finish_session(True)
             self.assertEqual(config['memory_mode'], 'disabled')
+            self.assertEqual(config['tool_mode'], 'configured')
             self.assertEqual(config['primary_model'], 'ollama-cloud/fixed')
             self.assertEqual(config['evals']['workflow'], settings['workflow'])
             self.assertIn('evals/config.json', config['source_sha256'])
@@ -158,6 +160,20 @@ class BaselineTests(unittest.TestCase):
                                  in settings['workflow'].items() if key != 'max_concurrent'})
             self.assertEqual(memory_client.mock_calls, [])
         self.assertEqual(originals, {p: p.read_bytes() for p in originals})
+
+    def test_expanded_tool_mode_respects_role_capabilities(self):
+        from popot_agents.tools import expand_local_tools
+
+        coordinator = {'tools': ['calculate'], 'permissions': {'workspace': 'persistent', 'internet': True}}
+        self.assertEqual(expand_local_tools(coordinator),
+                         ['calculate', 'read_file', 'read_tool_output', 'utc_time', 'write_file'])
+        self.assertEqual(coordinator['tools'], ['calculate'])
+        implementer = {'tools': ['git_clone'], 'permissions': {
+            'workspace': 'persistent', 'internet': True, 'shell': True}}
+        self.assertIn('bash', expand_local_tools(implementer))
+        self.assertIn('git_clone', expand_local_tools(implementer))
+        self.assertNotIn('pr_readiness', expand_local_tools(implementer))
+        self.assertEqual(expand_local_tools({'tools': []}), ['calculate', 'utc_time'])
 
     def test_explicit_model_parameters_apply_to_all_eval_roles_and_are_frozen(self):
         from evals.baseline import ROOT, start_server
@@ -181,11 +197,11 @@ class BaselineTests(unittest.TestCase):
         from evals.report import enrich
         cases = [
             ('sophea/example-chat:free', 'sophea', 'platform.sophea.ai',
-             {'max_tokens': 1024, 'reasoning_effort': 'low'}, 'test-key'),
+             {'max_tokens': 1024, 'reasoning_effort': 'low'}, 'test-key', 'configured'),
             ('ollama-local/inkling-2-mini:latest', 'ollama_local', 'host.docker.internal',
-             {'max_tokens': 2048, 'reasoning_effort': 'high'}, None),
+             {'max_tokens': 2048, 'reasoning_effort': 'high'}, None, 'all-local'),
         ]
-        for route, profile, host, params, key in cases:
+        for route, profile, host, params, key, tool_mode in cases:
             with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 directory = Path(tmp)
                 image = directory / 'worker-image'
@@ -199,7 +215,7 @@ class BaselineTests(unittest.TestCase):
                     stack.enter_context(patch(target))
                 proxy = stack.enter_context(patch('ax_local.api.provider_proxy.start_proxy'))
                 runner = stack.enter_context(patch('ax_local.api.ax_runner.AxAgentRunner'))
-                _, _, _, config = start_server(directory, route, parameters=params)
+                _, _, _, config = start_server(directory, route, parameters=params, tool_mode=tool_mode)
                 short_model = route.split('/', 1)[1]
                 self.assertTrue(runner.call_args_list)
                 for call in runner.call_args_list:
@@ -208,6 +224,8 @@ class BaselineTests(unittest.TestCase):
                     self.assertEqual((provider.name, provider.model, provider.api_key), (profile, short_model, key))
                     self.assertEqual((kwargs['model'], kwargs['upstream_host'], kwargs['model_parameters']),
                                      (short_model, host, params))
+                    self.assertIs(kwargs['tool_mode'], tool_mode == 'configured')
+                self.assertEqual(config['tool_mode'], tool_mode)
                 sid = 'a' * 16
                 span = proxy.call_args.kwargs['tracer'].model_span(sid, short_model)
                 span.model_input(b'{}', request_id='b' * 32)

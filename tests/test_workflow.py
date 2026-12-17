@@ -228,6 +228,46 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('TimeoutError at worker_send',data['outcome']['errors'])
         self.assertEqual(saved['roleConfig']['_workflow']['checkpoint'],checkpoint)
 
+    def test_repeated_discovery_failure_during_wait_blocks_without_another_model_turn(self):
+        class Delegation:
+            @contextmanager
+            def workflow(self, *_, metadata, **__):
+                self.metadata = metadata
+                yield
+
+            def await_children(self, *_):
+                if self.metadata.get('awaiting_children'):
+                    self.metadata['discoveryBlock'] = {'server': 'github', 'role': 'backend_engineer',
+                                                       'sessions': ['a' * 16, 'b' * 16]}
+        checkpoint = {'messages': [], 'failed_delegations': [[['backend_engineer', 'repair'],
+                      {'session_id': 'b' * 16, 'pending': True}]]}
+        pending = result('partial', remaining=['checks'])
+        pending['outcome']['reason'] = 'child_pending'
+        calls, data, saved = self.run_workflow([pending], checkpoint=checkpoint, delegation=Delegation())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data['outcome']['reason'], 'repeated_mcp_discovery_failure')
+        self.assertEqual(saved['roleConfig']['_workflow']['checkpoint'], checkpoint)
+
+    def test_child_dns_block_stops_parent_before_next_model_call(self):
+        class Delegation:
+            @contextmanager
+            def workflow(self, *_, metadata, **__):
+                self.metadata = metadata
+                yield
+
+            def await_children(self, *_):
+                if self.metadata.get('awaiting_children'):
+                    self.metadata['providerDnsBlock'] = 'b' * 16
+
+        checkpoint = {'messages': [], 'failed_delegations': [[['backend_engineer', 'repair'],
+                      {'session_id': 'b' * 16, 'pending': True}]]}
+        pending = result('partial', remaining=('wait for child',))
+        pending['outcome']['reason'] = 'child_pending'
+        calls, data, saved = self.run_workflow([pending], checkpoint=checkpoint, delegation=Delegation())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data['outcome']['reason'], 'provider_dns_unavailable')
+        self.assertEqual(saved['roleConfig']['_workflow']['checkpoint'], checkpoint)
+
     def test_child_wait_timeout_identifies_wait_stage_and_keeps_checkpoint(self):
         class Delegation:
             waits=0
@@ -397,6 +437,17 @@ class WorkflowTests(unittest.TestCase):
                 {'role': 'tool', 'tool_call_id': identifier, 'content': 'same contents'}])
             workflow.begin()
             outcome = workflow.record(result('partial', remaining=('edit',)), {'messages': messages})
+        self.assertEqual(outcome['outcome']['reason'], 'workflow_no_progress')
+
+    def test_removing_tool_exchanges_from_history_does_not_restart_the_workflow(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        workflow = WorkflowRun(POLICY, 'task')
+        read = {'role': 'tool', 'content': 'CI observation'}
+        failed = {'role': 'tool', 'content': 'exit_code=1\nsame test failure'}
+        for messages in ([read, failed], [], [read]):
+            workflow.begin()
+            outcome = workflow.record(result('partial', remaining=('edit',)), {'messages': messages})
+            workflow = WorkflowRun(POLICY, 'task', previous=workflow.meta)
         self.assertEqual(outcome['outcome']['reason'], 'workflow_no_progress')
 
     def test_policy_rejects_unbounded_limits(self):

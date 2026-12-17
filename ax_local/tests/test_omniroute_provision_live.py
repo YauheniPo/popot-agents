@@ -173,7 +173,19 @@ class InnerProvisionTests(unittest.TestCase):
             config['compression']['defaultMode'] = 'lite'
             provision(api, config, combos, dict(os.environ))
 
-    def test_free_combo_omits_unsupported_sophea_reasoning_control(self):
+    def test_combo_omits_unsupported_sophea_reasoning_control(self):
+        api = Api('http://127.0.0.1:20128')
+        config = json.loads((ROOT / 'config/omniroute/settings.json').read_text())
+        combos = json.loads((ROOT / 'config/omniroute/combos.json').read_text())
+        evals = json.loads((ROOT / 'evals/config.json').read_text())
+        eval_models = gateway_eval_models(evals, config['providers'])
+        self.addCleanup(provision, api, config, combos, dict(os.environ), eval_models=eval_models)
+        config = {**config, 'providers': {**config['providers'],
+                  'sophea': {**config['providers']['sophea'], 'enabled': True}}}
+        free = combos['ax-free']
+        sophea = {'kind': 'model', 'providerId': 'sophea', 'model': 'sophea/qwen4-35b-a3b:free'}
+        combos = {**combos, 'ax-free': {**free, 'models': [sophea, *free['models']]}}
+        provision(api, config, combos, dict(os.environ), eval_models=eval_models)
         call = request.Request('http://127.0.0.1:20128/v1/chat/completions',
             headers={'Authorization': 'Bearer ' + os.environ['OMNIROUTE_API_KEY'],
                      'Content-Type': 'application/json'},
@@ -239,8 +251,8 @@ class InnerProvisionTests(unittest.TestCase):
                     with request.urlopen(call, timeout=30) as response:
                         result = json.load(response)
                         target = {'PAID_OK': 'ollama-cloud/',
-                                  'FREE_PRIMARY_OK': 'sophea/qwen4-35b-a3b:free',
-                                  'FREE_SECONDARY_OK': 'openrouter/particle-ai/particle-1:free'}[expected]
+                                  'FREE_PRIMARY_OK': 'openrouter/meta/muse-ember-1.1:free',
+                                  'FREE_SECONDARY_OK': 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free'}[expected]
                         self.assertTrue((response.headers.get('X-Popot-Model') or '').startswith(target),
                                         response.headers.get('X-Popot-Model'))
                         self.assertTrue(response.headers['X-Popot-Route'].split(',')[-1].startswith(target))
@@ -251,9 +263,8 @@ class InnerProvisionTests(unittest.TestCase):
                 content = result['choices'][0]['message']['content']
                 if 'live-route-probe' in prompt:
                     self.assertEqual(json.loads(content), [
-                        ['1', 'sophea/qwen4-35b-a3b:free', 'initial'],
-                        ['2', 'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b', 'http_429'],
-                        ['3', 'openrouter/particle-ai/particle-1:free', 'http_429']])
+                        ['1', 'openrouter/meta/muse-ember-1.1:free', 'initial'],
+                        ['2', 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free', 'http_429']])
                 else:
                     self.assertEqual(content, expected)
 
@@ -292,8 +303,10 @@ class InnerProvisionTests(unittest.TestCase):
         after = api.request('GET', '/api/settings/export-json')
         for field in ('providerConnections', 'combos', 'apiKeys'):
             self.assertEqual([x['id'] for x in before[field]], [x['id'] for x in after[field]])
-        self.assertEqual(len(after['providerConnections']),
-                         sum(provider.get('enabled', True) for provider in config['providers'].values()))
+        managed_names = {provider['name'] for provider in config['providers'].values()
+                         if provider.get('enabled', True)}
+        managed = [c for c in after['providerConnections'] if c['name'] in managed_names]
+        self.assertCountEqual([c['name'] for c in managed], managed_names)
         self.assertEqual(len(after['combos']), len(combos))
         self.assertEqual(len(after['apiKeys']), 1)
         key = after['apiKeys'][0]
@@ -304,8 +317,7 @@ class InnerProvisionTests(unittest.TestCase):
         self.assertFalse(key['allowAutoCombos'])
         self.assertEqual(key['cacheDefaultMode'], 'bypass')
         self.assertEqual(set(key['allowedCombos']), set(combos))
-        self.assertEqual(set(key['allowedConnections']),
-                         {c['id'] for c in after['providerConnections']})
+        self.assertEqual(set(key['allowedConnections']), {c['id'] for c in managed})
         for combo in after['combos']:
             expected = combos[combo['name']]
             self.assertEqual([x.get('model', x.get('comboName')) for x in combo['models']],

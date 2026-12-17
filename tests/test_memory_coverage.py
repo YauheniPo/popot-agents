@@ -94,6 +94,7 @@ def _stub_cognee_modules():
     api_client = ModuleType('cognee.api.client')
     api_client.app = routes = type('App', (), {})()
     routes.post = lambda path: lambda handler: register(path, handler)
+    routes.get = routes.post
     routes.handlers = {}
 
     def register(path, handler):

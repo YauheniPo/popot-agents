@@ -1,21 +1,16 @@
 {
   "ax-free": {
-    "description": "Shared free route: Sophea Qwen4 35B A3B, NVIDIA Nemotron 3.5 Super VL, OpenRouter Particle 1, then NVIDIA Nemotron 3.5 Lightning.",
+    "description": "Shared free route: OpenRouter Muse Ember 1.1, OpenRouter Nemotron 3 Ultra, then NVIDIA Nemotron 3.5 Lightning.",
     "models": [
       {
         "kind": "model",
-        "providerId": "sophea",
-        "model": "sophea/qwen4-35b-a3b:free"
-      },
-      {
-        "kind": "model",
-        "providerId": "nvidia",
-        "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+        "providerId": "openrouter",
+        "model": "openrouter/meta/muse-ember-1.1:free"
       },
       {
         "kind": "model",
         "providerId": "openrouter",
-        "model": "openrouter/particle-ai/particle-1:free"
+        "model": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
       },
       {
         "kind": "model",

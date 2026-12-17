@@ -60,6 +60,7 @@ COPY popot_agents/artifacts.py /app/popot_agents/
 COPY popot_agents/repository_handoff.py /app/popot_agents/
 COPY skills /app/skills
 COPY popot_agents/worker /app/popot_agents/worker
+RUN npm ci --prefix /app/popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
 COPY ax_local/__init__.py /app/ax_local/
 COPY ax_local/worker /app/ax_local/worker
 COPY config/runtime.json /app/config/runtime.json

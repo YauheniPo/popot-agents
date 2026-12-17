@@ -1,0 +1,17 @@
+from memory.provider_diagnostics import summarize_failures
+
+
+def test_pr90_transport_errors_are_counted_by_host_and_role():
+    dns = {'error_type': 'URLError', 'reason': '<urlopen error [Errno -5] No address associated with hostname>'}
+    closed = {'error_type': 'RemoteDisconnected', 'reason': 'Remote end closed connection without response'}
+    def sample(role, error):
+        import json
+        return {'role': role, 'profile': 'ollama_cloud', 'error': json.dumps(error), 'http': 502}
+    rows = [sample('planner', dns)] * 60 + [sample('backend_engineer', dns)] * 19
+    rows.extend([sample('backend_engineer', closed)] * 2)
+    rows.append(sample('planner', {'kind': 'suppressed', 'stage': 'dns_budget'}))
+    assert summarize_failures(rows) == [
+        {'host': 'ollama.com', 'kind': 'dns_error', 'count': 79, 'roles': ['backend_engineer', 'planner']},
+        {'host': 'ollama.com', 'kind': 'connection_closed', 'count': 2, 'roles': ['backend_engineer']},
+    ]
+    assert summarize_failures([sample('planner', {})])[0]['kind'] == 'unknown_http_502'

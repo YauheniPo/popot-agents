@@ -881,10 +881,11 @@ These checks validate client behavior, not a real token's validity or permission
 
 ### Harness execution loops
 
-Every HTTP harness invocation owns its message history, tool results, deadline
-and round counter. All HTTP provider profiles and AX workers use this loop:
-model → tool calls → results/errors → model → final answer. A failed tool does
-not discard successful results from other calls in the same round.
+AX workers use Pi's agent loop for all roles. The Python worker owns provider
+requests, role tools, deadlines, receipts and the AX checkpoint format. Pi
+requests completions and schedules the resulting tool calls in order through a
+private subprocess connection. A failed tool does not discard successful
+results from other calls in the same round.
 
 Invalid JSON/object arguments, local input validation errors, completed file or
 clone failures and MCP `isError` results are fed back to the model. The model can
@@ -1068,8 +1069,8 @@ is exposed. See [session lifecycle](ax_local/README.md#suspend-и-продолж
 
 The supplied `.env.example` sets `AX_PRIMARY_PROFILE=omniroute_free` and
 `OMNIROUTE_FREE_MODEL=ax-free` for new sessions, delegations and scheduled tasks.
-OmniRoute tries Sophea Qwen4 35B A3B first, followed by NVIDIA Nemotron 3.5 Super VL,
-OpenRouter Particle 1 and NVIDIA Nemotron 3.5 Lightning. Existing sessions use
+OmniRoute tries Muse Ember 1.1 and Nemotron 3 Ultra on OpenRouter, then
+Nemotron 3.5 Lightning directly on NVIDIA. Existing sessions use
 their saved profiles while those profiles are configured.
 
 | Profile | Provider | Variables |
@@ -1107,9 +1108,10 @@ virtual environment as described above.
 ```bash
 python -m pip install --upgrade 'pip==26.3'
 cd "$(git rev-parse --show-toplevel)" && python -m pip install --group ci
+cd "$(git rev-parse --show-toplevel)" && npm ci --prefix popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
 cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s tests -p 'test_*.py'
 cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s ax_local/tests -p 'test_*.py'
 ```
 
-Live cluster, provider and database checks require their documented opt-in
+Pi tests require Node.js 22.19 or newer. Live cluster, provider and database checks require their documented opt-in
 settings and services. See [AX verification](ax_local/README.md) for these checks.

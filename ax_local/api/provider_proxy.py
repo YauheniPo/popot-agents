@@ -14,9 +14,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime, format_datetime
-from http.client import IncompleteRead
+from http.client import IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import error, request
+from urllib.parse import urlsplit
 
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
@@ -158,6 +159,94 @@ class ProviderCooldown:
             self.deadlines[key] = max(self.deadlines.get(key, 0), time.monotonic() + delay)
 
 
+@dataclass
+class _DnsState:
+    failures: int = 0
+    active: int = 0
+    retry_at: float = 0
+    blocked: bool = False
+    last_used: float = 0
+
+
+class ProviderDnsBudget:
+    """Share three DNS failures and one recovery request across a run's roles."""
+    threshold = 3
+    pause_seconds = 15
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.changed = threading.Condition()
+        self.states = {}
+
+    def _reply(self, headers, observer, blocked, delay=1):
+        headers['X-Popot-DNS'] = 'blocked' if blocked else 'waiting'
+        if not blocked:
+            headers['Retry-After'] = str(max(1, math.ceil(delay)))
+        if observer:
+            observe(observer, {'kind': 'suppressed', 'stage': 'dns_budget'})
+        return (502 if blocked else 503), b'{}'
+
+    def _prune_stale(self, now):
+        cutoff = now - RUNTIME['workflow']['total_seconds']
+        stale = [key for key, state in self.states.items()
+                 if not state.active and state.last_used < cutoff]
+        for key in stale:
+            del self.states[key]
+
+    def _reserve(self, key, headers, observer):
+        now = self.clock()
+        state = self.states.setdefault(key, _DnsState())
+        state.last_used = now
+        if state.blocked:
+            return self._reply(headers, observer, True), None, False
+        recovering = state.failures >= self.threshold
+        if recovering and (state.active or now < state.retry_at):
+            return self._reply(headers, observer, False, state.retry_at - now), None, False
+        if recovering or state.active + state.failures < self.threshold:
+            state.active += 1
+            return None, state, recovering
+        return None, None, False
+
+    def _finish_send(self, state, headers, recovering, result, dns_failed):
+        with self.changed:
+            if dns_failed:
+                state.failures += 1
+                if recovering:
+                    state.blocked = True
+                    headers['X-Popot-DNS'] = 'blocked'
+                elif state.failures == self.threshold:
+                    state.retry_at = self.clock() + self.pause_seconds
+                    headers.update({'X-Popot-DNS': 'waiting', 'Retry-After': str(self.pause_seconds)})
+                    return 503, b'{}'
+            else:
+                state.failures = 0
+            return result
+
+    def dispatch(self, key, headers, observer, send):
+        # Reserve a failure slot before sending. Concurrent roles cannot spend
+        # the same slot, including the single request after the pause.
+        with self.changed:
+            self._prune_stale(self.clock())
+            while True:
+                reply, state, recovering = self._reserve(key, headers, observer)
+                if reply is not None:
+                    return reply
+                if state is not None:
+                    break
+                if not self.changed.wait(timeout=RUNTIME['timeouts']['model_request_seconds']):
+                    return self._reply(headers, observer, False)
+        try:
+            return self._finish_send(state, headers, recovering, send(),
+                                     headers.get('X-Popot-DNS') == 'failure')
+        finally:
+            with self.changed:
+                state.active -= 1
+                state.last_used = self.clock()
+                if not state.active and not state.failures:
+                    del self.states[key]
+                self.changed.notify_all()
+
+
 def copy_route_headers(selected, source, output):
     if output is None or not source or not selected.name.startswith('omniroute_'):
         return
@@ -201,7 +290,7 @@ def _observe_http_error(error_observer, exc):
 
 def dispatch_request(routes: dict[str, Provider], path: str,
                      authorization: str, body: bytes, *, correlation=None, error_observer=None,
-                     response_headers=None, cooldown=None, route_ticket=None) -> tuple[int, bytes]:
+                     response_headers=None, cooldown=None, route_ticket=None, dns_budget=None) -> tuple[int, bytes]:
     if path != "/v1/chat/completions":
         return 404, b'{}'
     selected = authorized_provider(routes, authorization)
@@ -220,7 +309,13 @@ def dispatch_request(routes: dict[str, Provider], path: str,
         if response_headers is not None:
             response_headers['Retry-After'] = str(remaining)
         return 429, b'{}'
-    return _dispatch_upstream(selected, upstream, response_headers, error_observer, cooldown)
+    headers = response_headers if response_headers is not None else {}
+    send = partial(_dispatch_upstream, selected, upstream, headers, error_observer, cooldown)
+    root = upstream.get_header('X-popot-root-session-id')
+    run = upstream.get_header('X-popot-run-id')
+    if dns_budget is not None and root and run:
+        return dns_budget.dispatch((root, run, urlsplit(selected.base_url).hostname), headers, error_observer, send)
+    return send()
 
 
 def _dispatch_upstream(selected, upstream, response_headers, error_observer, cooldown):
@@ -247,7 +342,16 @@ def _dispatch_upstream(selected, upstream, response_headers, error_observer, coo
         exc.close()
         return exc.code, b'{}'
     except (OSError, IncompleteRead) as exc:
-        return _transport_failure(selected, exc, timeout, started_at, error_observer)
+        cause = getattr(exc, 'reason', exc)
+        kind = 'transport_error'
+        if isinstance(cause, socket.gaierror):
+            kind = 'dns_error'
+            response_headers['X-Popot-DNS'] = 'failure'
+        elif isinstance(cause, (RemoteDisconnected, ConnectionResetError, IncompleteRead)):
+            kind = 'connection_closed'
+        elif isinstance(cause, TimeoutError):
+            kind = 'timeout'
+        return _transport_failure(selected, exc, timeout, started_at, error_observer, kind)
 
 
 def _apply_retry_after(exc, selected, response_headers, cooldown):
@@ -271,9 +375,9 @@ def _normalized_retry_after(hint):
         return None
 
 
-def _transport_failure(selected, exc, timeout, started_at, error_observer):
+def _transport_failure(selected, exc, timeout, started_at, error_observer, kind):
     if error_observer:
-        observe(error_observer, {'error_type': type(exc).__name__, 'reason': str(exc)})
+        observe(error_observer, {'error_type': type(exc).__name__, 'reason': str(exc), 'kind': kind})
     timed_out = isinstance(exc, TimeoutError) or (
         isinstance(exc, error.URLError) and isinstance(exc.reason, TimeoutError))
     print(json.dumps({
@@ -299,7 +403,7 @@ def _dispatch_observed(dispatch, provider, body, headers, tracer, model_routes):
         with subscription as ticket:
             status, answer = dispatch(
                 correlation={name: headers.get(name) for name in CORRELATION_HEADERS},
-                error_observer=(lambda value: observe(span.upstream_error, value)) if span else None,
+                error_observer=(lambda value: observe(span.upstream_error, {**value, 'host': urlsplit(provider.base_url).hostname})) if span else None,
                 response_headers=response_headers, route_ticket=ticket)
     except BaseException:
         if span:
@@ -313,6 +417,7 @@ def _dispatch_observed(dispatch, provider, body, headers, tracer, model_routes):
 def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
                 port: int = AX_CONFIG["proxy"]["port"], *, tracer=None, model_routes=None) -> ThreadingHTTPServer:
     cooldown = ProviderCooldown()
+    dns_budget = ProviderDnsBudget()
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status: int, body: bytes, headers=None) -> None:
@@ -344,7 +449,7 @@ def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
                 self._reply(413, b'{}')
                 return
             body = self.rfile.read(size)
-            dispatch = partial(dispatch_request, routes, self.path, authorization, body, cooldown=cooldown)
+            dispatch = partial(dispatch_request, routes, self.path, authorization, body, cooldown=cooldown, dns_budget=dns_budget)
             status, answer, response_headers = _dispatch_observed(
                 dispatch, provider, body, self.headers, tracer, model_routes)
             self._reply(status, answer, response_headers)

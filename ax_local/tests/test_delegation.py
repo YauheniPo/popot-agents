@@ -1667,6 +1667,31 @@ class DelegationTests(unittest.TestCase):
             repaired = self.wait_task(self.send(message_id='fixed')['id'])
             self.assertEqual(repaired['status']['state'],'TASK_STATE_COMPLETED')
 
+    def test_two_failed_discoveries_block_the_run_across_child_sessions(self):
+        from popot_agents.orchestrator.main import AgentRunError
+        self.runner.callback = lambda *_: (_ for _ in ()).throw(
+            AgentRunError('MCP server github failed during discovery: private network detail'))
+        metadata = {'run_id': 'discovery-run'}
+        with self.service.workflow(self.parent, time.monotonic() + 10, max_turns=4, metadata=metadata), \
+                self.service.turn(self.parent, 5):
+            first = self.wait_task(self.send(message_id='first')['id'])
+            second = self.wait_task(self.send(message_id='second')['id'])
+            with self.assertRaisesRegex(A2AError, 'github'):
+                self.send(message_id='third')
+            self.assertEqual(metadata['discoveryBlock']['sessions'], [first['id'], second['id']])
+            self.assertNotIn('private network detail', str(metadata['discoveryBlock']))
+
+    def test_recovered_root_counts_saved_discovery_failures_only_in_its_run(self):
+        from popot_agents.orchestrator.main import AgentRunError
+        self.runner.callback = lambda *_: (_ for _ in ()).throw(
+            AgentRunError('MCP server github timed out during discovery'))
+        for run_id, turns in [('restore-run', 0), ('restore-run', 1), ('new-run', 0)]:
+            metadata = {'run_id': run_id, 'turns': turns}
+            with self.service.workflow(self.parent, time.monotonic() + 10, max_turns=4, metadata=metadata), \
+                    self.service.turn(self.parent, 5):
+                self.wait_task(self.send(message_id=run_id + str(turns))['id'])
+                self.assertEqual('discoveryBlock' in metadata, turns == 1)
+
     def test_transient_discovery_failure_can_retry_and_catalog_failure_does_not_cross_runs(self):
         from popot_agents.orchestrator.main import AgentRunError
         self.runner.callback = lambda *_: (_ for _ in ()).throw(

@@ -366,6 +366,7 @@ def _export(directory, *, baseline, endpoint):
                                      'run_id': config.get('run_id'),
                                      'parallel_models': config.get('evals', {}).get('parallel_models', 1),
                                      'model': config['primary_model'], 'harness': config['harness'],
+                                     'tool_mode': config.get('tool_mode', 'configured'),
                                      'memory_mode': config.get('memory_mode', 'enabled'),
                                      'config_sha256': fingerprint, 'method': config['method'],
                                      'model_parameters': config.get('profiles'),

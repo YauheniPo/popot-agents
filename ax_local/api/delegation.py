@@ -25,7 +25,7 @@ from popot_agents.runtime_config import RUNTIME
 from popot_agents.artifacts import validate_artifacts
 from popot_agents.repository_handoff import validate_bundle, bundle_from_artifacts
 from popot_agents.child_results import ChildResults
-from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS
+from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS, pr_progress_keys
 from ax_local.config import AX_CONFIG
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
@@ -323,6 +323,8 @@ class DelegationService:
                 yield_run = Run(deadline, persistent=True, calls=metadata.get('delegationCalls', 0),
                                 metadata=metadata, max_turns=max_turns, root_id=session_id,
                                 call_limit=self.policy['max_calls_per_turn'] * max_turns)
+                if metadata.get('turns') and metadata.get('run_id') and not metadata.get('discoveryBlock'):
+                    self._restore_discovery_streaks(yield_run)
                 pool = getattr(self.runners[grant.config['agent']], 'worker_queue', None)
                 if pool is not None:
                     yield_run.pool = pool
@@ -1009,6 +1011,10 @@ class DelegationService:
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
             if existing is not None:
                 return existing
+            if grant.run.metadata.get('providerDnsBlock'):
+                raise A2AError('Workflow blocked by provider DNS failure')
+            if block := grant.run.metadata.get('discoveryBlock'):
+                raise A2AError(f"Workflow blocked by repeated {block['server']} discovery failures")
             if not is_probe:
                 key = self._catalog_key(role, self.roles[role])
                 previous = grant.run.metadata.get('catalog_failures', {}).get(key)
@@ -1456,6 +1462,15 @@ class DelegationService:
                         self.revoke(job.session_id)
                     self._save(job, state, answer if state == "TASK_STATE_COMPLETED" else None,
                                issue, failure)
+                    if job.run.persistent and not job.config.get('_ax_harness2_probe'):
+                        if (job.config['_ax_delegation'].get('outcome') or {}).get('reason') == 'provider_dns_unavailable':
+                            job.run.metadata['providerDnsBlock'] = job.session_id
+                        if (failure or {}).get('code') == 'mcp_discovery_failed':
+                            saved = self.store.get(job.session_id)
+                            self._record_discovery_outcome(job.run.metadata, saved)
+                        else:
+                            key = self._catalog_key(job.config['_ax_role'], job.config)
+                            job.run.metadata.get('discoveryStreaks', {}).pop(key, None)
                     if job.config['_ax_delegation']['state'] == 'TASK_STATE_COMPLETED':
                         self.store.acknowledge_interventions(job.session_id,
                             intervention_ids)
@@ -1465,6 +1480,49 @@ class DelegationService:
                 with self.lock:
                     if self.jobs.get(job.session_id) is job:
                         self.jobs.pop(job.session_id)
+
+    def _restore_discovery_streaks(self, run):
+        """Include children that finished after the root's last durable checkpoint."""
+        children = []
+        for saved in self.store.list_chats():
+            config = saved.get('roleConfig') or {}
+            meta = config.get('_ax_delegation', {})
+            if (not config.get('_ax_harness2_probe') and meta.get('root_session_id') == run.root_id
+                    and meta.get('run_id') == run.metadata['run_id'] and meta.get('state') not in ACTIVE):
+                children.append(saved)
+        # Replay in order, even if the root already saved the first failure.
+        if children:
+            run.metadata.pop('discoveryStreaks', None)
+        for saved in sorted(children, key=lambda row:
+                row['roleConfig']['_ax_delegation'].get('outcomeRecordedAt') or row['updatedAt']):
+            if (saved['roleConfig']['_ax_delegation'].get('outcome') or {}).get('reason') == 'provider_dns_unavailable':
+                run.metadata['providerDnsBlock'] = saved['sessionId']
+            self._record_discovery_outcome(run.metadata, saved)
+
+    def _record_discovery_outcome(self, metadata, saved):
+        if not saved or 'discoveryBlock' in metadata:
+            return
+        config = saved['roleConfig']
+        meta = config['_ax_delegation']
+        role, session = saved['role'], saved['sessionId']
+        key = self._catalog_key(role, config)
+        streaks = metadata.setdefault('discoveryStreaks', {})
+        match = re.fullmatch(r'MCP server ([A-Za-z0-9_-]+) (?:failed|timed out) during discovery',
+                             meta.get('error') or '')
+        if (meta.get('failure') or {}).get('code') != 'mcp_discovery_failed' or not match:
+            streaks.pop(key, None)
+            return
+        server = match[1]
+        evidence = pr_progress_keys(config.get('_work_evidence', []))
+        checkpoint = (meta.get('workflow') or {}).get('checkpoint') or {}
+        evidence.update(checkpoint.get('pr_observations', []))
+        if checkpoint.get('pr_tree'):
+            evidence.add(checkpoint['pr_tree'])
+        prior = streaks.get(key, {})
+        if (prior.get('server') == server and prior['session'] != session
+                and not evidence.difference(prior['evidence'])):
+            metadata['discoveryBlock'] = {'server': server, 'role': role, 'sessions': [prior['session'], session]}
+        streaks[key] = {'session': session, 'server': server, 'evidence': sorted(evidence)}
 
     def _can_start(self, job):
         if job.run.pool is None:

@@ -7,6 +7,7 @@ services:
       service: cognee
     image: cognee/cognee:${COGNEE_VERSION:?Use bash compose.sh to load pyproject.toml versions}
     environment:
+      PHOENIX_API_KEY: ${PHOENIX_API_KEY:-}
       DEFAULT_USER_PASSWORD: ${COGNEE_PASSWORD:?Run bash memory/up.sh first}
     volumes:
       - cognee-system:/cognee-storage/system
@@ -14,6 +15,7 @@ services:
       - ../skills:/app/popot-skills:ro
       # Directory mounts follow atomic editor saves instead of pinning old files.
       - ../config:/app/config:ro
+      - ../evals/config.json:/app/evals/config.json:ro
       - ../popot_agents:/app/popot_agents:ro
       - .:/app/popot-sync:ro
 

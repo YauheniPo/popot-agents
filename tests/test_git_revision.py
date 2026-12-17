@@ -1,6 +1,7 @@
 """Exercise revision checkout against real Git objects, without network access."""
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -38,9 +39,142 @@ class GitRevisionTests(unittest.TestCase):
         return subprocess.check_output(['git', '-C', str(self.source), *arguments],
                                        stderr=subprocess.STDOUT, text=True)
 
+    def test_pr_tree_changes_only_with_checkout_content(self):
+        def digest():
+            return tools.pr_tree_digest('source', 5)
+        clean = digest()
+        self.assertTrue(clean)
+        (self.source / 'version.txt').write_text('edited')
+        tracked = digest()
+        self.assertNotEqual(clean, tracked)
+        new_file = self.source / 'a new file'
+        new_file.write_text('one')
+        added = digest()
+        new_file.write_text('two')
+        self.assertNotEqual(added, digest())
+        new_file.unlink()
+        self.assertEqual(digest(), tracked)
+
     def clone(self, sha):
         return tools.execute_tool('git_clone', {'url': 'https://example.com/repo.git',
             'directory': 'checkout', 'commit_sha': sha}, ['git_clone'])
+
+    def test_repair_worker_starts_in_pr_checkout_and_resumes_unpublished_work(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'authorization': ['Fix checks on https://github.com/example/repo/pull/90'],
+                   'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                       'pullRequest': 90, 'repair': True, 'coverage_scope': 'none',
+                       'minimum_coverage': 0, 'issues': False}}
+        def invoke(state=None):
+            shell = {'tool_calls': [{'id': 'head', 'function': {
+                'name': 'bash', 'arguments': '{"command":"git rev-parse HEAD"}'}}]}
+            _, state, bodies = helper.run_sequence([shell, helper.result('partial', remaining=['Run tests'])],
+                                                  state=state, role=role, run_context=context,
+                                                  use_pi=state is not None, env={'PATH': os.environ['PATH']})
+            return state, bodies
+
+        state, bodies = invoke()
+        output = next(m['content'] for m in bodies[1]['messages'] if m.get('tool_call_id') == 'head')
+        self.assertIn(self.sha, output)
+        checkout = self.root / 'pr-90.example.repo'
+        self.assertEqual((checkout / 'version.txt').read_text(), 'review')
+        self.assertIn('pr-90.example.repo', str(bodies[0]['messages']))
+        prepared = next(r for r in state['tool_evidence'] if r['tool'] == 'prepare_pr_checkout')
+        self.assertEqual(prepared['revision'], self.sha)
+        self.assertNotIn('workingTreeClean', prepared)
+        self.assertEqual(self.git('branch', '--show-current').strip(), 'main')
+
+        (checkout / 'version.txt').write_text('local fix')
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+                        'commit', '-qam', 'Local fix'], cwd=checkout, check=True)
+        local_head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+        (checkout / 'version.txt').write_text('unfinished edit')
+        _, resumed = invoke(state)
+        self.assertIn(local_head, str(resumed[0]['messages']))
+        self.assertEqual((checkout / 'version.txt').read_text(), 'unfinished edit')
+
+    def test_stale_assigned_pr_revision_stops_before_model_or_checkout(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        _, state, requests = AgentReliabilityTests().run_sequence([],
+            role={'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+                  'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}},
+            run_context={'target_revision': 'a' * 40, 'pr_requirements': {
+                'repository': 'example/repo', 'pullRequest': 90, 'repair': True,
+                'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}})
+        self.assertEqual(requests, [])
+        self.assertEqual(state['outcome']['reason'], 'pr_checkout_unavailable')
+        self.assertIn(self.sha, ' '.join(state['outcome']['errors']))
+        self.assertFalse((self.root / 'pr-90.example.repo').exists())
+
+    def test_review_only_and_restricted_workers_skip_pr_checkout(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        helper = AgentReliabilityTests()
+        for role, internet, repair in [('backend_engineer', True, False), ('qa_engineer', True, True),
+                                       ('backend_engineer', False, True)]:
+            config = {'_ax_role': role, 'tools': ['git_clone', 'bash'],
+                      'permissions': {'shell': True, 'workspace': 'persistent', 'internet': internet}}
+            scope = {'pr_requirements': {'repository': 'example/repo', 'pullRequest': 90, 'repair': repair,
+                                         'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
+            with self.subTest(role=role, internet=internet, repair=repair), patch.object(tools, '_run_command') as git:
+                helper.run_sequence([helper.result('partial', remaining=['Inspect evidence'])],
+                                    role=config, run_context=scope)
+                git.assert_not_called()
+
+    def test_checkout_can_retry_after_fetch_failure_without_replacing_another_repository(self):
+        with self.assertRaisesRegex(tools.ToolExecutionError, 'refs/pull/90/head'):
+            tools.prepare_pr_checkout('example/repo', 90, None, 10)
+        self.assertEqual(list(self.root.iterdir()), [self.source])
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        prepared = tools.prepare_pr_checkout('example/repo', 90, None, 10)
+        self.assertEqual(prepared['local_head_at_setup'], self.sha)
+        with patch.object(tools, '_public_url', return_value='https://example.com/other.git'):
+            with self.assertRaisesRegex(tools.ToolInputError, 'different origin'):
+                tools.prepare_pr_checkout('example/repo', 90, None, 10)
+
+    def test_updated_pr_refreshes_clean_checkout_and_protects_dirty_checkout(self):
+        ref = 'refs/pull/90/head'
+        self.git('checkout', 'review')
+        self.git('update-ref', ref, self.sha)
+        prepared = tools.prepare_pr_checkout('example/repo', 90, None, 10)
+        file = self.root / prepared['directory'] / 'version.txt'
+        file.write_text('local edit')
+        (self.source / 'version.txt').write_text('upstream fix')
+        self.git('commit', '-am', 'Update PR')
+        new_head = self.git('rev-parse', 'HEAD').strip()
+        self.git('update-ref', ref, new_head)
+        with self.assertRaisesRegex(tools.ToolExecutionError, 'existing worktree'):
+            tools.prepare_pr_checkout('example/repo', 90, new_head, 10)
+        self.assertEqual(file.read_text(), 'local edit')
+
+        file.write_text('review')
+        with self.assertRaisesRegex(tools.ToolExecutionError, 'Assigned revision'):
+            tools.prepare_pr_checkout('example/repo', 90, self.sha, 10)
+        self.assertEqual(file.read_text(), 'review')
+        refreshed = tools.prepare_pr_checkout('example/repo', 90, new_head, 10)
+        self.assertEqual(refreshed['local_head_at_setup'], new_head)
+        self.assertEqual(file.read_text(), 'upstream fix')
+
+    def test_additional_clone_of_repair_target_uses_pr_head_when_unpinned(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        helper = AgentReliabilityTests()
+        clone = {'tool_calls': [{'id': 'clone', 'function': {'name': 'git_clone', 'arguments': json.dumps(
+            {'url': 'https://github.com/Example/Repo', 'directory': 'another'})}}]}
+        role = {'_ax_role': 'frontend_engineer', 'tools': ['git_clone', 'bash'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'pr_requirements': {'repository': 'example/repo', 'pullRequest': 90, 'repair': True,
+                                       'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
+        helper.run_sequence([clone, helper.result('partial', remaining=['Run tests'])], role=role, run_context=context)
+        self.assertEqual((self.root / 'another/version.txt').read_text(), 'review')
 
     def test_nondefault_commit_is_checked_out_and_verified(self):
         result = self.clone(self.sha)
