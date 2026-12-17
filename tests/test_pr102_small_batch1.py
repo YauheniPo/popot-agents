@@ -132,7 +132,6 @@ def _load_cognee_app(env):
 
 def test_cognee_app_environment_branches():
     module, install, Adapter = _load_cognee_app({})
-    assert os.environ.get('AUTO_FEEDBACK') is not None or True
     assert module.app is not None
     install.assert_called_once_with(module.app)
     assert Adapter.MAX_RETRIES == 9

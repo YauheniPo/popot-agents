@@ -303,7 +303,8 @@ def test_github_send_branches(monkeypatch):
     assert pj._github_send('create_or_update_file', 'create_or_update_file',
                            {'path': 'x' * 500}, call, set(), op, state) == 'done'
     assert state['attempted'] is True
-    assert previews[0].startswith('File: ') and len(previews[0]) == len('File: ') + 350
+    assert previews[0].startswith('File: ')
+    assert len(previews[0]) == len('File: ') + 350
 
     monkeypatch.setattr(pj, '_github_operation', lambda *a: {**op, 'sha': 'b' * 40})
     with pytest.raises(pj.PublicationBlocked, match='revision changed after approval'):
