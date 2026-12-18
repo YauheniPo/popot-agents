@@ -11,7 +11,9 @@ class PromptConfigTests(unittest.TestCase):
     def test_coordinator_routes_explicit_thread_resolution_and_verifies_pr_coverage(self):
         from popot_agents.prompts import render_prompt
         coordinator = render_prompt('workflow/coordinator')
-        for fact in ('resolve_thread', 'code_reviewer', 'read_child_artifact'):
+        self.assertIn('security checks', render_prompt('workflow/task_contract'))
+        for fact in ('resolve_thread', 'code_reviewer', 'read_child_artifact', 'Security Hotspots',
+                     'new vulnerabilities', 'Quality Gate', 'Sonar new_coverage', 'Codecov patch coverage'):
             self.assertIn(fact, coordinator)
         review = render_prompt('review/source_and_publication')
         for fact in ('resolve_thread', 'threadId', 'get_review_comments', 'get_check_runs'):

@@ -21,6 +21,9 @@ def remote(monkeypatch):
     current = {'head': {'sha': SHA}, 'state': 'open', 'mergeable_state': 'clean', 'mergeable': True, 'draft': False}
     states = {'pr': current, 'next': current, 'combined': {'total_count': 0}, 'threads': 0, 'issues': 0,
               'runs': [dict(GG, conclusion='success'), {'name': 'CI', 'head_sha': SHA, 'conclusion': 'success'}]}
+    states['measures'] = {'new_coverage': 100, 'new_lines_to_cover': 10, 'new_uncovered_lines': 0,
+                          'new_conditions_to_cover': 2, 'new_uncovered_conditions': 0,
+                          'new_vulnerabilities': 0}
     reads = []
     def github(endpoint, body=None):
         if endpoint.endswith('/pulls/74'):
@@ -33,7 +36,7 @@ def remote(monkeypatch):
         if 'code-scanning/analyses' in endpoint:
             return states.get('analyses', [{'commit_sha': SHA}])
         if 'code-scanning' in endpoint:
-            return []
+            return states.get('head_alerts' if '%2Fhead' in endpoint else 'merge_alerts', [])
         assert endpoint == 'graphql'
         return {'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': [{'isResolved': False}]
                * states['threads'], 'pageInfo': {'hasNextPage': False}}}}}}
@@ -43,6 +46,15 @@ def remote(monkeypatch):
                     'totals': {'hits': 87, 'lines': 100, 'patch': {'hits': 10, 'lines': 10}}}
         if 'project_pull_requests/list' in path:
             return {'pullRequests': [{'key': '74', 'commit': {'sha': SHA}}]}
+        assert 'pullRequest=74' in path
+        if '/qualitygates/' in path:
+            return {'projectStatus': {'status': states.get('gate', 'OK')}}
+        if '/hotspots/' in path:
+            return {'paging': {'total': states.get('hotspots', 0)}}
+        if '/measures/' in path:
+            return {'component': {'key': 'team_repo', 'pullRequest': '74',
+                                  'measures': [{'metric': k, 'periods': [{'value': str(v)}]}
+                                               for k, v in states['measures'].items()]}}
         return {'total': states['issues']}
     monkeypatch.setattr(pr, 'github', github)
     monkeypatch.setattr(pr, 'api', api)
@@ -154,7 +166,7 @@ def test_stale_provider_or_unavailable_coverage_cannot_pass(remote, monkeypatch)
     result = check('project')
     assert result['criteria']['coverage_project']['state'] == 'unknown'
     assert result['criteria']['sonar_open_issues']['state'] == 'unknown'
-    assert pr.coverage('team/repo', 74, SHA, 'patch', 'project') is None
+    assert pr.coverage('team/repo', 74, SHA, 'patch') is None
     remote['runs'][0]['head_sha'] = 'old'
     with pytest.raises(RuntimeError, match='revision'):
         check()
@@ -165,12 +177,11 @@ def test_sonar_fallback_has_own_denominator(monkeypatch):
         raise RuntimeError('rate limit')
     monkeypatch.setattr(pr, 'api', unavailable)
     def measures(lines, missing):
-        return {'component': {'measures': [{'metric': k, 'periods': [{'value': str(v)}]} for k, v in [
-            ('new_lines_to_cover', lines), ('new_uncovered_lines', missing),
-            ('new_conditions_to_cover', 2), ('new_uncovered_conditions', 1)]]}}
+        return pr.sonar_coverage({'new_lines_to_cover': lines, 'new_uncovered_lines': missing,
+                                  'new_conditions_to_cover': 2, 'new_uncovered_conditions': 1,
+                                  'new_coverage': '75'})
     for metrics, expected in [(None, None), (measures(2, 6), None), (measures(2, 0), 75)]:
-        monkeypatch.setattr(pr, 'sonar_read', lambda *args: metrics)
-        data = pr.coverage('team/repo', 74, SHA, 'patch', 'project')
+        data = pr.coverage('team/repo', 74, SHA, 'patch', metrics)
         assert (data and data['percent']) == expected
 
 
@@ -394,7 +405,7 @@ def test_explicit_coverage_only_works_with_codecov(remote):
     assert result['ready']
     assert set(result['criteria']) == {'ci', 'mergeable', 'open_review_threads', 'coverage_patch'}
     with patch.object(pr, 'api', side_effect=RuntimeError('rate limit')):
-        assert pr.coverage('team/repo', 74, SHA, 'patch', '') is None
+        assert pr.coverage('team/repo', 74, SHA, 'patch') is None
 
 
 def test_old_or_malformed_observations_cannot_unlock_readiness():
@@ -594,3 +605,138 @@ def test_discovers_issue_project_at_verified_pr_head(remote, monkeypatch, conten
     result = pr.readiness('team/repo', 74, '', 'patch', 100, discover_sonar_project=True)
     assert result['criteria']['sonar_open_issues']['state'] == expected
     assert result['ready'] == (expected == 'passed')
+
+
+@pytest.mark.parametrize('field,value,key,verdict', [
+    ('gate', 'ERROR', 'sonar_quality_gate', 'failed'),
+    ('gate', 'NONE', 'sonar_quality_gate', 'unknown'),
+    ('hotspots', 1, 'sonar_security_hotspots', 'failed'),
+    ('hotspots', False, 'sonar_security_hotspots', 'unknown'),
+    ('new_vulnerabilities', 1, 'sonar_new_vulnerabilities', 'failed'),
+    ('new_vulnerabilities', -1, 'sonar_new_vulnerabilities', 'unknown'),
+    ('new_coverage', 99.99, 'sonar_new_coverage', 'failed'),
+    ('new_uncovered_conditions', 1, 'sonar_new_coverage', 'failed'),
+    ('new_uncovered_lines', 1, 'sonar_new_coverage', 'failed'),
+    ('new_coverage', 'nan', 'sonar_new_coverage', 'unknown'),
+])
+def test_full_assessment_requires_independent_sonar_evidence(remote, field, value, key, verdict):
+    target = remote['measures'] if field.startswith('new_') else remote
+    target[field] = value
+    result = check()
+    assert result['criteria']['coverage_patch']['state'] == 'passed'
+    assert not result['ready']
+    assert result['criteria'][key]['state'] == verdict
+
+
+def test_sonar_app_enables_full_assessment_without_a_model_supplied_key(remote, monkeypatch):
+    remote['runs'].append({'app': {'slug': 'sonarqubecloud'}, 'head_sha': SHA, 'conclusion': 'success'})
+    remote['hotspots'] = 1
+    monkeypatch.setattr(pr, 'sonar_project_at', lambda root, sha: 'team_repo')
+    result = pr.readiness('team/repo', 74, '', 'none', 0)
+    assert not result['ready']
+    assert result['criteria']['sonar_security_hotspots']['value'] == 1
+
+
+def test_assessment_checks_both_scanning_refs_without_double_counting(remote):
+    remote['head_alerts'] = [{'number': 7}]
+    assert not check()['ready']
+    remote['merge_alerts'] = [{'number': 7}, {'number': 8}]
+    assert check()['criteria']['code_scanning_alerts']['value'] == 2
+
+
+def test_missing_sonar_result_prevents_positive_receipt(remote):
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch', 'sonar_project': 'team_repo'}
+    report = check()
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(report), 'read')
+    assert receipt['status'] == 'passed'
+    for fact in ('sonar_quality_gate=OK', 'sonar_security_hotspots=0', 'sonar_new_vulnerabilities=0',
+                 'sonar_new_coverage=100.0%', 'code_scanning_alerts=0', 'open_review_threads=0'):
+        assert fact in receipt['summary']
+    del report['criteria']['sonar_quality_gate']
+    assert observe_tool_result('pr_readiness', args, json.dumps(report), 'read')['status'] == 'failed'
+
+
+def test_sonar_reports_no_coverable_code_and_preserves_requested_scope(remote):
+    values = remote['measures']
+    values.update(new_lines_to_cover=0, new_conditions_to_cover=0)
+    del values['new_coverage']
+    report = check('none')
+    assert report['ready']
+    assert report['criteria']['sonar_new_coverage']['value']['percent'] is None
+    values['new_lines_to_cover'] = 1
+    assert check()['criteria']['sonar_new_coverage']['state'] == 'unknown'
+    values.update(new_lines_to_cover=10, new_coverage=90, new_uncovered_lines=1)
+    assert pr.readiness('team/repo', 74, 'team_repo', 'patch', 90)['ready']
+    assert check('project')['criteria']['sonar_new_coverage']['state'] == 'passed'
+    assert not check()['ready']
+
+
+def test_stale_analysis_or_mismatched_component_cannot_pass(remote):
+    with patch.object(pr, '_sonar_revision', side_effect=[(SHA, 'first'), (SHA, 'second')]):
+        result = check()
+    assert not result['ready']
+    assert all(result['criteria'][key]['state'] == 'unknown' for key in pr.SONAR_CRITERIA)
+    with patch.object(pr, '_sonar_revision', return_value=None):
+        assert not check()['ready']
+    with patch.object(pr, '_sonar_measures', side_effect=ValueError('Unexpected Sonar PR')):
+        assert check()['criteria']['sonar_new_vulnerabilities']['state'] == 'unknown'
+
+
+def test_full_assessment_does_not_replace_missing_codecov_with_sonar(remote, monkeypatch):
+    remote['runs'].append({'app': {'slug': 'codecov'}, 'head_sha': SHA, 'conclusion': 'success'})
+    read = pr.api
+
+    def unavailable(host, path):
+        if host == 'api.codecov.io':
+            raise RuntimeError('rate limit')
+        return read(host, path)
+
+    monkeypatch.setattr(pr, 'api', unavailable)
+    for scope in ('none', 'patch'):
+        report = check(scope)
+        assert not report['ready']
+        assert report['criteria']['sonar_new_coverage']['state'] == 'passed'
+        assert report['criteria']['coverage_patch']['state'] == 'unknown'
+
+
+def test_unavailable_hotspot_search_blocks_even_with_zero_issues(remote, monkeypatch):
+    read = pr.api
+
+    def unavailable(host, path):
+        if 'hotspots/search' in path:
+            assert 'status=TO_REVIEW' in path
+            raise RuntimeError('unavailable')
+        return read(host, path)
+
+    monkeypatch.setattr(pr, 'api', unavailable)
+    report = check()
+    assert report['criteria']['sonar_open_issues']['value'] == 0
+    assert report['criteria']['sonar_security_hotspots']['state'] == 'unknown'
+    assert not report['ready']
+
+
+def test_partial_review_or_ci_response_is_not_clean(monkeypatch):
+    monkeypatch.setattr(pr, 'github', lambda *args: {'errors': [{'message': 'partial'}]})
+    with pytest.raises(ValueError, match='review thread'):
+        pr.remaining_threads('team/repo', 74)
+    monkeypatch.setattr(pr, 'github', lambda *args: {'total_count': 2, 'check_runs': [{}]})
+    with pytest.raises(ValueError, match='Incomplete GitHub check'):
+        pr.pages('checks?per_page=100', 'check_runs')
+
+
+def test_rounded_percentage_keeps_uncovered_counts_in_planner_summary(remote):
+    remote['measures'].update(new_lines_to_cover=5000, new_uncovered_lines=1)
+    report = check()
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(report), 'read')
+    assert receipt['status'] == 'failed'
+    assert 'uncovered lines=1, conditions=0' in receipt['summary']
+    assert 'Codecov patch coverage 100.0%' in receipt['summary']
+
+
+def test_missing_security_evidence_cannot_be_substituted_by_a_green_gate(remote):
+    del remote['measures']['new_vulnerabilities']
+    report = check()
+    assert report['criteria']['sonar_quality_gate']['state'] == 'passed'
+    assert report['criteria']['sonar_new_vulnerabilities']['state'] == 'unknown'
+    assert not report['ready']

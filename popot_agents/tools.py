@@ -83,7 +83,7 @@ _COMMAND_TIMEOUT = {
 
 TOOL_SCHEMAS.update({
     "pr_readiness": _tool("pr_readiness", "Read GitHub, SonarCloud and coverage evidence for one PR head. "
-        "Use none and an empty sonar_project for a merge check without numerical quality requirements.",
+        "Use scope none without a target. Detected SonarCloud checks trigger full assessment even with an empty sonar_project.",
         {"repository": {"type": "string"}, "number": {"type": "integer", "minimum": 1},
          "sonar_project": {"type": "string"}, "coverage_scope": {"type": "string", "enum": ["none", "patch", "project"]},
          "minimum_coverage": {"type": "number", "minimum": 0, "maximum": 100}},

@@ -163,7 +163,7 @@
     "sha256": "f0c58a99bdfcba37bad8fa03769f66ccebca22cc90ff7dd3120f91d41d9be4f5"
   },
   "workflow/coordinator": {
-    "sha256": "0611487c3e9106e79ec270215f38475ab3f70b3a840f009bc06060d73346565b"
+    "sha256": "053b9fd27aae3dcbe67e028cfb8378e8c020598fa92eb719ea88fd4f36abed02"
   },
   "tools/inspection": {
     "sha256": "130396271cfa37f97bf76d6e3d5d767f37b797859767a116beee20a5159a125a"

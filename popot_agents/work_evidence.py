@@ -6,7 +6,7 @@ import re
 import shlex
 from datetime import datetime, timezone
 
-from popot_agents.pr_checks import ci_result
+from popot_agents.pr_checks import SONAR_CRITERIA, ci_result
 from popot_agents.progress import redact_text
 
 MAX_RECEIPTS = 16
@@ -1041,6 +1041,38 @@ def _pull_reference(data, arguments):
     return None
 
 
+def _readiness_detail(key, item):
+    value = item.get('value')
+    if key == 'ci' and item.get('state') in {'failed', 'unknown'} and isinstance(value, str):
+        return value[:120]
+    if key.startswith('coverage_') and isinstance(value, dict) and type(value.get('percent')) in (int, float):
+        source = 'Codecov ' if value.get('source') == 'codecov' else ''
+        return f"{source}{key.removeprefix('coverage_')} coverage {value['percent']}%"
+    if key == 'sonar_new_coverage' and isinstance(value, dict):
+        percent = value.get('percent')
+        detail = f'{key}={percent}%' if percent is not None else f'{key}=N/A'
+        if item.get('state') == 'failed':
+            detail += f" uncovered lines={value.get('uncovered_lines')}, conditions={value.get('uncovered_conditions')}"
+        return detail
+    if key in SONAR_CRITERIA | {'open_review_threads', 'code_scanning_alerts'} and type(value) in (str, int):
+        return f'{key}={value}'
+    return None
+
+
+def _readiness_summary(criteria, states):
+    details = {key: _readiness_detail(key, item) for key, item in criteria.items()}
+    blocking = [f'{key}={value or "unknown"}' for key, value in states.items()
+                if value not in {'passed', 'not_configured'}]
+    passing = [f'{key}={value}' for key, value in states.items()
+               if value in {'passed', 'not_configured'} and (key.startswith('coverage_') or not details.get(key))]
+    summary = ''
+    for item in [*blocking, *details.values(), *passing]:
+        candidate = ', '.join(filter(None, (summary, item)))
+        if len(candidate) <= 320:
+            summary = candidate
+    return summary
+
+
 def observe_tool_result(name, arguments, output, call_id):
     if name in {'delegate_task', 'review_checkpoint', 'read_tool_output', 'read_child_artifact'}:
         return None
@@ -1122,35 +1154,19 @@ def observe_tool_result(name, arguments, output, call_id):
         required = {'ci', 'mergeable', 'open_review_threads'}
         if scope != 'none':
             required.add('coverage_' + scope)
-        if arguments.get('sonar_project') or arguments.get('discover_sonar_project'):
-            required.update({'code_scanning_alerts', 'gitguardian', 'sonar_open_issues'})
+        security = SONAR_CRITERIA | {'code_scanning_alerts', 'gitguardian'}
+        if arguments.get('sonar_project') or arguments.get('discover_sonar_project') or SONAR_CRITERIA & criteria.keys():
+            required.update(security)
         states = {k: criteria.get(k, {}).get('state') for k in sorted(required | criteria.keys())}
-        details = []
-        ci = criteria.get('ci', {})
-        if ci.get('state') in {'failed', 'unknown'} and isinstance(ci.get('value'), str):
-            details.append(ci['value'][:120])
-        for key, item in criteria.items():
-            value = item.get('value')
-            if key == 'coverage_' + scope and isinstance(value, dict) and type(value.get('percent')) in (int, float):
-                details.append(f"{scope} coverage {value['percent']}%")
-            elif key in {'open_review_threads', 'code_scanning_alerts', 'sonar_open_issues'} and type(value) is int:
-                details.append(f'{key}={value}')
         passed = data.get('current') is True and data.get('ready') is True and all(
             v == 'passed' or (k == 'ci' and scope == 'none' and v == 'not_configured') for k, v in states.items())
-        blocking = [f'{key}={value or "unknown"}' for key, value in states.items()
-                    if value not in {'passed', 'not_configured'}]
-        passing = [f'{key}={value}' for key, value in states.items() if value in {'passed', 'not_configured'}]
-        summary = ''
-        for item in [*blocking, *details, *passing]:
-            candidate = ', '.join(filter(None, (summary, item)))
-            if len(candidate) <= 320:
-                summary = candidate
+        summary = _readiness_summary(criteria, states)
         return {'callId': str(call_id)[:128], 'tool': name, 'kind': name, 'source': 'tool_result',
                 'status': 'passed' if passed else 'failed', 'observedAt': datetime.now(timezone.utc).isoformat(),
                 'outputSha256': hashlib.sha256(output.encode()).hexdigest(), 'revision': data['revision'].lower(),
                 'repository': data['repository'].lower(), 'pullRequest': data['pull_request'],
                 'coverageScope': scope, 'minimumCoverage': data['minimum_coverage'],
-                'issuesChecked': {'sonar_open_issues', 'code_scanning_alerts', 'gitguardian'} <= states.keys(),
+                'issuesChecked': security <= criteria.keys(),
                 **({'revisionSource': 'pr_assessment'} if data.get('current') is True else {}),
                 'summary': summary}
     if name == 'bash':
