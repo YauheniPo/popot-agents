@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from popot_agents.worker import http_harness
+from popot_agents.worker import model_transport, pi_session
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.workflow_config import POLICY
 from ax_local.api.worker_queue import WorkerQueue
@@ -20,10 +20,10 @@ from tests.test_workflow import result
 
 class StabilityTests(unittest.TestCase):
     def test_tiny_turn_is_rejected_before_creating_a_memory_session(self):
-        with patch.object(http_harness, 'TurnMemory') as memory, \
-             patch.object(http_harness, '_run_http', return_value='unexpected') as execution:
+        with patch.object(pi_session, 'TurnMemory') as memory, \
+             patch.object(pi_session, 'PiSession', return_value='unexpected') as execution:
             with self.assertRaisesRegex(ValueError, 'budget'):
-                http_harness.run_http('fixture', timeout_seconds=.8)
+                pi_session.run_session('fixture', timeout_seconds=.8)
         memory.assert_not_called()
         execution.assert_not_called()
 
@@ -97,9 +97,9 @@ class StabilityTests(unittest.TestCase):
 
     def test_tiny_model_budget_does_not_make_a_network_request(self):
         response = io.BytesIO(json.dumps({'choices': [{'message': {'content': 'unexpected'}}]}).encode())
-        with patch.object(http_harness.request, 'urlopen', return_value=response) as network:
+        with patch.object(model_transport.request, 'urlopen', return_value=response) as network:
             with self.assertRaisesRegex(RuntimeError, 'budget'):
-                http_harness._model_request(None, round_number=1, messages=[], schemas=[],
+                model_transport._model_request(None, round_number=1, messages=[], schemas=[],
                                            remaining_seconds=lambda: .08, final=True)
         network.assert_not_called()
 

@@ -82,8 +82,8 @@ def main() -> None:
             raise ValueError("task is required")
         role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")))
         if os.getenv("HARNESS_SESSION_MODE") == "http":
-            from .http_harness import run_http
-            answer = run_http(task, role_config)
+            from .pi_session import run_session
+            answer = run_session(task, role_config)
         else:
             instructions = role_config.get("instructions", "")
             answer = run_harness(f"Instructions: {instructions}\n\nTask: {task}" if instructions else task)

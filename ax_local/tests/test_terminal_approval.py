@@ -147,6 +147,51 @@ def test_terminal_shows_child_diagnosis_without_offering_an_uncertain_write(caps
     card = {**CARD, 'rows': [{**CARD['rows'][0], 'reason': 'publication_uncertain'}, child],
             'publications': [{**OP, 'state': 'unknown'}]}
     send = Mock(return_value=card)
-    assert follow(ROOT, RUN, io.StringIO('1\n'), send) == 1
+    assert follow(ROOT, RUN, io.StringIO('\n'), send) == 2
     send.assert_called_once_with(ROOT)
     assert child['errors'][0] in capsys.readouterr().err
+
+
+def test_terminal_reports_blocked_child_after_confirmed_push_without_retry(capsys):
+    child = {'id': 'f' * 16, 'role': 'implementer', 'status': 'blocked', 'reason': 'inspection_loop',
+             'errors': ['Loop detected after 15 rounds.', 'Artifact export failed.']}
+    other = {**child, 'id': '1' * 16, 'status': 'completed', 'errors': ['Unrelated report']}
+    card = {**CARD, 'rows': [{**CARD['rows'][0], 'reason': 'delegated_task_blocked'}, child, other],
+            'publications': [{**OP, 'state': 'confirmed'}], 'answer': ''}
+    send = Mock(return_value=card)
+    assert follow(ROOT, RUN, io.StringIO('\n'), send) == 2
+    send.assert_called_once_with(ROOT)
+    out = capsys.readouterr().err
+    for visible in ('confirmed', 'delegated_task_blocked', child['id'], child['reason'], *child['errors']):
+        assert visible in out
+    assert 'Unrelated report' not in out
+
+
+@pytest.mark.parametrize('reason', ['workflow_no_progress', 'network_wait_expired',
+                                    'model_rate_limited', 'delegated_task_blocked', 'publication_uncertain'])
+def test_manual_resume_without_approval_or_replay(reason, capsys):
+    card = {**CARD, 'taskTitle': 'Build a sample', 'publications': [{**OP, 'state': 'unknown'}],
+            'rows': [{'role': 'planner', 'status': 'blocked', 'reason': reason}],
+            'remaining': ['Check previous results']}
+    send = Mock(side_effect=[card, {'status': 'accepted'}, DONE])
+    assert follow(ROOT, RUN, io.StringIO('1\n'), send) == 0
+    assert send.call_args_list == [call(ROOT), call(ROOT, resume=RUN), call(ROOT)]
+    text = capsys.readouterr().err
+    assert all(item in text for item in (reason, ROOT, 'Check previous results', 'Build a sample'))
+
+
+@pytest.mark.parametrize('answer', ['\n', '0\n', 'yes\n', ''])
+def test_manual_resume_requires_explicit_choice(answer):
+    card = {**CARD, 'rows': [{'role': 'planner', 'status': 'failed', 'reason': 'model_request_failed'}]}
+    send = Mock(return_value=card)
+    assert follow(ROOT, RUN, io.StringIO(answer), send) == 2
+    send.assert_called_once_with(ROOT)
+
+
+@pytest.mark.parametrize('status,detail', [(409, 'HTTP 409'), (503, 'HTTP 503'), (None, 'ответ API')])
+def test_manual_resume_reports_failure_without_replaying(status, detail, capsys):
+    card = {**CARD, 'rows': [{'role': 'planner', 'status': 'blocked', 'reason': 'delegated_task_blocked'}]}
+    send = Mock(side_effect=[card, {'status': 'accepted'}, dict(card, requestFailed=True, requestStatus=status)])
+    assert follow(ROOT, RUN, io.StringIO('1\n'), send) == 1
+    assert send.call_args_list == [call(ROOT), call(ROOT, resume=RUN), call(ROOT)]
+    assert detail in capsys.readouterr().err

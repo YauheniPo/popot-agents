@@ -1,12 +1,12 @@
-"""Coverage for PR-102 branches in the HTTP harness."""
+"""Coverage for PR-102 branches in the Pi session."""
 import io
 import json
 import os
 from contextlib import redirect_stderr
 from unittest.mock import Mock, patch
 
-from popot_agents.worker import http_harness
-from popot_agents.worker.http_harness import _inspectable_step, run_http
+from popot_agents.worker import turn_result
+from popot_agents.worker.pi_session import run_session
 from popot_agents.worker.publication_journal import PublicationBlocked
 from popot_agents.worker.sonar_report import report_artifact
 
@@ -36,9 +36,9 @@ def _run(replies, *, role=None, state=None, run_context=None, extra_tools=None,
     environment = {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake',
                    'HARNESS_TURN_TIMEOUT_SECONDS': '900', **(env or {})}
     with patch.dict(os.environ, environment, clear=True), \
-         patch('popot_agents.worker.http_harness.request.urlopen', side_effect=response), \
+         patch('popot_agents.worker.model_transport.request.urlopen', side_effect=response), \
          redirect_stderr(io.StringIO()):
-        answer = run_http(task, role or {'tools': ['calculate']},
+        answer = run_session(task, role or {'tools': ['calculate']},
                           extra_tools=extra_tools, state=state, run_context=run_context)
     return answer, state, bodies
 
@@ -47,10 +47,6 @@ def _mcp_schema(native, server='github'):
     name = f'mcp__{server}__{native}'
     return name, {'server': server, 'native_name': native, 'schema': {
         'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
-
-
-def test_inspectable_step_rejects_prefixed_arguments():
-    assert _inspectable_step('cat', ['--pre=1'], '/workspace', set()) is False
 
 
 def _sonar_state():
@@ -63,22 +59,22 @@ def _sonar_state():
 def test_resumed_sonar_report_conflict_appends_warning():
     state, report = _sonar_state()
     artifact = report_artifact(report)
-    with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[artifact]):
+    with patch('popot_agents.worker.turn_result.export_artifacts', return_value=[artifact]):
         _, saved, _ = _run([_result()], state=state)
     assert any('Sonar report name conflicts' in item for item in saved['outcome']['warnings'])
 
 
 def test_resumed_sonar_report_export_budget_warning():
     state, _ = _sonar_state()
-    real_validate = http_harness.validate_artifacts
+    real_validate = turn_result.validate_artifacts
 
     def validate(artifacts):
         if any(item.get('name', '').startswith('sonar-issues-') for item in artifacts):
-            raise http_harness.ArtifactError('sonar report too large')
+            raise turn_result.ArtifactError('sonar report too large')
         return real_validate(artifacts)
 
-    with patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]), \
-         patch('popot_agents.worker.http_harness.validate_artifacts', side_effect=validate):
+    with patch('popot_agents.worker.turn_result.export_artifacts', return_value=[]), \
+         patch('popot_agents.worker.turn_result.validate_artifacts', side_effect=validate):
         _, saved, _ = _run([_result()], state=state)
     assert any('exceeds the available export budget' in item for item in saved['outcome']['warnings'])
 
@@ -116,10 +112,10 @@ def test_github_publication_read_lookup_captures_complete_json():
 
     reply = {'tool_calls': [_tool('branch', name, {
         'owner': 'o', 'repo': 'r', 'branch': 'b', 'from_branch': 'main'})]}
-    with patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+    with patch('popot_agents.worker.mcp_client.discover_tools',
                return_value={name: schema}), \
-         patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=call_tool), \
-         patch('popot_agents.worker.http_harness.github_publication', side_effect=publication):
+         patch('popot_agents.worker.mcp_client.call_tool', side_effect=call_tool), \
+         patch('popot_agents.worker.tool_calls.github_publication', side_effect=publication):
         _, _, bodies = _run([reply, _result()], role={'tools': ['calculate'],
             'mcpServers': {'github': {}}}, run_context={'publication_journal': True})
     assert calls
@@ -136,9 +132,9 @@ def test_publication_blocked_stops_remaining_tools_in_the_batch():
         _tool('branch', name, {'owner': 'o', 'repo': 'r', 'branch': 'b', 'from_branch': 'main'}),
         _tool('calc', 'calculate', {'expression': '2+2'}),
     ]}
-    with patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+    with patch('popot_agents.worker.mcp_client.discover_tools',
                return_value={name: schema}), \
-         patch('popot_agents.worker.http_harness.github_publication',
+         patch('popot_agents.worker.tool_calls.github_publication',
                side_effect=PublicationBlocked('Approve this exact publication in the AX terminal.',
                                               'publication_approval_required')):
         _, state, _ = _run([reply], role={'tools': ['calculate'], 'mcpServers': {'github': {}}},
@@ -158,17 +154,17 @@ def test_cognee_memory_status_tool_does_not_mark_recall_read():
            'HARNESS_TOOL_ENV_NAMES_JSON': '["COGNEE_PASSWORD"]'}
     reply = {'tool_calls': [_tool('mem', name, {})]}
     with patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-         patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+         patch('popot_agents.worker.mcp_client.discover_tools',
                return_value={name: schema}), \
-         patch('popot_agents.worker.http_harness.mcp_client.call_tool',
+         patch('popot_agents.worker.mcp_client.call_tool',
                return_value='{}') as call_tool:
         _, state, _ = _run([reply, _result(), {'content': '{"memories":[]}'}],
-                           role=role, env=env, task=task)
+                           role=role, env=env, task=task, run_context={'authorization': [task]})
     call_tool.assert_called()
     assert state['outcome']['status'] == 'completed'
 
 
-def test_inspection_loop_with_pending_child_returns_waiting_checkpoint():
+def test_pi_returns_waiting_checkpoint_after_inspections_with_pending_child():
     state = {'messages': [{'role': 'user', 'content': 'previous task'}],
              'outcome': {'status': 'partial', 'reason': 'inspection_loop'},
              'failed_delegations': [[['code_reviewer', 'Assess PR 102'], {
@@ -178,10 +174,10 @@ def test_inspection_loop_with_pending_child_returns_waiting_checkpoint():
                              'errors': []}}]]}
     replies = [{'tool_calls': [_tool(str(i), 'bash', {
                'command': f'cat version.txt | head -n {i + 1}'})]}
-               for i in range(15)]
-    with patch('popot_agents.worker.http_harness.execute_tool', return_value='exit_code=0\ntext'):
+               for i in range(15)] + [_result()]
+    with patch('popot_agents.tools.execute_tool', return_value='exit_code=0\ntext'):
         _, saved, bodies = _run(replies, role={'tools': ['bash']}, state=state)
-    assert len(bodies) == 15
+    assert len(bodies) == 16
     assert saved['outcome']['reason'] == 'child_pending'
     assert saved['await_tasks']['session_ids'] == ['b' * 16]
 

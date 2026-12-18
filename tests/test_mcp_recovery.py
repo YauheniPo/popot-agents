@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from popot_agents.worker import mcp_client
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 class MCPRecoveryTests(unittest.TestCase):
@@ -74,8 +74,8 @@ class MCPRecoveryTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}), \
              patch.object(mcp_client, 'discover_tools', return_value=tools), \
              patch.object(mcp_client, 'call_tool', side_effect=effects) as call, \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=urlopen):
-            result = run_http('Read README', {'tools': [], 'mcpServers': {'github': {}},
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=urlopen):
+            result = run_session('Read README', {'tools': [], 'mcpServers': {'github': {}},
                                              'max_tool_rounds': rounds})
         return result, call
 

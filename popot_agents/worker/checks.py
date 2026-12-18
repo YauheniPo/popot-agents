@@ -63,7 +63,7 @@ def _wait_for_postgres(server, env, remaining):
 
 def _check_directory(root, directory):
     directory_arg = Path(directory)
-    if directory_arg.is_absolute() or '..' in directory_arg.parts:
+    if '..' in directory_arg.parts:
         raise ValueError('check directory must not escape the workspace')
     directory = (root / directory_arg).resolve()
     if not directory.is_relative_to(root) or not directory.is_dir():
@@ -111,7 +111,7 @@ def _cached_full_check(cached, key, root):
     return None
 
 
-def run_checks(arguments, root, timeout, *, cached=(), checkpoint_required=False):
+def run_checks(arguments, root, timeout, *, cached=()):
     root = Path(root).resolve()
     started = time.monotonic()
     deadline = started + timeout
@@ -120,13 +120,8 @@ def run_checks(arguments, root, timeout, *, cached=(), checkpoint_required=False
         'PATH', 'LANG', 'LC_ALL', 'HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'PLAYWRIGHT_BROWSERS_PATH'}}
     revision, dirty = git_state(directory, env)
     result = {'revision':revision, 'dirty':dirty, 'exit_code':None, 'timed_out':False}
-    full_suite = full_pytest(arguments['command'])
-    if checkpoint_required and full_suite and (not revision or dirty != 0):
-        return {**result, 'isError': True, 'code': 'check_checkpoint_required', 'executed': False,
-                'error': 'Commit the intended changes locally before a full pytest run. Use focused tests '
-                         'while repairing an individual failure; keep unrelated files out of the checkpoint.'}
     key = None
-    if full_suite and revision and dirty == 0 and not arguments.get('postgres'):
+    if revision and dirty == 0 and not arguments.get('postgres') and full_pytest(arguments['command']):
         key = _check_key(directory, revision, arguments['command'], env)
         if key and not arguments.get('fresh') and (previous := _cached_full_check(cached, key, root)):
             return previous
@@ -196,5 +191,4 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, interrupted)
     payload = json.load(sys.stdin)
     print(json.dumps(run_checks(payload['arguments'], os.environ['TOOL_WORKSPACE_ROOT'], payload['timeout'],
-                              cached=payload.get('cached', ()),
-                              checkpoint_required=payload.get('checkpoint_required', False))))
+                                cached=payload.get('cached', ()))))

@@ -23,7 +23,7 @@ from ax_local.api.ax_runner import AgentRunError, AxChat
 from popot_agents import tools
 from popot_agents import work_evidence
 from popot_agents.orchestrator.workflow import WorkflowRun
-from popot_agents.worker import http_harness, mcp_client, pi_harness, session_worker
+from popot_agents.worker import mcp_client, model_transport, pi_harness, pi_session, session_worker
 
 
 # ---------------------------------------------------------------------------
@@ -366,73 +366,51 @@ def test_pi_harness_transport_error_paths_and_process_lifecycle():
     with pytest.raises(pi_harness._BridgeError):
         pi_harness._send(connection, {'ready': True})
 
-    def done():
+    def done(_number):
         return 'done'
         yield None
 
-    # Drive the StopIteration branch where the final notification also fails.
-    result, complete = pi_harness._next_step(
-        done(), None, Mock(sendall=Mock(side_effect=OSError('closed'))))
-    assert result == 'done'
-    assert complete is True
+    def connection_for(action):
+        connection = MagicMock()
+        line = json.dumps({'action': action}).encode() + b'\n'
+        connection.makefile.return_value.__enter__.return_value = io.BytesIO(line)
+        return connection
 
-    with pytest.raises(pi_harness._BridgeError):
-        pi_harness._advance('bogus', None, 0, Mock())
+    # A lost shutdown notification must preserve the settled result.
+    closed = connection_for('prepare')
+    closed.sendall.side_effect = OSError('closed')
+    assert pi_harness._drive(done, closed, time.monotonic() + 10) == 'done'
+    closed.close.assert_called_once()
 
-    class StreamContext:
-        def __init__(self, data):
-            self.data = io.BytesIO(data)
+    def invalid(_number):
+        yield 'bogus'
 
-        def __enter__(self):
-            return self.data
-
-        def __exit__(self, *args):
-            return False
-
-    class Connection:
-        def settimeout(self, timeout):
-            pass
-
-        def makefile(self, mode):
-            return StreamContext(b'"model"\n')
-
-    empty_iterator = iter([])
-    empty_connection = Connection()
-    drive_deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 10
+    unexpected = connection_for('prepare')
+    with pytest.raises(pi_harness._BridgeError, match='disagreed'):
+        pi_harness._drive(invalid, unexpected, deadline)
+    out_of_order = connection_for('model')
     with pytest.raises(pi_harness._BridgeError, match='out of order'):
-        pi_harness._drive(empty_iterator, None, empty_connection, drive_deadline)
+        pi_harness._drive(done, out_of_order, deadline)
 
-    def interrupted(message):
-        return message
-
-    def step():
-        yield pi_harness.ModelRequest(interrupted)
-
-    def empty_steps():
-        if False:
-            yield None
-        return 'done'
-
-    assert pi_harness.run_pi(empty_steps(), time.monotonic() + 10) == 'done'
-
-    with patch.object(pi_harness.shutil, 'which', return_value=None):
-        message = pi_harness.run_pi(step(), time.monotonic() + 10)
+    with patch.object(pi_harness, '_NODE', None):
+        message = pi_harness.run_pi(done, deadline, str)
     assert 'Node.js' in message
 
-    with patch.object(pi_harness.shutil, 'which', return_value='/usr/bin/node'), \
+    with patch.object(pi_harness, '_NODE', '/usr/bin/node'), \
             patch.object(pi_harness.subprocess, 'Popen', side_effect=OSError('exec')):
-        message = pi_harness.run_pi(step(), time.monotonic() + 10)
+        message = pi_harness.run_pi(done, deadline, str)
     assert 'could not start' in message
 
     process = Mock()
     process.wait.side_effect = [subprocess.TimeoutExpired('node', 1), None]
     child = MagicMock()
     connection = MagicMock()
-    with patch.object(pi_harness.shutil, 'which', return_value='/usr/bin/node'), \
+    with patch.object(pi_harness, '_NODE', '/usr/bin/node'), \
             patch.object(pi_harness.socket, 'socketpair', return_value=(connection, child)), \
             patch.object(pi_harness.subprocess, 'Popen', return_value=process), \
             patch.object(pi_harness, '_drive', return_value='answer'):
-        assert pi_harness.run_pi(step(), time.monotonic() + 10) == 'answer'
+        assert pi_harness.run_pi(done, deadline, str) == 'answer'
     process.kill.assert_called_once()
     assert process.wait.call_count == 2
 
@@ -522,7 +500,8 @@ def test_work_evidence_progress_variants_and_sonar_total_fallback():
     assert len(keys) == 4
     checks = work_evidence._progress_value(receipts[1])
     assert checks[5].endswith('<duration>')
-    assert checks[-1] == 'cmd'
+    assert checks == work_evidence._progress_value({**receipts[1], 'commandSha256': 'other'})
+    assert work_evidence._progress_value({**receipts[1], 'summary': 'ok'})[-1] == 'cmd'
     assert work_evidence._progress_value({'kind': 'not-a-kind'}) is None
 
     output = json.dumps({'issues': [], 'paging': {'total': 'unknown'}})
@@ -594,7 +573,7 @@ def test_provider_dns_budget_observer_prune_and_wait_timeout():
 
 
 # ---------------------------------------------------------------------------
-# http_harness helpers / session_worker helpers
+# Pi session helpers / session_worker helpers
 
 
 def test_memory_summary_failure_and_deadline_helpers():
@@ -602,25 +581,22 @@ def test_memory_summary_failure_and_deadline_helpers():
         raise ValueError('permanent')
     except ValueError as exc:
         with pytest.raises(ValueError):
-            http_harness._memory_summary_failure(exc)
+            model_transport._memory_summary_failure(exc)
     summary_client = Mock()
     summary_deadline = time.monotonic() - 1
     with pytest.raises(TimeoutError, match='deadline'):
-        http_harness._request_memory_summary(
+        model_transport._request_memory_summary(
             summary_client, 'model', 'dataset', 'attempt', summary_deadline)
 
 
-def test_http_harness_rejects_unexpected_pi_scheduling_without_use_pi():
-    def steps():
-        yield 'unexpected'
-        return 'done'
-
+def test_pi_session_finishes_memory_on_scheduling_error():
     memory = SimpleNamespace(start_session=Mock(), finish_session=Mock(),
                              run_complete=False, outcome=None)
-    with patch.object(http_harness, 'TurnMemory', return_value=memory), \
-            patch.object(http_harness, '_run_http', return_value=steps()):
-        with pytest.raises(RuntimeError, match='unexpectedly requested Pi scheduling'):
-            http_harness.run_http('task', {'tools': []}, timeout_seconds=http_harness.RUNTIME['timeouts']['min_turn_seconds'] + 1)
+    with patch.object(pi_session, 'TurnMemory', return_value=memory), \
+            patch.object(pi_session, 'PiSession') as session:
+        session.return_value.run.side_effect = RuntimeError('invalid Pi scheduling')
+        with pytest.raises(RuntimeError, match='invalid Pi scheduling'):
+            pi_session.run_session('task', {'tools': []})
     memory.finish_session.assert_called_once_with(False)
 
 
@@ -628,10 +604,10 @@ def test_session_worker_direct_protocol_and_result_helpers():
     with pytest.raises(ValueError, match='JSON object'):
         session_worker._read_payload(io.BytesIO(b'[]\n'))
 
-    with patch.object(session_worker, 'run_http', return_value='ok') as model:
+    with patch.object(session_worker, 'run_session', return_value='ok') as model:
         session = session_worker._WorkerSession({'instructions': 'base'}, {}, use_pi=True)
         assert session._answer([{'role': 'user', 'content': 'hi'}]) == 'ok'
-    assert model.call_args.kwargs['use_pi'] is True
+    assert model.call_args.kwargs['state'] is session.harness_state
 
     handler = SimpleNamespace(session=SimpleNamespace(
         role_config={'mcpServers': {'github': {'url': 'https://example.test/mcp'}}}))

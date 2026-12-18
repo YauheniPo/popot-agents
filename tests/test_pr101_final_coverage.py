@@ -15,7 +15,7 @@ from ax_local.api import cron, provider_proxy
 from ax_local.api.delegation import A2AError
 from ax_local.tests import test_delegation
 from popot_agents import tools, work_evidence
-from popot_agents.worker import http_harness, mcp_client, session_worker
+from popot_agents.worker import pi_session, mcp_client, session_worker
 from tests import test_agent_reliability
 
 
@@ -248,9 +248,9 @@ def test_repair_checkpoint_keeps_saved_tree_when_digest_is_unavailable():
     checkout = {'directory': 'checkout', 'repository': 'example/repo',
                 'pull_request': 90, 'pr_head_at_setup': 'a' * 40,
                 'local_head_at_setup': 'a' * 40}
-    with patch('popot_agents.worker.http_harness.prepare_pr_checkout', return_value=checkout), \
-            patch('popot_agents.worker.http_harness.pr_tree_digest', return_value=None), \
-            patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]):
+    with patch('popot_agents.worker.pi_session.prepare_pr_checkout', return_value=checkout), \
+            patch('popot_agents.worker.turn_result.pr_tree_digest', return_value=None), \
+            patch('popot_agents.worker.turn_result.export_artifacts', return_value=[]):
         _, resumed, _ = helper.run_sequence(
             [helper.result('partial', remaining=['verify'])],
             role=role, state=state, run_context=context)
@@ -279,9 +279,9 @@ def test_repair_checkpoint_digest_unavailable_without_saved_tree():
     checkout = {'directory': 'checkout', 'repository': 'example/repo',
                 'pull_request': 91, 'pr_head_at_setup': 'a' * 40,
                 'local_head_at_setup': 'a' * 40}
-    with patch('popot_agents.worker.http_harness.prepare_pr_checkout', return_value=checkout), \
-            patch('popot_agents.worker.http_harness.pr_tree_digest', return_value=None), \
-            patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]):
+    with patch('popot_agents.worker.pi_session.prepare_pr_checkout', return_value=checkout), \
+            patch('popot_agents.worker.turn_result.pr_tree_digest', return_value=None), \
+            patch('popot_agents.worker.turn_result.export_artifacts', return_value=[]):
         _, resumed, _ = helper.run_sequence(
             [helper.result('partial', remaining=['verify'])],
             role=role, state=state, run_context=context)
@@ -302,17 +302,13 @@ def test_interrupted_pi_completes_missing_tool_results_and_pending_children():
         'outcome': {'status': 'partial'},
     }
 
-    def interrupt(steps, _deadline):
-        try:
-            step = next(steps)
-            return step.on_interruption('Pi stopped')
-        finally:
-            steps.close()
+    def interrupt(_turn, _deadline, on_interruption):
+        return on_interruption('Pi stopped')
 
-    with patch.object(http_harness, 'run_pi', side_effect=interrupt), \
-            patch.object(http_harness, '_pending_interventions', return_value=[]):
+    with patch.object(pi_session, 'run_pi', side_effect=interrupt), \
+            patch.object(pi_session, '_pending_interventions', return_value=[]):
         _, interrupted, _ = helper.run_sequence(
-            [], role={'tools': []}, state=state, use_pi=True)
+            [], role={'tools': []}, state=state)
     assert interrupted['outcome']['reason'] == 'pi_interrupted'
 
     state_with_children = {
@@ -322,28 +318,25 @@ def test_interrupted_pi_completes_missing_tool_results_and_pending_children():
             [['qa_engineer', 'check'], {'role': 'qa_engineer', 'session_id': 'a' * 16, 'pending': True}]
         ],
     }
-    with patch.object(http_harness, 'run_pi', side_effect=interrupt), \
-            patch.object(http_harness, '_pending_interventions', return_value=[]):
+    with patch.object(pi_session, 'run_pi', side_effect=interrupt), \
+            patch.object(pi_session, '_pending_interventions', return_value=[]):
         _, waiting, _ = helper.run_sequence(
-            [], role={'tools': []}, state=state_with_children, use_pi=True)
+            [], role={'tools': []}, state=state_with_children)
     assert waiting['outcome']['reason'] == 'child_pending'
 
 
 def test_interrupted_pi_loop_with_only_tool_messages_completes_normally():
-    def interrupt(steps, _deadline):
-        try:
-            return next(steps).on_interruption('Pi stopped')
-        finally:
-            steps.close()
+    def interrupt(_turn, _deadline, on_interruption):
+        return on_interruption('Pi stopped')
 
     with patch.dict('os.environ', {'HARNESS_BASE_URL': 'http://fake/v1',
                                     'HARNESS_MODEL': 'fake'}, clear=True), \
-            patch.object(http_harness, 'run_pi', side_effect=interrupt), \
-            patch.object(http_harness, '_pending_interventions', return_value=[]), \
+            patch.object(pi_session, 'run_pi', side_effect=interrupt), \
+            patch.object(pi_session, '_pending_interventions', return_value=[]), \
             redirect_stderr(io.StringIO()):
-        answer = http_harness.run_http(
+        answer = pi_session.run_session(
             [{'role': 'tool', 'tool_call_id': 'call-1', 'content': 'done'}],
-            {'tools': []}, use_pi=True)
+            {'tools': []})
     assert answer == 'Pi stopped'
 
 
@@ -376,10 +369,10 @@ def test_pending_intervention_resets_incompatible_checkout():
         pending['calls'] += 1
         return [] if pending['calls'] == 1 else [comment]
 
-    with patch('popot_agents.worker.http_harness._pending_interventions', side_effect=interventions), \
-            patch('popot_agents.worker.http_harness.prepare_pr_checkout', return_value=checkout), \
-            patch('popot_agents.worker.http_harness.pr_tree_digest', return_value=None), \
-            patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]):
+    with patch('popot_agents.worker.pi_session._pending_interventions', side_effect=interventions), \
+            patch('popot_agents.worker.pi_session.prepare_pr_checkout', return_value=checkout), \
+            patch('popot_agents.worker.turn_result.pr_tree_digest', return_value=None), \
+            patch('popot_agents.worker.turn_result.export_artifacts', return_value=[]):
         _, resumed, _ = helper.run_sequence(
             [helper.result('partial', remaining=['verify'])],
             role=role, state=state, run_context=context)

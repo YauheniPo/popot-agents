@@ -26,7 +26,7 @@ class SDKLiveRunner(AxAgentRunner):
         manifest = super().task_manifest(chat_id, role_config)
         script = '''
 import popot_agents.worker.session_worker as worker
-worker.run_http = lambda *args, **kwargs: 'sdk-live-result'
+worker.run_session = lambda *args, **kwargs: 'sdk-live-result'
 worker.serve()
 '''
         encoded = base64.b64encode(script.encode()).decode()

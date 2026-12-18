@@ -14,6 +14,7 @@ class MemoryMetrics:
                                     'graph_error', 'chunks_error', 'lexical_error', 'lexical_timeout']),
             ('recalls', 'status', ['useful', 'empty', 'warming_up', 'failed']),
             ('records', 'decision', ['selected', 'context_limit', 'record_limit', 'duplicate']),
+            ('candidates', 'decision', ['kept', 'excluded']),
             ('requests', 'context', ['included', 'absent']),
             ('feedback', 'status', ['completed', 'failed', 'skipped', 'disabled']),
             ('writes', 'status', ['accepted', 'summary_failed', 'save_unconfirmed', 'skipped',
@@ -44,6 +45,10 @@ class MemoryMetrics:
 
     def feedback(self, status):
         self.add(f'feedback_total{{status="{status}"}}')
+
+    def candidates(self, total, kept):
+        self.add('candidates_total{decision="kept"}', kept)
+        self.add('candidates_total{decision="excluded"}', total - kept)
 
     def channel(self, name, elapsed, count, failed):
         self.add(f'channel_requests_total{{channel="{name}"}}')

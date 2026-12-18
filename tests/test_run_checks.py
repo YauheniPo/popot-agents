@@ -22,6 +22,14 @@ def repo(tool_workspace):
     (tools.WORKSPACE_ROOT / 'repo').mkdir()
 
 
+def test_absolute_checkout_matches_relative_directory():
+    checkout = tools.WORKSPACE_ROOT / 'repo'
+    command = [sys.executable, '-c', 'from pathlib import Path; print(Path.cwd())']
+    result = run(command, directory=str(checkout))
+    assert result['exit_code'] == 0
+    assert str(checkout.resolve()) in (tools.WORKSPACE_ROOT / result['output_path']).read_text()
+
+
 def test_failed_check_keeps_exit_code_and_log_without_role_credentials(monkeypatch):
     monkeypatch.setenv('SONAR_TOKEN', 'must-not-reach-tests')
     monkeypatch.setenv('HARNESS_TOOL_ENV_NAMES_JSON', '["SONAR_TOKEN"]')
@@ -48,10 +56,26 @@ def test_timeout_stops_descendants_before_returning():
     assert not marker.exists()
 
 
+def test_check_timeout_is_capped_by_the_remaining_turn():
+    schema = tools.TOOL_SCHEMAS['run_checks']['function']['parameters']['properties']
+    assert schema['timeout_ms']['minimum'] == 1
+    result = json.loads(tools.execute_tool('run_checks', {
+        'directory': 'repo', 'command': [sys.executable, '-c', 'import time; time.sleep(2)'],
+        'timeout_ms': 900000}, ['run_checks'], timeout_seconds=.3))
+    assert result['timed_out'] is True
+
+
+def test_check_can_request_a_shorter_timeout():
+    result = run([sys.executable, '-c', 'import time; time.sleep(2)'], timeout_ms=300)
+    assert result['timed_out'] is True
+
+
 @pytest.mark.parametrize('arguments', [
     {'directory': '../escape', 'command': ['true']},
     {'directory': 'repo', 'command': 'true'},
     {'directory': 'repo', 'command': ['true'], 'postgres': 'yes'},
+    {'directory': 'repo', 'command': ['true'], 'timeout_ms': False},
+    {'directory': 'repo', 'command': ['true'], 'timeout_ms': -1},
 ])
 def test_invalid_checks_do_not_execute(arguments):
     with pytest.raises(tools.ToolInputError):
@@ -75,7 +99,7 @@ def test_success_receipt_is_bound_to_clean_git_head():
     assert result['dirty'] == result['dirty_after'] == 0
 
 
-def test_full_suite_requires_checkpoint_and_reuses_unchanged_result(tmp_path):
+def test_full_suite_runs_before_commit_and_reuses_only_clean_results(tmp_path):
     from popot_agents.worker import checks
 
     directory = tools.WORKSPACE_ROOT / 'repo'
@@ -91,25 +115,27 @@ def test_full_suite_requires_checkpoint_and_reuses_unchanged_result(tmp_path):
     script.chmod(0o700)
     arguments = {'directory': 'repo', 'command': [str(script), '-q']}
     test_file.write_text('uncommitted edit')
-    blocked = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True)
-    assert blocked['code'] == 'check_checkpoint_required'
-    assert not (tmp_path / 'calls').exists()
+    edited = run(arguments['command'])
+    assert edited['exit_code'] == 0
+    assert edited['dirty'] == edited['dirty_after'] == 1
+    assert 'cache_key' not in edited
+    assert (tmp_path / 'calls').read_text() == 'x'
     subprocess.run(commit[:8] + ['-a'] + commit[8:], check=True)
-    first = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True)
-    second = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, checkpoint_required=True, cached=[first])
+    first = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[edited])
+    second = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[first])
     assert first['exit_code'] == second['exit_code'] == 0
     assert second['reused'] is True
     assert second['output_path'] == first['output_path']
-    assert (tmp_path / 'calls').read_text() == 'x'
+    assert (tmp_path / 'calls').read_text() == 'xx'
     fresh = checks.run_checks({**arguments, 'fresh': True}, tools.WORKSPACE_ROOT, 5, cached=[second])
     assert not fresh.get('reused')
-    assert (tmp_path / 'calls').read_text() == 'xx'
+    assert (tmp_path / 'calls').read_text() == 'xxx'
     test_file.write_text('next revision')
     subprocess.run(commit[:8] + ['-a'] + commit[8:], check=True)
     changed = checks.run_checks(arguments, tools.WORKSPACE_ROOT, 5, cached=[fresh])
     assert changed['revision'] != first['revision']
     assert not changed.get('reused')
-    assert (tmp_path / 'calls').read_text() == 'xxx'
+    assert (tmp_path / 'calls').read_text() == 'xxxx'
 
 
 def test_reused_check_does_not_create_new_evidence():

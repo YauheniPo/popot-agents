@@ -185,7 +185,7 @@ class WorkEvidenceTests(unittest.TestCase):
     def test_shared_module_is_packaged_in_worker_image(self):
         result = subprocess.run(['docker','run','--rm','--entrypoint','python',
             os.environ['AX_TEST_WORKER_IMAGE'], '-c',
-            'from popot_agents.worker.http_harness import run_http; from popot_agents.work_evidence import observe_tool_result'],
+            'from popot_agents.worker.pi_session import run_session; from popot_agents.work_evidence import observe_tool_result'],
             capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 

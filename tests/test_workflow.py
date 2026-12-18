@@ -212,6 +212,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(saved['roleConfig']['_workflow']['outcome']['failure'], {
             'code':'agent_run_error', 'stage':'worker_send', 'error_type':'AgentRunError',
             'childSessionIds':[], 'deadlineExpired':False})
+        self.assertNotIn('response lost after publication', json.dumps(data))
+
+    def test_worker_programming_error_is_reported_once_and_redacted(self):
+        from popot_agents.orchestrator.main import AgentRunError
+        failure = AgentRunError('KeyError: token=private-value (worker.py:42 in run)')
+        failure.diagnostic = {'operation': 'worker_message', 'reason': 'KeyError'}
+        _, data, _ = self.run_workflow([failure])
+        outcome = data['outcome']
+        self.assertNotIn('private-value', json.dumps(data))
+        message = outcome['failure']['message']
+        self.assertIn('worker.py:42 in run', message)
+        self.assertEqual(outcome['errors'].count('AgentRunError at worker_send: ' + message), 1)
 
     def test_interrupted_turn_reports_stage_and_pending_children_without_replaying(self):
         child_id='a'*16

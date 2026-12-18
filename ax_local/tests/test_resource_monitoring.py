@@ -26,17 +26,31 @@ class ResourceMonitoringTests(unittest.TestCase):
         self.assertIn('/namespaces/otel-system/services/prometheus:9090/proxy/', args[-1])
         query = parse_qs(urlparse(args[-1]).query)['query'][0]
         self.assertIn('popot_eval_', query)
-        self.assertIn('[150d]', query)
+        self.assertIn('[14d]', query)
         cluster.run.return_value = json.dumps({'status': 'error', 'errorType': 'timeout'})
         with patch.object(monitoring, 'Cluster', return_value=cluster), \
                 self.assertRaisesRegex(RuntimeError, 'Prometheus'):
             monitoring.restore_evals()
 
-    def test_history_is_not_pruned_after_a_week_or_one_gigabyte(self):
+    def test_local_history_is_bounded_by_age_and_size(self):
         from ax_local.resource_config import load_monitoring
         settings = load_monitoring(monitoring.ROOT)['prometheus']
-        self.assertEqual(settings['retention_time'], '150d')
-        self.assertEqual(settings['retention_size'], '0B')
+        self.assertEqual(settings['retention_time'], '14d')
+        self.assertEqual(settings['retention_size'], '5GB')
+
+    def test_jaeger_limits_only_the_all_in_one_container(self):
+        cluster = MagicMock()
+        original = {'name': 'jaeger', 'args': ['--log-level=info', '--memory.max-traces=0'],
+                    'resources': {'requests': {'cpu': '50m'}}}
+        containers = [{'name': 'sidecar'}, original]
+        cluster.get.return_value = {'spec': {'template': {'spec': {'containers': containers}}}}
+        monitoring.configure_jaeger(cluster)
+        self.assertEqual(original['args'], ['--log-level=info', '--memory.max-traces=10000'])
+        self.assertEqual(original['resources'], {'requests': {'cpu': '50m'}, 'limits': {'memory': '512Mi'}})
+        self.assertEqual(containers[0], {'name': 'sidecar'})
+        cluster.patch.assert_called_once()
+        monitoring.configure_jaeger(cluster)
+        cluster.patch.assert_called_once()
 
     def test_eval_retention_is_separate_from_short_lived_process_metrics(self):
         original = ('receivers:\n  otlp: {}\nprocessors:\n  batch: {}\n'
@@ -83,6 +97,7 @@ class ResourceMonitoringTests(unittest.TestCase):
             with self.subTest(install=install.__name__):
                 cluster = MagicMock(context='kind-test')
                 cluster.get.side_effect = lambda kind, name: (
+                    {'spec': {'template': {'spec': {'containers': [{'name': 'jaeger'}]}}}} if name == 'jaeger' else
                     {'data': {'prometheus.yml': 'scrape_configs:\n'}} if kind == 'configmap' else
                     {'spec': {'template': {'spec': {
                         'containers': [{'args': [], 'volumeMounts': [], 'resources': settings['prometheus']['resources']}],
@@ -111,9 +126,13 @@ class ResourceMonitoringTests(unittest.TestCase):
                     install()
                     forward.assert_called_once_with()
                     replay.assert_called_once_with()
-                    spec = cluster.patch.call_args_list[-1].args[2]['spec']['template']['spec']
+                    prom = next(c.args[2] for c in cluster.patch.call_args_list
+                                if c.args[:2] == ('deployment', 'prometheus'))
+                    spec = prom['spec']['template']['spec']
                     args = spec['containers'][0]['args']
                     self.assertEqual(args.count('--web.enable-otlp-receiver'), 1)
+                    self.assertIn('--storage.tsdb.retention.time=14d', args)
+                    self.assertIn('--storage.tsdb.retention.size=5GB', args)
                     forward.reset_mock()
                     replay.reset_mock()
                     cluster.run.side_effect = fail_rollout
@@ -169,6 +188,7 @@ class ResourceMonitoringTests(unittest.TestCase):
         cluster.run.side_effect = lambda *args, **kwargs: json.dumps({'items': [node]}) if args[0] == 'get' else 'ok'
         spec = {'containers': [{'args': [], 'volumeMounts': []}], 'volumes': []}
         cluster.get.side_effect = lambda kind, name: (
+            {'spec': {'template': {'spec': {'containers': [{'name': 'jaeger'}]}}}} if name == 'jaeger' else
             {'data': {'prometheus.yml': 'scrape_configs: []'}} if kind == 'configmap' else
             {'spec': {'template': {'spec': spec}}})
         settings = monitoring.load_monitoring(monitoring.ROOT)

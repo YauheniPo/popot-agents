@@ -1,8 +1,8 @@
 {
   "prometheus": {
     "scrape_interval": "15s",
-    "retention_time": "150d",
-    "retention_size": "0B",
+    "retention_time": "14d",
+    "retention_size": "5GB",
     "resources": {
       "requests": {
         "cpu": "100m",

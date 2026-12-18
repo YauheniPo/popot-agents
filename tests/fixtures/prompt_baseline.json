@@ -2,6 +2,20 @@
   "delegation/scope": {
     "sha256": "1906268ff6061d09e1970fd5547154dd479679576fc2e9841576b39d8c88cb3e"
   },
+  "tools/shell": {
+    "sha256": "98ec226910dd6341d5092b20d9bbefac3671a65279dfe699c5733e3c7cc14744",
+    "values": {
+      "guide": "/app/config/prompts/tools/inspection.md"
+    }
+  },
+  "reporting/standalone": {
+    "sha256": "6a2b84bccc9a28b9523a1b67fee69cc2fd6cbb38dc2717f40bfbc770d77c11b9",
+    "values": {
+      "artifact_count_limit": 16,
+      "artifact_byte_limit": 24000,
+      "artifact_total_byte_limit": 1000000
+    }
+  },
   "reporting/result_contract": {
     "sha256": "3fda1e55908b54a13b32ee2d0b326da445b3ac220f46c915a1cd88d48175f31b",
     "values": {
@@ -54,11 +68,10 @@
     "sha256": "675c26e2a2853c1c3d6c8ed7726c71994e70e393556d5052b59f00533ae9d71e"
   },
   "delegation/instructions": {
-    "sha256": "59fdd408eb365354e12039c2b7645ae745502311600c0f8198a2be9f998ca6db",
+    "sha256": "d460453a4d5db4078dc9946d69849fe11ff9fa2db8565c9766e38037b097527f",
     "values": {
       "role": "engineer",
-      "review_routing": "ROUTING ",
-      "description": "CAPABILITY"
+      "review_routing": "ROUTING "
     }
   },
   "delegation/latest_request": {
@@ -81,13 +94,13 @@
     "sha256": "ba4a5532ba77b121ef50fda37198b4a5a7eeedf477636f0af9bd435308b9b4de"
   },
   "memory/extract": {
-    "sha256": "0d7f85190460a39aeee2b4a3d8e51cfcb1e25957519feedb4105749a0e8d30d7",
+    "sha256": "d3c089c4dbf2a9f75ca3b9bc37df5f221db0074f621eac761a9a255810758298",
     "values": {
       "max_memories": 5
     }
   },
   "skills/references": {
-    "sha256": "adb0486f368f71a35eaca7597110593bfd9f1ee08245ac9890c9be75e89fa4d6"
+    "sha256": "d1598267c6c1ca320246c73ebb04addf3ec218b654b5fe72551ba5073cbf7199"
   },
   "delegation/tool": {
     "sha256": "eca5b24eb07e8dae5da233e6e5a14cd8a2b84e33264fb5fac0791dcf57b78816"
@@ -150,7 +163,7 @@
     "sha256": "f0c58a99bdfcba37bad8fa03769f66ccebca22cc90ff7dd3120f91d41d9be4f5"
   },
   "workflow/coordinator": {
-    "sha256": "85cd6377ecf9ef475f11246647c7ea496491c937478e6f1be6f0f7a8c642132b"
+    "sha256": "053b9fd27aae3dcbe67e028cfb8378e8c020598fa92eb719ea88fd4f36abed02"
   },
   "tools/inspection": {
     "sha256": "130396271cfa37f97bf76d6e3d5d767f37b797859767a116beee20a5159a125a"

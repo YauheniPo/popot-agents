@@ -114,7 +114,7 @@ class InnerProvisionTests(unittest.TestCase):
                 model = json.load(response)['choices'][0]['message']['content']
                 self.assertEqual(response.headers.get('X-OmniRoute-Model'), model)
                 self.assertEqual(response.headers.get('X-Popot-Model'), 'ollama-cloud/' + model)
-                expected = ['ollama-cloud/deepseek-v4.1-flash:1017'] if fail else []
+                expected = ['ollama-cloud/deepseek-v4.1-flash:1214'] if fail else []
                 self.assertEqual(response.headers.get('X-Popot-Route'), ','.join([*expected, 'ollama-cloud/' + model]))
                 return model
 
@@ -124,7 +124,7 @@ class InnerProvisionTests(unittest.TestCase):
         config = json.loads((ROOT / 'config/omniroute/settings.json').read_text())
         time.sleep(config['resilience']['connectionCooldown']['apikey']['baseCooldownMs'] / 1000 + 0.2)
         self.assertEqual(dispatch('b'), 'glm-5.3-flash')
-        self.assertEqual(dispatch('c'), 'deepseek-v4.1-flash:1017')
+        self.assertEqual(dispatch('c'), 'deepseek-v4.1-flash:1214')
 
         api = Api('http://127.0.0.1:20128')
         api.request('POST', '/api/auth/login', {'password': os.environ['OMNIROUTE_INITIAL_PASSWORD']})

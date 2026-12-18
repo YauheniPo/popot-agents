@@ -41,7 +41,7 @@ def answer(messages, *args, **kwargs):
         counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
         raise RuntimeError('fixture interrupted turn')
     return previous + '|' + '|'.join(m['content'] for m in messages if m['role'] == 'user')
-worker.run_http = answer
+worker.run_session = answer
 main()
 '''
         # Keep multiline code out of the Task's YAML command serialization.

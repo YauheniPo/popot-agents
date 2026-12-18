@@ -23,7 +23,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, LLM_API_KEY='fixture'))
         self.manager = Mock()
         self.user = SimpleNamespace(id='owner')
-        self.payload = SimpleNamespace(session_id='turn', outcome='blocked', reason='inspection_loop',
+        self.payload = SimpleNamespace(session_id='turn', outcome='completed', reason='', memories_saved=0,
                                        tools=[SimpleNamespace(name='bash')])
         self.tasks = Mock()
 
@@ -43,6 +43,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_paid_call_for_partial_cancelled_or_memory_only_turn_or_without_key(self):
         for outcome, reason, tool, key, expected in (
+                ('blocked', 'inspection_loop', 'bash', 'fixture', 'skipped'),
                 ('partial', 'child_pending', 'bash', 'fixture', 'skipped'),
                 ('failed', 'cancelled', 'bash', 'fixture', 'skipped'),
                 ('completed', '', 'cognee.recall', 'fixture', 'skipped'),
@@ -52,6 +53,12 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, LLM_API_KEY=key):
                 await self.schedule()
             self.assertEqual(self.status()['state'], expected)
+        self.tasks.add_task.assert_not_called()
+
+    async def test_already_captured_turn_does_not_create_a_second_document(self):
+        self.payload.memories_saved = 1
+        await self.schedule()
+        self.assertEqual(self.status()['state'], 'skipped')
         self.tasks.add_task.assert_not_called()
 
     async def test_feedback_runs_after_response_and_only_in_the_current_project_and_turn(self):

@@ -31,6 +31,25 @@ replace(view, '          entity={selection.selectedEntity}', """          entity
             <KnowledgePanel instance={cogniInstance} datasetId={scene.activeDatasetId}
               entityId={selection.selectedEntity.id} graph={scene.layerData[CONTENT_LAYER_ID]} />}""")
 
+graph = business / 'getBrainGraph.ts'
+replace(graph, 'import readGraphStream from', 'import { activeGraph } from "./knowledgeLabels";\nimport readGraphStream from')
+replace(graph, '  const response = await requestPreferringStream(instance, datasetId, signal);',
+        """  const status = await instance.fetch("/v1/popot/memory-health/" + encodeURIComponent(datasetId) +
+    "/archived", { signal });
+  if (!status.ok) throw new Error("Cannot load archived document IDs");
+  const archived: string[] = await status.json();
+  if (archived.length) {
+    const response = await requestGraph(instance, datasetId, JSON_ACCEPT, signal);
+    return activeGraph<VisualizationPayload>(await response.json(), archived);
+  }
+  const response = await requestPreferringStream(instance, datasetId, signal);""")
+
+scene = business / 'useBusinessScene.ts'
+replace(scene, 'import governanceLayer from', 'import { canvasLayers } from "./knowledgeLabels";\nimport governanceLayer from')
+replace(scene, 'Object.values(layerData).filter((d): d is VisualizationPayload => d !== null)',
+        'canvasLayers<VisualizationPayload>(layerData, activeDatasetId)')
+replace(scene, '}, [layerData]);', '}, [layerData, activeDatasetId]);')
+
 layer = business / 'layers/contentLayer.ts'
 replace(layer, 'import { useBrainGraph }', 'import { useMemo } from "react";\nimport { knowledgeLabels } from "../knowledgeLabels";\nimport { useBrainGraph }')
 replace(layer, '    return { data: data ?? null, isLoading, error: error ?? null };',

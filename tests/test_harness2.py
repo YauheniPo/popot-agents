@@ -13,7 +13,7 @@ from unittest.mock import patch
 from contextlib import nullcontext
 
 from popot_agents.orchestrator.main import load_agents, load_roles
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 class Harness2RoleTests(unittest.TestCase):
@@ -162,7 +162,7 @@ class Harness2RoleTests(unittest.TestCase):
                    return_value={**role, 'instructions': 'Original. Check source.'}) as refine, \
              patch('urllib.request.urlopen', return_value=io.BytesIO(
                  b'{"choices":[{"message":{"content":"review result"}}]}')) as upstream:
-            self.assertEqual(run_http('review', role), 'review result')
+            self.assertEqual(run_session('review', role), 'review result')
         refine.assert_called_once()
         upstream.assert_called_once()
         body = json.loads(upstream.call_args.args[0].data)
@@ -366,7 +366,7 @@ class Harness2NativeTests(unittest.TestCase):
                     'HARNESS2_IMPROVER_MODEL': 'ax-free', 'HARNESS2_PROXY_TOKEN': 'opaque-token'}):
                 role = {'name': 'code_reviewer', 'instructions': 'Review evidence.', 'tools': ['calculate'],
                         'harness2': {'enabled': True, 'timeout_seconds': 10}}
-                from popot_agents.worker import http_harness
+                from popot_agents import tools
                 def execute_planner(command, **kwargs):
                     from popot_agents.worker.harness2 import optimize
                     result = optimize(json.loads(kwargs['input']))
@@ -374,8 +374,8 @@ class Harness2NativeTests(unittest.TestCase):
 
                 planner = (patch('popot_agents.worker.harness2.subprocess.run', side_effect=execute_planner)
                            if in_process else nullcontext())
-                with planner, patch.object(http_harness, 'execute_tool', wraps=http_harness.execute_tool) as tool:
-                    self.assertEqual(run_http('Review the supplied change', role), 'Executed result: 4')
+                with planner, patch.object(tools, 'execute_tool', wraps=tools.execute_tool) as tool:
+                    self.assertEqual(run_session('Review the supplied change', role), 'Executed result: 4')
                 tool.assert_called_once()
                 state = json.loads((Path(directory) / 'harness2/code_reviewer/state.json').read_text())
                 self.assertEqual(state['selected'], not keep_base)

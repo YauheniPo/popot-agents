@@ -135,11 +135,11 @@ def enrich(report, calls, directory, config):
 def render(report, config):
     summary = report['summary']
     memory_enabled = config.get('memory_mode', 'enabled') != 'disabled'
-    lines = ['# Baseline текущего HTTP harness', '',
+    lines = ['# Baseline воркера AX', '',
              f"Исходная ревизия: `{config['source_revision']}`.",
              f"Worker image: `{config['worker_image']}`.",
              f"Запрошен прямой маршрут модели: `{config['primary_model']}`. Сверка фактической модели приведена ниже.", '',
-             'Это controlled baseline локальных сценариев: отдельный AX API, исходный HTTP harness, ',
+             'В локальных сценариях используются отдельный AX API, воркер указанной ревизии, ',
              'нативные инструменты ролей и локальный Git. Внешние MCP исключены; Harness² выключен.',
              ('Cognee включён; начальная память каждого запуска пуста.' if memory_enabled else
               'Cognee MCP и его credentials исключены из всех ролей, включая дочерние. Автоматические recall, capture и журнал Cognee отключены.'),

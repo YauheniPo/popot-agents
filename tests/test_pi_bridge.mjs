@@ -4,15 +4,21 @@ import { driveBridge } from './helpers/pi_bridge_driver.mjs';
 
 test('relays approved tool rounds until the worker stops', async () => {
   const result = await driveBridge([
-    {},
-    { toolCount: 2 },
+    { model: 'test', tools: [{ name: 'read_file' }], history: [], guidance: [] },
+    { message: { tool_calls: ['a', 'b'].map(id => ({
+      id, function: { name: 'read_file', arguments: '{}' },
+    })) }, parallel: true },
     { output: 'first' },
-    { output: 'second', done: true },
+    { output: 'second' },
+    { done: true },
   ]);
   assert.equal(result.error, null);
   assert.equal(result.destroyed, true);
-  assert.deepEqual(
-    result.actions.map(({ fd, action }) => [fd, action]),
-    [[1, 'round'], [1, 'model'], [1, 'tool'], [1, 'tool']],
-  );
+  assert.deepEqual(result.actions, [
+    { action: 'prepare' },
+    { action: 'model', messages: [] },
+    { action: 'tool', name: 'read_file', id: 'a', rejected: false },
+    { action: 'tool', name: 'read_file', id: 'b', rejected: false },
+    { action: 'finish' },
+  ]);
 });

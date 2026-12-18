@@ -151,7 +151,6 @@ def delegation_instructions(role_config: dict, extra_tools: dict) -> str:
     roles = available_roles(extra_tools)
     if not roles:
         return ''
-    description = extra_tools['delegate_task']['schema']['function'].get('description', '')
     role = role_config.get('name', role_config.get('_ax_role', 'the parent agent'))
     review_routing = ''
     if role == 'code_reviewer':
@@ -162,8 +161,7 @@ def delegation_instructions(role_config: dict, extra_tools: dict) -> str:
         review_routing = render_prompt('delegation/security')
     elif 'code_reviewer' in roles:
         review_routing = render_prompt('delegation/review_routing')
-    return render_prompt('delegation/instructions', role=role,
-                         review_routing=review_routing, description=description)
+    return render_prompt('delegation/instructions', role=role, review_routing=review_routing)
 
 
 def _previous_attempt_context(previous_attempt):

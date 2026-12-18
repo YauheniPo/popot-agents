@@ -15,7 +15,8 @@ from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import safe_tool_env
 from popot_agents.progress import trace_event, redact_text as scrub
 from popot_agents.telemetry import safe_value
-from .cognee_memory import CogneeMemory
+from popot_agents.network import NetworkSetupUnavailable, reachable
+from .cognee_memory import CogneeMemory, MemoryConnectionError
 
 
 def trace(event: str, **fields) -> None:
@@ -172,6 +173,7 @@ class TurnMemory:
         self.evidence_sources = {'user': {'source_type': 'user'}}
         self.enabled = bool(self.dataset and 'cognee' in role.get('mcpServers', {})
                             and env.get('COGNEE_PASSWORD'))
+        self.network_recovery = False
         self.client = None
         chat_id = os.getenv('HARNESS_CHAT_ID', '')
         chat_id = chat_id if re.fullmatch(r'[0-9a-f]{16}', chat_id) else 'standalone'
@@ -207,6 +209,8 @@ class TurnMemory:
                 'dataset_name': self.dataset, 'role': self.role, 'status': 'running'})
             self.session_started = True
         except Exception as exc:
+            if self.network_recovery and isinstance(exc, MemoryConnectionError) and not reachable(self.client.api_url):
+                raise NetworkSetupUnavailable('cognee') from None
             self.enabled = False
             self.warnings.append('Project memory is unavailable; main work continues without memory.')
             trace('memory_session_failed', phase='start', error_type=type(exc).__name__, error=scrub(str(exc)))
@@ -329,6 +333,8 @@ class TurnMemory:
             trace('memory_recalled', dataset=self.dataset, chunks=len(results), outcome=outcome)
             return self.recall_context
         except Exception as exc:
+            if self.network_recovery and isinstance(exc, MemoryConnectionError) and not reachable(self.client.api_url):
+                raise NetworkSetupUnavailable('cognee') from None
             self.enabled = False
             self.warnings.append('Project memory recall failed; using current sources and tools.')
             self.tools.append({'name': 'cognee.recall', 'status': 'error', 'output_chars': 0,
@@ -394,6 +400,7 @@ class TurnMemory:
 
     def save(self, result: dict, *, task_status: str = 'completed') -> int:
         accepted = []
+        seen = set()
         items = result.get('memories', [])
         if not isinstance(items, list):
             return 0
@@ -408,12 +415,17 @@ class TurnMemory:
                     or not quote.strip() or len(quote) > MEMORY["quote_chars"] or quote not in self.evidence[source]
                     or (source == 'user' and kind not in {'decision', 'constraint'})):
                 continue
+            if task_status != 'completed' and source != 'user' and kind not in {'fix', 'failure'}:
+                continue
             provenance = self.evidence_sources[source]
             if provenance['source_type'] == 'analysis' or (provenance['source_type'] == 'error' and kind != 'failure'):
                 continue
             clean_text, clean_quote = scrub(text), scrub(quote)
             if '[REDACTED]' in clean_text or '[REDACTED]' in clean_quote:
                 continue
+            if clean_text.strip() in seen:
+                continue
+            seen.add(clean_text.strip())
             accepted.append({'kind': kind, 'text': clean_text, 'source': source,
                              'evidence_quote': clean_quote, 'provenance': provenance})
         if accepted:

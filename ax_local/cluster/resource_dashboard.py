@@ -111,6 +111,33 @@ def dashboard() -> dict:
                 'targetBlank': True,
             }]
 
+    # Keep both ends of each edge when filtering a run by its root or call.
+    scope = 'root_session_id=~"$root_session_id",call_id=~"$call_id"'
+    source = {'type': 'prometheus', 'uid': 'popot-prometheus'}
+    panels.append({
+        'id': next(panel_ids), 'title': 'Agent dependency graph', 'type': 'nodeGraph',
+        'description': 'Select a root session and call. Blue arrows show delegation. Orange arrows '
+                       'connect a prerequisite to the task waiting for its result. Node values show seconds spent waiting. Includes queued tasks.',
+        'datasource': source, 'gridPos': {'x': 0, 'y': 88, 'w': 15, 'h': 16},
+        'targets': [{'refId': item + 's', 'format': 'table', 'instant': True, 'range': False,
+                     'expr': f'last_over_time(popot_agent_{item}{{{scope}}}[$__range])'}
+                    for item in ('node', 'edge')],
+        'fieldConfig': {'defaults': {'unit': 's'}, 'overrides': []},
+        'options': {'layoutAlgorithm': 'layered', 'nodes': {'mainStatUnit': 's'}},
+    })
+    panels.append({
+        'id': next(panel_ids), 'title': 'Agent wait time', 'type': 'bargauge',
+        'description': 'Accumulated seconds per run. Dependencies wait for prerequisites, capacity waits '
+                       'for worker admission, children waits for delegated results. Times can overlap.',
+        'datasource': source, 'gridPos': {'x': 15, 'y': 88, 'w': 9, 'h': 16},
+        'targets': [{'refId': 'A', 'instant': True, 'range': False,
+                     'expr': f'last_over_time(popot_agent_wait_seconds{{{scope},role=~"$role",session_id=~"$session_id"}}[$__range])',
+                     'legendFormat': '{{role}} · {{reason}} · {{session_id}}'}],
+        'fieldConfig': {'defaults': {'unit': 's', 'min': 0, 'color': {'mode': 'palette-classic'}}, 'overrides': []},
+        'options': {'orientation': 'horizontal', 'displayMode': 'gradient',
+                    'reduceOptions': {'values': False, 'calcs': ['lastNotNull'], 'fields': ''}},
+    })
+
     def variable(name, query):
         return {'name': name, 'label': name.title(), 'type': 'query',
                 'datasource': {'type': 'prometheus', 'uid': 'popot-prometheus'},

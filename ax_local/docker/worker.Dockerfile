@@ -52,7 +52,7 @@ COPY --from=ax-runner /src/ax/cmd/ax-task-runner/antigravity_bootstrap.py /usr/l
 COPY popot_agents/__init__.py popot_agents/tools.py popot_agents/runtime_config.py popot_agents/role_env.py /app/popot_agents/
 COPY popot_agents/skills.py /app/popot_agents/
 COPY popot_agents/prompts.py /app/popot_agents/
-COPY popot_agents/progress.py /app/popot_agents/
+COPY popot_agents/progress.py popot_agents/network.py /app/popot_agents/
 COPY popot_agents/telemetry.py /app/popot_agents/
 COPY popot_agents/pr_checks.py popot_agents/pr_readiness.py popot_agents/work_evidence.py popot_agents/child_results.py /app/popot_agents/
 COPY popot_agents/workflow_config.py /app/popot_agents/
@@ -67,6 +67,6 @@ COPY config/runtime.json /app/config/runtime.json
 COPY memory/config.json /app/memory/config.json
 COPY config/prompts /app/config/prompts
 COPY evals/__init__.py evals/runtime.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
-RUN python -c 'import popot_agents.worker.http_harness, ax_local.worker.entrypoint'
+RUN python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint'
 ENV PYTHONPATH=/app
 ENTRYPOINT ["/usr/local/bin/ax-task-runner"]

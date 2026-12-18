@@ -1,6 +1,7 @@
 """Coverage for workflow card lookup and validation branches."""
 import socket
 from contextlib import nullcontext
+from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -52,8 +53,9 @@ def test_lookup_completed_non_assistant_message_and_no_blocked_answer(tmp_path):
     assert card['canContinue'] is False
 
 
-def test_workflow_cards_socket_cleanup(tmp_path):
-    path = tmp_path / 'stale.sock'
+def test_workflow_cards_socket_cleanup(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = Path('stale.sock')
     sock = socket.socket(socket.AF_UNIX)
     sock.bind(str(path))
     sock.close()
@@ -69,6 +71,7 @@ def test_workflow_cards_socket_cleanup(tmp_path):
 
 def test_dispatch_validation_artifact_answers_and_approval_branches(monkeypatch):
     cards = object.__new__(wc.WorkflowCards)
+    cards.dashboard = False
     cards.api = SimpleNamespace(store=SimpleNamespace(), session_lock=lambda root: nullcontext())
     cards.lock = Lock()
     cards.pending = set()
@@ -106,5 +109,5 @@ def test_continue_records_transport_failure(monkeypatch):
             raise OSError('down')
     monkeypatch.setattr(wc, 'HTTPConnection', Connection)
     cards._continue('root', 'run')
-    assert cards.failures == {'root': 'run'}
+    assert cards.failures == {'root': ('run', None)}
     assert cards.pending == set()

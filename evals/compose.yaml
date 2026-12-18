@@ -1,7 +1,14 @@
 name: popot-evals
 
+x-logging: &bounded-logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   phoenix:
+    logging: *bounded-logs
     extends:
       file: config.json
       service: phoenix
@@ -23,6 +30,7 @@ services:
       retries: 24
 
   phoenix-import:
+    logging: *bounded-logs
     profiles: ["tools"]
     image: ${PHOENIX_IMAGE:?Use bash compose.sh to load pyproject.toml versions}
     entrypoint: ["python"]
@@ -36,6 +44,7 @@ services:
       - ../popot_agents/progress.py:/opt/popot/popot_agents/progress.py:ro
 
   phoenix-init:
+    logging: *bounded-logs
     profiles: ["bootstrap"]
     image: ${PHOENIX_IMAGE:?Use bash compose.sh to load pyproject.toml versions}
     command: ["/opt/popot/evals/phoenix_providers.py"]

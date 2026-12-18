@@ -18,7 +18,7 @@ from ax_local.api.workflow_cards import WorkflowCards
 from popot_agents import tools
 from popot_agents.orchestrator.main import create_server
 from popot_agents.orchestrator.session_store import SessionStore
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 from tests.test_harness_loops import tool_call
 
 
@@ -55,7 +55,7 @@ def local_api(directory, requests=None, model=None):
             with service.turn(self.sid, timeout_seconds), patch.dict(os.environ, {
                     **self.env, 'HARNESS_BASE_URL': 'http://model.test/v1', 'HARNESS_MODEL': 'fixture'}), \
                     patch.object(request, 'urlopen', side_effect=respond):
-                answer = run_http(message, self.config, state=self.state, timeout_seconds=timeout_seconds,
+                answer = run_session(message, self.config, state=self.state, timeout_seconds=timeout_seconds,
                                   run_context=service.turn_context(self.sid))
                 return {'answer': answer, 'outcome': self.state['outcome']}
 
@@ -95,6 +95,70 @@ def post(api, path, body):
                            headers={'Content-Type': 'application/json'})
     with request.urlopen(call, timeout=15) as response:
         return json.load(response)
+
+
+def test_wrapped_push_uses_approved_commit_and_real_git_status(tmp_path):
+    from popot_agents.worker import publication_journal as api
+
+    root = tools.WORKSPACE_ROOT / 'repo'
+    remote = tmp_path / 'remote.git'
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+    git('init', '--bare', str(remote))
+    git('init', '-b', 'topic')
+    git('remote', 'add', 'origin', str(remote))
+    git('-c', 'user.email=test@example.test', '-c', 'user.name=Fixture', 'commit', '--allow-empty', '-m', 'test')
+    sha = git('rev-parse', 'HEAD')
+    args = {'directory': str(root), 'command': f'cd {root} && git push origin HEAD:fix/topic 2>&1 | tail -3'}
+    calls = []
+
+    def execute(params):
+        calls.append(params)
+        return tools.execute_tool('bash', params, ['bash'])
+
+    with patch.object(api, 'journal', side_effect=api.PublicationBlocked('pending approval')), \
+            pytest.raises(api.PublicationBlocked, match='pending approval'):
+        api.shell_publication(args, execute)
+    assert not calls
+    with patch.object(api, 'journal', side_effect=['execute', 'confirmed', 'confirmed']) as journal:
+        relative = {'command': 'cd repo && git push origin HEAD:fix/topic 2>&1 | tail -n 3'}
+        assert api.shell_publication(relative, execute).startswith('exit_code=0')
+        assert journal.call_args_list[0].args[0]['sha'] == sha
+        assert 'No push executed' in api.shell_publication(args, execute)
+    push, = calls
+    assert push['directory'] == str(root.resolve())
+    assert push['command'] == f'git push --porcelain origin {sha}:refs/heads/fix/topic'
+    assert git('--git-dir', str(remote), 'rev-parse', 'fix/topic') == sha
+
+
+@pytest.mark.parametrize('command', [
+    'cd ../other && git push origin HEAD:topic',
+    'git push origin HEAD:topic | tail -3; echo done',
+    'git push origin HEAD:topic | tail -3 another-file',
+    'git push --force origin HEAD:topic',
+    'git commit -am changes && git push origin HEAD:topic',
+])
+def test_ambiguous_push_never_claims_or_executes(command):
+    from popot_agents.worker import publication_journal as api
+
+    with patch.object(api, 'journal') as journal, pytest.raises(tools.ToolInputError):
+        api.shell_publication({'command': command}, lambda _: pytest.fail('unexpected execution'))
+    journal.assert_not_called()
+
+
+@pytest.mark.parametrize('args', [
+    {'command': 'cd other && git push origin HEAD:topic', 'directory': 'repo'},
+    {'command': 'git push origin HEAD:topic', 'directory': 'repo', 'workdir': 'other'},
+])
+def test_push_rejects_conflicting_directories_before_git(args):
+    from popot_agents.worker import publication_journal as api
+
+    with patch.object(api, '_git') as git, pytest.raises(tools.ToolInputError, match='directory'):
+        api.shell_publication(args, lambda _: pytest.fail('unexpected execution'))
+    git.assert_not_called()
 
 
 def test_lost_push_ack_then_restart_and_continue_does_not_repeat_write(tmp_path, monkeypatch, request):
@@ -149,13 +213,16 @@ def test_lost_push_ack_then_restart_and_continue_does_not_repeat_write(tmp_path,
         assert first['inputRunId'] == workflow['run_id']
         assert 'change.txt' in item['preview']
         assert 'private file content' not in item['preview']
-        assert cards.dispatch(sid, at, approve=item['id'], run=workflow['run_id'])[0] == 200
+        assert cards.dispatch(sid, at, approve=item['id'], run=workflow['run_id'])[0] == 403
+        assert cards.dispatch(sid, approve=item['id'], run=workflow['run_id'])[0] == 200
+
+        execute_tool = tools.execute_tool
 
         def lose_reply(*args, **kwargs):
-            tools.execute_tool(*args, **kwargs)
+            execute_tool(*args, **kwargs)
             raise tools.ToolExecutionError('connection lost after push')
 
-        with patch('popot_agents.worker.http_harness.execute_tool', side_effect=lose_reply):
+        with patch('popot_agents.tools.execute_tool', side_effect=lose_reply):
             second = post(api, 'messages', {'sessionId': sid, 'resumeRunId': workflow['run_id']})
         assert second['outcome']['reason'] == 'publication_uncertain'
         assert git('--git-dir', str(remote), 'rev-parse', 'feature') == sha
@@ -522,3 +589,77 @@ def test_push_rejection_requires_explicit_refusal_and_redacts_details(reply, exp
         assert expected in result
         assert 'private-diagnostic' not in result
         assert 'exit_code=1' in result
+
+
+def test_terminal_resume_after_initial_network_outage(tmp_path, monkeypatch):
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.workflow_config import POLICY
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('popot_agents.worker.mcp_client.discover_tools', lambda *a, **k: {})
+    sid = 'a' * 16
+    task = 'Describe the midnight sun'
+    meta = WorkflowRun(POLICY, task).meta
+    meta.update(state='blocked', checkpoint={}, networkWaitSeconds=86400,
+                outcome={'status': 'blocked', 'reason': 'network_wait_expired', 'remaining_work': []})
+    requests = []
+
+    def model(payload):
+        return {'content': json.dumps({'status': 'completed', 'answer': 'Polar daylight',
+                                      'evidence': ['polar daylight described'], 'remaining_work': [], 'errors': []})}
+
+    with local_api(tmp_path / 'sessions', requests, model) as api, WorkflowCards('terminal.sock', api) as cards:
+        api.store.save(sid, 'test', [], 'backend_engineer',
+                       {'agent': 'test', '_ax_role': 'backend_engineer', 'instructions': 'fixture',
+                        '_workflow': meta})
+        assert cards.dispatch(sid, resume=meta['run_id'])[0] == 202
+        timeout = time.monotonic() + 10
+        while cards.pending and time.monotonic() < timeout:
+            time.sleep(.01)
+        card = cards.dispatch(sid)[1]
+        assert card['rows'][0]['status'] == 'completed'
+        assert card['resumedFrom'] == meta['run_id']
+        assert task in requests[0][-1]['content']
+        assert cards.dispatch(sid, resume=meta['run_id'])[0] == 409
+
+
+@pytest.mark.parametrize('operation,expected', [('wait_for_chat', 200), ('restore_history', 503)])
+def test_manual_resume_retries_only_a_transient_probe(tmp_path, monkeypatch, operation, expected):
+    from unittest.mock import Mock
+
+    from popot_agents.orchestrator.main import AgentResumeError, ChatRecord
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.workflow_config import POLICY
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('popot_agents.worker.mcp_client.discover_tools', lambda *a, **k: {})
+    sid = 'a' * 16
+    meta = WorkflowRun(POLICY, 'Describe the midnight sun').meta
+    meta.update(state='blocked', checkpoint={'messages': [{'role': 'user', 'content': meta['original_task']}]},
+                outcome={'status': 'blocked', 'reason': 'delegated_task_blocked', 'remaining_work': []})
+    config = {'agent': 'test', '_ax_role': 'backend_engineer', 'instructions': 'fixture', '_workflow': meta}
+    failure = AgentResumeError('private diagnostic')
+    failure.diagnostic = {'operation': operation, 'phase': 'Running', 'probe': 'AX ssh timed out'}
+    requests = []
+
+    def model(payload):
+        return {'content': json.dumps({'status': 'completed', 'answer': 'Polar daylight',
+                                      'evidence': ['polar daylight described'], 'remaining_work': [], 'errors': []})}
+
+    with local_api(tmp_path / 'sessions', requests, model) as api, WorkflowCards('terminal.sock', api) as cards:
+        api.store.save(sid, 'test', [], 'backend_engineer', config)
+        worker = api.delegation.runners['test'].start_chat(sid, config)
+        worker.resume = Mock(side_effect=[failure, None])
+        api.live[sid] = ChatRecord('test', worker, [], 'backend_engineer', config)
+        cards._continue(sid, meta['run_id'])
+        card = cards.dispatch(sid)[1]
+        if expected == 200:
+            assert card['rows'][0]['status'] == 'completed'
+            assert worker.resume.call_count == 2
+            assert len(requests) == 1
+        else:
+            assert card['requestFailed']
+            assert card['requestStatus'] == expected
+            assert 'private diagnostic' not in str(card)
+            assert worker.resume.call_count == 1
+            assert not requests

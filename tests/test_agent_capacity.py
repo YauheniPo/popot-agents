@@ -14,7 +14,7 @@ from popot_agents import tools
 from popot_agents.orchestrator.main import load_agents, load_roles
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker import mcp_client
-from popot_agents.worker.http_harness import _model_request
+from popot_agents.worker.model_transport import _model_request
 from popot_agents.worker.session_worker import Conversation
 from ax_local.config import AX_CONFIG
 from ax_local.api.ax_runner import AxChat
@@ -45,7 +45,7 @@ class AgentCapacityTests(unittest.TestCase):
                         raise TimeoutError()
                     return io.BytesIO(b'{"choices": []}')
                 with patch.dict(RUNTIME['model'], {'request_retries': 0}), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
                     with self.assertRaisesRegex(RuntimeError, 'model request timed out'):
                         _model_request(Request('http://model.invalid'), round_number=1, messages=[], schemas=[],
                                        remaining_seconds=lambda: remaining)

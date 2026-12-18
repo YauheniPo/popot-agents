@@ -181,3 +181,80 @@ def test_inventory_links_only_new_documents_once_in_the_same_scan(tmp_path):
     report = store.metrics('u')
     assert 'popot_health_unreplaced_documents 1\n' in report
     assert 'popot_health_document_changes_total{change="replaced"} 1\n' in report
+
+
+def test_archived_documents_are_scoped_and_reversible(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    docs = [note('a', 'Historical snapshot'), note('b', 'Keep')]
+    store.scan('user', 'ds', 'project', docs)
+    rev = store.history('user', 'ds', 'a')[0]['revision']
+    store.decide('user', 'ds', 'a', rev, 'archive')
+    assert store.archived('user', 'ds') == ['a']
+    assert store.archived('other', 'ds') == []
+    assert store.archived('user', 'other') == []
+    rev = store.history('user', 'ds', 'a')[0]['revision']
+    store.decide('user', 'ds', 'a', rev, 'undo')
+    assert store.archived('user', 'ds') == []
+
+
+def capture(doc, text, kind='fact', date='2026-01-01'):
+    return {**note(doc, text, recorded_at=date + 'T12:00:00Z', task_status='completed',
+                   project='project', memories=[{'kind': kind, 'text': text}]), 'attributable': True}
+
+
+def test_curation_archives_only_expired_checks_and_full_duplicates_and_respects_undo(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    mixed = capture('mixed', 'Check and fix', 'check')
+    mixed['record']['memories'].append({'kind': 'fix', 'text': 'Important fix'})
+    docs = [capture('old', 'result', 'check'), mixed, capture('a', 'same'),
+            capture('b', 'same', date='2026-01-02'), note('manual', 'same')]
+    store.scan('user', 'ds', 'project', docs)
+    store.curate('user', 'ds', docs)
+    assert set(store.archived('user', 'ds')) == {'a', 'old'}
+    for doc in ('a', 'old'):
+        rev = store.history('user', 'ds', doc)[0]['revision']
+        store.decide('user', 'ds', doc, rev, 'undo')
+    store.scan('user', 'ds', 'project', docs)
+    store.curate('user', 'ds', docs)
+    assert not store.archived('user', 'ds')
+    assert not store.archived('other', 'ds')
+
+
+def test_model_requires_live_survivor_in_same_scope_and_protects_decisions(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    docs = [capture('a', 'first'), capture('b', 'second'), capture('c', 'third'),
+            capture('protected', 'policy', 'decision'), capture('d', 'different')]
+    store.scan('u', 'ds', 'project', docs)
+    batch = store.curate('u', 'ds', docs)
+    assert 'protected' not in batch
+    assert store.apply_review('u', 'other', batch, [('a', 'b')]) == 0
+    store.decide('u', 'ds', 'c', batch['c']['revision'], 'hold')
+    assert store.apply_review('u', 'ds', batch, [('a', 'c')]) == 0
+    batch = store.curate('u', 'ds', docs)
+    assert store.apply_review('u', 'ds', batch, [('a', 'b'), ('b', 'a'), ('d', 'missing')]) == 0
+    assert store.apply_review('u', 'ds', batch, [('a', 'b')]) == 1
+    assert store.archived('u', 'ds') == ['a']
+    assert not store.curate('u', 'ds', docs)
+
+
+def test_model_cannot_discard_diagnostics_or_use_other_pull_requests(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    mixed = capture('mixed', 'Check and failure')
+    mixed['record']['memories'].append({'kind': 'failure', 'text': 'Missing base'})
+    target = capture('target', 'Last report')
+    unrelated = capture('other', 'Another report')
+    unrelated['record']['references'] = ['https://github.com/o/r/pull/2']
+    docs = [mixed, target, unrelated, capture('later', 'Later', date='2026-01-02')]
+    store.scan('u', 'ds', 'project', docs)
+    batch = store.curate('u', 'ds', docs)
+    pairs = [('mixed', 'target'), ('other', 'target'), ('later', 'target')]
+    assert store.apply_review('u', 'ds', batch, pairs) == 0
+    assert store.archived('u', 'ds') == []
+
+
+def test_archived_setting_does_not_quarantine_live_setting(tmp_path):
+    store = HealthStore(tmp_path / 'ledger')
+    docs = [note('a', 'CACHE_MODE=slow'), note('b', 'CACHE_MODE=fast')]
+    report = store.scan('u', 'ds', 'repo', docs)
+    store.decide('u', 'ds', 'a', report['items'][0]['revision'], 'archive')
+    assert store.scan('u', 'ds', 'repo', docs)['counts'] == {'archived': 1, 'active': 1}

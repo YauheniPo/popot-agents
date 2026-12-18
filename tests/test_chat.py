@@ -601,8 +601,8 @@ class ChatApiTests(unittest.TestCase):
 
 class ConversationTests(unittest.TestCase):
     @patch('popot_agents.worker.session_worker.socketserver.UnixStreamServer')
-    @patch('popot_agents.worker.session_worker.run_http', return_value='partial')
-    def test_session_server_forwards_per_message_budget_without_affecting_next_turn(self, run_http, server_class):
+    @patch('popot_agents.worker.session_worker.run_session', return_value='partial')
+    def test_session_server_forwards_per_message_budget_without_affecting_next_turn(self, run_session, server_class):
         from popot_agents.worker.session_worker import serve
 
         with patch.dict('os.environ', {'HARNESS_SESSION_MODE': 'http', 'HARNESS_ROLE_JSON': '{}'}), \
@@ -618,12 +618,12 @@ class ConversationTests(unittest.TestCase):
                 handler.wfile = io.BytesIO()
                 handler.handle()
                 self.assertEqual(json.loads(handler.wfile.getvalue()), {'answer': 'partial'})
-        self.assertEqual(run_http.call_args_list[0].kwargs.get('timeout_seconds'), 17.5)
-        self.assertIsNone(run_http.call_args_list[1].kwargs.get('timeout_seconds'))
+        self.assertEqual(run_session.call_args_list[0].kwargs.get('timeout_seconds'), 17.5)
+        self.assertIsNone(run_session.call_args_list[1].kwargs.get('timeout_seconds'))
 
     @patch("popot_agents.worker.session_worker.socketserver.UnixStreamServer")
-    @patch("popot_agents.worker.session_worker.run_http", return_value="done")
-    def test_session_server_emits_turn_events_to_container_stderr(self, run_http, server_class):
+    @patch("popot_agents.worker.session_worker.run_session", return_value="done")
+    def test_session_server_emits_turn_events_to_container_stderr(self, run_session, server_class):
         from popot_agents.worker.session_worker import serve
 
         output = io.StringIO()
@@ -641,7 +641,7 @@ class ConversationTests(unittest.TestCase):
                   if line.startswith("{")]
         self.assertEqual([event["event"] for event in events],
                          ["worker_ready", "turn_started", "turn_completed"])
-        run_http.assert_called_once()
+        run_session.assert_called_once()
 
     def test_logs_turn_lifecycle_without_user_message(self):
         output = io.StringIO()

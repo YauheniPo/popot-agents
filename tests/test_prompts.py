@@ -11,7 +11,9 @@ class PromptConfigTests(unittest.TestCase):
     def test_coordinator_routes_explicit_thread_resolution_and_verifies_pr_coverage(self):
         from popot_agents.prompts import render_prompt
         coordinator = render_prompt('workflow/coordinator')
-        for fact in ('resolve_thread', 'code_reviewer', 'read_child_artifact'):
+        self.assertIn('security checks', render_prompt('workflow/task_contract'))
+        for fact in ('resolve_thread', 'code_reviewer', 'read_child_artifact', 'Security Hotspots',
+                     'new vulnerabilities', 'Quality Gate', 'Sonar new_coverage', 'Codecov patch coverage'):
             self.assertIn(fact, coordinator)
         review = render_prompt('review/source_and_publication')
         for fact in ('resolve_thread', 'threadId', 'get_review_comments', 'get_check_runs'):
@@ -92,7 +94,7 @@ class PromptConfigTests(unittest.TestCase):
     def test_runtime_exposes_selected_credential_presence_without_values(self):
         import io
         import os
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         calls = []
         def respond(req, **kwargs):
             calls.append(json.loads(req.data))
@@ -100,8 +102,8 @@ class PromptConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL':'http://test/v1','HARNESS_MODEL':'test',
                 'HARNESS_TOOL_ENV_NAMES_JSON':'["GITHUB_PERSONAL_ACCESS_TOKEN","SONAR_TOKEN"]',
                 'GITHUB_PERSONAL_ACCESS_TOKEN':'private-credential-value'},clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen',side_effect=respond):
-            run_http('inspect',{'tools':['bash'],'env_names':['GITHUB_PERSONAL_ACCESS_TOKEN','SONAR_TOKEN']})
+             patch('popot_agents.worker.model_transport.request.urlopen',side_effect=respond):
+            run_session('inspect',{'tools':['bash'],'env_names':['GITHUB_PERSONAL_ACCESS_TOKEN','SONAR_TOKEN']})
         instructions = '\n'.join(m.get('content','') for m in calls[0]['messages'] if m['role']=='system')
         self.assertIn('Runtime credential availability',instructions)
         self.assertIn('"GITHUB_PERSONAL_ACCESS_TOKEN": true',instructions)
@@ -142,7 +144,7 @@ class PromptConfigTests(unittest.TestCase):
 
     def test_cached_child_reconciliation_requires_an_explicit_assignment_link(self):
         from popot_agents.prompts import render_prompt
-        instructions = render_prompt('delegation/instructions', role='planner', review_routing='', description='')
+        instructions = render_prompt('delegation/instructions', role='planner', review_routing='')
         self.assertIn('completed replacement', instructions)
         self.assertIn('replaces_session_id', instructions)
         self.assertIn('exact original task', instructions)
@@ -273,11 +275,11 @@ class PromptConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(prompts, 'PROMPTS_ROOT', Path(directory)):
             folder = Path(directory, 'delegation')
             folder.mkdir()
-            (folder / 'instructions.md').write_text('Configured {{role}}; {{review_routing}}; {{description}}')
+            (folder / 'instructions.md').write_text('Configured {{role}}; {{review_routing}}')
             tools = {'delegate_task': {'schema': {'function': {'description': 'QA capability',
                 'parameters': {'properties': {'role': {'enum': ['qa_engineer']}}}}}}}
             self.assertEqual(delegation_instructions({'name': 'engineer'}, tools),
-                             'Configured engineer; ; QA capability')
+                             'Configured engineer; ')
 
     def test_completion_prompts_keep_actionable_findings_in_the_workflow(self):
         from popot_agents.prompts import render_prompt
@@ -356,8 +358,7 @@ class PromptConfigTests(unittest.TestCase):
 
     def test_delegation_distinguishes_reused_results_and_startup_failures(self):
         from popot_agents.prompts import render_prompt
-        prompt = render_prompt('delegation/instructions', role='planner',
-                               review_routing='', description='Specialists')
+        prompt = render_prompt('delegation/instructions', role='planner', review_routing='')
         self.assertIn('continuation_skipped=true', prompt)
         self.assertIn('new task without session_id', prompt)
         self.assertIn('rejected before a child session exists', prompt)

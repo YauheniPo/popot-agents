@@ -41,18 +41,19 @@ def without_format_repairs(messages):
         and message['content'].startswith(prefix) and suffix in message['content'][len(prefix):])]
 
 
-def evidence_transcript(messages, context=(), *, budget_chars=None):
+def evidence_transcript(messages, context=(), *, budget_chars=None, observations=()):
     """Keep ordered receipts and scope, excluding the model's self-confirming prose."""
     names = {call.get('id'): call.get('function', {}).get('name', 'unknown')
              for message in messages for call in message.get('tool_calls', [])}
-    transcript = [item for message in messages
-                  if (item := _transcript_item(message, context, names)) is not None]
+    recorded = [{'source': 'recorded_tool_result', **item} for item in observations]
+    transcript = [*recorded, *(item for message in messages
+                               if (item := _transcript_item(message, context, names)) is not None)]
     if budget_chars is None or len(json.dumps(transcript, ensure_ascii=False)) <= budget_chars:
         return transcript
-    return _bounded_transcript(transcript, context, messages, budget_chars)
+    return _bounded_transcript(transcript, context, messages, budget_chars, recorded)
 
 
-def _bounded_transcript(transcript, context, messages, budget_chars):
+def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()):
     """Return scope entries plus the newest receipts that fit the character budget."""
     scope = context or [message for message in messages if message.get('role') in {'user', 'assigning_agent'}]
     required = [{'source': 'scope_or_context_not_execution_evidence', 'role': message.get('role'),
@@ -60,6 +61,11 @@ def _bounded_transcript(transcript, context, messages, budget_chars):
     required.append({'source': 'runtime_notice',
                      'content': 'This transcript includes excerpts of recent tool results. The full history is retained.'})
     available = budget_chars - len(json.dumps(required, ensure_ascii=False))
+    for item in reversed(recorded):
+        size = len(json.dumps(item, ensure_ascii=False)) + 2
+        if size <= available:
+            required.append(item)
+            available -= size
     recent = []
     for item in reversed(transcript):
         if 'call_id' not in item:

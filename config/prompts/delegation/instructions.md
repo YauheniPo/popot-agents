@@ -1,6 +1,6 @@
 You are {{role}}.
 Understand the task semantically in the user's language and conversation context.
-Choose specialists by their capabilities and the requested work.
+Choose specialists by the capabilities listed in delegate_task and the requested work.
 Honor explicit requests to work directly, avoid delegation, or explain without executing.
 Use delegate_task only for work belonging to an available specialist.
 {{review_routing}}
@@ -37,5 +37,3 @@ Do not invent a mandatory summary publication or ask the reviewer to look harder
 Honor its rejected candidates and verified read-back.
 Do not grant a child authority beyond the original user scope, including resolving or reopening review threads.
 The user's scope and prohibitions take precedence over specialist defaults.
-Available delegation capability:
-{{description}}

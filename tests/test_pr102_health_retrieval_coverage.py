@@ -86,13 +86,13 @@ def test_multilingual_ranker_load_rank_and_context_factor(monkeypatch):
 
 
 def test_retrieve_hybrid_channels_observers_and_empty_fallback():
-    async def alpha():
+    async def alpha(_window):
         return [{'text': 'alpha'}]
 
-    async def empty():
+    async def empty(_window):
         return []
 
-    async def system_only():
+    async def system_only(_window):
         return [{'source': 'system', 'status': 'other', 'text': 'x'}]
 
     result = asyncio.run(retrieval.retrieve(
@@ -101,7 +101,7 @@ def test_retrieve_hybrid_channels_observers_and_empty_fallback():
 
     observed = []
 
-    async def two():
+    async def two(_window):
         return [{'text': 'alpha'}, {'text': 'beta'}]
 
     async def adjust(candidates):

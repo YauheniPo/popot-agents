@@ -1,17 +1,16 @@
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
 import { Readable } from 'node:stream';
 
 const BRIDGE_URL = new URL('../../popot_agents/worker/pi/bridge.mjs', import.meta.url).href;
 
 export async function driveBridge(replies) {
   const writes = [];
-  const originalWriteSync = fs.writeSync;
-  fs.writeSync = (fd, data) => {
-    writes.push({ fd, data: String(data) });
-    return String(data).length;
+  const originalWrite = process.stdout.write;
+  process.stdout.write = (data, ...args) => {
+    // The test runner writes binary frames to the same stream.
+    if (typeof data !== 'string') return originalWrite.call(process.stdout, data, ...args);
+    writes.push(JSON.parse(data));
+    return true;
   };
-  syncBuiltinESMExports();
   const stdin = Readable.from(replies.map((reply) => JSON.stringify(reply) + '\n'));
   let destroyed = false;
   const originalDestroy = stdin.destroy.bind(stdin);
@@ -27,13 +26,12 @@ export async function driveBridge(replies) {
   } catch (caught) {
     error = caught;
   } finally {
-    fs.writeSync = originalWriteSync;
-    syncBuiltinESMExports();
+    process.stdout.write = originalWrite;
     if (stdinDescriptor) Object.defineProperty(process, 'stdin', stdinDescriptor);
     else delete process.stdin;
   }
   return {
-    actions: writes.map(({ fd, data }) => ({ fd, action: JSON.parse(data) })),
+    actions: writes,
     destroyed,
     error,
   };

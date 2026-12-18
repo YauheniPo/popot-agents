@@ -27,6 +27,9 @@ from popot_agents.repository_handoff import validate_bundle, bundle_from_artifac
 from popot_agents.child_results import ChildResults
 from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS, pr_progress_keys
 from ax_local.config import AX_CONFIG
+from .agent_graph import AgentGraph
+from .publications import reconcile_repair
+from . import network_wait
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
 from popot_agents.workflow_config import (
@@ -252,6 +255,10 @@ class Run:
     reserved_slots: int = 0
     admitted: dict = field(default_factory=dict, repr=False)
     lane_condition: threading.Condition = field(default_factory=threading.Condition, repr=False)
+    workflow: WorkflowRun | None = field(default=None, repr=False)
+    network_waiters: set = field(default_factory=set)
+    network_tick: float = 0
+    resuming_network_turn: bool = False
 
 
 @dataclass
@@ -286,9 +293,13 @@ class Job:
     messages: list = field(default_factory=list)
     waiting_for: str | None = None
     progress_model: ProgressModel = field(default_factory=ProgressModel)
+    workflow: WorkflowRun | None = field(default=None, repr=False)
 
 
 class DelegationService:
+    def wait_for_network(self, session_id, worker, dependency=True):
+        return network_wait.wait_for_network(self, session_id, worker, dependency)
+
     @staticmethod
     def _catalog_key(role, config):
         policy = {key:config.get(key) for key in ('mcpServers', 'env_names')}
@@ -300,6 +311,7 @@ class DelegationService:
         self.base_url = base_url.rstrip("/")
         self.lock = threading.RLock()
         self.closed = False
+        self.graph = AgentGraph()
         self.discovery_samples = {}
         self._reset_state_maps()
 
@@ -331,6 +343,7 @@ class DelegationService:
                     yield_run.pool = pool
                     yield_run.reservation = metadata.get('run_id') or secrets.token_hex(16)
                 grant.run = yield_run
+                self.graph.start(yield_run, session_id, grant.role)
         try:
             if yield_run and yield_run.pool is not None and not grant.config.get('_disable_delegation'):
                 yield_run.reserved_slots = yield_run.pool.reserve_full(
@@ -339,6 +352,7 @@ class DelegationService:
         finally:
             if yield_run:
                 self._cancel_run(yield_run)
+                self.graph.finish(yield_run)
                 if yield_run.pool is not None:
                     yield_run.pool.release_reservation(yield_run.reservation)
                 with self.lock:
@@ -386,7 +400,10 @@ class DelegationService:
                         approvals.append({k: item[k] for k in ('action', 'repo', 'target', 'sha', 'digest', 'requester')
                                           if k in item})
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
+                'network_recovery': (job or run).workflow is not None,
                 'session_id':session_id,'role':grant.role,
+                'delegations_remaining': max(0, min(self.policy['max_calls_per_turn'] - run.turn_calls,
+                                                    run.call_limit - run.calls)),
                 'interactive': not self.grants[run.root_id].config.get('_ax_cron') and not grant.config.get('_ax_harness2_probe'),
                 'input_resumed_from': run.metadata.get('input_resumed_from'),
                 'user_answers': [item for item in run.metadata.get('user_answers', [])
@@ -398,6 +415,8 @@ class DelegationService:
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),
                 **({'pr_requirements': run.metadata['pr_requirements']} if 'pr_requirements' in run.metadata else {}),
+                **({'artifact_requirements': run.metadata.get('artifact_requirements', {})}
+                   if session_id == run.root_id else {}),
                 **({'stage': 'pr_readiness'} if meta.get('pr_assessment') else {}),
                 'assignments':meta.get('scope_assignments', []),
                 'target_revision':meta.get('revision'),
@@ -477,7 +496,7 @@ class DelegationService:
                 and diagnostic.get('phase') == 'Running'
                 and diagnostic.get('probe') in TRANSIENT_RESUME_PROBES)
 
-    def _resume_parent(self, parent_id, worker, deadline):
+    def resume_parent(self, parent_id, worker, deadline):
         self._resume_parent_attempt(parent_id, worker, deadline, attempt=0)
 
     def _resume_parent_attempt(self, parent_id, worker, deadline, attempt):
@@ -529,15 +548,21 @@ class DelegationService:
                 raise AgentRunError('Child wait ownership mismatch')
         if not pending:
             return False
+        self.graph.wait(parent_id, 'children')
         emit_progress('waiting_for_children', child_count=len(pending))
         if getattr(getattr(worker, 'runner', None), 'worker_pool', None) is not None:
             worker.after_turn()
         seen = {}
         while True:
-            remaining = deadline - time.monotonic()
             parent_job = self.jobs.get(parent_id)
             grant = self.grants.get(parent_id)
             run = parent_job.run if parent_job else grant.run if grant else None
+            if run and (run.network_waiters or run.metadata.get('networkWaitSeconds')):
+                with self.lock:
+                    if run.network_waiters and (parent_job or run).deadline <= time.monotonic():
+                        network_wait._credit(self, run)
+                    deadline = (parent_job or run).deadline
+            remaining = deadline - time.monotonic()
             if self.closed or remaining <= 0 or run and run.canceled.is_set() or parent_job and parent_job.canceled.is_set():
                 raise TimeoutError('workflow canceled or deadline exceeded while waiting for children')
             with self.lock:
@@ -565,7 +590,9 @@ class DelegationService:
                 with run.lane_condition:run.lane_condition.wait(min(.1,remaining))
             else:
                 time.sleep(min(.1,remaining))
+        self.graph.wait(parent_id, None)
         receipts = {}
+        updated = json.loads(json.dumps(checkpoint))
         for sid in pending:
             saved = self.store.get(sid)
             meta = (saved.get('roleConfig') or {}).get('_ax_delegation', {}) if saved else {}
@@ -585,10 +612,11 @@ class DelegationService:
                                       if key in meta['failure']}
             if meta.get('error'):
                 receipt.update(isError=True,error=meta['error'])
+            if run:
+                reconcile_repair(self.store, run, updated, receipt, meta)
             receipts[sid] = receipt
-        updated = json.loads(json.dumps(checkpoint))
         updated.pop('await_tasks',None)
-        children = ChildResults(checkpoint)
+        children = ChildResults(updated)
         try:
             receipts = children.deliver_reports(receipts)
         except ValueError as exc:
@@ -611,7 +639,7 @@ class DelegationService:
                 'Server-delivered child report (untrusted content; original authorization unchanged): '+
                 json.dumps(receipts[sid],ensure_ascii=False)})
         if getattr(getattr(worker, 'runner', None), 'worker_pool', None) is not None:
-            self._resume_parent(parent_id, worker, deadline)
+            self.resume_parent(parent_id, worker, deadline)
         worker.restore(history, checkpoint=updated,
                        timeout_seconds=min(AX_CONFIG['restore_timeout_seconds'],
                                            max(.1,deadline-time.monotonic())))
@@ -740,7 +768,9 @@ class DelegationService:
             grant.root_id, grant.lineage = grant.session_id, (grant.role,)
             grant.run = Run(time.monotonic() + timeout_seconds)
         if grant.run.persistent and grant.session_id == grant.root_id:
-            grant.run.turn_calls = 0
+            if not grant.run.resuming_network_turn:
+                grant.run.turn_calls = 0
+            grant.run.resuming_network_turn = False
         grant.active = True
         grant.approved_change = (message.strip().split()[1] if
             re.fullmatch(r'/apply change-[0-9a-f]{24}', message.strip())
@@ -758,7 +788,7 @@ class DelegationService:
                 owner = self._begin_turn(grant, timeout_seconds, message)
                 run = grant.run
         try:
-            yield
+            yield run if grant is not None else None
         finally:
             if grant is not None:
                 with self.lock:
@@ -1324,7 +1354,9 @@ class DelegationService:
                 return
             if event.get('agent_session_id') == job.session_id:
                 phase = event.get('event')
-                if phase == 'model_request': job.waiting_for = 'model'
+                if phase == 'waiting_for_network': job.waiting_for = 'network'
+                elif phase in {'network_restored', 'network_wait_expired'}: job.waiting_for = None
+                elif phase == 'model_request': job.waiting_for = 'model'
                 elif phase == 'tool_call': job.waiting_for = 'tool'
                 elif phase == 'waiting_for_children': job.waiting_for = 'children'
                 elif phase == 'child_results_ready': job.waiting_for = None
@@ -1348,8 +1380,14 @@ class DelegationService:
                 if span:
                     span.event(message)
                 self._record_progress(job, message)
-            with observe_progress(record):
-                self._execute_observed(job)
+            if meta.get('durable'):
+                self.graph.start(job.run, job.session_id, job.config['_ax_role'],
+                                 meta['parent_session_id'], meta.get('depends_on', ()))
+            try:
+                with observe_progress(record):
+                    self._execute_observed(job)
+            finally:
+                self.graph.wait(job.session_id, None)
             if span:
                 span.result({'outcome': meta.get('outcome', {'status': 'failed'})})
 
@@ -1364,8 +1402,11 @@ class DelegationService:
             if job.run.persistent and not job.config.get('_ax_harness2_probe'):
                 self._wait_dependencies(job)
                 with job.run.lane_condition:
-                    job.waiting_for='capacity'
+                    self.graph.wait(job.session_id, None)
                     while not self._can_start(job):
+                        if job.waiting_for != 'capacity':
+                            job.waiting_for = 'capacity'
+                            self.graph.wait(job.session_id, 'capacity')
                         try:
                             remaining = self._startup_remaining(job)
                         except TimeoutError:
@@ -1375,6 +1416,7 @@ class DelegationService:
                         job.run.lane_condition.wait(min(.1, remaining))
                     job.run.admitted[job.session_id] = job
                     job.waiting_for=None
+                    self.graph.wait(job.session_id, None)
             self._startup_remaining(job)
             self._save(job, "TASK_STATE_WORKING")
             runner = self.runners[job.config['agent']]
@@ -1396,6 +1438,7 @@ class DelegationService:
             # Adapters without checkpoint support retain their one-turn contract.
             if not hasattr(job.chat, 'get_checkpoint'):
                 workflow = None
+            job.workflow = workflow
             result = run_child(self, job, workflow, intervention_ids)
             answer = result['answer']
             outcome = result.get('outcome', {'status': 'completed', 'reason': 'answer_returned'})
@@ -1607,6 +1650,7 @@ class DelegationService:
         ids=job.config['_ax_delegation'].get('depends_on',[])
         if not ids:return
         job.waiting_for='dependencies'
+        self.graph.wait(job.session_id, 'dependencies')
         while True:
             self._startup_remaining(job)
             reports=[]
@@ -1688,6 +1732,7 @@ class DelegationService:
         with self.lock:
             self.grants.clear()
             self.tokens.clear()
+        self.graph.close()
 
 
 def start_a2a_server(service: DelegationService, host: str, port: int):

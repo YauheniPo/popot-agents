@@ -18,7 +18,7 @@ type Card = {
   traces: Record<string, Record<string, number>>; publications: Publication[];
   export?: { backlog: number; quarantined?: number; lastSuccess?: string; lastErrors?: Record<string, number> };
   run: string; root: string; rows: Row[]; current: boolean;
-  canContinue: boolean; pending: boolean; requestFailed: boolean; continuedBy?: string;
+  continuedBy?: string;
 };
 const actions = {
   resume: "Sandbox retained · verify previous work before resuming",
@@ -36,20 +36,12 @@ function traceSummary(expected: Record<string, number> | undefined, traces: stri
   return traces.length ? "AX has records for this run. Matching Phoenix trace unavailable." : coverage;
 }
 
-function statusText(card: Card, notice: string) {
-  if (card.requestFailed) return "Continuation failed. Check AX before retrying.";
-  if (card.continuedBy) return "Continued in run " + card.continuedBy;
-  return card.pending ? "Starting continuation…" : notice;
-}
-
 export default function WorkflowCard({ sessionId, refreshNonce, models, trace, sample }: {
   sessionId: string; refreshNonce: number; models?: Record<string, string[]>; trace?: string | null; sample?: TraceSample;
 }) {
   const { cogniInstance } = useCogniInstance();
   const [card, setCard] = useState<Card | null>(null);
   const [notice, setNotice] = useState("");
-  const [refresh, setRefresh] = useState(0);
-  const [sending, setSending] = useState(false);
   const path = "/v1/popot/sessions/" + encodeURIComponent(sessionId) + "/workflow";
 
   useEffect(() => {
@@ -68,7 +60,9 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
         const data: Card = await response.json();
         if (signal.aborted) return;
         setCard(data);
-        if (data.pending || data.rows[0]?.status === "running") timer = setTimeout(read, 5000);
+        if (["running", "waiting_for_network"].includes(data.rows[0]?.status)) {
+          timer = setTimeout(read, 5000);
+        }
       } catch {
         if (!signal.aborted) {
           setCard(null);
@@ -78,40 +72,7 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
     }
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [cogniInstance, path, refreshNonce, refresh]);
-
-  async function resume() {
-    if (!card || !cogniInstance || sending || !window.confirm(
-      "Continue the original task with its existing permissions? This can use paid model calls and perform authorized writes."
-    )) return;
-    setSending(true);
-    try {
-      const result = await cogniInstance.fetch(path + "/" + card.run + "/continue", { method: "POST" });
-      setNotice(result.status === 202 ? "Continuation requested." : "Request rejected. Check the current run.");
-    } catch {
-      setNotice("Request status unknown. Check the current run before retrying.");
-    } finally {
-      setSending(false);
-      setRefresh(n => n + 1);
-    }
-  }
-
-  async function approve(item: Publication) {
-    if (!card || !cogniInstance || sending || !window.confirm([
-      "Authorize only this publication? Continue is a separate action.",
-      item.action + " · " + item.repo + " · " + item.target, item.sha, item.digest ?? "",
-    ].join("\n"))) return;
-    setSending(true);
-    try {
-      const result = await cogniInstance.fetch(path + "/" + card.run + "/approve/" + item.id, { method: "POST" });
-      setNotice(result.ok ? "Publication approved. Continue when ready." : "Approval rejected. Check the current run.");
-    } catch {
-      setNotice("Approval status unknown. Refresh before continuing.");
-    } finally {
-      setSending(false);
-      setRefresh(n => n + 1);
-    }
-  }
+  }, [cogniInstance, path, refreshNonce]);
 
   async function download(id: string, file: FileRef) {
     if (!cogniInstance) return;
@@ -162,9 +123,6 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
         <code>{item.sha}</code>
         {item.digest && <div>Change digest · <code>{item.digest}</code></div>}
         {item.state === "unknown" && <div>Verify remote state before retrying.</div>}
-        {item.state === "pending_approval" && card.canContinue && !card.pending &&
-          <div><button type="button" className="underline" disabled={sending}
-            onClick={() => approve(item)}>Approve this revision</button></div>}
       </div>)}
     </details>}
     {card.rows.map(row => <div key={row.id} style={{ borderLeft: "2px solid currentColor", paddingLeft: 10, marginBlock: 12 }}>
@@ -182,11 +140,10 @@ export default function WorkflowCard({ sessionId, refreshNonce, models, trace, s
       </div>)}
     </details>
     <div className="flex flex-wrap gap-3 my-2">
-      {card.canContinue && !card.pending && <button type="button" className="font-semibold underline"
-        disabled={sending} onClick={resume}>Continue</button>}
       <a className="underline" target="_blank" rel="noreferrer"
         href={"http://127.0.0.1:3002/d/popot-resources/popot-e28094-cluster-and-sandbox-resources?" + params}>Grafana</a>
     </div>
-    <output>{statusText(card, notice)}</output>
+    {card.continuedBy && <div>Continued in run {card.continuedBy}</div>}
+    <output>{notice}</output>
   </section>;
 }

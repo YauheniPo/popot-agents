@@ -113,8 +113,8 @@ def test_native_loaded_file_completes_implementation_readback_without_repeating_
     discovered = {name: {'server': 'github', 'native_name': 'get_file_contents',
         'schema': {'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}}
     result = {**json.loads(helper.result()['content']), 'revision': REVISION, 'findings': []}
-    with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value=discovered), \
-         patch('popot_agents.worker.http_harness.mcp_client.call_tool', return_value=output) as native:
+    with patch('popot_agents.worker.mcp_client.discover_tools', return_value=discovered), \
+         patch('popot_agents.worker.mcp_client.call_tool', return_value=output) as native:
         _, state, _ = helper.run_sequence([
             {'tool_calls': [tool_call('read', name, args)]}, {'content': json.dumps(result)}],
             role={'name': 'backend_engineer', 'tools': [], 'mcpServers': {'github': {}}},
@@ -271,8 +271,8 @@ def test_blocked_qa_keeps_checks_and_rejected_command_identity():
                 for i in range(2)]
     def execute(name, *_args, **_kwargs):
         return 'exit_code=0\n895 passed, 32 skipped in 4.0s' if name == 'bash' else 'file content'
-    with patch('popot_agents.worker.http_harness.execute_tool', side_effect=execute), \
-         patch('popot_agents.worker.http_harness._trace') as trace:
+    with patch('popot_agents.tools.execute_tool', side_effect=execute), \
+         patch('popot_agents.progress.trace_event') as trace:
         _, state, _ = helper.run_sequence(replies, role={'name': 'qa_engineer', 'tools': ['bash', 'read_file']},
             run_context={'session_id': 'b' * 16, 'publication_owner': 'c' * 16})
     assert state['outcome']['reason'] == 'non_retryable_tool_input'

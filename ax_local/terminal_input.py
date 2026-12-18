@@ -5,12 +5,14 @@ import subprocess
 import sys
 import time
 
-# The socket lives in the local AX volume. No new HTTP endpoint or credentials.
+PAUSED_MESSAGE = 'Задача остаётся на паузе.'
+
+# The socket is private to the AX API container. No new HTTP endpoint or credentials.
 _BRIDGE = """
 import os, socket, sys
 with socket.socket(socket.AF_UNIX) as client:
     client.settimeout(15)
-    client.connect(os.environ['AX_SESSIONS_SOCKET'])
+    client.connect(os.environ['AX_TERMINAL_SOCKET'])
     client.sendall(sys.stdin.buffer.read())
     with client.makefile('rb') as reply:
         sys.stdout.buffer.write(reply.read(8 * 1024 * 1024))
@@ -99,6 +101,34 @@ def choose(card, terminal):  # NOSONAR (S3776)
         show('Нет такого номера. Введите номер операции или 0.')
 
 
+def show_blockers(rows):
+    seen = set()
+    # The planner may repeat a child's errors. Attribute them to the child first.
+    for row in [*rows[1:], rows[0]]:
+        if row['status'] not in ('blocked', 'failed'):
+            continue
+        if row is not rows[0]:
+            show(' · '.join(filter(None, (row['role'], row.get('id'), row.get('reason') or row['status']))))
+        for error in row.get('errors', []):
+            if row is rows[0] and error in seen:
+                continue
+            show(f"{row['role']} · {' '.join(error.split())}")
+            seen.add(error)
+
+
+def confirm_resume(card, terminal):
+    identify(card)
+    for item in card.get('remaining', []):
+        show('Осталось · ' + ' '.join(item.split()))
+    show('1. Продолжить исходную задачу с новым бюджетом. Возможны платные запросы. '
+         'Права не меняются.\n0 или Enter — оставить на паузе.')
+    while True:
+        choice = terminal.readline().strip()
+        if choice in ('', '0', '1'):
+            return choice == '1'
+        show('Введите 1 для продолжения или 0 для выхода.')
+
+
 def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
     """Wait outside the worker budget. Never retry a write after losing a reply."""
     previous = None
@@ -123,9 +153,18 @@ def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
                 show('Результат записи пока не подтверждён. Не повторяйте её вручную.')
             previous = state
         if starting and card.get('requestFailed'):
-            show('AX не смог возобновить задачу. Проверьте состояние запуска.')
+            code = card.get('requestStatus')
+            if code is None:
+                show('AX не получил полный ответ API. Проверьте состояние запуска перед повтором.')
+            else:
+                detail = {409: 'Проверьте текущий запуск и ожидающие вопросы.',
+                          429: 'Дождитесь свободного места для запуска.',
+                          502: 'Проверьте журнал исполнителя AX.',
+                          503: 'Проверьте доступность исполнителя и восстановление сессии AX.'}
+                show(f'AX не смог возобновить задачу (HTTP {code}). ' +
+                     detail.get(code, 'Проверьте журнал API AX.'))
             return 1
-        if card['pending'] or status == 'running':
+        if card['pending'] or status in ('running', 'waiting_for_network'):
             time.sleep(5)
             continue
         if starting:
@@ -134,7 +173,7 @@ def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
         if reason == 'user_input_required' and card['canContinue']:
             answers = ask(card, terminal)
             if not answers:
-                show('Задача остаётся на паузе.')
+                show(PAUSED_MESSAGE)
                 return 2
             if send(root, resume=run, answers=answers).get('status') != 'accepted':
                 return 1
@@ -143,20 +182,22 @@ def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
             continue
         if reason != 'publication_approval_required':
             show(f"Task {root} · {status} · {reason or ''}\n{card.get('answer') or ''}")
-            if reason == 'publication_uncertain':
-                for row in rows:
-                    if row.get('reason') == reason:
-                        for error in row.get('errors', []):
-                            show(f"{row['role']} · {error}")
-            return 0 if status == 'completed' else 1
-        item = choose(card, terminal)
-        if not item:
-            show('Задача остаётся на паузе.')
-            return 2
-        if item['state'] == 'pending_approval':
-            if send(root, run=run, approve=item['id']).get('status') != 'approved':
-                return 1
-            show('Разрешение записано. Публикацию ещё нужно проверить.')
+            if status in ('blocked', 'failed'):
+                show_blockers(rows)
+            if status not in ('blocked', 'failed') or not card['canContinue'] or reason == 'user_input_required':
+                return 0 if status == 'completed' else 1
+            if not confirm_resume(card, terminal):
+                show(PAUSED_MESSAGE)
+                return 2
+        else:
+            item = choose(card, terminal)
+            if not item:
+                show(PAUSED_MESSAGE)
+                return 2
+            if item['state'] == 'pending_approval':
+                if send(root, run=run, approve=item['id']).get('status') != 'approved':
+                    return 1
+                show('Разрешение записано. Публикацию ещё нужно проверить.')
         if send(root, resume=run).get('status') != 'accepted':
             return 1
         starting = True
@@ -185,9 +226,9 @@ if __name__ == '__main__':
         try:
             rows = request('pending')
         except (OSError, ValueError, subprocess.SubprocessError):
-            sys.exit('Не удалось получить список вопросов AX.')
+            sys.exit('Не удалось получить список задач AX.')
         for row in rows:
             show(f"{row['root']} · {row['role']} · {row['reason']} · {row['taskTitle']}")
-        show('bash ax_local/run-mcp-task.sh --respond ROOT_SESSION_ID' if rows else 'Нет ожидающих вопросов.')
+        show('bash ax_local/run-mcp-task.sh --respond ROOT_SESSION_ID' if rows else 'Нет задач, ожидающих решения.')
     else:
         sys.exit(main(sys.argv[1], None, sys.stdin))

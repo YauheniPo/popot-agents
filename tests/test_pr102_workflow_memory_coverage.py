@@ -177,6 +177,7 @@ def test_delegation_await_children_restores_siblings_on_questions():
     service.grants = {}
     service.store = Store()
     service.retained = set()
+    service.graph = Mock()
     checkpoint = {
         'failed_delegations': [[['backend_engineer', 'fix'], {'session_id': child_a, 'pending': True}]],
         'await_tasks': {'session_ids': [child_b], 'wait_for': 'all'},

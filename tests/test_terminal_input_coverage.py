@@ -190,7 +190,7 @@ def test_script_main_pending_and_direct_branches(monkeypatch, capsys):
 
     monkeypatch.setattr(subprocess, 'run', Mock(return_value=SimpleNamespace(stdout=json.dumps([200, []]))))
     runpy.run_path(script, run_name='__main__')
-    assert 'Нет ожидающих вопросов.' in capsys.readouterr().err
+    assert 'Нет задач, ожидающих решения.' in capsys.readouterr().err
 
     monkeypatch.setattr(subprocess, 'run', Mock(side_effect=OSError('down')))
     with pytest.raises(SystemExit):

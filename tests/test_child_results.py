@@ -7,6 +7,7 @@ from copy import deepcopy
 import pytest
 
 from popot_agents.child_results import ChildResults
+from popot_agents.worker.task_contract import interpret
 
 
 ROLE = 'qa_engineer'
@@ -73,6 +74,11 @@ def test_exported_artifact_name_collision_requires_source_session():
         children.artifact('report.md', session_id='f' * 16)
 
 
+def artifact_contract(texts, *items):
+    return interpret(texts, lambda _: json.dumps({'pr': None, 'artifacts': items}),
+                     artifacts_only=True)['artifact_requirements']
+
+
 @pytest.mark.parametrize(('instruction', 'required'), [
     ('Сохрани полученный файл без изменений в /workspace/artifacts/result.txt.', True),
     ('Copy the child file byte-for-byte to `artifacts/result.txt`.', True),
@@ -86,7 +92,8 @@ def test_manual_copy_is_checked_only_for_an_explicit_unchanged_handoff(instructi
     artifact = {'name': 'result.txt', 'content': 'child', 'sha256': hashlib.sha256(b'child').hexdigest()}
     child['outcome']['artifacts'] = [artifact]
     children = ChildResults({'completed_delegations': {SESSION: child}})
-    messages = [{'role': 'user', 'content': instruction}]
+    files = [{'name': 'result.txt', 'copy': True}] if required else []
+    messages = artifact_contract([instruction], *files)
     assert bool(list(children.handoff_errors(messages, {}))) == required
     assert not list(children.handoff_errors(messages, {'result.txt': artifact}))
 
@@ -96,16 +103,18 @@ def test_worker_checks_own_literal_against_fresh_export_and_uses_utf8_bytes():
     instruction = {'role': 'assigning_agent', 'content': 'Create artifacts/message.txt '
                    'containing exactly the text "готово" followed by a single newline (6 bytes total).'}
     data = 'готово'.encode()
+    item = {'name': 'message.txt', 'literal': 'готово\n'}
+    criteria = artifact_contract([instruction['content']], item)
     current = {'message.txt': {'sha256': hashlib.sha256(data).hexdigest()}}
     for local in ({}, current):
-        errors = dict(children.handoff_errors([instruction], local))
+        errors = dict(children.handoff_errors(criteria, local))
         assert '13 bytes' in errors['message.txt']
     current['message.txt']['sha256'] = hashlib.sha256(data + b'\n').hexdigest()
-    assert not list(children.handoff_errors([instruction], current))
+    assert not list(children.handoff_errors(criteria, current))
     verify = {'role': 'user', 'content': 'Verify artifacts/message.txt again.'}
-    assert list(children.handoff_errors([instruction, verify], {}))
+    assert list(children.handoff_errors(artifact_contract([instruction["content"], verify["content"]], item), {}))
     changed = {'role': 'user', 'content': 'Replace artifacts/message.txt with a summary.'}
-    assert not list(children.handoff_errors([instruction, changed], {}))
+    assert not list(children.handoff_errors(artifact_contract([instruction["content"], changed["content"]]), {}))
 
 
 @pytest.mark.parametrize('instruction', [
@@ -114,7 +123,7 @@ def test_worker_checks_own_literal_against_fresh_export_and_uses_utf8_bytes():
     'Write artifacts/file.txt with exactly READY followed by a newline and a second line.',
 ])
 def test_literal_check_leaves_unassigned_or_multiline_outputs_alone(instruction):
-    assert not list(ChildResults().handoff_errors([{'role': 'user', 'content': instruction}], {}))
+    assert not list(ChildResults().handoff_errors(artifact_contract([instruction]), {}))
 
 
 def test_binary_handoff_requires_the_permitted_file_tool():
@@ -125,9 +134,9 @@ def test_binary_handoff_requires_the_permitted_file_tool():
     child['outcome']['artifacts'] = [artifact]
     children = ChildResults({'completed_delegations': {SESSION: child}})
     instruction = 'Copy the child file byte-for-byte to `artifacts/clip.bin`.'
-    errors = dict(children.handoff_errors([{'role': 'user', 'content': instruction}], {}))
+    errors = dict(children.handoff_errors(artifact_contract([instruction], {'name': 'clip.bin', 'copy': True}), {}))
     assert 'permitted binary file tools' in errors['clip.bin']
-    assert not list(children.handoff_errors([{'role': 'system', 'content': instruction}], {}))
+    assert not list(children.handoff_errors({}, {}))
 
 
 def test_selected_child_copy_stays_bound_to_its_source_after_resume():
@@ -135,10 +144,10 @@ def test_selected_child_copy_stays_bound_to_its_source_after_resume():
     sha = hashlib.sha256(b'copy').hexdigest()
     children.copied_artifacts['file.txt'] = {'session_id': SESSION, 'sha256': sha}
     restored = ChildResults(json.loads(json.dumps(children.snapshot())))
-    errors = dict(restored.handoff_errors([], {'file.txt': {'sha256': 'b' * 64}}))
+    errors = dict(restored.handoff_errors({}, {'file.txt': {'sha256': 'b' * 64}}))
     assert SESSION in errors['file.txt']
     assert sha in errors['file.txt']
-    assert not list(restored.handoff_errors([], {'file.txt': {'sha256': sha}}))
+    assert not list(restored.handoff_errors({}, {'file.txt': {'sha256': sha}}))
 
 
 @pytest.mark.parametrize('change', [{'sha256': '0' * 64}, {'content': 'tampered'},
@@ -431,7 +440,8 @@ def test_requested_copy_of_invalid_child_export_reports_validation_failure():
     child['outcome']['artifacts'] = [artifact]
     children = ChildResults({'completed_delegations': {SESSION: child}})
 
-    errors = dict(children.handoff_errors([
-        {'role': 'user', 'content': 'Copy the exact child file to artifacts/QA_report.md.'}], {}))
+    contract = artifact_contract(['Copy the exact child file to artifacts/QA_report.md.'],
+                                 {'name': 'QA_report.md', 'copy': True})
+    errors = dict(children.handoff_errors(contract, {}))
 
     assert errors['QA_report.md'].startswith('Obtain the exact child export for QA_report.md.')

@@ -5,7 +5,6 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from popot_agents.worker.verification import pr_requirements
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import redact_text
 from popot_agents.work_evidence import pr_progress_keys, tool_progress_receipt
@@ -62,8 +61,9 @@ class WorkflowRun:
         self.deadline = time.monotonic() + max(0, self.meta['deadlineAt'] - time.time())
 
     def set_authorization(self, messages):
-        if messages != self.meta.get('authorization') or 'pr_requirements' not in self.meta:
-            self.meta['pr_requirements'] = pr_requirements([{'role': 'user', 'content': text} for text in messages])
+        if messages != self.meta.get('authorization'):
+            self.meta.pop('pr_requirements', None)
+            self.meta.pop('artifact_requirements', None)
         self.meta['authorization'] = messages
 
     def remaining(self):
@@ -158,7 +158,7 @@ class WorkflowRun:
                 **prior, 'questions': questions, 'remaining_work': prompts}}, 'user_input_required')
         if block := self.meta.get('publicationBlock'):
             self.meta.update(awaiting_children=False, waiting_for=None)
-            instruction = ('Approve the exact revision in the AX terminal or use Approve and Continue in Sessions.'
+            instruction = ('Approve the exact revision in the AX terminal.'
                            if block['reason'] == 'publication_approval_required'
                            else 'Verify the remote effect before continuing. Do not replay the write.')
             detail = f"Child session {block['session']}. {instruction}"
@@ -205,6 +205,9 @@ class WorkflowRun:
                 'outcome': outcome}
 
     def continuation(self, *, compact=False):
+        outcome = self.meta['outcome']
+        checkpoint = self.meta.get('checkpoint') or {}
+        repair = checkpoint.get('pr_repair') and outcome.get('reason') == 'work_budget_exhausted'
         prefix = (_turn_prefix(self) +
                   f'{max(0, self.policy["max_turns"] - self.meta["turns"])} coordinator turns remain; '
                   f'{int(self.remaining())} seconds remain before the workflow deadline.\n' +
@@ -213,13 +216,16 @@ class WorkflowRun:
                   'before any write. Finish missing review/QA and read back requested publication/CI results. '
                   'Use ask_user when available for unresolved user decisions. Do not ask again for answered '
                   'questions. Return blocked for missing permission or unsafe recovery. Respond in the original user language.\n' +
+                  ('The previous repair turn ran out of budget. Use the saved findings to address one '
+                   'remaining item within your authorization, then run its focused check. Avoid repeating '
+                   'the baseline on unchanged code. If unable to proceed, report the specific blocker.\n'
+                   if repair else '') +
                   ('Original authorization remains in the server-provided scope and saved checkpoint.\n'
                    if compact else 'Original task and authorization (unchanged):\n' + self.meta['original_task']) +
                   '\nSaved reported evidence and remaining work (verify before relying on it):\n')
         space = RUNTIME['limits']['message_chars'] - len(prefix)
         if space < 200:
             raise ValueError('workflow continuation context exceeds the message limit')
-        outcome = self.meta['outcome']
         if compact:
             # The worker has the full checkpoint and tool history on resume.
             outcome = {key: outcome[key] for key in ('status', 'reason', 'revision', 'remaining_work',

@@ -1,2 +1,1 @@
-Repeated inspections of the same files have taken {{rounds}} of {{limit}} rounds.
-Use the evidence already collected. Identify a specific missing fact, complete the next authorized step, or report the result and any concrete blocker. For read-only work, preserve that scope. Never change files just to reset the counter.
+Recent inspections returned the same results. Use the existing evidence to choose the next authorized action, check a distinct missing fact, or report verified findings and any remaining blocker. Respect read-only scope and never replay an uncertain write.

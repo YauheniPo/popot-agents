@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from popot_agents.orchestrator.main import load_roles
 from popot_agents.worker import agent_worker, session_worker
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 class SkillTests(unittest.TestCase):
@@ -37,10 +37,12 @@ class SkillTests(unittest.TestCase):
     def model_response(self):
         return io.BytesIO(b'{"choices":[{"message":{"content":"done"}}]}')
 
-    def test_shell_roles_get_reference_paths_without_eager_reference_content(self):
+    def test_delegating_shell_role_gets_skill_metadata_and_paths(self):
         from popot_agents.skills import prepare_role_config
-        prepared = prepare_role_config(dict(self.role, tools=['bash']))
-        self.assertIn('Unique skill instruction.', prepared['instructions'])
+        prepared = prepare_role_config(dict(self.role, tools=['bash'], allowed_roles=['qa_engineer']))
+        self.assertIn('description: Test behavior', prepared['instructions'])
+        self.assertIn(str(self.skill.resolve() / 'SKILL.md'), prepared['instructions'])
+        self.assertNotIn('Unique skill instruction.', prepared['instructions'])
         self.assertIn(str(self.skill.resolve() / 'references.md'), prepared['instructions'])
         self.assertNotIn('Unique reference example.', prepared['instructions'])
         self.assertNotIn('references below are already loaded', prepared['instructions'])
@@ -48,11 +50,33 @@ class SkillTests(unittest.TestCase):
         self.assertIn('read-only', prepared['instructions'])
         self.assertEqual(prepared, prepare_role_config(prepared))
 
+    def test_standalone_shell_loads_only_skill_metadata_until_needed(self):
+        from popot_agents.skills import prepare_role_config
+
+        role = dict(self.role, _disable_delegation=True)
+        self.assert_instructions(prepare_role_config(role)['instructions'])
+        prepared = prepare_role_config(dict(role, tools=['bash']))
+        instructions = prepared['instructions']
+        self.assertIn('description: Test behavior', instructions)
+        self.assertIn(str(self.skill.resolve() / 'SKILL.md'), instructions)
+        self.assertIn(str(self.skill.resolve() / 'references.md'), instructions)
+        self.assertNotIn('Unique skill instruction.', instructions)
+        self.assertNotIn('Unique reference example.', instructions)
+        self.assertNotIn('Unselected private skill.', instructions)
+        self.assertEqual(prepared, prepare_role_config(prepared))
+
+    def test_shell_retains_instructions_without_a_skill_description(self):
+        from popot_agents.skills import prepare_role_config
+
+        (self.skill / 'SKILL.md').write_text('Read this instruction.')
+        role = dict(self.role, tools=['bash'])
+        self.assertIn('Read this instruction.', prepare_role_config(role)['instructions'])
+
     def test_http_shell_policy_groups_reads_without_parallelizing_writes(self):
         role = dict(self.role, tools=['bash'], permissions={'shell': True})
         with patch.dict(os.environ, self.env), \
-             patch('popot_agents.worker.http_harness.request.urlopen', return_value=self.model_response()) as call:
-            self.assertEqual(run_http('inspect files', role), 'done')
+             patch('popot_agents.worker.model_transport.request.urlopen', return_value=self.model_response()) as call:
+            self.assertEqual(run_session('inspect files', role), 'done')
         instructions = json.loads(call.call_args.args[0].data)['messages'][0]['content']
         self.assertIn('Group independent read-only', instructions)
         self.assertIn('Keep writes', instructions)
@@ -96,9 +120,9 @@ class SkillTests(unittest.TestCase):
 
     def test_http_model_receives_only_selected_documents(self):
         with patch.dict(os.environ, self.env), \
-                patch("popot_agents.worker.http_harness.request.urlopen",
+                patch("popot_agents.worker.model_transport.request.urlopen",
                       return_value=self.model_response()) as request:
-            self.assertEqual(run_http("hello", self.role), "done")
+            self.assertEqual(run_session("hello", self.role), "done")
         body = json.loads(request.call_args.args[0].data)
         self.assert_instructions(body["messages"][0]["content"])
         self.assertEqual(body["messages"][0]["role"], "system")
@@ -124,7 +148,7 @@ class SkillTests(unittest.TestCase):
                 (self.skill / "references.md").write_text("Unique reference example.\n")
                 with patch.dict(os.environ, dict(self.env, HARNESS_SESSION_MODE=mode)), \
                         patch("popot_agents.worker.session_worker.socketserver.UnixStreamServer") as server, \
-                        patch("popot_agents.worker.http_harness.request.urlopen",
+                        patch("popot_agents.worker.model_transport.request.urlopen",
                               side_effect=lambda *a, **kw: io.BytesIO(json.dumps({'choices': [{'message': {
                                   'content': json.dumps({'status': 'completed', 'answer': 'done',
                                                         'evidence': [], 'remaining_work': [], 'errors': []})

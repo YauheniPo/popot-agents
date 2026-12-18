@@ -39,8 +39,10 @@ async def schedule_feedback(tasks, payload, user, dataset_id, manager):
 
         if not os.getenv('LLM_API_KEY') or not manager.is_auto_feedback_enabled() or not auto_improve_enabled():
             await _store(key, 'disabled')
-        elif payload.outcome == 'partial' or payload.reason in {'cancelled', 'canceled', 'user_cancelled'}:
+        elif payload.outcome != 'completed' or payload.reason in {'cancelled', 'canceled', 'user_cancelled'}:
             await _store(key, 'skipped', stage='incomplete turn')
+        elif payload.memories_saved:
+            await _store(key, 'skipped', stage='already captured')
         elif not any(not step.name.startswith(('memory.', 'cognee.', 'mcp__cognee__')) for step in payload.tools):
             await _store(key, 'skipped', stage='no task tools')
         else:
