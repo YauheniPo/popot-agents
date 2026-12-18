@@ -218,3 +218,51 @@ test('a linked worker observation shows only that worker and its MCP diagnostic'
   assert.match(text(tree), /github · discovery · timeout · attempt 2/);
   cleanup();
 });
+
+test('renders worker history with missing origin, model count and successful MCP defaults', async () => {
+  const workerId = 'c'.repeat(16);
+  reset({
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        worker: workerId, role: 'backend_engineer',
+        started: '2026-01-02T03:04:05Z', ended: '2026-01-02T03:05:06Z', outcome: 'completed',
+        mcp: { ok: true, attempt: 1 }, trace: null, failures: [],
+      }),
+    }),
+  });
+  const observation = { sessionId: workerId, at: 1770000000000 };
+  assert.equal(render(observation), null);
+  const cleanup = runEffect();
+  await flush();
+  const tree = render(observation);
+  const rendered = text(tree);
+  assert.match(rendered, /Origin not recorded/);
+  assert.match(rendered, /completed/);
+  assert.match(rendered, /Model requests by this worker · Not recorded/);
+  assert.match(rendered, /MCP · Stage not recorded · Succeeded · attempt 1/);
+  cleanup();
+});
+
+test('labels worker failures at a timestamp and reports missing trace and MCP causes', async () => {
+  reset({
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        mcp: { ok: false }, trace: null,
+        failures: [{ host: 'worker.example', kind: 'dns_error', count: 2, roles: [] }],
+      }),
+    }),
+  });
+  const observation = { sessionId: 'd'.repeat(16), at: 1770000000000 };
+  assert.equal(render(observation), null);
+  const cleanup = runEffect();
+  await flush();
+  const tree = render(observation);
+  const rendered = text(tree);
+  assert.match(rendered, /No worker trace recorded at this time\./);
+  assert.match(rendered, /Model request failures by this worker/);
+  assert.match(rendered, /MCP · Stage not recorded · Cause not recorded/);
+  assert.match(rendered, /2 requests/);
+  cleanup();
+});

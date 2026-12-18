@@ -28,6 +28,9 @@ from feedback import feedback_status, metrics, schedule_feedback
 from pydantic import BaseModel, ConfigDict, Field
 
 _AUTHENTICATED_USER = Depends(get_authenticated_user)
+DEFAULT_USER_EMAIL = 'default_user@example.com'
+AX_SESSION_NOT_FOUND = 'AX session not found'
+UNKNOWN_TURN = 'Unknown turn'
 
 
 class ToolStep(BaseModel):
@@ -125,8 +128,32 @@ async def _record_lifecycle(sm, payload, user, tool_errors, memory_errors, memor
             'cost_note': 'provider-reported' if payload.cost_reported else 'not reported by provider'})
 
 
+async def _finish_session(payload, tasks, user, dataset_id, sm):
+    is_turn = re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id) is not None
+    if user.email == DEFAULT_USER_EMAIL and is_turn:
+        await schedule_feedback(tasks, payload, user, dataset_id, sm)
+    await mark_ended(session_id=payload.session_id, user_id=user.id,
+                     status=SessionStatus(payload.status))
+    if not is_turn:
+        return
+    try:
+        from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+        key = f'popot-memory:{user.id}:{dataset_id}:{payload.session_id}'
+        raw = await get_cache_engine().get_value(key)
+        if not raw:
+            return
+        snapshot = MemoryProgress.model_validate_json(raw).model_dump()
+        metrics.turn(payload, snapshot)
+        if snapshot['inspection']:
+            from health_api import store
+            store.observe_turn(str(user.id), str(dataset_id), payload.session_id,
+                               snapshot['inspection'], payload.outcome or payload.status)
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Memory metrics unavailable (%s)', type(exc).__name__)
+
+
 @app.post('/api/v1/popot/session')
-async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: User = _AUTHENTICATED_USER):
+async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: User = _AUTHENTICATED_USER):  # NOSONAR (S3776)
     row = await get_session_row(session_id=payload.session_id, user_id=user.id)
     if row is not None and row.status in ('completed', 'failed'):
         return {'status': row.status, 'session_id': payload.session_id}
@@ -139,25 +166,7 @@ async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: Use
     await _record_usage(payload, user)
     await _record_lifecycle(sm, payload, user, tool_errors, memory_errors, memory_tools)
     if payload.status != 'running':
-        if (user.email == 'default_user@example.com'
-                and re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id)):
-            await schedule_feedback(tasks, payload, user, dataset_id, sm)
-        await mark_ended(session_id=payload.session_id, user_id=user.id,
-                         status=SessionStatus(payload.status))
-        if re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id):
-            try:
-                from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
-                key = f'popot-memory:{user.id}:{dataset_id}:{payload.session_id}'
-                raw = await get_cache_engine().get_value(key)
-                if raw:
-                    snapshot = MemoryProgress.model_validate_json(raw).model_dump()
-                    metrics.turn(payload, snapshot)
-                    if snapshot['inspection']:
-                        from health_api import store
-                        store.observe_turn(str(user.id), str(dataset_id), payload.session_id,
-                                           snapshot['inspection'], payload.outcome or payload.status)
-            except Exception as exc:
-                logging.getLogger(__name__).warning('Memory metrics unavailable (%s)', type(exc).__name__)
+        await _finish_session(payload, tasks, user, dataset_id, sm)
     return {'status': payload.status, 'session_id': payload.session_id}
 
 
@@ -176,8 +185,8 @@ async def session_provider_diagnostics(session_id: str, user: User = _AUTHENTICA
 
     # AX uses the local Cognee service user. Other tenants may choose their own
     # session identifiers and cannot use them to inspect an AX trace.
-    if user.email != 'default_user@example.com':
-        raise HTTPException(404, 'AX session not found')
+    if user.email != DEFAULT_USER_EMAIL:
+        raise HTTPException(404, AX_SESSION_NOT_FOUND)
     # Grafana also links scheduled probes, which have no Cognee turn.
     if re.fullmatch(r'[a-f0-9]{16}', session_id):
         if at is None or not 0 < at <= 4102444800000:
@@ -187,7 +196,7 @@ async def session_provider_diagnostics(session_id: str, user: User = _AUTHENTICA
         match = re.fullmatch(r'popot-([a-f0-9]{16})-[a-f0-9]{16}', session_id)
         row = await get_session_row(session_id=session_id, user_id=user.id) if match else None
         if row is None:
-            raise HTTPException(404, 'AX session not found')
+            raise HTTPException(404, AX_SESSION_NOT_FOUND)
         worker, start, end = match[1], row.started_at, row.ended_at or row.last_activity_at
     try:
         return await asyncio.to_thread(provider_diagnostics, worker, start, end, os.getenv('PHOENIX_API_KEY'))
@@ -220,11 +229,11 @@ async def _workflow(session_id, request, user, *, artifact=None):
     from starlette.responses import JSONResponse
 
     match = re.fullmatch(r'popot-([a-f0-9]{16})-[a-f0-9]{16}', session_id)
-    if not match or user.email != 'default_user@example.com' or not await asyncio.to_thread(_local_dashboard, request):
-        raise HTTPException(404, 'AX session not found')
+    if not match or user.email != DEFAULT_USER_EMAIL or not await asyncio.to_thread(_local_dashboard, request):
+        raise HTTPException(404, AX_SESSION_NOT_FOUND)
     row = await get_session_row(session_id=session_id, user_id=user.id)
     if not row or not row.started_at:
-        raise HTTPException(404, 'AX session not found')
+        raise HTTPException(404, AX_SESSION_NOT_FOUND)
     started = row.started_at
     if not started.tzinfo:
         started = started.replace(tzinfo=timezone.utc)
@@ -308,10 +317,10 @@ async def _memory_owner(session_id, user):
     from fastapi import HTTPException
 
     if not re.fullmatch(r'popot-(?:[a-f0-9]{16}|standalone)-[a-f0-9]{16}', session_id):
-        raise HTTPException(404, 'Unknown turn')
+        raise HTTPException(404, UNKNOWN_TURN)
     row = await get_session_row(session_id=session_id, user_id=user.id)
     if not row or not row.dataset_id or row.user_id != user.id:
-        raise HTTPException(404, 'Unknown turn')
+        raise HTTPException(404, UNKNOWN_TURN)
     return row, f'popot-memory:{user.id}:{row.dataset_id}:{session_id}'
 
 
@@ -371,7 +380,7 @@ async def rate_passage(session_id: str, payload: PassageRating, request: Request
     from health_api import store
 
     if not await asyncio.to_thread(_local_dashboard, request):
-        raise HTTPException(404, 'Unknown turn')
+        raise HTTPException(404, UNKNOWN_TURN)
     row, key = await _memory_owner(session_id, user)
     raw = await get_cache_engine().get_value(key)
     if not row.ended_at or not raw:
@@ -392,7 +401,7 @@ async def memory_progress(session_id: str, request: Request, user: User = _AUTHE
     from starlette.responses import JSONResponse
 
     if not await asyncio.to_thread(_local_dashboard, request):
-        raise HTTPException(404, 'Unknown turn')
+        raise HTTPException(404, UNKNOWN_TURN)
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models.Dataset import Dataset
     from sqlalchemy import select

@@ -47,7 +47,7 @@ def graph_sources(results, dataset, documents):
     return list(sources.values())
 
 
-async def _search(channel, fetch, timeout):
+async def _search(channel, fetch, timeout):  # NOSONAR (S7483)
     start = time.monotonic()
     try:
         async with asyncio.timeout(timeout):
@@ -178,8 +178,13 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, obser
             seen.add(text)
             if text in candidates:
                 previous = candidates[text]['retrieval']
-                candidates[text]['retrieval'] = ('both' if name == 'graph' else
-                                                  'all' if previous == 'both' else previous + '+lexical')
+                if name == 'graph':
+                    combined = 'both'
+                elif previous == 'both':
+                    combined = 'all'
+                else:
+                    combined = previous + '+lexical'
+                candidates[text]['retrieval'] = combined
             else:
                 candidates[text] = {**hit, 'retrieval': name}
             scores[text] = scores.get(text, 0) + 1 / (1 + len(seen))

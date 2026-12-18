@@ -31,36 +31,55 @@ function writeLabel(count: unknown, failed: boolean, phase: unknown) {
   return count + (count === 1 ? " note" : " notes") + " accepted · indexing unverified";
 }
 
-export function sessionDiagnostics(traces: SessionTrace[]) {
-  const end = traces.find(trace => /^popot\.[a-zA-Z0-9_-]+\.(completed|failed)$/.test(trace.origin_function ?? '')
-    && record(trace.method_return_value))?.method_return_value;
-  if (!record(end)) return null;
+function endingReport(traces: SessionTrace[]) {
+  const match = traces.find(trace => /^popot\.[a-zA-Z0-9_-]+\.(completed|failed)$/.test(trace.origin_function ?? '')
+    && record(trace.method_return_value));
+  return match ? match.method_return_value : undefined;
+}
 
-  const details = new Map<string, string>();
-  const errors = strings(end.memory_errors);
-  let memoryRead = errors.includes("cognee.recall") ? "Recall failed" : "Not recorded";
-  let capturePhase: unknown;
-  let extraReads = 0;
+function toolSteps(traces: SessionTrace[]) {
+  const steps: Record<string, unknown>[] = [];
   for (const { origin_function, method_return_value: value } of traces) {
     if (origin_function !== 'popot.tools' || !record(value) || !Array.isArray(value.tool_batches)) continue;
     for (const step of value.tool_batches.flat()) {
-      if (!record(step) || typeof step.name !== "string") continue;
-      if (step.name === "cognee.recall") memoryRead = readLabel(step);
-      if (step.name === "mcp__cognee__recall" && step.status === "success") extraReads++;
-      if (step.status !== "error" || !errors.includes(step.name)) continue;
-      if (step.name === "memory.capture") capturePhase = step.phase;
-      const description = strings([step.phase, step.error_type]).join(', ');
-      if (description) details.set(step.name, `${step.name} (${description})`);
+      if (record(step) && typeof step.name === "string") steps.push(step);
     }
   }
+  return steps;
+}
+
+function collectToolEvidence(traces: SessionTrace[], errors: string[]) {
+  const details = new Map<string, string>();
+  let memoryRead = errors.includes("cognee.recall") ? "Recall failed" : "Not recorded";
+  let capturePhase: unknown;
+  let extraReads = 0;
+  for (const step of toolSteps(traces)) {
+    const name = step.name as string;
+    if (name === "cognee.recall") memoryRead = readLabel(step);
+    if (name === "mcp__cognee__recall" && step.status === "success") extraReads++;
+    if (step.status !== "error" || !errors.includes(name)) continue;
+    if (name === "memory.capture") capturePhase = step.phase;
+    const description = strings([step.phase, step.error_type]).join(', ');
+    if (description) details.set(name, `${name} (${description})`);
+  }
+  return { details, memoryRead, capturePhase, extraReads };
+}
+
+export function sessionDiagnostics(traces: SessionTrace[]) {
+  const end = endingReport(traces);
+  if (!record(end)) return null;
+  const errors = strings(end.memory_errors);
+  const collected = collectToolEvidence(traces, errors);
+  const memoryRead = collected.extraReads
+    ? collected.memoryRead + " · MCP recall calls succeeded × " + collected.extraReads : collected.memoryRead;
   return {
     project: typeof end.project === "string" ? end.project : null,
     outcome: typeof end.outcome === 'string' ? end.outcome : null,
     reason: typeof end.reason === 'string' ? end.reason : null,
     memory: typeof end.memory_status === 'string' ? end.memory_status : null,
-    memoryRead: extraReads ? memoryRead + " · MCP recall calls succeeded × " + extraReads : memoryRead,
-    memoryWrite: writeLabel(end.memories_saved, errors.includes("memory.capture"), capturePhase),
-    errors: errors.map(name => details.get(name) ?? name),
+    memoryRead,
+    memoryWrite: writeLabel(end.memories_saved, errors.includes("memory.capture"), collected.capturePhase),
+    errors: errors.map(name => collected.details.get(name) ?? name),
     taskErrors: strings(end.errors),
   };
 }
@@ -131,12 +150,16 @@ export function loopLabel(reason: unknown, errors: unknown) {
 
 type Feedback = {state: string; lessons?: number; documents?: number; stage?: string};
 
+function documentsSuffix(documents?: number) {
+  if (documents == null) return "";
+  return " · " + documents + (documents === 1 ? " document" : " documents");
+}
+
 export function feedbackLabel(feedback?: Feedback) {
   if (!feedback) return "Not recorded";
   const {state, lessons, documents, stage} = feedback;
   if (state === "completed" && lessons != null) {
-    const saved = documents == null ? "" : " · " + documents + (documents === 1 ? " document" : " documents");
-    return "Completed · " + lessons + (lessons === 1 ? " lesson" : " lessons") + saved;
+    return "Completed · " + lessons + (lessons === 1 ? " lesson" : " lessons") + documentsSuffix(documents);
   }
   const labels: Record<string, string> = {
     running: "Analyzing turn", failed: "Failed", skipped: "Skipped", disabled: "Disabled",
@@ -163,40 +186,70 @@ export type MemorySnapshot = {
   notes?: {kind: string; text: string}[];
 };
 
+function baseReadState(data: MemorySnapshot, history: ReturnType<typeof sessionDiagnostics>) {
+  if (data.active && data.read === "requesting") return "Requesting memory";
+  if (data.read === "failed") return "Recall failed";
+  if (data.read === "pending" && !history) return data.active ? "Waiting for recall" : "Not requested";
+  if (data.read && ["useful", "warming_up", "empty"].includes(data.read))
+    return readLabel({status:"success", recall_outcome:data.read, chunks:data.chunks});
+  return history?.memoryRead ?? "Not recorded";
+}
+
+function inspectionRead(data: MemorySnapshot) {
+  const info = data.inspection;
+  if (!info?.results.length) return null;
+  const selected = info.results.filter(result => result.decision === 'selected').length;
+  const context = info.attempts ? `context in ${info.with_memory}/${info.attempts} model requests`
+    : 'no model requests recorded';
+  return `${info.results.length} found · ${selected} selected · ${context}`;
+}
+
+function toolReadSuffix(data: MemorySnapshot) {
+  if (data.tool_read === "requesting" && data.active) return " · MCP search in progress";
+  if (data.tool_read === "failed") return " · Last MCP search failed";
+  if (data.tool_read === "returned") return " · Last MCP search returned";
+  return "";
+}
+
+const fixedWrites: Record<string, string> = {
+  skipped: "Skipped after recall failure", insufficient_time: "Skipped · time limit",
+  nothing_durable: "0 saved · no eligible notes", summary_failed: "Summary failed · 0 saved",
+  save_unconfirmed: "Save failed · result unconfirmed",
+};
+
+function acceptedWrite(data: MemorySnapshot, count: number, notes: string) {
+  if (!data.document || !count) return writeLabel(count, false, null);
+  return notes + (data.indexed ? " saved and indexed" : " saved · indexing unconfirmed");
+}
+
+function savingWrite(data: MemorySnapshot, history: ReturnType<typeof sessionDiagnostics>, notes: string) {
+  if (data.active) return "Saving " + notes;
+  if (!history) return "Save result unconfirmed";
+  return history.memoryWrite;
+}
+
+function activeWrite(data: MemorySnapshot) {
+  if (!data.active) return null;
+  if (data.write === "pending") return "Not started";
+  if (data.write === "summarizing") return "Preparing notes";
+  return null;
+}
+
+function writeState(data: MemorySnapshot, history: ReturnType<typeof sessionDiagnostics>, count: number, notes: string) {
+  if (data.write === "accepted") return acceptedWrite(data, count, notes);
+  if (data.write === "saving") return savingWrite(data, history, notes);
+  const active = activeWrite(data);
+  if (active !== null) return active;
+  if (data.write && data.write in fixedWrites) return fixedWrites[data.write];
+  return history?.memoryWrite ?? "Not recorded";
+}
+
 export function memoryActivity(data: MemorySnapshot | null, history: ReturnType<typeof sessionDiagnostics>) {
-  let read = history?.memoryRead ?? "Not recorded";
-  let write = history?.memoryWrite ?? "Not recorded";
-  if (!data) return {read, write};
+  if (!data) return {read: history?.memoryRead ?? "Not recorded", write: history?.memoryWrite ?? "Not recorded"};
   const count = data.notes?.length ?? 0;
   const notes = count + (count === 1 ? " note" : " notes");
-  if (data.active && data.read === "requesting") read = "Requesting memory";
-  else if (data.read === "failed") read = "Recall failed";
-  else if (data.read === "pending" && !history) read = data.active ? "Waiting for recall" : "Not requested";
-  else if (data.read && ["useful", "warming_up", "empty"].includes(data.read))
-    read = readLabel({status:"success", recall_outcome:data.read, chunks:data.chunks});
-  const info = data.inspection;
-  if (info?.results.length) {
-    const selected = info.results.filter(r => r.decision === 'selected').length;
-    read = info.results.length + ' found · ' + selected + ' selected · ' +
-      (info.attempts ? `context in ${info.with_memory}/${info.attempts} model requests` : 'no model requests recorded');
-  }
-  if (data.tool_read === "requesting" && data.active) read += " · MCP search in progress";
-  if (data.tool_read === "failed") read += " · Last MCP search failed";
-  if (data.tool_read === "returned") read += " · Last MCP search returned";
-  if (data.write === "accepted") write = writeLabel(count, false, null);
-  if (data.write === "skipped") write = "Skipped after recall failure";
-  if (data.write === "insufficient_time") write = "Skipped · time limit";
-  if (data.write === "nothing_durable") write = "0 saved · no eligible notes";
-  if (data.write === "summary_failed") write = "Summary failed · 0 saved";
-  if (data.write === "save_unconfirmed") write = "Save failed · result unconfirmed";
-  if (data.active && data.write === "pending") write = "Not started";
-  if (data.write === "summarizing" && data.active) write = "Preparing notes";
-  if (data.write === "saving") {
-    if (data.active) write = "Saving " + notes;
-    else if (!history) write = "Save result unconfirmed";
-  }
-  if (data.write === "accepted" && data.document && count) write = notes + (data.indexed ? " saved and indexed" : " saved · indexing unconfirmed");
-  return {read, write};
+  const read = (inspectionRead(data) ?? baseReadState(data, history)) + toolReadSuffix(data);
+  return {read, write: writeState(data, history, count, notes)};
 }
 
 export function healthTotals(projects: {counts: Record<string, number>}[]) {

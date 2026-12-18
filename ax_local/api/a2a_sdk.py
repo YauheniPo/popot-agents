@@ -210,7 +210,7 @@ def create_a2a_app(service):
             grant = service.authorized_interventions(token)
             result = await asyncio.to_thread(publication_request, service.store, grant, await call.json())
             return JSONResponse(result)
-        except (ValueError, A2AError):
+        except ValueError:
             return JSONResponse({}, status_code=403)
         except OSError:
             return JSONResponse({}, status_code=503)

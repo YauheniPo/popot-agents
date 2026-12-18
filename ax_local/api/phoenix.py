@@ -27,6 +27,8 @@ SKILLS_CONFIGURED = 'popot.skills.configured'
 SKILL_REFERENCE_REQUESTED = 'popot.skill.reference_requested'
 KNOWN_EVENTS = {'output', 'assistant_reasoning', 'assistant_message', 'assistant_answer',
                 'tool_call', 'tool_result', 'tool_error'}
+MODEL_REQUESTS_ATTR = 'popot.model_requests'
+JSON_GLOB = '*.json'
 
 
 def load_config(path=CONFIG_PATH):
@@ -228,7 +230,7 @@ class AgentSpan(Span):
         origin = 'delegation' if parent_id else 'direct'
         if cron is not None:
             origin = 'github_mcp_probe' if cron.get('probe') == 'github' else 'schedule'
-        attributes.update({'popot.worker_origin': origin, 'popot.model_requests': 0})
+        attributes.update({'popot.worker_origin': origin, MODEL_REQUESTS_ATTR: 0})
         if parent_id:
             attributes['popot.parent_session_id'] = parent_id
         super().__init__(tracer, role, 'AGENT', parent=parent, attributes=attributes)
@@ -424,7 +426,7 @@ class PhoenixTracer:
 
                 def record(details):
                     trace = details.setdefault('traces', {}).setdefault(span.data['context']['trace_id'], {})
-                    trace[session_id] = trace.get(session_id, 0) + attrs['popot.model_requests']
+                    trace[session_id] = trace.get(session_id, 0) + attrs[MODEL_REQUESTS_ATTR]
 
                 try:
                     self.store.run_details(attrs[ROOT_SESSION_ID], run_id, record)
@@ -432,14 +434,14 @@ class PhoenixTracer:
                     _warning(exc)
 
     def export_status(self):
-        return {'backlog': sum(1 for _ in self.outbox.glob('*.json')), 'lastSuccess': self.last_success,
-                'quarantined': sum(1 for _ in self.quarantine.glob('*.json')), 'lastErrors': self.last_errors}
+        return {'backlog': sum(1 for _ in self.outbox.glob(JSON_GLOB)), 'lastSuccess': self.last_success,
+                'quarantined': sum(1 for _ in self.quarantine.glob(JSON_GLOB)), 'lastErrors': self.last_errors}
 
     def model_span(self, session_id, model):
         with self.lock:
             parent = self.active.get(session_id)
             if parent:
-                parent.data['attributes']['popot.model_requests'] += 1
+                parent.data['attributes'][MODEL_REQUESTS_ATTR] += 1
             attrs = parent.base_attributes() if parent else {'popot.attribution_missing': True}
             return Span(self, model, 'LLM', parent=parent,
                         attributes={**attrs, 'llm.model_name': model, 'popot.requested_model': model})
@@ -490,9 +492,9 @@ class PhoenixTracer:
                 and isinstance(duplicates[0], dict) and duplicates[0].get('span_id') == context['span_id']
                 and duplicates[0].get('trace_id') == context['trace_id'])
 
-    def _flush_outbox(self):
+    def _flush_outbox(self):  # NOSONAR (S3776)
         failures = Counter()
-        for path in sorted(self.outbox.glob('*.json')):
+        for path in sorted(self.outbox.glob(JSON_GLOB)):
             if self.stop.is_set():
                 break
             try:

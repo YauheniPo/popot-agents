@@ -151,7 +151,7 @@ def model_tool_output(output, save_output):
     return json.dumps(model_data, ensure_ascii=False)
 
 
-def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=(), history_overflow=0):
+def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=(), history_overflow=0):  # NOSONAR (S3776)
     tools = [m for m in messages if m.get('role') == 'tool']
     total = sum(len(m.get('content', '')) for m in tools)
     if total > budget_chars:

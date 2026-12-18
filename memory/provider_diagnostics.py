@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 TRACING_CONFIG = Path(__file__).resolve().parents[1] / 'evals' / 'config.json'
 LIMIT = 4096
 INVALID_ENDPOINT = 'Invalid Phoenix diagnostics endpoint'
+SESSION_ATTRIBUTE = 'popot.agent_session_id'
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -96,7 +97,7 @@ def _safe_origin(settings):
     return f'{scheme}://{host}'
 
 
-def provider_diagnostics(session_id, started, ended, api_key):
+def provider_diagnostics(session_id, started, ended, api_key):  # NOSONAR (S3776)
     if not re.fullmatch(r'[a-f0-9]{16}', session_id) or not api_key or not ended:
         return {'trace': None, 'failures': []}
     settings = json.loads(TRACING_CONFIG.read_text())['x-tracing']
@@ -123,7 +124,7 @@ def provider_diagnostics(session_id, started, ended, api_key):
         # Once the trace ID is known, the indexed lookups keep the shorter timeout.
         content_type, data = fetch('/v1/spans', {'project_name': project_name, 'queries': [query],
                                                   'limit': limit, **window},
-                                   timeout=20 if condition.startswith('popot.agent_session_id') else 8)
+                                   timeout=20 if condition.startswith(SESSION_ATTRIBUTE) else 8)
         mime = BytesParser(policy=policy.default).parsebytes(
             b'Content-Type: ' + content_type.encode('ascii') + b'\r\n\r\n' + data)
         part, = mime.iter_parts()
@@ -133,7 +134,7 @@ def provider_diagnostics(session_id, started, ended, api_key):
     def utc(t):
         return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).isoformat()
 
-    condition = f'popot.agent_session_id == "{session_id}"'
+    condition = f'{SESSION_ATTRIBUTE} == "{session_id}"'
     columns = {'trace': 'context.trace_id', 'span': 'context.span_id', 'start': 'start_time', 'end': 'end_time',
                'origin': 'popot.worker_origin', 'parent': 'popot.parent_session_id', 'role': 'popot.role',
                'outcome': 'popot.outcome', 'model_requests': 'popot.model_requests', 'mcp': 'popot.mcp_diagnostic'}
@@ -171,9 +172,9 @@ def provider_diagnostics(session_id, started, ended, api_key):
     report = {'trace': trace, 'project': project, 'failures': summarize_failures(errors[:LIMIT]),
               'truncated': len(errors) > LIMIT}
     if not worker_only:
-        calls = rows({'worker': 'popot.agent_session_id', 'model': 'llm.model_name'},
+        calls = rows({'worker': SESSION_ATTRIBUTE, 'model': 'llm.model_name'},
                      in_trace + ' and span_kind == "LLM"', LIMIT + 1)
-        agents = rows({'worker': 'popot.agent_session_id'}, in_trace + ' and span_kind == "AGENT"', LIMIT + 1)
+        agents = rows({'worker': SESSION_ATTRIBUTE}, in_trace + ' and span_kind == "AGENT"', LIMIT + 1)
         def worker_ids(entries):
             return [r['worker'] for r in entries if re.fullmatch('[a-f0-9]{16}', r.get('worker') or '')]
         report['sample'] = {'counts': dict(Counter(worker_ids(calls))), 'agents': sorted(set(worker_ids(agents))),

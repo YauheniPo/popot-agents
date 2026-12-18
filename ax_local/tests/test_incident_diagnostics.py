@@ -69,7 +69,8 @@ def test_scheduled_github_failure_creates_one_worker_zero_model_requests_and_exp
             projection = body['queries'][0]
             assert 'span_kind == "AGENT"' in projection['filter']['condition']
             assert worker in projection['filter']['condition']
-            assert body['start_time'] and body['end_time']
+            assert body['start_time']
+            assert body['end_time']
             fields = {**attrs, 'context.trace_id': stored[0]['context']['trace_id'],
                       'context.span_id': stored[0]['context']['span_id'],
                       'start_time': due.isoformat(), 'end_time': due.isoformat()}
@@ -84,9 +85,12 @@ def test_scheduled_github_failure_creates_one_worker_zero_model_requests_and_exp
     opener.open.side_effect = phoenix
     with patch.object(diagnostics.request, 'build_opener', return_value=opener):
         card = diagnostics.provider_diagnostics(worker, None, due, 'fixture-viewer')
-    assert card['worker'] == worker and card['trace'] == stored[0]['context']['trace_id']
-    assert card['mcp']['stage'] == 'tools/list' and card['mcp']['reason'] == 'http_403'
-    assert card['origin'] == 'github_mcp_probe' and card['modelRequests'] == 0
+    assert card['worker'] == worker
+    assert card['trace'] == stored[0]['context']['trace_id']
+    assert card['mcp']['stage'] == 'tools/list'
+    assert card['mcp']['reason'] == 'http_403'
+    assert card['origin'] == 'github_mcp_probe'
+    assert card['modelRequests'] == 0
     links = next(p for p in dashboard()['panels'] if p['title'] == 'Agent activity by task')
     assert '${__field.labels.session_id}' in links['fieldConfig']['defaults']['links'][0]['url']
 
@@ -115,7 +119,8 @@ def test_delegated_worker_records_required_mcp_failure_before_model_request(monk
         run_session('Check the PR', config, state={}, timeout_seconds=120)
     span.finish()
     attrs = tracer.submit.call_args.args[0]['attributes']
-    assert attrs['popot.worker_origin'] == 'delegation' and attrs['popot.parent_session_id'] == parent
+    assert attrs['popot.worker_origin'] == 'delegation'
+    assert attrs['popot.parent_session_id'] == parent
     assert attrs['popot.model_requests'] == 0
     assert json.loads(attrs['popot.mcp_diagnostic']) == {
         'server': 'github', 'stage': 'tools/list', 'reason': 'http_403', 'attempt': 1, 'ok': False}

@@ -27,7 +27,7 @@ export default function MemoryHealth() {
     async function read() {
       try {
         const response = await cogniInstance!.fetch(endpoint, {signal});
-        if (!response.ok) throw new Error();
+        if (!response.ok) throw new Error("Memory health unavailable");
         const report:Report = await response.json();
         if (!signal.aborted) {
           setData(report);
@@ -50,7 +50,7 @@ export default function MemoryHealth() {
       const response = await cogniInstance.fetch(endpoint, {method:"POST",
         headers:{"Content-Type":"application/json"},
         body:JSON.stringify({dataset, document:item.id, revision:item.revision, action})});
-      if (!response.ok) throw new Error();
+      if (!response.ok) throw new Error("Decision unavailable");
       refresh(n => n+1);
     } catch {
       setError("Decision unconfirmed. Refresh before trying again.");
@@ -75,7 +75,7 @@ export default function MemoryHealth() {
         </div>
       </div>
       {data.projects.map(p => <div key={p.dataset} style={{paddingBlock:8, borderTop:"1px solid #494356"}}>
-        <strong>{p.project}</strong> · {Object.entries(p.counts).map(([k,n]) => n+" "+k).join(" · ")}
+        <strong>{p.project}</strong> · {Object.entries(p.counts).map(([k,n]) => (typeof n === "number" ? String(n) : "")+" "+k).join(" · ")}
         {p.review && <div>Graph review · {p.review.status} · {date(p.review.at)}</div>}
         {p.items.map(item => <details key={item.id} style={{paddingBlock:4}}>
           <summary>{item.status} · {item.reason} · {item.text.slice(0,80)}</summary>

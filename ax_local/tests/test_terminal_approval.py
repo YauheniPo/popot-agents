@@ -73,7 +73,8 @@ print(json.dumps([200, """ + repr(CARD) + """]))
     docker.chmod(0o755)
     env = {**os.environ, 'TASK': '', 'CALL_ID': 'fixture', 'PATH': str(tmp_path)+os.pathsep+os.environ['PATH']}
     run = subprocess.run(['bash', str(SCRIPT)], input='1\n', env=env, text=True, capture_output=True, timeout=10, check=False)
-    assert run.returncode != 0 and '--respond ' + ROOT in run.stderr
+    assert run.returncode != 0
+    assert '--respond ' + ROOT in run.stderr
     master, slave = pty.openpty()
     try:
         proc = subprocess.Popen(['bash', str(SCRIPT)], stdin=slave, stderr=slave, stdout=subprocess.PIPE,
@@ -131,7 +132,10 @@ def test_multiple_roles_share_one_prompt_and_replies_cannot_approve_publication(
     assert send.call_args_list == [call(ROOT), call(ROOT, resume=RUN, answers={'q1': 'RU', 'q2': 'Свободный текст'}),
                                    call(ROOT)]
     out = capsys.readouterr().err
-    assert 'Язык?' in out and 'Формат?' in out and 'Отчёт' in out and 'b'*16 in out
+    assert 'Язык?' in out
+    assert 'Формат?' in out
+    assert 'Отчёт' in out
+    assert 'b'*16 in out
     send = Mock(return_value=card)
     assert follow(ROOT, RUN, io.StringIO('1\n\n'), send) == 2
     send.assert_called_once_with(ROOT)

@@ -370,7 +370,7 @@ def _delegate(session, call):
     # An explicit continuation owns that child's checkpoint even when
     # the corrective instructions differ from the original assignment.
     call.delegation_key = continued_key or ((call.arguments['role'], *assessment_key) if assessment_key
-                                     else (call.arguments['role'], assignment, *call.identity))
+                                     else (call.arguments['role'], assignment, *(call.identity or ())))
     legacy_key = (call.arguments['role'], call.arguments['task'].strip())
     if not assessment_key and not call.identity and call.delegation_key not in session.child_results.failed and legacy_key in session.child_results.failed:
         call.delegation_key = legacy_key

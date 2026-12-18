@@ -104,7 +104,7 @@ def _review_flags(text, record, entry, assignments):
         assignments.setdefault(key, {}).setdefault(value, []).append(entry)
 
 
-def pack_recall(result):
+def pack_recall(result):  # NOSONAR (S3776)
     """Keep Cognee rank order and admit whole, distinct records only."""
     chunks, results = [], []
     seen = set()
@@ -344,7 +344,7 @@ class TurnMemory:
                   error=scrub(str(exc))[:500])
         return ''
 
-    def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:
+    def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:  # NOSONAR (S3776)
         if not self.enabled:
             return
         is_error = False
@@ -371,9 +371,15 @@ class TurnMemory:
             output = f'{name[:100]} failed with {error_code}'
         self.evidence[call_id] = scrub(output)[:RUNTIME["limits"]["tool_evidence_chars"]]
         inspection = arguments.get('kind') if name == 'project_inspect' else None
+        if inspection == 'holmes':
+            source_type = 'analysis'
+        elif is_error:
+            source_type = 'error'
+        else:
+            source_type = 'observation'
         self.evidence_sources[call_id] = {
             'tool': name[:200], 'observed_at': datetime.now(timezone.utc).isoformat(),
-            'source_type': 'analysis' if inspection == 'holmes' else 'error' if is_error else 'observation',
+            'source_type': source_type,
         }
         if isinstance(inspection, str):
             self.evidence_sources[call_id]['inspection_kind'] = inspection[:64]

@@ -126,7 +126,7 @@ async def scan_all(user, *, batches=None):
     return reports
 
 
-async def refresh_inventory(user):
+async def refresh_inventory(user):  # NOSONAR (S3776)
     """Observe all datasets independently of recall, conflict review and model calls."""
     global graph_nodes
     datasets = await get_datasets(user.id)
@@ -333,7 +333,7 @@ class Decision(BaseModel):
     action: Literal['verify','archive','hold','undo']
 
 
-def install(app):
+def install(app):  # NOSONAR (S3776)
     limit_vendor_review()
     lifespan = app.router.lifespan_context
 

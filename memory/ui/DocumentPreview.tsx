@@ -6,6 +6,11 @@ import ModalShell from "@/ui/elements/ModalShell";
 import readTextPrefix from "@/utils/readTextPrefix";
 
 const previewBytes = 1024 * 1024;
+
+function previewNotice(value: string, limited: boolean) {
+  if (!value) return "This file is empty.";
+  return limited ? "Preview limited to the first 1 MiB." : "";
+}
 type Props = { datasetId: string; documentId: string; name: string };
 
 function Preview({ datasetId, documentId, name, onClose }: Props & { onClose: () => void }) {
@@ -23,7 +28,7 @@ function Preview({ datasetId, documentId, name, onClose }: Props & { onClose: ()
           + "/data/" + encodeURIComponent(documentId) + "/raw";
         const response = await cogniInstance!.fetch(path, { signal, cache: "no-store" });
         if (signal.aborted) return;
-        if (!response.ok) throw new Error();
+        if (!response.ok) throw new Error("Preview unavailable");
         const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() ?? "";
         if (!type.startsWith("text/") && !["application/json", "application/xml", "application/yaml"].includes(type)) {
           setNotice("Text preview is not available for this file type.");
@@ -35,7 +40,7 @@ function Preview({ datasetId, documentId, name, onClose }: Props & { onClose: ()
         const length = response.headers.get("content-length");
         const limited = length ? Number(length) > previewBytes : new TextEncoder().encode(value).length >= previewBytes;
         setText(value);
-        setNotice(!value ? "This file is empty." : limited ? "Preview limited to the first 1 MiB." : "");
+        setNotice(previewNotice(value, limited));
       } catch {
         if (!signal.aborted) setNotice("Could not load this file. Close the preview and try again.");
       }
@@ -51,8 +56,8 @@ function Preview({ datasetId, documentId, name, onClose }: Props & { onClose: ()
         background: "#36323e", color: "#faf9ff", padding: "6px 14px", fontSize: 13 }}>Close</button>
     </div>
     <h2 style={{ color: "#faf9ff", overflowWrap: "anywhere", fontSize: 16, margin: 0 }}>{name}</h2>
-    {notice && <div role="status" style={{ color: "#dedce6", fontSize: 14 }}>{notice}</div>}
-    {text && <pre tabIndex={0} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "55vh",
+    {notice && <output style={{ color: "#dedce6", fontSize: 14 }}>{notice}</output>}
+    {text && <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "55vh",
       overflow: "auto", padding: 18, margin: 0, background: "#24222d", color: "#f3f1fa", borderRadius: 8,
       fontFamily: "inherit", fontSize: 15, lineHeight: 1.65, userSelect: "text" }}>{text}</pre>}
   </ModalShell>;

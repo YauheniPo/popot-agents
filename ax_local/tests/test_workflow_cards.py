@@ -41,9 +41,11 @@ def api(tmp_path):
 def test_turn_selection_export_and_retention(api):
     api.delegation.retained_children.return_value = {CHILD}
     card = lookup(api, CHILD, AT)
-    assert 'canContinue' not in card and [r['id'] for r in card['rows']] == [ROOT, CHILD]
+    assert 'canContinue' not in card
+    assert [r['id'] for r in card['rows']] == [ROOT, CHILD]
     assert card['rows'][1]['action'] == 'resume'
-    assert 'private' not in str(card) and 'content' not in str(card)
+    assert 'private' not in str(card)
+    assert 'content' not in str(card)
     assert lookup(api, OTHER, AT) is None
     assert lookup(api, ROOT, 1) is None
     assert lookup(api, ROOT, AT, [OTHER, DIGEST]) is None
@@ -58,7 +60,8 @@ def test_turn_selection_export_and_retention(api):
     api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow_runs': [saved],
                    '_workflow': {**saved, 'run_id': '2' * 32, 'started_at': '2026-01-01T00:00:00Z'}})
     historical = lookup(api, ROOT, AT)
-    assert 'canContinue' not in historical and not historical['current']
+    assert 'canContinue' not in historical
+    assert not historical['current']
     assert historical['run'] == RUN
 
 
@@ -198,11 +201,13 @@ def test_terminal_card_is_current_root_only_with_checked_revision_and_safe_summa
     monkeypatch.chdir(tmp_path)
     with WorkflowCards('terminal.sock', api) as cards:
         status, card = cards.dispatch(ROOT)
-        assert status == 200 and card['resumedFrom'] == 'a' * 32
+        assert status == 200
+        assert card['resumedFrom'] == 'a' * 32
         assert card['taskTitle'].startswith('Проверить сборку')
         assert 'sensitive' not in str(card)
         assert 'taskTitle' not in lookup(api, ROOT, AT)
-        assert '5 passed' in str(card['checks']) and '7 passed' not in str(card)
+        assert '5 passed' in str(card['checks'])
+        assert '7 passed' not in str(card)
         assert 'private' not in str(card)
         assert cards.dispatch(CHILD)[0] == 404
         assert cards.dispatch(ROOT, run='bad', approve=DIGEST)[0] == 409

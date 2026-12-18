@@ -183,7 +183,8 @@ def test_lost_push_ack_then_restart_and_continue_does_not_repeat_write(tmp_path,
     name = 'mcp__github__pull_request_read'
 
     def read(config, native, args, **kwargs):
-        assert native == 'pull_request_read' and args['pullNumber'] == 90
+        assert native == 'pull_request_read'
+        assert args['pullNumber'] == 90
         if args['method'] == 'get_check_runs':
             return '[]'
         head = git('--git-dir', str(remote), 'rev-parse', 'feature')
@@ -233,7 +234,8 @@ def test_lost_push_ack_then_restart_and_continue_does_not_repeat_write(tmp_path,
         run = api.store.get(sid)['roleConfig']['_workflow']['run_id']
         post(api, 'messages', {'sessionId': sid, 'resumeRunId': run})
         assert cards.dispatch(sid, at)[1]['publications'][0]['state'] == 'confirmed'
-        assert reads[0] == old and reads[-1] == sha
+        assert reads[0] == old
+        assert reads[-1] == sha
         from popot_agents.worker.verification import acceptance_revision, verified_roles
 
         receipts = api.store.get(sid)['roleConfig']['_workflow']['checkpoint']['tool_evidence']
@@ -460,8 +462,10 @@ def test_terminal_collects_a_batch_and_continues_after_another_question(tmp_path
             return card
 
         assert follow(first['sessionId'], first['inputRunId'], io.StringIO('2\nmountains\n=100\n'), send) == 0
-        assert 'mountains' in history[1] and 'PL' in history[1]
-        assert 'mountains' in history[2] and '"answer": "100"' in history[2]
+        assert 'mountains' in history[1]
+        assert 'PL' in history[1]
+        assert 'mountains' in history[2]
+        assert '"answer": "100"' in history[2]
         assert not cards.dispatch('pending')[1]
 
 

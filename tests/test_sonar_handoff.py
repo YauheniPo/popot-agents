@@ -19,7 +19,8 @@ def test_partial_sonar_pages_survive_export_and_resume_without_repeating_the_que
     content = json.loads(validate_artifacts([exported])[0]['content'])
     assert (content['received'], content['total'], content['nextQuery']) == (10, 17, {**query, 'p': 2})
     assert content['issues'][0]['line'] == 0
-    assert 'private' not in exported['content'] and 'xxxxx' not in exported['content']
+    assert 'private' not in exported['content']
+    assert 'xxxxx' not in exported['content']
     receive(2)
     receive(4)
     content = json.loads(report_artifact(report)['content'])
@@ -75,4 +76,5 @@ def test_blocked_worker_exports_full_sonar_page_and_parent_reads_it_after_worksp
     assert source == child
     content = json.loads(artifact['content'])
     assert [r['key'] for r in content['issues']] == list('01234')
-    assert content['total'] == 17 and content['nextQuery'] == {**arguments, 'p': 2}
+    assert content['total'] == 17
+    assert content['nextQuery'] == {**arguments, 'p': 2}

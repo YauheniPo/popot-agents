@@ -113,6 +113,7 @@ test('memory read and write report actual outcomes independently of session stat
   assert.equal(saved.memoryRead, 'No matches');
   assert.equal(saved.memoryWrite, '2 notes accepted · indexing unverified');
   assert.equal(info([{...recall, chunks: 0, recall_outcome: 'warming_up'}], {}).memoryRead, 'Index warming up');
+  assert.equal(info([{...recall, chunks: 0, recall_outcome: 'useful'}], {}).memoryRead, 'Recall succeeded · count unknown');
   assert.equal(info([], {memories_saved: 0}).memoryWrite, '0 saved');
   assert.equal(info([], {memory_errors: ['cognee.recall']}).memoryRead, 'Recall failed');
   assert.equal(info([{name:'memory.capture',status:'error',phase:'save'}],
@@ -138,6 +139,7 @@ test('live memory distinguishes a request, a pending write and indexing of that 
   assert.equal(memoryActivity({...accepted, document:'id', indexed:true}, null).write, '1 note saved and indexed');
   assert.match(memoryActivity({...accepted, document:'id', indexed:false}, null).write, /saved.*unconfirmed/);
   assert.match(memoryActivity({...saving, active:false}, null).write, /unconfirmed/);
+  assert.equal(memoryActivity({...saving, active:false}, {memoryWrite:'Summary failed'}).write, 'Summary failed');
   assert.equal(memoryActivity(null, {memoryRead:'8 chunks retrieved',memoryWrite:'Summary failed'}).write, 'Summary failed');
 });
 
@@ -163,4 +165,56 @@ test('memory health totals distinguish pending review, corrections and archives'
   const { healthTotals } = await import('../memory/ui/sessionDiagnostics.ts');
   assert.deepEqual(healthTotals([{counts:{disputed:2, active:8}}, {counts:{corrected:1, stale:1, archived:3}}]),
     {total:15, pending:3, corrected:1, archived:3});
+});
+
+test('diagnostic labels and memory states cover every recorded fallback', async () => {
+  const {
+    feedbackLabel, localWorkerRedirect, loopLabel, memoryActivity, traceCoverage,
+  } = await import('../memory/ui/sessionDiagnostics.ts');
+  const withStep = (step, end = {}) => sessionDiagnostics([
+    { origin_function: 'popot.tools', method_return_value: { tool_batches: [[step]] } },
+    { origin_function: 'popot.planner.completed', method_return_value: end },
+  ]);
+  assert.equal(withStep({ name: 'cognee.recall', status: 'error' }).memoryRead, 'Recall failed');
+  assert.equal(withStep({ name: 'cognee.recall', status: 'pending' }).memoryRead, 'Not recorded');
+  assert.equal(withStep({}, { project: 'popot' }).project, 'popot');
+
+  const search = '?worker=ed19b0d3f77aa0e7&at=1797102609447';
+  assert.equal(localWorkerRedirect('/local-login', { pathname: '/settings', search }), '/local-login');
+  assert.match(traceCoverage({ planner: 1 }, {
+    counts: { planner: 1, ghost: 2 }, agents: ['planner'],
+  }), /^1 of 1 model requests · 2 extra LLM spans$/);
+
+  assert.equal(loopLabel('inspection_loop', []), 'LOOP DETECTED');
+  assert.equal(loopLabel('repeated_read_loop', []), 'LOOP DETECTED · Unchanged reads');
+  assert.equal(loopLabel('output_read_loop', []), 'LOOP DETECTED · Output read errors');
+  assert.equal(loopLabel('tool_loop_detected', []), 'LOOP DETECTED · Repeated tool calls');
+  assert.equal(feedbackLabel({ state: 'completed', lessons: 1, documents: 2 }),
+    'Completed · 1 lesson · 2 documents');
+  assert.equal(feedbackLabel({ state: 'failed' }), 'Failed');
+  assert.equal(feedbackLabel({ state: 'queued' }), 'Unconfirmed');
+
+  assert.equal(withStep({ name: 'cognee.recall', status: 'success', recall_outcome: 'empty' }).memoryRead,
+    'No matches');
+  assert.deepEqual(memoryActivity(null, null), { read: 'Not recorded', write: 'Not recorded' });
+  assert.deepEqual(memoryActivity(null, {}), { read: 'Not recorded', write: 'Not recorded' });
+  assert.equal(memoryActivity({ active: false, read: 'failed', write: 'unknown' }, null).read, 'Recall failed');
+  assert.equal(memoryActivity({ active: false, read: 'failed', write: 'unknown' }, null).write, 'Not recorded');
+  assert.equal(memoryActivity({ active: false, read: 'pending', write: 'pending' }, null).read, 'Not requested');
+  assert.equal(memoryActivity({ active: true, read: 'pending', write: 'summarizing' }, null).read,
+    'Waiting for recall');
+  assert.equal(memoryActivity({ active: true, read: 'pending', write: 'summarizing' }, null).write,
+    'Preparing notes');
+  assert.equal(memoryActivity({ active: false, read: 'pending', write: '' },
+    { memoryRead: 'History read', memoryWrite: 'History write' }).read, 'History read');
+  assert.equal(memoryActivity({ active: false, write: '' }, null).read, 'Not recorded');
+  assert.equal(memoryActivity({ active: false, read: 'empty', chunks: 0, write: '' }, null).read, 'No matches');
+  assert.equal(memoryActivity({ active: false, read: 'warming_up', write: '' }, null).read, 'Index warming up');
+  assert.equal(memoryActivity({ active: false, read: 'useful', chunks: 3, write: '' }, null).read,
+    '3 chunks retrieved');
+  assert.equal(memoryActivity({ active: false, write: '', tool_read: 'returned' }, null).read,
+    'Not recorded · Last MCP search returned');
+  assert.equal(memoryActivity({ active: false, write: '', inspection: {
+    attempts: 0, with_memory: 0, results: [{ decision: 'selected' }],
+  } }, null).read, '1 found · 1 selected · no model requests recorded');
 });

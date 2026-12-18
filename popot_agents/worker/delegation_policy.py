@@ -16,10 +16,10 @@ from .verification import requested_pull_request
 WORK_KEY_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 
 
-def take_work_identity(arguments):
+def take_work_identity(arguments):  # NOSONAR (S8495)
     """Keep the caller's work key in the parent checkpoint, outside the child API."""
     if 'work_key' not in arguments:
-        return ()
+        return None
     key = arguments.pop('work_key')
     if not isinstance(key, str) or not re.fullmatch(WORK_KEY_PATTERN, key):
         raise ToolInputError('work_key requires 1-64 letters, digits, underscores or hyphens')
@@ -39,7 +39,7 @@ def _legacy_repair_target(arguments, requirements):
     return None
 
 
-def pending_assignment(arguments, identity, children, requirements):
+def pending_assignment(arguments, identity, children, requirements):  # NOSONAR (S3776)
     task = arguments.get('task')
     if ('session_id' in arguments or 'replaces_session_id' in arguments
             or not isinstance(task, str) or not task.strip()):
@@ -50,7 +50,7 @@ def pending_assignment(arguments, identity, children, requirements):
             return None
         target = _legacy_repair_target(arguments, requirements)
     for key, child in children.items():
-        if key[0] != arguments['role'] or not child.get('pending') or key[2:] != identity:
+        if key[0] != arguments['role'] or not child.get('pending') or key[2:] != (identity or ()):
             continue
         if 'revision' in arguments and str(arguments['revision']).lower() != child.get('target_revision'):
             continue

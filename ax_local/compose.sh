@@ -30,5 +30,6 @@ print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$ROO
 fi
 case "${1:-}" in
   up|create|run) docker volume create popot-workflow-cards >/dev/null ;;
+  *) ;;
 esac
 exec bash "$ROOT/compose.sh" --env-file "$ROOT/.env" "${FILES[@]}" "$@"

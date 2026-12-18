@@ -303,8 +303,9 @@ def test_workflow_routes_are_read_only_and_require_dashboard_and_owned_turn(monk
         api._workflow_request.return_value = (200, {'content': 'fixture'})
         assert asyncio.run(api.workflow_artifact(sid, 'a' * 16, 'e' * 64, request, user)).status_code == 200
         api._workflow_request.side_effect = OSError()
+        workflow = api.workflow_card(sid, request, user)
         with pytest.raises(HTTPException) as unavailable:
-            asyncio.run(api.workflow_card(sid, request, user))
+            asyncio.run(workflow)
         assert unavailable.value.status_code == 503
     finally:
         _restore_modules(original)
@@ -338,8 +339,9 @@ def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch, tmp_pa
                      'results': [{'id': 'b' * 64, 'rank': 1, 'decision': 'selected', 'chars': 15}]}
         event = api.MemoryProgress(**{**event.model_dump(), 'inspection': inspector})
         assert event.inspection.requests[0].included
+        denied_call = api.report_memory(sid, event, user)
         with pytest.raises(HTTPException) as denied:
-            asyncio.run(api.report_memory(sid, event, user))
+            asyncio.run(denied_call)
         assert denied.value.status_code == 404
         cache.set_value.assert_not_awaited()
         row.user_id = 'owner'
@@ -347,8 +349,9 @@ def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch, tmp_pa
         cache.set_value.assert_awaited_once_with('popot-memory:owner:project:' + sid,
                                                  event.model_dump_json(), ttl=604800)
         row.ended_at = 'closed'
+        closed_call = api.report_memory(sid, event, user)
         with pytest.raises(HTTPException) as closed:
-            asyncio.run(api.report_memory(sid, event, user))
+            asyncio.run(closed_call)
         assert closed.value.status_code == 409
         from memory import health
         store = health.HealthStore(tmp_path / 'ratings.db')
@@ -358,11 +361,13 @@ def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch, tmp_pa
         vote = api.PassageRating(id='b' * 64, rank=1, vote='helpful')
         event.inspection.results[0].text = 'Test the cache!'
         cache.get_value = AsyncMock(return_value=event.model_dump_json())
+        first_rate = api.rate_passage(sid, vote, None, user)
         with pytest.raises(HTTPException):
-            asyncio.run(api.rate_passage(sid, vote, None, user))
+            asyncio.run(first_rate)
         api._local_dashboard.return_value = True
+        second_rate = api.rate_passage(sid, vote.model_copy(update={'rank': 2}), None, user)
         with pytest.raises(HTTPException):
-            asyncio.run(api.rate_passage(sid, vote.model_copy(update={'rank': 2}), None, user))
+            asyncio.run(second_rate)
         result = asyncio.run(api.rate_passage(sid, vote, None, user))
         assert result['helpful'] == 1
         assert result['vote'] == 'helpful'
