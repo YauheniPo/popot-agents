@@ -16,7 +16,24 @@ const MULTI_OPS = [
   '<<', '>>', '&=', '|=', '^=',
 ];
 const REGEX_PREV = new Set(JSX_PREV);
-const COMMENT_ONLY_CONTAINER = /^\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\r\n]*(?:\r\n|\n|\r|$))\s*)*\}/;
+
+function commentOnlyContainer(text) {
+  let pos = 0;
+  while (true) {
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+    if (text.startsWith('/*', pos)) {
+      const end = text.indexOf('*/', pos + 2);
+      if (end < 0) return '';
+      pos = end + 2;
+      continue;
+    }
+    if (text.startsWith('//', pos)) {
+      while (pos < text.length && text[pos] !== '\r' && text[pos] !== '\n') pos++;
+      continue;
+    }
+    return text[pos] === '}' ? text.slice(0, pos + 1) : '';
+  }
+}
 
 function isNameStart(ch) {
   return ch !== undefined && /[A-Za-z_$]/.test(ch);
@@ -312,10 +329,10 @@ export function transformTsx(source) {
         continue;
       }
       if (source[i] === '{') {
-        const commentOnly = COMMENT_ONLY_CONTAINER.exec(source.slice(i + 1));
+        const commentOnly = commentOnlyContainer(source.slice(i + 1));
         if (commentOnly) {
-          emit('\n'.repeat(newlineCount(commentOnly[0])));
-          i += 1 + commentOnly[0].length;
+          emit('\n'.repeat(newlineCount(commentOnly)));
+          i += 1 + commentOnly.length;
           continue;
         }
         emit(argsWritten > 0 ? ',' : '');
