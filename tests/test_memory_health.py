@@ -1,0 +1,183 @@
+"""Public contract for the persistent, dataset-scoped AX quarantine."""
+from memory.health import HealthStore
+
+
+def note(doc, text, **fields):
+    return {'id': doc, 'text': text, 'record': fields}
+
+
+def test_quarantine_survives_restart_and_manual_decisions_are_reversible(tmp_path):
+    path = tmp_path / 'health.db'
+    data = [note('a', 'CACHE_MODE=slow'), note('b', 'CACHE_MODE=fast'), note('c', 'Unrelated')]
+    store = HealthStore(path)
+    report = store.scan('owner', 'repo', 'project', data)
+    assert report['counts'] == {'disputed': 2, 'active': 1}
+    hits = [{'raw': {'document_id': d['id']}, 'text': d['text']} for d in data]
+    store = HealthStore(path)
+    assert store.filter('owner', 'repo', hits) == hits[2:]
+    assert store.filter('other', 'repo', hits) == hits
+    assert store.filter('owner', 'else', hits) == hits
+    revision = report['items'][0]['revision']
+    doc = report['items'][0]['id']
+    store.decide('owner', 'repo', doc, revision, 'verify')
+    assert len(store.filter('owner', 'repo', hits)) == 2
+    import pytest
+    with pytest.raises(ValueError):
+        store.decide('owner', 'repo', doc, revision, 'archive')
+    checked = store.scan('owner', 'repo', 'project', data)
+    verified = next(n for n in checked['items'] if n['status']=='verified')
+    store.decide('owner', 'repo', doc, verified['revision'], 'undo')
+    assert store.filter('owner', 'repo', hits) == hits[2:]
+    assert len(store.history('owner', 'repo', doc)) == 3
+
+
+def test_source_bound_correction_is_safe_and_does_not_expose_original_metadata(tmp_path):
+    store = HealthStore(tmp_path / 'health.db', local_projects=['example-service'])
+    source = {'memory/config.json': {'AUTO_FEEDBACK': 'true'}}
+    doc = note('a', 'Fact: AUTO_FEEDBACK=false', references=['memory/config.json'])
+    hits = [{'raw': {'document_id': 'a', 'id': 'chunk', 'text': doc['text']},
+             'text': doc['text'], 'metadata': {'old': 'false'}}]
+    report = store.scan('user', 'ds', 'example-service', [doc], sources=source)
+    assert report['counts'] == {'corrected': 1}
+    selected = store.filter('user', 'ds', hits)
+    assert selected[0]['text'] == 'Fact: AUTO_FEEDBACK=true'
+    assert 'false' not in str(selected)
+    assert 'false' in str(hits)
+    store.scan('user', 'ds', 'example-service', [doc], sources={})
+    assert not store.filter('user', 'ds', hits)
+    assert store.scan('user', 'ds2', 'other', [doc], sources=source)['counts'] == {'active': 1}
+    assert store.scan('user', 'ds3', 'popot-agents', [doc], sources=source)['counts'] == {'active': 1}
+    assert HealthStore(tmp_path / 'isolated.db').scan(
+        'user', 'ds', 'example-service', [doc], sources=source)['counts'] == {'active': 1}
+
+
+def test_age_and_native_conflicts_are_quarantined_and_counted(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    docs = [note('a', 'Test passed', recorded_at='2024-01-01T12:00:00Z', memories=[{'kind':'check'}]),
+            note('b', 'Uncertain assertion')]
+    assert store.scan('user', 'ds', 'other', docs, {'b': 'region'})['counts'] == {'stale':1,'disputed':1}
+    assert 'popot_health_documents{status="stale"} 1' in store.metrics('user')
+
+
+def test_conflict_review_budget_persists_across_processes(tmp_path):
+    db = tmp_path / 'ledger'
+    assert HealthStore(db).reserve_review(100000)
+    assert not HealthStore(db).reserve_review(186399)
+    assert HealthStore(db).reserve_review(186400)
+
+
+def test_archive_persists_when_other_evidence_disappears(tmp_path):
+    store = HealthStore(tmp_path / 'ledger')
+    doc = note('a', 'CACHE_MODE=slow')
+    result = store.scan('u', 'ds', 'repo', [doc, note('b', 'CACHE_MODE=fast')])
+    store.decide('u', 'ds', 'a', result['items'][0]['revision'], 'archive')
+    checked = store.scan('u', 'ds', 'repo', [doc])
+    assert checked['counts'] == {'archived': 1}
+    assert not store.filter('u', 'ds', [{'text': 'unattributed'}])
+    assert store.scan('u', 'ds', 'repo', [note('a', 'CACHE_MODE=updated')])['counts'] == {'active': 1}
+
+
+def test_scheduled_review_only_tracks_new_evidence_and_survives_restart(tmp_path):
+    db = tmp_path / 'ledger'
+    store = HealthStore(db)
+    docs = [note('a', 'Original')]
+    store.scan('u', 'ds', 'repo', docs)
+    assert not store.pending('u', 'ds', False)
+    store.scan('u', 'ds', 'repo', docs + [note('b', 'New information')])
+    version = store.pending('u', 'ds', False)
+    assert version
+    store.finish('u', 'ds', version, 'completed')
+    assert not HealthStore(db).pending('u', 'ds', False)
+    assert store.review('u', 'ds')['status'] == 'completed'
+    assert store.review('other', 'ds') is None
+
+
+def test_corrected_notes_can_be_held_and_reinstated_without_old_metadata(tmp_path):
+    store = HealthStore(tmp_path / 'ledger', local_projects=['popot-agents'])
+    notes = [note('a', 'Fact: Python 3.11 is used in CI.', references=['.github/workflows/ci.yml'])]
+    source = {'.github/workflows/ci.yml': {'python-version': '3.12'}}
+    hits = [{'raw': {'document_id': 'a', 'id': 'first'}}, {'raw': {'document_id': 'a', 'id': 'second'}}]
+    report = store.scan('u', 'ds', 'popot-agents', notes, sources=source)
+    store.decide('u', 'ds', 'a', report['items'][0]['revision'], 'hold')
+    held = store.scan('u', 'ds', 'popot-agents', notes, sources=source)
+    assert not store.filter('u', 'ds', hits)
+    store.decide('u', 'ds', 'a', held['items'][0]['revision'], 'undo')
+    assert [h['text'] for h in store.filter('u', 'ds', hits)] == ['Fact: Python 3.12 is used in CI.']
+    metrics = store.metrics('u')
+    assert 'popot_health_decisions_total{status="corrected"} 2' in metrics
+    assert 'popot_health_documents{status="corrected"} 1' in metrics
+    assert 'popot_health_corrections_total 1\n' in metrics
+    assert '3.11' not in metrics
+
+
+def test_isolated_cognee_blocks_disputes_and_returns_only_current_settings():
+    import json
+    import os
+    import pytest
+    if os.getenv('COGNEE_HEALTH_TEST') != '1':
+        pytest.skip('requires local Cognee image and populated embedding cache')
+    from evals.memory_quality import isolated_cognee
+
+    with isolated_cognee() as client:
+        for value in ('slow', 'fast'):
+            client.remember('CACHE_MODE=' + value, run_in_background=False)
+        client.remember(json.dumps({
+            'project': 'popot-agents', 'references': ['.github/workflows/ci.yml'],
+            'memories': [{'kind': 'fact', 'text': 'Python 0.1 is used in CI.'}],
+        }), run_in_background=False)
+        for mode in ('CHUNKS', 'GRAPH_COMPLETION', 'HYBRID'):
+            result = client.recall('CACHE_MODE and Python in CI', mode=mode, details=True)
+            assert result['mode'] == mode
+            hits = result['hits']
+            assert len(hits) == 1
+            assert 'Python 0.1' not in str(hits)
+            assert 'CACHE_MODE' not in str(hits)
+            assert hits[0]['raw']['external_metadata']['popot_memory']['record']['trust'] == 'source-corrected'
+            if mode == 'HYBRID':
+                assert hits[0]['retrieval'] == 'all'
+
+
+def test_inventory_distinguishes_replacements_from_unrelated_writes(tmp_path):
+    path = tmp_path / 'ledger'
+    store = HealthStore(path)
+    original = {'repo': {'a': 'hash1', 'b': 'hash2', 'c': 'hash3'}, 'other': {'a': 'hash4'}}
+    store.inventory('user', original, 5, {})
+    baseline = store.metrics('user')
+    assert 'popot_health_inventory_documents 4\n' in baseline
+    assert 'popot_health_inventory_notes 5\n' in baseline
+    assert 'popot_health_document_changes_total{change="created"} 0\n' in baseline
+
+    store.inventory('user', {'repo': {'b': 'edit', 'new': 'hash5'}, 'other': {'a': 'hash4'}}, 3, {})
+    assert 'popot_health_unreplaced_documents 2\n' in store.metrics('user')
+    # A later reindex explicitly links the old ID. Another dataset cannot claim it.
+    updated = {'repo': {'b': 'edit', 'new': 'hash5', 'copy': 'hash6'}, 'other': {'linked': 'hash7', 'a': 'hash4'}}
+    links = {('repo', 'copy'): 'a', ('other', 'linked'): 'c'}
+    for _ in range(2):
+        HealthStore(path).inventory('user', updated, 6, links)
+    report = store.metrics('user')
+    for change, count in [('created', 3), ('deleted', 2), ('replaced', 1), ('edited', 1)]:
+        assert f'popot_health_document_changes_total{{change="{change}"}} {count}\n' in report
+    assert 'popot_health_unreplaced_documents 1\n' in report
+    assert 'repo' not in report
+    assert 'hash1' not in report
+    assert 'popot_health_inventory_documents' not in store.metrics('other')
+
+
+def test_inventory_tracks_whole_dataset_removal_and_restoration(tmp_path):
+    store = HealthStore(tmp_path / 'ledger')
+    store.inventory('u', {'ds': {'a': '1', 'b': '2'}}, 2, {})
+    store.inventory('u', {}, 0, {})
+    store.inventory('u', {'ds': {'a': '1', 'c': '3'}}, 2, {('ds', 'c'): 'b'})
+    report = store.metrics('u')
+    assert 'popot_health_unreplaced_documents 0\n' in report
+    assert 'popot_health_document_changes_total{change="replaced"} 2\n' in report
+    assert 'popot_health_document_changes_total{change="deleted"} 2\n' in report
+
+
+def test_inventory_links_only_new_documents_once_in_the_same_scan(tmp_path):
+    store = HealthStore(tmp_path / 'ledger')
+    store.inventory('u', {'ds': {'a': '1', 'b': '2'}}, 0, {})
+    store.inventory('u', {'ds': {'c': '3', 'd': '4'}}, 0, {('ds', 'c'): 'a', ('ds', 'd'): 'a'})
+    report = store.metrics('u')
+    assert 'popot_health_unreplaced_documents 1\n' in report
+    assert 'popot_health_document_changes_total{change="replaced"} 1\n' in report

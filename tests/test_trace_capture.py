@@ -8,6 +8,18 @@ from unittest.mock import Mock, patch
 
 
 class TraceCaptureTests(unittest.TestCase):
+    def test_llm_span_marks_only_memory_present_in_that_request(self):
+        from ax_local.api.phoenix import Span
+        from popot_agents.prompts import render_prompt
+        chunk_id = 'e56ad283-43aa-42cd-92b5-5848e308597f'
+        content = render_prompt('memory/context') + '\n' + json.dumps([{'id': chunk_id, 'text': 'note'}])
+        for value, expected in [(content, [chunk_id]), ('a different round', [])]:
+            span = Span(Mock(), 'model', 'LLM')
+            span.model_input({'messages': [{'role': 'user', 'content': value}]}, request_id='a' * 32)
+            attrs = span.data['attributes']
+            self.assertEqual(json.loads(attrs['popot.memory.chunk_ids']), expected)
+            self.assertEqual(attrs['popot.request_id'], 'a' * 32)
+
     def test_message_index_skips_unstructured_messages_and_incomplete_tool_calls(self):
         from popot_agents.telemetry import decode_payload, message_attributes, sensitive_values
         self.assertEqual(decode_payload(b'plain \xff'), 'plain \ufffd')

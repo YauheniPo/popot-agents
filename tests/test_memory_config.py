@@ -33,7 +33,7 @@ class MemoryConfigTests(unittest.TestCase):
             path.write_text(json.dumps({'x-agent': settings}))
             self.assertEqual(load_memory_config(path), settings)
             for key, value in [('summary_attempts', 0), ('summary_max_tokens', True),
-                               ('recall_top_k', 21), ('max_memories', 6),
+                               ('recall_mode', 'CYPHER'), ('recall_top_k', 21), ('max_memories', 6),
                                ('trace_tool_limit', 201), ('unexpected', 1)]:
                 with self.subTest(key=key):
                     path.write_text(json.dumps({'x-agent': {**settings, key: value}}))

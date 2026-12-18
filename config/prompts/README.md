@@ -59,6 +59,8 @@ Available delegation capability:
 | `harness2/selection` | `subject` |
 | `tools/repository_context` | `context` |
 | [`tools/pr_checkout`](tools/pr_checkout.md) | `checkout` — путь и SHA на момент подготовки PR |
+| [`tools/pr_repair_progress`](tools/pr_repair_progress.md) | `rounds` — число раундов без прогресса, `limit` — порог остановки |
+| [`tools/inspection_progress`](tools/inspection_progress.md) | `rounds` — число повторных осмотров файлов, `limit` — порог остановки |
 
 Остальные файлы не содержат параметров. Отсутствующий или пустой файл, пропущенный
 параметр и лишний аргумент вызывают явную ошибку; встроенной запасной копии текста нет.

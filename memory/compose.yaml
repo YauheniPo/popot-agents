@@ -7,14 +7,19 @@ services:
       service: cognee
     image: cognee/cognee:${COGNEE_VERSION:?Use bash compose.sh to load pyproject.toml versions}
     environment:
+      LLM_API_KEY: ${OLLAMA_API_KEY:-}
+      LLM_MODEL: openai/${OLLAMA_CLOUD_MODEL:-deepseek-v4.1-flash:1017}
+      AX_SESSIONS_SOCKET: /run/popot-sessions/workflow.sock
       PHOENIX_API_KEY: ${PHOENIX_API_KEY:-}
       DEFAULT_USER_PASSWORD: ${COGNEE_PASSWORD:?Run bash memory/up.sh first}
     volumes:
       - cognee-system:/cognee-storage/system
+      - workflow-cards:/run/popot-sessions:ro
       - cognee-data:/cognee-storage/data
       - ../skills:/app/popot-skills:ro
       # Directory mounts follow atomic editor saves instead of pinning old files.
       - ../config:/app/config:ro
+      - ../.github/workflows:/app/project-workflows:ro
       - ../evals/config.json:/app/evals/config.json:ro
       - ../popot_agents:/app/popot_agents:ro
       - .:/app/popot-sync:ro
@@ -53,5 +58,8 @@ services:
       DEFAULT_USER_PASSWORD: ${COGNEE_PASSWORD:?Run bash memory/up.sh first}
 
 volumes:
+  workflow-cards:
+    name: popot-workflow-cards
+    external: true
   cognee-system:
   cognee-data:

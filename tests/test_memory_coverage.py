@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from memory import feedback
+
 
 def _stub_cognee_modules():
     """Build and register stub modules so session_api.py can be loaded."""
@@ -102,6 +104,8 @@ def _stub_cognee_modules():
         return handler
 
     fastapi = ModuleType('fastapi')
+    stubs['feedback'] = feedback
+    fastapi.BackgroundTasks = object
     fastapi.Depends = lambda dependency: dependency
     stubs['fastapi'] = fastapi
     stubs['cognee.api.client'] = api_client
@@ -164,7 +168,7 @@ def test_reindex_preserves_backup_across_indexing_results(tmp_path, legacy_archi
             apply_archive(legacy_archive, path, client, delete)
     else:
         apply_archive(legacy_archive, path, client, delete)
-    client.remember.assert_called_once_with('legacy note', 'test-ds', run_in_background=False)
+    client.remember.assert_called_once_with('legacy note', 'test-ds', run_in_background=False, replaces_document_id='doc1')
     saved = json.loads(path.read_text())['datasets'][0]['documents'][0]
     assert saved['deleted']
     assert saved['imported'] == (upstream_status == 'completed')
@@ -220,8 +224,8 @@ def test_registered_session_route_accepts_terminal_events():
                     outcome=None,
                     reason='',
                 )
-                user = type('User', (), {'id': 'user-1'})()
-                return await session_event(payload, user=user)
+                user = type('User', (), {'id': 'user-1', 'email': 'default_user@example.com'})()
+                return await session_event(payload, tasks=Mock(), user=user)
 
             class Tool:
                 def __init__(self, name, status, output_chars, recall_outcome=None,
@@ -250,3 +254,123 @@ def test_registered_session_route_accepts_terminal_events():
         _restore_modules(original)
         sys.modules.pop('session_api_covered', None)
         sys.modules.pop('memory.session_api', None)
+
+
+def test_workflow_routes_require_dashboard_origin_and_owned_turn(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from starlette.exceptions import HTTPException
+
+    stubs, original = _stub_cognee_modules()
+    try:
+        stubs['fastapi'].HTTPException = HTTPException
+        module_path = Path(__file__).resolve().parents[1] / 'memory' / 'session_api.py'
+        spec = importlib.util.spec_from_file_location('workflow_session_api', module_path)
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        user = SimpleNamespace(email='default_user@example.com', id='user')
+        request = SimpleNamespace(method='POST', headers={}, client=SimpleNamespace(host='gateway'))
+        monkeypatch.setattr('socket.gethostbyname_ex', lambda _: ('', [], ['gateway']))
+        api.get_session_row = AsyncMock(return_value=None)
+        api._workflow_request = Mock(return_value=(202, {'status': 'accepted'}))
+        sid, run = 'popot-' + 'a' * 16 + '-' + 'b' * 16, 'c' * 32
+
+        def submit():
+            return asyncio.run(api.continue_workflow(sid, run, request, user))
+
+        with pytest.raises(HTTPException):
+            submit()
+        request.headers['origin'] = 'http://localhost:3001'
+        with pytest.raises(HTTPException):
+            submit()
+        api.get_session_row.assert_awaited_once_with(session_id=sid, user_id='user')
+        api.get_session_row.return_value = SimpleNamespace(started_at=datetime.fromtimestamp(100, timezone.utc))
+        request.client.host = 'worker'
+        with pytest.raises(HTTPException):
+            submit()
+        request.client.host = 'gateway'
+        user.email = 'other@example.com'
+        with pytest.raises(HTTPException):
+            submit()
+        api._workflow_request.assert_not_called()
+        user.email = 'default_user@example.com'
+        assert submit().status_code == 202
+        api._workflow_request.assert_called_once_with({'worker': 'a' * 16, 'at': 100, 'resume': run})
+        request.method = 'GET'
+        api._workflow_request.return_value = (200, {'content': 'fixture'})
+        assert asyncio.run(api.workflow_artifact(sid, 'a' * 16, 'e' * 64, request, user)).status_code == 200
+        api._workflow_request.side_effect = OSError()
+        workflow = api.workflow_card(sid, request, user)
+        with pytest.raises(HTTPException) as unavailable:
+            asyncio.run(workflow)
+        assert unavailable.value.status_code == 503
+    finally:
+        _restore_modules(original)
+
+
+def test_memory_snapshot_is_private_and_rejects_late_reports(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from starlette.exceptions import HTTPException
+
+    stubs, original = _stub_cognee_modules()
+    try:
+        stubs['fastapi'].HTTPException = HTTPException
+        cache = SimpleNamespace(set_value=AsyncMock())
+        monkeypatch.setitem(sys.modules, 'cognee.infrastructure.databases.cache.get_cache_engine',
+                            SimpleNamespace(get_cache_engine=lambda: cache))
+        path = Path(__file__).resolve().parents[1] / 'memory' / 'session_api.py'
+        spec = importlib.util.spec_from_file_location('progress_session_api', path)
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        user = SimpleNamespace(id='owner')
+        sid = 'popot-' + 'a' * 16 + '-' + 'b' * 16
+        row = SimpleNamespace(user_id='other', dataset_id='project', ended_at=None)
+        api.get_session_row = AsyncMock(return_value=row)
+        event = api.MemoryProgress(read='useful', chunks=2, write='saving',
+                                   notes=[{'kind': 'check', 'text': 'Test the cache'}])
+        inspector = {'query': 'Where are the tests?', 'attempts': 1, 'with_memory': 1,
+                     'context_chars': 90, 'elapsed_ms': 14,
+                     'requests': [{'id': 'a' * 32, 'included': True, 'elapsed_ms': 400,
+                                   'response': 'tests/', 'tools': [], 'error': ''}],
+                     'results': [{'id': 'b' * 64, 'rank': 1, 'decision': 'selected', 'chars': 15}]}
+        event = api.MemoryProgress(**{**event.model_dump(), 'inspection': inspector})
+        assert event.inspection.requests[0].included
+        denied_call = api.report_memory(sid, event, user)
+        with pytest.raises(HTTPException) as denied:
+            asyncio.run(denied_call)
+        assert denied.value.status_code == 404
+        cache.set_value.assert_not_awaited()
+        row.user_id = 'owner'
+        assert asyncio.run(api.report_memory(sid, event, user)) == {'ok': True}
+        cache.set_value.assert_awaited_once_with('popot-memory:owner:project:' + sid,
+                                                 event.model_dump_json(), ttl=604800)
+        row.ended_at = 'closed'
+        closed_call = api.report_memory(sid, event, user)
+        with pytest.raises(HTTPException) as closed:
+            asyncio.run(closed_call)
+        assert closed.value.status_code == 409
+        from memory import health
+        store = health.HealthStore(tmp_path / 'ratings.db')
+        monkeypatch.setitem(sys.modules, 'health', health)
+        monkeypatch.setitem(sys.modules, 'health_api', SimpleNamespace(store=store))
+        api._local_dashboard = Mock(return_value=False)
+        vote = api.PassageRating(id='b' * 64, rank=1, vote='helpful')
+        event.inspection.results[0].text = 'Test the cache!'
+        cache.get_value = AsyncMock(return_value=event.model_dump_json())
+        first_rate = api.rate_passage(sid, vote, None, user)
+        with pytest.raises(HTTPException):
+            asyncio.run(first_rate)
+        api._local_dashboard.return_value = True
+        second_rate = api.rate_passage(sid, vote.model_copy(update={'rank': 2}), None, user)
+        with pytest.raises(HTTPException):
+            asyncio.run(second_rate)
+        result = asyncio.run(api.rate_passage(sid, vote, None, user))
+        assert result['helpful'] == 1
+        assert result['vote'] == 'helpful'
+        with pytest.raises(ValueError):
+            api.MemoryProgress(read='empty', chunks=0, write='saving',
+                               notes=[{'kind': 'check', 'text': 'x', 'evidence_quote': 'private'}])
+    finally:
+        _restore_modules(original)

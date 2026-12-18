@@ -49,10 +49,11 @@ def install_runtime(settings):
     """Two compatibility hooks for the Phoenix version pinned in pyproject.toml.
 
     Keep execution, permissions, encryption and client cleanup in native Phoenix.
-    The stock custom-provider catalog uses OpenAI names and has no body defaults.
+    Override only the managed chat catalog and request body defaults.
     """
     from openai import AsyncOpenAI
     from phoenix.server.api.types.GenerativeModelCustomProvider import GenerativeModelCustomProvider
+    from phoenix.server.api.types.ModelType import ModelType
 
     by_name = {item['name']: item for item in settings}
     by_url = {item['base_url'].rstrip('/'): item for item in settings}
@@ -61,9 +62,12 @@ def install_runtime(settings):
     original_names = field.base_resolver.wrapped_func
 
     @wraps(original_names)
-    async def model_names(self, info):
-        configured = by_name.get(await self.name(info))
-        return list(configured['models']) if configured else await original_names(self, info)
+    async def model_names(self, info, model_type=ModelType.CHAT):
+        if model_type is ModelType.CHAT:
+            configured = by_name.get(await self.name(info))
+            if configured:
+                return list(configured['models'])
+        return await original_names(self, info, model_type=model_type)
 
     field.base_resolver.wrapped_func = model_names
     # Playground and /v1/chat/completions construct clients through different

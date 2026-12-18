@@ -29,6 +29,14 @@ class PostgresSessionStore:
                 )
             """)
             connection.execute("""
+                CREATE TABLE IF NOT EXISTS agent_run_details (
+                    session_id text REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+                    run_id text NOT NULL,
+                    details jsonb NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (session_id, run_id)
+                )
+            """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS agent_session_legacy_imports (
                     session_id text PRIMARY KEY
                 )
@@ -82,6 +90,22 @@ class PostgresSessionStore:
             """, (session_id, SESSION_RETENTION)).fetchone()
         return self._saved(row) if row else None
 
+    def workflow_children(self, root_id, run_id):
+        """Read only matching delegations, excluding conversations and other runs."""
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT session_id, agent, role,
+                       jsonb_build_object('_ax_delegation', role_config->'_ax_delegation'),
+                       '[]'::jsonb, created_at, updated_at
+                FROM agent_sessions
+                WHERE role_config #>> '{_ax_delegation,root_session_id}' = %s
+                    AND role_config #>> '{_ax_delegation,run_id}' = %s
+                    AND (created_at > now() - %s::interval OR role_config->>'ttl_seconds' = '0'
+                         OR role_config->>'_retain_history' = 'true')
+                ORDER BY created_at, session_id
+            """, (root_id, run_id, SESSION_RETENTION)).fetchall()
+        return [self._saved(row) for row in rows]
+
     def list_chats(self) -> list[dict]:
         with self._connect() as connection:
             rows = connection.execute("""
@@ -114,6 +138,23 @@ class PostgresSessionStore:
             """, (session_id, agent, role,
                   Jsonb(role_config) if role_config is not None else None,
                   Jsonb(messages)))
+
+    def run_details(self, session_id, run_id, update=None):
+        """Serialize concurrent publication claims and telemetry on one small row."""
+        with self._connect() as connection:
+            key = (session_id, run_id)
+            if update is None:
+                row = connection.execute(
+                    'SELECT details FROM agent_run_details WHERE session_id=%s AND run_id=%s', key).fetchone()
+                return row[0] if row else {}
+            connection.execute("""INSERT INTO agent_run_details (session_id, run_id)
+                VALUES (%s, %s) ON CONFLICT DO NOTHING""", key)
+            details = connection.execute("""SELECT details FROM agent_run_details
+                WHERE session_id=%s AND run_id=%s FOR UPDATE""", key).fetchone()[0]
+            update(details)
+            connection.execute("""UPDATE agent_run_details SET details=%s
+                WHERE session_id=%s AND run_id=%s""", (Jsonb(details), *key))
+            return details
 
     def record_evidence(self, session_id, receipt):
         from popot_agents.work_evidence import retain_evidence

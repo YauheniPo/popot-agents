@@ -30,6 +30,7 @@ from ax_local.config import AX_CONFIG
 from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.orchestrator.workflow_execution import run_child
 from popot_agents.workflow_config import (
+    INPUT_REASONS,
     final_answer_reserve, repository_handoff_reserve, role_policy, tool_round_threshold, worker_turn_seconds,
 )
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError, WorkerCapacityTimeout
@@ -344,7 +345,16 @@ class DelegationService:
                     if grant.run is yield_run:
                         grant.run = None
 
-    def turn_context(self, session_id):
+    def retained_children(self, parent_id):
+        """Check ownership and expiry without starting or waking any worker."""
+        with self.lock:
+            now = time.monotonic()
+            return {sid for sid, (chat, touched) in self.retained.items()
+                    if not chat.closed and sid in self.grants
+                    and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id') == parent_id
+                    and now - touched < getattr(chat, 'idle_timeout_seconds', RUNTIME['sessions']['default_idle_seconds'])}
+
+    def turn_context(self, session_id):  # NOSONAR (S3776)
         with self.lock:
             grant = self.grants.get(session_id)
             if not grant or not grant.run or not grant.run.persistent:
@@ -367,13 +377,23 @@ class DelegationService:
                 cutoff = run.metadata.get('implementationDeadlineAt')
             child_sessions = {sid for sid, child in self.jobs.items()
                               if child.config['_ax_delegation']['parent_session_id'] == session_id}
-            child_sessions.update(sid for sid, (chat, _) in self.retained.items()
-                                  if not chat.closed and sid in self.grants
-                                  and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id')
-                                  == session_id)
+            child_sessions.update(self.retained_children(session_id))
+            approvals = []
+            if scope := run.metadata.get('publication_scope'):
+                ledger = self.store.run_details(run.root_id, scope)
+                for item in ledger.get('publications', {}).values():
+                    if item['state'] == 'approved' and session_id in {run.root_id, owner_id}:
+                        approvals.append({k: item[k] for k in ('action', 'repo', 'target', 'sha', 'digest', 'requester')
+                                          if k in item})
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
                 'session_id':session_id,'role':grant.role,
-                'available_child_sessions':sorted(child_sessions),
+                'interactive': not self.grants[run.root_id].config.get('_ax_cron') and not grant.config.get('_ax_harness2_probe'),
+                'input_resumed_from': run.metadata.get('input_resumed_from'),
+                'user_answers': [item for item in run.metadata.get('user_answers', [])
+                                 if session_id in (run.root_id, item['requester'])],
+                'available_child_sessions':sorted(child_sessions), 'publication_journal': True,
+                **({'resumed_from': run.metadata['resumed_from']} if run.metadata.get('resumed_from') else {}),
+                **({'approved_publications': approvals} if approvals else {}),
                 'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),
@@ -489,6 +509,7 @@ class DelegationService:
         with self.lock:
             pending.update(sid for sid, job in self.jobs.items()
                 if job.run.persistent and job.config['_ax_delegation']['parent_session_id'] == parent_id)
+        all_pending = pending.copy()
         selection = checkpoint.get('await_tasks')
         mode = 'all'
         if selection is not None:
@@ -524,7 +545,13 @@ class DelegationService:
                 done = pending - {job.session_id for job in jobs}
             blocked = any(((self.store.get(sid) or {}).get('roleConfig') or {}).get(
                 '_ax_delegation',{}).get('outcome',{}).get('status') != 'completed' for sid in done)
-            if done and (mode == 'any' or done == pending or blocked):
+            # A user decision pauses the whole run. Collect independent siblings first
+            # so the root can present their questions together instead of canceling them.
+            asking = (checkpoint.get('outcome') or {}).get('questions') or (run and run.metadata.get('childQuestions'))
+            if asking and all_pending - pending:
+                pending.update(all_pending)
+                continue
+            if done == pending or (done and not asking and (mode == 'any' or blocked)):
                 pending = done
                 break
             for job in jobs:
@@ -1011,6 +1038,8 @@ class DelegationService:
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
             if existing is not None:
                 return existing
+            if grant.run.metadata.get('publicationBlock'):
+                raise A2AError('Workflow waiting for publication reconciliation or approval')
             if grant.run.metadata.get('providerDnsBlock'):
                 raise A2AError('Workflow blocked by provider DNS failure')
             if block := grant.run.metadata.get('discoveryBlock'):
@@ -1076,6 +1105,10 @@ class DelegationService:
                                    'reconcile external effects and saved evidence, then submit an explicit replacement child')
                 config = json.loads(json.dumps(saved['roleConfig']))
                 previous_messages, chat = saved['messages'], retained[0]
+                # Human wait time must not consume the resumed run's execution budget.
+                resumed = grant.run.metadata.get('input_resumed_from')
+                if resumed and meta.get('run_id') == resumed and outcome.get('reason') in INPUT_REASONS:
+                    config['_ax_delegation'].pop('deadlineAt', None)
                 config['_ax_delegation'].update(message_id=message_id, fingerprint=fingerprint, input=task)
             else:
                 session_id = uuid.uuid4().hex[:16]
@@ -1428,6 +1461,9 @@ class DelegationService:
                     and not job.canceled.is_set() and not job.run.canceled.is_set())
                 if job.chat:
                     if resumable:
+                        if hasattr(job.chat, 'awaiting_user_input'):
+                            job.chat.awaiting_user_input = (
+                                job.config['_ax_delegation']['outcome'].get('reason') in INPUT_REASONS)
                         job.chat.after_turn()
                     else:
                         job.chat.close()
@@ -1463,8 +1499,7 @@ class DelegationService:
                     self._save(job, state, answer if state == "TASK_STATE_COMPLETED" else None,
                                issue, failure)
                     if job.run.persistent and not job.config.get('_ax_harness2_probe'):
-                        if (job.config['_ax_delegation'].get('outcome') or {}).get('reason') == 'provider_dns_unavailable':
-                            job.run.metadata['providerDnsBlock'] = job.session_id
+                        self._record_child_block(job.run.metadata, job.session_id, job.config)
                         if (failure or {}).get('code') == 'mcp_discovery_failed':
                             saved = self.store.get(job.session_id)
                             self._record_discovery_outcome(job.run.metadata, saved)
@@ -1481,6 +1516,18 @@ class DelegationService:
                     if self.jobs.get(job.session_id) is job:
                         self.jobs.pop(job.session_id)
 
+    @staticmethod
+    def _record_child_block(metadata, session_id, config):
+        outcome = config['_ax_delegation'].get('outcome') or {}
+        reason = outcome.get('reason')
+        if reason == 'user_input_required' and outcome.get('questions'):
+            metadata.setdefault('childQuestions', {})[session_id] = [
+                {**item, 'requester': session_id, 'role': config['_ax_role']} for item in outcome['questions']]
+        if reason == 'provider_dns_unavailable':
+            metadata['providerDnsBlock'] = session_id
+        if reason in {'publication_approval_required', 'publication_uncertain'}:
+            metadata['publicationBlock'] = {'session': session_id, 'reason': reason}
+
     def _restore_discovery_streaks(self, run):
         """Include children that finished after the root's last durable checkpoint."""
         children = []
@@ -1495,8 +1542,7 @@ class DelegationService:
             run.metadata.pop('discoveryStreaks', None)
         for saved in sorted(children, key=lambda row:
                 row['roleConfig']['_ax_delegation'].get('outcomeRecordedAt') or row['updatedAt']):
-            if (saved['roleConfig']['_ax_delegation'].get('outcome') or {}).get('reason') == 'provider_dns_unavailable':
-                run.metadata['providerDnsBlock'] = saved['sessionId']
+            self._record_child_block(run.metadata, saved['sessionId'], saved['roleConfig'])
             self._record_discovery_outcome(run.metadata, saved)
 
     def _record_discovery_outcome(self, metadata, saved):

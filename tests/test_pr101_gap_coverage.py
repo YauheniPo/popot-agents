@@ -89,7 +89,7 @@ def test_provider_diagnostics_projects_trace_failures_and_validates_inputs():
     from memory import provider_diagnostics as diagnostics
 
     trace = 'c' * 32
-    session_id = 'popot-' + 'a' * 16 + '-' + 'b' * 16
+    session_id = 'a' * 16
     started = datetime(2026, 1, 2, 3, 4, 5)
     ended = datetime(2026, 1, 2, 3, 5, 5, tzinfo=timezone.utc)
 
@@ -118,7 +118,7 @@ def test_provider_diagnostics_projects_trace_failures_and_validates_inputs():
          'x_error': json.dumps({'status': 403, 'host': 'api.example.test'})},
     ])
     with patch.object(diagnostics, 'TRACING_CONFIG',
-                      SimpleNamespace(read_text=lambda: json.dumps(settings))), \
+                      SimpleNamespace(read_text=lambda: json.dumps(settings), parents=Path(diagnostics.__file__).parents)), \
             patch.object(diagnostics.request, 'build_opener', return_value=opener):
         result = diagnostics.provider_diagnostics(session_id, started, ended, 'secret')
 
@@ -127,18 +127,17 @@ def test_provider_diagnostics_projects_trace_failures_and_validates_inputs():
     assert result['truncated'] is False
     assert {'host': 'api.example.test', 'kind': 'upstream_http_403', 'count': 1, 'roles': ['reviewer']} in result['failures']
     assert {'host': 'ollama.com', 'kind': 'dns_error', 'count': 1, 'roles': ['planner']} in result['failures']
-    assert len(opener.calls) == 3
-    assert all(timeout == 8 for _, timeout in opener.calls)
-    first = json.loads(opener.calls[0][0].data)
+    assert [timeout for _, timeout in opener.calls] == [8, 20, 20, 8, 8, 8]
+    first = json.loads(opener.calls[1][0].data)
     assert first['start_time'].endswith('+00:00')
     assert first['end_time'].endswith('+00:00')
     assert 'a' * 16 in first['queries'][0]['filter']['condition']
 
     with patch.object(diagnostics, 'TRACING_CONFIG',
-                      SimpleNamespace(read_text=lambda: json.dumps(settings))):
+                      SimpleNamespace(read_text=lambda: json.dumps(settings), parents=Path(diagnostics.__file__).parents)):
         for args in [('bad', started, ended, 'secret'),
                      (session_id, started, ended, None),
-                     (session_id, None, ended, 'secret'),
+                     ('popot-' + session_id, None, ended, 'secret'),
                      (session_id, started, None, 'secret')]:
             assert diagnostics.provider_diagnostics(*args) == {'trace': None, 'failures': []}
 
@@ -151,7 +150,7 @@ def test_provider_diagnostics_projects_trace_failures_and_validates_inputs():
     for match_rows in ([], [{'x_trace': 'not-a-trace'}]):
         opener = Opener(match_rows, [])
         with patch.object(diagnostics, 'TRACING_CONFIG',
-                          SimpleNamespace(read_text=lambda: json.dumps(settings))), \
+                          SimpleNamespace(read_text=lambda: json.dumps(settings), parents=Path(diagnostics.__file__).parents)), \
                 patch.object(diagnostics.request, 'build_opener', return_value=opener):
             assert diagnostics.provider_diagnostics(session_id, started, ended, 'secret') == {
                 'trace': None, 'failures': []}
@@ -160,7 +159,7 @@ def test_provider_diagnostics_projects_trace_failures_and_validates_inputs():
     oversized.project_response = _FakeResponse(b'x' * (4 * 1024 * 1024 + 1))
     oversized.open = lambda call, timeout=None: _FakeResponse(b'x' * (4 * 1024 * 1024 + 1))
     with patch.object(diagnostics, 'TRACING_CONFIG',
-                      SimpleNamespace(read_text=lambda: json.dumps(settings))), \
+                      SimpleNamespace(read_text=lambda: json.dumps(settings), parents=Path(diagnostics.__file__).parents)), \
             patch.object(diagnostics.request, 'build_opener', return_value=oversized):
         with pytest.raises(ValueError, match='size limit'):
             diagnostics.provider_diagnostics(session_id, started, ended, 'secret')
@@ -190,7 +189,8 @@ def _session_api_env():
         'provider_diagnostics': Mock(return_value={'trace': None, 'failures': []}),
     }
     dependencies = {
-        'fastapi': {'Depends': lambda dependency: dependency, 'HTTPException': HTTPException},
+        'fastapi': {'Depends': lambda dependency: dependency, 'HTTPException': HTTPException,
+                    'BackgroundTasks': Mock},
         'pydantic': {'BaseModel': type('BaseModel', (), {}),
                      'ConfigDict': lambda **kwargs: kwargs,
                      'Field': lambda default=None, **kwargs: default},
@@ -210,7 +210,8 @@ def _session_api_env():
         'cognee.modules.users.models': {'User': type('User', (), {})},
         'provider_diagnostics': {'provider_diagnostics': deps['provider_diagnostics']},
     }
-    modules = {}
+    from memory import feedback
+    modules = {'feedback': feedback}
     for name, attributes in dependencies.items():
         module = ModuleType(name)
         module.__dict__.update(attributes)
@@ -239,7 +240,7 @@ def test_session_api_tool_details_memory_degradation_and_completed_session():
     with _session_api_env() as (module, deps):
         user = SimpleNamespace(id='user-id', email='default_user@example.com')
         payload = _session_payload()
-        result = asyncio.run(module.session_event(payload, user))
+        result = asyncio.run(module.session_event(payload, Mock(), user))
         assert result == {'status': 'completed', 'session_id': 'popot-test-123'}
         calls = deps['manager'].add_agent_trace_step.await_args_list
         tools_trace = next(call for call in calls
@@ -253,22 +254,23 @@ def test_session_api_tool_details_memory_degradation_and_completed_session():
 
         deps['manager'].add_agent_trace_step.reset_mock()
         deps['get_session_row'].return_value = SimpleNamespace(status='completed')
-        early = asyncio.run(module.session_event(payload, user))
+        early = asyncio.run(module.session_event(payload, Mock(), user))
         assert early == {'status': 'completed', 'session_id': 'popot-test-123'}
         deps['manager'].add_agent_trace_step.assert_not_awaited()
 
 
 def test_session_api_provider_diagnostics_endpoint_guards_and_fallbacks():
+    session_id = 'popot-' + 'a' * 16 + '-' + 'b' * 16
     with _session_api_env() as (module, deps):
         user = SimpleNamespace(id='user-id', email='other@example.com')
-        call = module.session_provider_diagnostics('popot-test-123', user)
+        call = module.session_provider_diagnostics(session_id, user)
         with pytest.raises(deps['HTTPException']) as denied:
             asyncio.run(call)
         assert denied.value.status_code == 404
 
         user = SimpleNamespace(id='user-id', email='default_user@example.com')
         deps['get_session_row'].return_value = None
-        call = module.session_provider_diagnostics('popot-test-123', user)
+        call = module.session_provider_diagnostics(session_id, user)
         with pytest.raises(deps['HTTPException']) as missing:
             asyncio.run(call)
         assert missing.value.status_code == 404
@@ -277,13 +279,13 @@ def test_session_api_provider_diagnostics_endpoint_guards_and_fallbacks():
         deps['get_session_row'].return_value = row
         with patch.object(module.asyncio, 'to_thread',
                           new=AsyncMock(return_value={'trace': 'c' * 32, 'failures': []})) as to_thread:
-            body = asyncio.run(module.session_provider_diagnostics('popot-test-123', user))
+            body = asyncio.run(module.session_provider_diagnostics(session_id, user))
         assert body == {'trace': 'c' * 32, 'failures': []}
         assert to_thread.await_args.args[:4] == (
-            deps['provider_diagnostics'], 'popot-test-123', 'start', 'last')
+            deps['provider_diagnostics'], 'a' * 16, 'start', 'last')
 
         with patch.object(module.asyncio, 'to_thread', new=AsyncMock(side_effect=OSError('down'))):
-            call = module.session_provider_diagnostics('popot-test-123', user)
+            call = module.session_provider_diagnostics(session_id, user)
             with pytest.raises(deps['HTTPException']) as unavailable:
                 asyncio.run(call)
         assert unavailable.value.status_code == 503

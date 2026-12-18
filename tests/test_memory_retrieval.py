@@ -1,0 +1,193 @@
+"""AX recall ranks project evidence without forwarding graph prompts."""
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from memory.retrieval import graph_sources, retrieve
+
+
+def chunk(doc, text):
+    return {'text': text, 'raw': {'id': 'chunk-' + doc, 'document_id': doc}}
+
+
+def test_graph_references_use_only_local_sources_and_ignore_vendor_prompts():
+    docs = {'a': chunk('a', 'local'), 'b': chunk('b', 'second')}
+    evidence = [{'kind': 'graph_node', 'artifact_id': 'a', 'dataset_id': 'other'},
+                {'kind': 'graph_node', 'artifact_id': 'b', 'dataset_id': 'ds'},
+                {'kind': 'graph_edge', 'artifact_id': 'a', 'dataset_id': 'ds'},
+                {'kind': 'segment', 'data_id': 'missing', 'dataset_id': 'ds'},
+                {'kind': 'segment', 'data_id': 'a', 'dataset_id': 'ds'},
+                {'kind': 'segment', 'data_id': 'b', 'dataset_id': 'ds'}]
+    hits = [{'dataset_id': 'ds', 'text': 'forbidden prompt', 'metadata': {'evidence': evidence}}]
+    assert graph_sources(hits, 'ds', docs) == [docs['b'], docs['a']]
+    assert graph_sources(hits, 'other', docs) == []
+    assert graph_sources([{'text': 'unattributed'}], 'ds', docs) == []
+
+
+@pytest.mark.parametrize('mode', ['CHUNKS', 'GRAPH_COMPLETION', 'HYBRID'])
+def test_modes_only_run_requested_searches_and_filter_before_ranking(mode):
+    chunks = AsyncMock(return_value=[chunk('held', 'bad'), chunk('a', 'A'), chunk('b', 'B')])
+    graph = AsyncMock(return_value=[chunk('held', 'bad'), chunk('b', 'B'), chunk('c', 'C')])
+    result = asyncio.run(retrieve(mode, 2, chunks, graph, lambda hits: [h for h in hits if h['text'] != 'bad']))
+    assert chunks.await_count == int(mode != 'GRAPH_COMPLETION')
+    assert graph.await_count == int(mode != 'CHUNKS')
+    assert result['mode'] == mode
+    assert result['fallback'] is None
+    assert [h['text'] for h in result['hits']] == {
+        'CHUNKS': ['A', 'B'], 'GRAPH_COMPLETION': ['B', 'C'], 'HYBRID': ['B', 'A']}[mode]
+    if mode == 'HYBRID':
+        assert result['hits'][0]['retrieval'] == 'both'
+
+
+def test_hybrid_survives_timeout_and_preserves_warming_status():
+    graph = AsyncMock(side_effect=TimeoutError())
+    chunks = AsyncMock(return_value=[chunk('a', 'A')])
+    result = asyncio.run(retrieve('HYBRID', 3, chunks, graph, list))
+    assert result['fallback'] == 'graph_timeout'
+    assert result['hits'][0]['text'] == 'A'
+    marker = {'source': 'system', 'status': 'memory_warming_up'}
+    result = asyncio.run(retrieve('HYBRID', 3, AsyncMock(return_value=[marker]), AsyncMock(return_value=[]), list))
+    assert result['hits'] == [marker]
+    retry = retrieve('HYBRID', 3, AsyncMock(side_effect=ValueError()), graph, list)
+    with pytest.raises(RuntimeError):
+        asyncio.run(retry)
+
+
+def test_hybrid_keeps_distinct_chunks_but_never_returns_same_text_twice():
+    hits = [chunk('a', 'first'), chunk('b', 'first'), chunk('c', 'last')]
+    result = asyncio.run(retrieve('HYBRID', 2, AsyncMock(return_value=hits), AsyncMock(return_value=[]), list))
+    assert [h['text'] for h in result['hits']] == ['first', 'last']
+    assert result['fallback'] == 'graph_empty'
+
+
+def test_channel_counters_observe_degraded_hybrid_before_merge():
+    from memory.quality_metrics import MemoryMetrics
+
+    metrics = MemoryMetrics()
+    result = asyncio.run(retrieve('HYBRID', 3, AsyncMock(side_effect=RuntimeError('sensitive')),
+                                  AsyncMock(return_value=[chunk('a', 'allowed')]), list, observe=metrics.channel))
+    assert result['fallback'] == 'chunks_error'
+    assert result['hits'][0]['retrieval'] == 'graph'
+    report = metrics.render()
+    assert 'popot_memory_channel_nonempty_total{channel="graph"} 1\n' in report
+    assert 'popot_memory_channel_errors_total{channel="chunks"} 1\n' in report
+    assert 'sensitive' not in report
+
+
+def test_rank_feedback_is_scoped_reversible_and_never_admits_held_sources(tmp_path):
+    from memory.health import HealthStore
+
+    path = tmp_path / 'votes.db'
+    store = HealthStore(path)
+    hits = [chunk('a', 'First'), chunk('b', 'Fix: second'), chunk('c', 'Third')]
+    docs = [{'text': h['text'], 'id': h['raw']['document_id'], 'record': {}} for h in hits]
+    store.scan('user', 'ds', 'project', docs)
+
+    def ranking(owner='user', dataset='ds'):
+        result = asyncio.run(retrieve('HYBRID', 2, AsyncMock(return_value=hits), AsyncMock(return_value=[]),
+                                     lambda rows: store.filter(owner, dataset, rows),
+                                     weights=store.weights(owner, dataset)))
+        return [r['text'] for r in result['hits']]
+
+    info = {'with_memory': 2, 'results': [{'decision': 'selected', 'text': 'First', 'chars': 5}]}
+    for _ in range(2):
+        store.observe_turn('user', 'ds', 'turn', info, 'blocked')
+    assert ranking() == ['First', 'Fix: second']
+    for _ in range(2):
+        store.rate('user', 'ds', 'turn', 'First', 'unhelpful')
+    assert HealthStore(path).ratings('user', 'ds', 'turn', ['First']) == {
+        'First': {'helpful': 0, 'unhelpful': 1, 'vote': 'unhelpful', 'outcomes': {'blocked': 1}}}
+    assert ranking()[0] == 'Fix: second'
+    assert ranking('other')[0] == ranking(dataset='other')[0] == 'First'
+    store.rate('user', 'ds', 'turn', 'First', 'clear')
+    assert ranking()[0] == 'First'
+    store.rate('user', 'ds', 'turn', 'Fix: second', 'helpful')
+    assert ranking()[0] == 'Fix: second'
+    store.rate('user', 'ds', 'turn', 'Fix: second', 'unhelpful')
+    assert ranking() == ['First', 'Third']
+    store.rate('user', 'ds', 'turn', 'Fix: second', 'helpful')
+    store.decide('user', 'ds', 'b', store.history('user', 'ds', 'b')[0]['revision'], 'hold')
+    assert ranking() == ['First', 'Third']
+    assert 'Fix: second' not in store.metrics('user')
+    assert 'popot_memory_ratings{vote="helpful"} 1' in store.metrics('user')
+
+
+def test_only_full_selected_passages_sent_to_a_model_allow_review():
+    from memory.health import reviewable
+
+    hit = {'text': 'hello', 'chars': 5, 'decision': 'selected', 'id': 'abc', 'rank': 1}
+    info = {'results': [hit, {**hit, 'decision': 'duplicate'}, {**hit, 'chars': 10}], 'with_memory': 1}
+    assert reviewable(info) == [hit]
+    assert not reviewable({**info, 'with_memory': 0})
+    assert not reviewable(None)
+
+
+def test_multilingual_runs_after_quarantine_and_failure_preserves_fusion():
+    hits = [chunk('a', 'one'), chunk('b', 'two'), chunk('c', 'held')]
+    rerank = AsyncMock(return_value=['two', 'one'])
+    def search():
+        return asyncio.run(retrieve('HYBRID', 1, AsyncMock(return_value=hits), AsyncMock(return_value=[]),
+                                    lambda rows: rows[:2], rerank=rerank))
+    assert search()['hits'][0]['text'] == 'two'
+    rerank.assert_awaited_once_with(['one', 'two'])
+    rerank.side_effect = TimeoutError()
+    assert search()['hits'][0]['text'] == 'one'
+
+
+def test_approved_fact_is_prioritized_within_relevant_results(tmp_path):
+    from memory.health import HealthStore
+
+    store = HealthStore(tmp_path / 'ledger')
+    docs = [{'id': 'a', 'text': 'AUDIT_MODE=fast', 'record': {}},
+            {'id': 'b', 'text': 'AUDIT_MODE=slow', 'record': {}}]
+    report = store.scan('u', 'ds', 'app', docs)
+    store.decide('u', 'ds', 'b', report['items'][1]['revision'], 'verify')
+    hits = [chunk('x', 'summary'), chunk('b', docs[1]['text'])]
+    result = asyncio.run(retrieve('CHUNKS', 1, AsyncMock(return_value=hits), None, list,
+                                  weights=store.weights('u', 'ds')))
+    assert result['hits'][0]['text'] == 'AUDIT_MODE=slow'
+
+
+def test_lexical_recovers_after_outages_and_uses_same_filter_and_deduplication():
+    lexical = AsyncMock(return_value=[chunk('held', 'bad'), chunk('1','good'), chunk('2','good')])
+    failing = AsyncMock(side_effect=TimeoutError())
+    result = asyncio.run(retrieve('HYBRID', 3, failing, failing,
+                                 lambda hits: [h for h in hits if h['text'] != 'bad'], lexical=lexical))
+    assert [(h['text'],h['retrieval']) for h in result['hits']] == [('good','lexical')]
+    result = asyncio.run(retrieve('HYBRID', 1, AsyncMock(return_value=[chunk('a','s'),chunk('b','good')]),
+                                  AsyncMock(return_value=[]), list,
+                                  lexical=AsyncMock(return_value=[chunk('b','good')])))
+    assert result['hits'][0]['text'] == 'good'
+    assert result['hits'][0]['retrieval'] == 'chunks+lexical'
+
+
+def test_context_weights_respect_role_time_and_shared_rules():
+    from datetime import datetime, timezone
+
+    from memory.retrieval import context_factor
+
+    time = datetime(2026, 6, 8, tzinfo=timezone.utc)
+    record = {'agent_role':'designer','recorded_at':'2026-06-07T04:30:00Z','memories':[{'kind':'fix'}]}
+    assert context_factor(record, 'designer', 'restore image', time) > context_factor(record, 'writer', 'restore image', time)
+    assert context_factor(record, 'writer', 'за последние 3 дня', time) > 1
+    assert context_factor(record, 'writer', '2026-06-07', time) > 1
+    assert context_factor(record, 'writer', 'yesterday', time) > 1
+    assert context_factor(record, 'writer', 'today', time) < 1
+    assert context_factor({'recorded_at':'invalid'}, 'writer', 'today', time) == 1
+    record['memories'] = [{'kind':'rule'}]
+    assert context_factor(record, 'writer', 'edit', time) == context_factor(record, 'designer', 'edit', time)
+
+
+def test_index_reorders_only_eligible_results_and_outages_leave_fusion_intact():
+    hits = [chunk('a', 'one'), chunk('b', 'two'), chunk('c', 'held')]
+    adjust = AsyncMock(return_value={'two': 2, 'held': 10})
+
+    def search():
+        return asyncio.run(retrieve('HYBRID', 1, AsyncMock(return_value=hits), AsyncMock(return_value=[]),
+                                    lambda rows: rows[:2], adjust=adjust))['hits'][0]['text']
+
+    assert search() == 'two'
+    assert set(adjust.await_args.args[0]) == {'one', 'two'}
+    adjust.side_effect = TimeoutError()
+    assert search() == 'one'

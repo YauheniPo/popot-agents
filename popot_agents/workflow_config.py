@@ -6,6 +6,9 @@ def validate_policy(policy):
     return validate_workflow_policy(policy, RUNTIME['timeouts']['max_turn_seconds'])
 
 
+INPUT_REASONS = {'user_input_required', 'publication_approval_required'}
+
+
 POLICY = RUNTIME['workflow']
 
 

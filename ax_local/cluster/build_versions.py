@@ -22,7 +22,7 @@ PATTERNS = {
     'SUBSTRATE_COMMIT': COMMIT, 'KO_VERSION': RELEASE,
     'KUBECTL_VERSION': RELEASE, 'OMNIROUTE_VERSION': TAG, 'HOLMES_VERSION': TAG,
     'GRAFANA_VERSION': TAG, 'KUBE_STATE_METRICS_VERSION': TAG,
-    'COGNEE_VERSION': r'main-[0-9a-f]{7}', 'COGNEE_COMMIT': COMMIT,
+    'COGNEE_VERSION': r'(?:main-[0-9a-f]{7}|[0-9]+[.][0-9]+[.][0-9]+)', 'COGNEE_COMMIT': COMMIT,
     'COGNEE_SOURCE_SHA256': r'[0-9a-f]{64}',
     'POSTGRES_VERSION': TAG, 'NGINX_VERSION': TAG,
     'PYTHON_IMAGE': IMAGE, 'GO_IMAGE': IMAGE, 'NODE_IMAGE': IMAGE, 'WORKER_NODE_IMAGE': IMAGE,
@@ -39,7 +39,8 @@ def load_build_versions(path=None):
     for key, value in versions.items():
         if not isinstance(value, str) or not re.fullmatch(PATTERNS[key], value):
             raise ValueError(f'Invalid build version: {key}')
-    if versions['COGNEE_VERSION'] != 'main-' + versions['COGNEE_COMMIT'][:7]:
+    if (versions['COGNEE_VERSION'].startswith('main-')
+            and versions['COGNEE_VERSION'] != 'main-' + versions['COGNEE_COMMIT'][:7]):
         raise ValueError('COGNEE_VERSION must match COGNEE_COMMIT')
     return versions
 

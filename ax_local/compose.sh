@@ -28,4 +28,8 @@ print(hashlib.sha256(b"\0".join((root / path).read_bytes() for path in paths)).h
 print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$ROOT/ax_local/omniroute_run_cooldown.mjs")"
   export POPOT_OMNIROUTE_CONFIG_SHA256 POPOT_OMNIROUTE_ROUTE_SHA256
 fi
+case "${1:-}" in
+  up|create|run) docker volume create popot-workflow-cards >/dev/null ;;
+  *) ;;
+esac
 exec bash "$ROOT/compose.sh" --env-file "$ROOT/.env" "${FILES[@]}" "$@"

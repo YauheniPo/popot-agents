@@ -10,10 +10,13 @@ def balanced_split(original):
             return await original(engine, original_texts)
         text = original_texts[0]
         middle = len(text) // 2
-        (left,), (right,) = await asyncio.gather(
+        left_result, right_result = await asyncio.gather(
             engine.embed_text([text[:middle]]),
             engine.embed_text([text[middle:]]),
         )
-        return [[(a * middle + b * (len(text) - middle)) / len(text)
-                 for a, b in zip(left, right, strict=True)]]
+        (left,), (right,) = left_result, right_result
+        pooled = [(a * middle + b * (len(text) - middle)) / len(text)
+                  for a, b in zip(left, right, strict=True)]
+        # Cognee's embedding gateway reads usage from the native EmbeddingResult.
+        return type(left_result)(vectors=[pooled], tokens=left_result.tokens + right_result.tokens)
     return split

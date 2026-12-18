@@ -114,6 +114,7 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
     import json
     from urllib import request
 
+    from popot_agents import tools
     from popot_agents.worker.http_harness import run_http
 
     root, run = 'a' * 16, 'b' * 32
@@ -124,14 +125,21 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
     response = io.BytesIO(json.dumps({'choices': [{'message': {'content': json.dumps(report)}}]}).encode())
     response.status = 200
     dns = URLError(socket.gaierror(-2, 'Name or service not known'))
-    network = [dns, dns, dns, response if recovers else dns]
+    write = {'id': 'write1', 'type': 'function', 'function': {'name': 'write_file',
+             'arguments': json.dumps({'path': 'result.txt', 'content': 'delivered once'})}}
+    initial = io.BytesIO(json.dumps({'choices': [{'message': {'tool_calls': [write]}}]}).encode())
+    initial.status = 200
+    network = [initial, dns, dns, dns, response if recovers else dns]
     real_open = request.urlopen
     attempts = []
+    parent_messages = []
 
     def upstream_or_proxy(call, **kwargs):
         if call.host != 'provider.test':
             return real_open(call, **kwargs)
         attempts.append(call.get_header('X-popot-session-id'))
+        if attempts[-1] == root:
+            parent_messages.append(json.loads(call.data)['messages'])
         item = network.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -149,9 +157,9 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
         state = {}
         def pause(seconds):
             now[0] += seconds
-        with patch.object(request, 'urlopen', side_effect=upstream_or_proxy), \
-                patch('popot_agents.worker.http_harness.time.sleep', side_effect=pause):
-            child = 'c' * 16
+        child = 'c' * 16
+        def perform_write(name, arguments, allowed, **kwargs):
+            result = tools.execute_tool(name, arguments, allowed, **kwargs)
             for _ in range(2):
                 call = request.Request(base + '/chat/completions', b'{"model":"model"}', {
                     'Authorization': 'Bearer test-token', 'X-Popot-Root-Session-Id': root,
@@ -159,9 +167,17 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
                 with pytest.raises(request.HTTPError) as failure:
                     real_open(call, timeout=5)
                 failure.value.close()
-            run_http('answer', {}, state=state, timeout_seconds=120,
+            return result
+        with patch.object(request, 'urlopen', side_effect=upstream_or_proxy), \
+                patch('popot_agents.worker.http_harness.time.sleep', side_effect=pause), \
+                patch('popot_agents.worker.http_harness.execute_tool', side_effect=perform_write) as writes:
+            run_http('Save the result', {'tools': ['write_file']}, state=state, timeout_seconds=120,
                      run_context={'run_id': run, 'root_session_id': root})
-        assert attempts == [child, child, root, root]
+        assert attempts == [root, child, child, root, root]
+        assert parent_messages[1] == parent_messages[2]
+        assert [m.get('tool_call_id') for m in parent_messages[2] if m['role'] == 'tool'] == ['write1']
+        writes.assert_called_once()
+        assert (tools.WORKSPACE_ROOT / 'result.txt').read_text() == 'delivered once'
         assert state['outcome']['status'] == ('completed' if recovers else 'blocked')
         if not recovers:
             assert state['outcome']['reason'] == 'provider_dns_unavailable'

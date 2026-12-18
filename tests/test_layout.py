@@ -109,8 +109,16 @@ class ProjectLayoutTests(unittest.TestCase):
                     env={key: value for key, value in os.environ.items()
                          if not key.startswith('COMPOSE_')}, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                configs.append(json.loads(result.stdout)['services'])
+                config = json.loads(result.stdout)
+                cards = config['volumes']['workflow-cards']
+                self.assertEqual(cards['name'], 'popot-workflow-cards')
+                self.assertTrue(cards.get('external'), path)
+                configs.append(config['services'])
         memory, ax = configs
+        for service, read_only in ((memory['cognee'], True), (ax['api'], False)):
+            socket = next(m for m in service['volumes'] if m['target'] == '/run/popot-sessions')
+            self.assertEqual(socket['source'], 'workflow-cards')
+            self.assertEqual(socket.get('read_only', False), read_only)
         self.assertEqual(ax['api']['build']['additional_contexts']['python-base'],
                          'docker-image://' + pins['PYTHON_IMAGE'])
         self.assertEqual(ax['mcp-server']['build']['additional_contexts'], {

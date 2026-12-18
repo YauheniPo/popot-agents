@@ -711,13 +711,16 @@ class AxChat:
     _messages: list[dict[str, str]] = field(default_factory=list, repr=False)
     _snapshot_issue: str | None = field(default=None, repr=False)
     _suspend_pending: bool = field(default=False, repr=False)
+    awaiting_user_input: bool = False
     _checkpoint: dict[str, object] = field(default_factory=dict, repr=False)
     repository_bundle: dict | None = field(default=None, repr=False)
 
     @property
     def idle_timeout_seconds(self) -> int:
-        return (AX_CONFIG['suspend_retention_seconds'] if self.status == 'suspended'
-                else RUNTIME['sessions']['default_idle_seconds'])
+        if self.status != 'suspended':
+            return RUNTIME['sessions']['default_idle_seconds']
+        retention = AX_CONFIG['suspend_retention_seconds']
+        return max(retention, 48 * 3600) if self.awaiting_user_input else retention
 
     @property
     def status(self) -> str:

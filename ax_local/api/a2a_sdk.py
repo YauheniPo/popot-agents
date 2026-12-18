@@ -100,7 +100,7 @@ class DelegationBoundary:
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         operator = scope['path'] == '/operations'
-        interventions = scope['path'] == '/interventions'
+        interventions = scope['path'] in {'/interventions', '/publications'}
         role = scope["path"].removeprefix("/a2a/")
         if not operator and not interventions and (scope["path"] != f"/a2a/{role}" or role not in self.service.roles):
             return await JSONResponse({}, status_code=404)(scope, receive, send)
@@ -203,10 +203,23 @@ def create_a2a_app(service):
     async def interventions(call):
         return await _interventions_handler(service, call)
 
+    async def publications(call):
+        from .publications import publication_request
+        try:
+            token = call.headers['authorization'][7:]
+            grant = service.authorized_interventions(token)
+            result = await asyncio.to_thread(publication_request, service.store, grant, await call.json())
+            return JSONResponse(result)
+        except ValueError:
+            return JSONResponse({}, status_code=403)
+        except OSError:
+            return JSONResponse({}, status_code=503)
+
     async def operations(call):
         return await _operations_handler(service, call)
 
     routes = [Route('/operations', operations, methods=['POST']),
+              Route('/publications', publications, methods=['POST']),
               Route('/interventions', interventions, methods=['POST'])]
     for role in service.roles:
         prefix = f"/a2a/{role}"

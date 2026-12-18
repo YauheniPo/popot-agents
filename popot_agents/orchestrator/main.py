@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+from popot_agents.orchestrator.recovery import can_continue, continue_run, recovery_outcome, valid_answers
 from popot_agents.tools import TOOL_SCHEMAS
 from popot_agents.progress import is_progress_message, emit_progress, observe_progress, format_progress, scoped_progress, TurnProgress, ProgressModel
 from popot_agents.role_env import validate_role_env_names
@@ -26,7 +27,7 @@ from popot_agents.skills import load_skill_instructions
 from .session_store import SessionStore
 from .work_status import build_work_status
 from popot_agents.work_evidence import evidence_event
-from popot_agents.workflow_config import role_policy
+from popot_agents.workflow_config import INPUT_REASONS, role_policy
 from .workflow import POLICY, WorkflowRun, public_workflow, public_outcome_reason, validate_policy, recover_workflows, run_history
 from .errors import AgentRunError
 from .workflow_execution import run_root
@@ -44,7 +45,7 @@ def _is_secret_field(key) -> bool:
     if not isinstance(key, str):
         return False
     name = key.lower()
-    return name in LOG_SECRET_FIELDS or name.endswith(
+    return name == 'answers' or name in LOG_SECRET_FIELDS or name.endswith(
         ("_api_key", "_password", "_secret", "_token"))
 
 
@@ -575,6 +576,12 @@ def create_server(
                     status = "running" if busy else getattr(live.worker, "status", "running")
                 else:
                     status = stored_status
+                workflow = public_workflow(saved, include_result=True)
+                meta = (saved.get('roleConfig') or {}).get('_workflow') or {}
+                if workflow and workflow.get('reason') != 'user_input_required' and can_continue(meta) and not busy:
+                    delegation = getattr(self.server, 'delegation', None)
+                    available = delegation.retained_children(session_id) if delegation else set()
+                    workflow['result']['outcome'] = recovery_outcome(meta, available)
                 self._reply(200, {
                     "sessionId": session_id, "agent": saved["agent"],
                     "role": saved.get("role"),
@@ -583,7 +590,7 @@ def create_server(
                                   else None),
                     "status": status,
                     "progress": live.progress.snapshot() if live and live.progress else None,
-                    "workflow": public_workflow(saved, include_result=True),
+                    "workflow": workflow,
                     "runs": (saved.get('roleConfig') or {}).get('_workflow_runs', []) +
                             ([{k:v for k,v in (saved.get('roleConfig') or {}).get('_workflow', {}).items()
                                if k in {'run_id','started_at','finished_at','deadlineAt','state','turns'}}]
@@ -663,6 +670,29 @@ def create_server(
                 self._reply(400, {'error': 'disableDelegation must be a boolean'})
                 return
             session_id = payload.get("sessionId")
+            if 'resumeRunId' in payload:
+                if set(payload) - {'sessionId', 'resumeRunId', 'answers'} or not isinstance(session_id, str):
+                    self._reply(400, {'error': 'continuation requires sessionId, resumeRunId and optionally answers'})
+                    return
+                with self.server.session_lock(session_id):
+                    saved = self.server.store.get(session_id)
+                    config = (saved or {}).get('roleConfig') or {}
+                    previous = config.get('_workflow') or {}
+                    if (not can_continue(previous) or previous['run_id'] != payload['resumeRunId']
+                            or config.get('_ax_delegation') or config.get('_ax_cron') or not saved.get('role')):
+                        self._reply(409, {'error': 'workflow is no longer available for continuation'})
+                        return
+                    outcome = previous['outcome']
+                    if outcome.get('reason') == 'user_input_required':
+                        if not valid_answers(outcome.get('questions'), payload.get('answers')):
+                            self._reply(409, {'error': 'answer every pending question for this run'})
+                            return
+                    elif 'answers' in payload:
+                        self._reply(409, {'error': 'no pending questions for this run'})
+                        return
+                    self._begin_progress(session_id, role=saved['role'], role_config=config, agent=saved['agent'])
+                    self._coordinated_message(payload)
+                return
             if session_id is None:
                 new_session_id = uuid.uuid4().hex[:16]
                 request_id = payload.get('requestId')
@@ -807,9 +837,20 @@ def create_server(
                 if recovering and (previous.get('state') != 'running' or previous.get('phase') != 'checkpoint'):
                     self._reply(409, {'error': 'workflow checkpoint is no longer pending'})
                     return
-                self._workflow = WorkflowRun(selected_policy, payload.get('message', ''), previous if recovering else None)
+                if ('resumeRunId' not in payload and not recovering and previous.get('state') == 'blocked'
+                        and (previous.get('outcome') or {}).get('reason') == 'user_input_required'):
+                    self._reply(409, {'error': 'Use answer_questions with the current inputRunId from get_chat '
+                                               'or --respond with the root session ID.'})
+                    return
+                if 'resumeRunId' in payload:
+                    delegation = getattr(self.server, 'delegation', None)
+                    available = delegation.retained_children(saved['sessionId']) if delegation else set()
+                    self._workflow = continue_run(selected_policy, previous, available, payload.get('answers'))
+                    payload = {**payload, 'message': self._workflow.continuation(compact=True)}
+                else:
+                    self._workflow = WorkflowRun(selected_policy, payload.get('message', ''), previous if recovering else None)
                 self._run_history = run_history(saved, self._workflow)
-                if saved and not recovering:
+                if saved and not recovering and 'resumeRunId' not in payload:
                     authority = list(previous.get('authorization', [previous['original_task']] if previous.get('original_task') else []))
                     if not authority or authority[-1] != payload.get('message',''):
                         authority.append(payload.get('message',''))
@@ -925,6 +966,8 @@ def create_server(
                     with self.server.live_lock:
                         self.server.live.pop(session_id, None)
                     record = None
+                if record is not None and 'resumeRunId' in payload:
+                    record.worker.restore(saved['messages'], checkpoint=self._workflow.meta['checkpoint'])
                 if record is None:
                     worker_config = {k: v for k, v in (role_config or {}).items() if k not in {'_workflow','_workflow_runs'}}
                     if getattr(self, '_workflow', None):
@@ -957,6 +1000,9 @@ def create_server(
                 "sessionId": session_id, "container": record.worker.container_name,
                 "answer": result["answer"], "role": record.role, "agent": record.agent,
                 "workspace": getattr(record.worker, "workspace_path", None),
+                **({'inputRunId': self._workflow.meta['run_id']}
+                   if getattr(self, '_workflow', None) and (result.get('outcome') or {}).get('reason')
+                   in INPUT_REASONS else {}),
                 **({'outcome': result['outcome']} if 'outcome' in result else {}),
             })
 

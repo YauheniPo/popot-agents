@@ -118,7 +118,7 @@ def _read_adrs(repository: Path, root: Path) -> tuple[list, dict]:
     return [], {}
 
 
-def repository_context() -> dict:
+def repository_context(focus=None, previous=None) -> dict:
     """Return the guidance of the checkout the worker is running in."""
     try:
         root = WORKSPACE_ROOT.resolve()
@@ -138,6 +138,16 @@ def repository_context() -> dict:
     documents = _read_documents(repository, root)
     adrs, adr_errors = _read_adrs(repository, root)
     documents.update(adr_errors)
+    if focus:
+        from popot_agents.worker.code_graph import code_graph
+        try:
+            graph = code_graph(repository, focus, previous)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            discovery['code_graph_error'] = type(exc).__name__
+        else:
+            if graph:
+                discovery['code_graph'] = graph
+                discovery['repository'] = str(repository.relative_to(root))
     if not documents and not adrs:
         return discovery
     return {**discovery, 'repository': str(repository.relative_to(root)), 'documents': documents,
@@ -182,7 +192,7 @@ def main() -> None:
         sys.stdout.write(json.dumps(receive_repository(arguments)))
         return
     if action == 'repository_context':
-        sys.stdout.write(json.dumps(repository_context(), ensure_ascii=False))
+        sys.stdout.write(json.dumps(repository_context(**arguments), ensure_ascii=False))
         return
     if action in {'export_artifacts', 'export_repository'}:
         from popot_agents.artifacts import ArtifactError

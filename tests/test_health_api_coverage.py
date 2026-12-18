@@ -1,0 +1,665 @@
+"""Coverage for the AX memory health and recall adapter."""
+import asyncio
+import hashlib
+import importlib.util
+import json
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from memory import health as health_module
+from memory import retrieval as retrieval_module
+
+
+class HTTPException(Exception):
+    def __init__(self, status_code, detail):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class JSONResponse:
+    def __init__(self, content, headers=None, status_code=200):
+        self.content = content
+        self.headers = headers or {}
+        self.status_code = status_code
+
+
+class SearchType:
+    CHUNKS = 'CHUNKS'
+    GRAPH_COMPLETION = 'GRAPH_COMPLETION'
+    HYBRID = 'HYBRID'
+    CHUNKS_LEXICAL = 'CHUNKS_LEXICAL'
+
+
+def _module(name, **attrs):
+    module = ModuleType(name)
+    module.__dict__.update(attrs)
+    return module
+
+
+def _cognee_modules(recall_mock, list_conflicts, get_dataset_data, get_datasets, graph_counts):
+    improve = Mock()
+    build = AsyncMock()
+    exception = type('CogneeApiError', (Exception,), {})
+    reviewer = _module('cognee.tasks.memify.review_conflicts.review_entities',
+                       _ask_llm=AsyncMock(return_value='answer'))
+    modules = {
+        'cognee': _module('cognee'),
+        'cognee.api': _module('cognee.api'),
+        'cognee.api.v1': _module('cognee.api.v1'),
+        'cognee.api.v1.recall': _module('cognee.api.v1.recall', recall=recall_mock),
+        'cognee.api.v1.improve': _module('cognee.api.v1.improve', improve=improve),
+        'cognee.exceptions': _module('cognee.exceptions', CogneeApiError=exception),
+        'cognee.modules': _module('cognee.modules'),
+        'cognee.modules.conflicts': _module('cognee.modules.conflicts'),
+        'cognee.modules.conflicts.methods': _module('cognee.modules.conflicts.methods',
+                                                      list_conflicts=list_conflicts),
+        'cognee.modules.data': _module('cognee.modules.data'),
+        'cognee.modules.data.methods': _module('cognee.modules.data.methods'),
+        'cognee.modules.data.methods.get_dataset_data': _module(
+            'cognee.modules.data.methods.get_dataset_data', get_dataset_data=get_dataset_data),
+        'cognee.modules.data.methods.get_datasets': _module(
+            'cognee.modules.data.methods.get_datasets', get_datasets=get_datasets),
+        'cognee.modules.data.methods.get_datasets_graph_counts': _module(
+            'cognee.modules.data.methods.get_datasets_graph_counts',
+            get_datasets_graph_counts=graph_counts),
+        'cognee.modules.search': _module('cognee.modules.search'),
+        'cognee.modules.search.types': _module('cognee.modules.search.types', SearchType=SearchType),
+        'cognee.modules.truth_subspace': _module('cognee.modules.truth_subspace'),
+        'cognee.modules.truth_subspace.build': _module(
+            'cognee.modules.truth_subspace.build', build_truth_subspace=build),
+        'cognee.modules.users': _module('cognee.modules.users'),
+        'cognee.modules.users.methods': _module(
+            'cognee.modules.users.methods', get_authenticated_user=lambda: None,
+            get_default_user=AsyncMock(return_value=None)),
+        'cognee.modules.users.models': _module('cognee.modules.users.models',
+                                                User=type('User', (), {})),
+        'cognee.tasks': _module('cognee.tasks'),
+        'cognee.tasks.memify': _module('cognee.tasks.memify'),
+        'cognee.tasks.memify.review_conflicts': _module('cognee.tasks.memify.review_conflicts'),
+        'cognee.tasks.memify.review_conflicts.review_entities': reviewer,
+    }
+    return modules, improve, build, exception, reviewer
+
+
+@asynccontextmanager
+async def _lifespan(app):
+    yield 'context'
+
+
+@pytest.fixture
+def health_api(tmp_path, monkeypatch):
+    state = {
+        'ci': "python-version: '3.12'\npython-version: '3.12'\n",
+        'config': {
+            'services': {'cognee': {'environment': {
+                'IMPROVE_AUTO_ENABLED': 'false', 'IMPROVE_REVIEW_CONFLICTS': 'false',
+                'AUTO_FEEDBACK': 'false', 'TELEMETRY_DISABLED': 'true',
+                'EMBEDDING_PROVIDER': 'fastembed', 'GRAPH_EXTRACTOR': 'none'}}},
+            'x-local-source-datasets': ['local-proj'],
+        },
+    }
+    config_path = '/app/popot-sync/config.json'
+    ci_path = '/app/project-workflows/ci.yml'
+    original_read = Path.read_text
+    original_is_file = Path.is_file
+
+    def read_text(self, *args, **kwargs):
+        if str(self) == config_path:
+            return json.dumps(state['config'])
+        if str(self) == ci_path:
+            if state['ci'] is None:
+                raise FileNotFoundError(str(self))
+            return state['ci']
+        return original_read(self, *args, **kwargs)
+
+    def is_file(self):
+        if str(self) == ci_path:
+            return state['ci'] is not None
+        return original_is_file(self)
+
+    monkeypatch.setenv('SYSTEM_ROOT_DIRECTORY', str(tmp_path / 'system'))
+    monkeypatch.setenv('AX_MULTILINGUAL_MODEL', '')
+    recall = AsyncMock(return_value=[])
+    list_conflicts = AsyncMock(return_value=[])
+    get_dataset_data = AsyncMock(return_value=[])
+    get_datasets = AsyncMock(return_value=[])
+    graph_counts = AsyncMock(return_value={})
+    stubs, improve, build, cognee_error, reviewer = _cognee_modules(
+        recall, list_conflicts, get_dataset_data, get_datasets, graph_counts)
+
+    fastapi = _module('fastapi', Depends=lambda dependency: dependency, HTTPException=HTTPException,
+                      Request=object, BackgroundTasks=object)
+    encoders = _module('fastapi.encoders', jsonable_encoder=lambda value: value)
+    responses = _module('fastapi.responses', JSONResponse=JSONResponse)
+    metrics = SimpleNamespace(add=Mock(), channel=Mock(), turn=Mock())
+    session = _module('session_api', _local_dashboard=Mock(return_value=True), metrics=metrics)
+    index_weights = _module('index_weights', index_factors=AsyncMock(return_value=['adjusted']))
+    stubs.update({
+        'fastapi': fastapi, 'fastapi.encoders': encoders, 'fastapi.responses': responses,
+        'health': health_module, 'retrieval': retrieval_module, 'session_api': session,
+        'index_weights': index_weights,
+    })
+    ranker = SimpleNamespace(load=Mock(), rank=Mock(return_value=['ranked']))
+    stubs['session_api'].metrics = metrics
+    path = Path(__file__).resolve().parents[1] / 'memory' / 'health_api.py'
+    spec = importlib.util.spec_from_file_location('_health_api_pr102', path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, stubs), patch.object(Path, 'read_text', read_text), \
+            patch.object(Path, 'is_file', is_file):
+        spec.loader.exec_module(module)
+        module.ranker = ranker
+        module.retrieve = AsyncMock(return_value={'hits': [], 'fallback': None})
+        yield module, SimpleNamespace(
+            state=state, recall=recall, list_conflicts=list_conflicts,
+            get_dataset_data=get_dataset_data, get_datasets=get_datasets,
+            graph_counts=graph_counts, improve=improve, build=build,
+            cognee_error=cognee_error, reviewer=reviewer, metrics=metrics,
+            session=session, ranker=ranker, index_weights=index_weights)
+
+
+def test_health_api_import_loads_ranker_and_source_settings(health_api):
+    module, deps = health_api
+    asyncio.run(module.load_ranker())
+    deps.ranker.load.assert_called_once()
+    deps.ranker.load.side_effect = ValueError('missing model')
+    asyncio.run(module.load_ranker())
+
+    settings = module.source_settings()
+    assert 'memory/config.json' in settings
+    assert settings['.github/workflows/ci.yml'] == {'python-version': '3.12'}
+    deps.state['ci'] = "python-version: '3.12'\npython-version: '3.13'\n"
+    assert '.github/workflows/ci.yml' not in module.source_settings()
+    deps.state['ci'] = None
+    assert '.github/workflows/ci.yml' not in module.source_settings()
+
+
+def test_health_api_document_variants(health_api):
+    module, _ = health_api
+    text = 'CACHE_MODE=fast'
+    digest = hashlib.md5(b'Fact: CACHE_MODE=fast').hexdigest()
+
+    row = SimpleNamespace(id='doc-1', name='title', content_hash=digest,
+                          external_metadata={'popot_memory': {
+                              'record': {'project': 'proj', 'memories': [
+                                  {'kind': 'fact', 'text': text}, 'ignored']}}})
+    doc = module.document(row, 'proj')
+    assert doc['text'] == 'Fact: CACHE_MODE=fast'
+    assert doc['attributable'] is True
+    assert doc['record']['project'] == 'proj'
+
+    row.external_metadata = {'popot_memory': {'record': {
+        'project': None, 'text': 'fallback text'}}}
+    row.content_hash = hashlib.md5(b'fallback text').hexdigest()
+    doc = module.document(row, 'proj')
+    assert doc['text'] == 'fallback text'
+    assert doc['attributable'] is True
+
+    row.external_metadata = 'invalid'
+    row.content_hash = 'other'
+    doc = module.document(row, 'proj')
+    assert doc['text'] == 'title'
+    assert doc['attributable'] is False
+    assert doc['record'] == {'references': []}
+
+    row.external_metadata = {'popot_memory': {'record': 'invalid'}}
+    assert module.document(row, 'proj')['record'] == {'references': []}
+
+
+def test_health_api_limit_vendor_review(health_api):
+    module, deps = health_api
+    module.store.reserve_review = Mock(return_value=False)
+    module.limit_vendor_review()
+    bounded = deps.reviewer._ask_llm
+    bounded_call = bounded('prompt', 'system')
+    with pytest.raises(RuntimeError):
+        asyncio.run(bounded_call)
+    module.store.reserve_review = Mock(return_value=True)
+    assert asyncio.run(bounded('prompt', 'system')) == 'answer'
+    assert deps.metrics.add.call_count == 0
+
+
+def test_health_api_metrics_and_scan_helpers(health_api):
+    module, deps = health_api
+    module.graph_nodes = None
+    assert 'popot_health_graph_nodes' not in module.health_metrics()
+    module.graph_nodes = 5
+    assert 'popot_health_graph_nodes 5' in module.health_metrics()
+
+
+def test_health_api_scan_dataset_and_scan_all(health_api):
+    module, deps = health_api
+    user = SimpleNamespace(id='user-1')
+    local = SimpleNamespace(id='ds-local', name='local-proj')
+    other = SimpleNamespace(id='ds-other', name='other')
+    text = 'Fact text'
+    row = SimpleNamespace(
+        id='doc-1', name='title', content_hash=hashlib.md5(('Fact: ' + text).encode()).hexdigest(),
+        external_metadata={'popot_memory': {'record': {
+            'project': 'local-proj', 'memories': [{'kind': 'fact', 'text': text}]}}})
+    conflict = SimpleNamespace(
+        status='resolved', write_pending=False, selected_fact_id='f1', attribute='A' * 150,
+        facts=[SimpleNamespace(id='f1', sources=[{'data_id': 'skipped'}]),
+               SimpleNamespace(id='f2', sources=[{'data_id': 'doc-2'}])])
+    unmatched = SimpleNamespace(id='doc-x', name='x', content_hash='bad', external_metadata=None)
+    deps.get_dataset_data.return_value = [row, unmatched]
+    deps.list_conflicts.return_value = [conflict]
+    module.store.scan = Mock(return_value={'counts': {'active': 1}})
+    sources = {}
+    assert asyncio.run(module.scan_dataset(user, local, sources=sources)) == {'counts': {'active': 1}}
+    assert sources['doc-1']['text'] == 'Fact: Fact text'
+    args = module.store.scan.call_args.args
+    assert args[0:3] == ('user-1', 'ds-local', 'local-proj')
+    assert args[4] == {'doc-2': 'A' * 100}
+    assert '.github/workflows/ci.yml' in args[5]
+
+    deps.get_dataset_data.return_value = []
+    deps.list_conflicts.reset_mock()
+    sources = {}
+    asyncio.run(module.scan_dataset(user, other, sources=sources))
+    deps.list_conflicts.assert_not_awaited()
+    assert sources == {}
+    assert module.store.scan.call_args.args[4:] == ({}, {})
+    asyncio.run(module.scan_dataset(user, other))
+
+    deps.get_datasets.return_value = [SimpleNamespace(id='1'), SimpleNamespace(id='2')]
+    module.scan_dataset = AsyncMock(side_effect=[{'counts': {'x': 1}}, {'counts': {}}])
+    assert asyncio.run(module.scan_all(user)) == [{'counts': {'x': 1}}]
+
+
+def test_health_api_refresh_inventory_variants(health_api):
+    module, deps = health_api
+    user = SimpleNamespace(id='user-1')
+    deps.get_datasets.return_value = [SimpleNamespace(id='ds-1'), SimpleNamespace(id='ds-2')]
+    rows = [
+        SimpleNamespace(id='a', content_hash='h1', external_metadata=None),
+        SimpleNamespace(id='b', content_hash='h2', external_metadata={'popot_memory': {}}),
+        SimpleNamespace(id='c', content_hash='h3', external_metadata={'popot_memory': {
+            'record': {'memories': [{'text': 'one'}, {'text': 'two'}]},
+            'replaces_document_id': 'old-c'}}),
+        SimpleNamespace(id='d', content_hash='h4', external_metadata={'popot_memory': {
+            'record': {'memory': 'single'}, 'replaces_document_id': 3}}),
+    ]
+    deps.get_dataset_data.side_effect = [rows, []]
+    deps.graph_counts.return_value = {
+        'ds-1': SimpleNamespace(pipeline_run_id='run', computed_at='2026-01-01', num_nodes=4),
+        'ds-2': SimpleNamespace(pipeline_run_id=None, computed_at=None, num_nodes=6),
+    }
+    module.store.inventory = Mock()
+    asyncio.run(module.refresh_inventory(user))
+    call = module.store.inventory.call_args.args
+    assert call[1]['ds-1'] == {'a': 'h1', 'b': 'h2', 'c': 'h3', 'd': 'h4'}
+    assert call[2] == 3
+    assert call[3] == {('ds-1', 'c'): 'old-c'}
+    assert module.graph_nodes == 10
+    deps.get_dataset_data.side_effect = None
+    deps.get_dataset_data.return_value = []
+    deps.graph_counts.return_value = {
+        'ds-1': SimpleNamespace(pipeline_run_id='run', computed_at=None, num_nodes=4),
+    }
+    asyncio.run(module.refresh_inventory(user))
+    assert module.graph_nodes is None
+
+
+class _StopLoop(Exception):
+    pass
+
+
+async def _stop_sleep(_seconds):
+    raise _StopLoop
+
+
+def test_health_api_loops(health_api, monkeypatch):
+    module, deps = health_api
+    monkeypatch.setattr(module.asyncio, 'sleep', _stop_sleep)
+    module.get_default_user = AsyncMock(return_value=SimpleNamespace(id='owner'))
+    module.refresh_inventory = AsyncMock()
+    loop_call = module.inventory_loop()
+    with pytest.raises(_StopLoop):
+        asyncio.run(loop_call)
+    assert module.owner_id == 'owner'
+    module.refresh_inventory.assert_awaited_once()
+
+    module.get_default_user = AsyncMock(return_value=None)
+    loop_call = module.inventory_loop()
+    with pytest.raises(_StopLoop):
+        asyncio.run(loop_call)
+
+    module.get_default_user = AsyncMock(side_effect=RuntimeError('down'))
+    before = module.stats['inventory_errors']
+    loop_call = module.inventory_loop()
+    with pytest.raises(_StopLoop):
+        asyncio.run(loop_call)
+    assert module.stats['inventory_errors'] == before + 1
+
+    module.scheduled_scan = AsyncMock()
+    loop_call = module.periodic()
+    with pytest.raises(_StopLoop):
+        asyncio.run(loop_call)
+    module.scheduled_scan = AsyncMock(side_effect=RuntimeError('fail'))
+    before = module.stats['errors']
+    loop_call = module.periodic()
+    with pytest.raises(_StopLoop):
+        asyncio.run(loop_call)
+    assert module.stats['errors'] == before + 1
+
+
+def test_health_api_scheduled_scan_guards(health_api, monkeypatch):
+    module, deps = health_api
+    user = SimpleNamespace(id='owner')
+    module.get_default_user = AsyncMock(return_value=None)
+    asyncio.run(module.scheduled_scan())
+
+    module.get_default_user = AsyncMock(return_value=user)
+    module.scan_all = AsyncMock(return_value=[])
+    asyncio.run(module.scheduled_scan())
+
+    key = '12345678-1234-5678-1234-567812345678'
+    report = {'dataset': key, 'items': [{'status': 'disputed', 'action': 'scan'}], 'counts': {'disputed': 1}}
+    module.scan_all = AsyncMock(return_value=[report])
+    module.refresh_indexes = AsyncMock()
+    module.store = SimpleNamespace(pending=Mock(return_value='v1'), finish=Mock(),
+                                   budget_available=Mock(return_value=True))
+    monkeypatch.setenv('LLM_API_KEY', '')
+    asyncio.run(module.scheduled_scan())
+    module.store.pending.assert_called_with('owner', key, True)
+    module.store.finish.assert_not_called()
+
+    monkeypatch.setenv('IMPROVE_AUTO_ENABLED', 'true')
+    asyncio.run(module.scheduled_scan())
+    module.refresh_indexes.assert_awaited_once()
+    module.store.finish.assert_not_called()
+
+    monkeypatch.setenv('LLM_API_KEY', 'key')
+    monkeypatch.setenv('IMPROVE_REVIEW_CONFLICTS', 'false')
+    asyncio.run(module.scheduled_scan())
+    module.store.finish.assert_not_called()
+
+    monkeypatch.setenv('IMPROVE_REVIEW_CONFLICTS', 'true')
+    module.store.budget_available.return_value = False
+    before = module.stats['deferred']
+    asyncio.run(module.scheduled_scan())
+    assert module.stats['deferred'] == before + 1
+    module.store.finish.assert_not_called()
+
+    module.store.pending = Mock(return_value=None)
+    monkeypatch.setenv('IMPROVE_AUTO_ENABLED', 'false')
+    asyncio.run(module.scheduled_scan())
+
+
+def test_health_api_scheduled_scan_improve_outcomes(health_api, monkeypatch):
+    module, deps = health_api
+    key = '12345678-1234-5678-1234-567812345678'
+    report = {'dataset': key, 'items': [], 'counts': {'active': 1}}
+    module.get_default_user = AsyncMock(return_value=SimpleNamespace(id='owner'))
+    module.scan_all = AsyncMock(return_value=[report])
+    module.refresh_indexes = AsyncMock()
+    module.store = SimpleNamespace(pending=Mock(return_value='v1'), finish=Mock(),
+                                   budget_available=Mock(return_value=True))
+    monkeypatch.setenv('IMPROVE_AUTO_ENABLED', 'true')
+    monkeypatch.setenv('LLM_API_KEY', 'key')
+    monkeypatch.setenv('IMPROVE_REVIEW_CONFLICTS', 'true')
+
+    class Stage:
+        def __init__(self, status, counts=None):
+            self.status = status
+            self.counts = counts or {}
+    class Result:
+        def __init__(self, stage):
+            self._stage = stage
+        def stage(self, _name):
+            return self._stage
+
+    improve_module = sys.modules['cognee.api.v1.improve']
+    for stage, expected in [
+        (None, 'failed'),
+        (Stage('completed', {}), 'completed'),
+        (Stage('completed', {'entities_failed': 1}), 'partial'),
+        (Stage('skipped'), 'skipped'),
+    ]:
+        improve_module.improve = AsyncMock(return_value=Result(stage))
+        module.store.finish.reset_mock()
+        asyncio.run(module.scheduled_scan())
+        module.store.finish.assert_called_once_with('owner', key, 'v1', expected)
+
+    improve_module.improve = AsyncMock(side_effect=RuntimeError('boom'))
+    module.store.finish.reset_mock()
+    scan_call = module.scheduled_scan()
+    with pytest.raises(RuntimeError):
+        asyncio.run(scan_call)
+    module.store.finish.assert_called_once_with('owner', key, 'v1', 'failed')
+
+
+def test_health_api_refresh_indexes(health_api, monkeypatch):
+    module, deps = health_api
+    user = SimpleNamespace(id='owner')
+    dataset = '12345678-1234-5678-1234-567812345678'
+    improve_module = sys.modules['cognee.api.v1.improve']
+    build_module = sys.modules['cognee.modules.truth_subspace.build']
+    class Outcome:
+        def __init__(self, status):
+            self.status = status
+    class Result:
+        def __init__(self, outcome):
+            self.outcome = outcome
+        def stage(self, _name):
+            return self.outcome
+
+    monkeypatch.setenv('IMPROVE_STAGES_DISABLED', 'global_context_index,build_truth_subspace')
+    deps.metrics.add.reset_mock()
+    asyncio.run(module.refresh_indexes(user, dataset))
+    deps.metrics.add.assert_not_called()
+
+    improve_module.improve = AsyncMock(return_value=Result(Outcome('completed')))
+    build_module.build_truth_subspace = AsyncMock(return_value={'status': 'completed', 'anchors': ['a']})
+    monkeypatch.setenv('IMPROVE_STAGES_DISABLED', '')
+    asyncio.run(module.refresh_indexes(user, dataset))
+    assert deps.metrics.add.call_count == 2
+
+    improve_module.improve = AsyncMock(return_value=Result(None))
+    build_module.build_truth_subspace = AsyncMock(return_value={'status': 'completed', 'anchors': []})
+    deps.metrics.add.reset_mock()
+    asyncio.run(module.refresh_indexes(user, dataset))
+    calls = [c.args[0] for c in deps.metrics.add.call_args_list]
+    assert 'status="skipped"' in calls[0]
+    assert 'status="skipped"' in calls[1]
+
+    improve_module.improve = AsyncMock(side_effect=sys.modules['cognee.exceptions'].CogneeApiError('x'))
+    build_module.build_truth_subspace = AsyncMock(side_effect=OSError('x'))
+    deps.metrics.add.reset_mock()
+    asyncio.run(module.refresh_indexes(user, dataset))
+    calls = [c.args[0] for c in deps.metrics.add.call_args_list]
+    assert 'status="errored"' in calls[0]
+    assert 'status="errored"' in calls[1]
+
+
+def _fake_app():
+    @asynccontextmanager
+    async def base_lifespan(_app):
+        yield 'base'
+
+    class App:
+        def __init__(self):
+            self.router = SimpleNamespace(lifespan_context=base_lifespan)
+            self.routes = {}
+        def _decorator(self, method, path):
+            def register(handler):
+                self.routes[method, path] = handler
+                return handler
+            return register
+        def post(self, path):
+            return self._decorator('post', path)
+        def get(self, path):
+            return self._decorator('get', path)
+
+    return App()
+
+
+def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatch):
+    from uuid import UUID
+    module, deps = health_api
+    module.periodic = AsyncMock()
+    module.inventory_loop = AsyncMock()
+    module.load_ranker = AsyncMock()
+    app = _fake_app()
+    module.install(app)
+    async def run_lifespan():
+        monkeypatch.setenv('AX_MULTILINGUAL_MODEL', '')
+        async with app.router.lifespan_context(app) as context:
+            assert context == 'base'
+            await asyncio.sleep(0)
+        monkeypatch.setenv('AX_MULTILINGUAL_MODEL', 'model')
+        async with app.router.lifespan_context(app) as context:
+            assert context == 'base'
+            await asyncio.sleep(0)
+    asyncio.run(run_lifespan())
+    assert module.periodic.await_count == 2
+    assert module.inventory_loop.await_count == 2
+    assert module.load_ranker.await_count == 1
+
+    overview = app.routes['get', '/api/v1/popot/memory-health']
+    decide = app.routes['post', '/api/v1/popot/memory-health']
+    user = SimpleNamespace(id='owner')
+    deps.session._local_dashboard.return_value = False
+    call = overview(None, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert exc.value.status_code == 404
+
+    deps.session._local_dashboard.return_value = True
+    module.scan_all = AsyncMock(return_value=[{'dataset': 'ds', 'items': [{'id': 'doc'}]}])
+    module.store = SimpleNamespace(review=Mock(return_value={'status': 'ok'}),
+                                   history=Mock(return_value=[{'action': 'verify'}]))
+    response = asyncio.run(overview(None, user=user))
+    assert response.headers == {'Cache-Control': 'no-store'}
+    assert response.content['projects'][0]['review'] == {'status': 'ok'}
+    assert response.content['projects'][0]['items'][0]['history'] == [{'action': 'verify'}]
+
+    dataset = UUID('12345678-1234-5678-1234-567812345678')
+    document = UUID('22345678-1234-5678-1234-567812345678')
+    decision = SimpleNamespace(dataset=dataset, document=document, revision=1, action='verify')
+    deps.session._local_dashboard.return_value = False
+    call = decide(decision, None, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert exc.value.status_code == 404
+    deps.session._local_dashboard.return_value = True
+    deps.get_datasets.return_value = []
+    call = decide(decision, None, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert exc.value.status_code == 404
+
+    deps.get_datasets.return_value = [SimpleNamespace(id=dataset)]
+    module.scan_dataset = AsyncMock()
+    module.store.decide = Mock()
+    assert asyncio.run(decide(decision, None, user=user)) == {'ok': True}
+    module.scan_dataset.assert_awaited_once()
+    module.store.decide.side_effect = ValueError('stale revision')
+    call = decide(decision, None, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert (exc.value.status_code, exc.value.detail) == (409, 'stale revision')
+
+
+def test_health_api_recall_route_hybrid(health_api, monkeypatch):
+    import time as time_module
+    module, deps = health_api
+    user = SimpleNamespace(id='owner')
+    app = _fake_app()
+    module.install(app)
+    route = app.routes['post', '/api/v1/popot/recall']
+    ds = SimpleNamespace(id='ds-id', name='proj')
+    module.get_datasets = AsyncMock(return_value=[ds])
+    module.context_factor = Mock(return_value=2.0)
+    module.graph_sources = Mock(return_value=[{'text': 'graph'}])
+    module.store = SimpleNamespace(weights=Mock(return_value={'keep': 3}),
+                                   filter=Mock(side_effect=lambda _u, _d, hits: hits[:2]))
+    module.metrics = deps.metrics
+    monkeypatch.setenv('AX_MULTILINGUAL_MODEL', 'model')
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=time_module.time,
+                                                       monotonic=Mock(side_effect=[0.0, 1.0, 0.0, 1.0])))
+
+    async def fake_scan(_user, _ds, *, sources=None):
+        if sources is not None:
+            sources['doc-1'] = {'text': 'Привет', 'raw': {'external_metadata': {
+                'popot_memory': {'record': {'trust': 'ok'}}}}}
+    module.scan_dataset = fake_scan
+    hits = [{'dataset_id': 'ds-id', 'text': 'keep'},
+            {'dataset_id': 'other', 'status': 'memory_warming_up'},
+            {'dataset_id': 'other', 'text': 'drop'}]
+
+    async def recall_side(**kwargs):
+        return [{'x': 1}] if kwargs.get('query_type') == 'GRAPH_COMPLETION' else hits
+    deps.recall.side_effect = recall_side
+    seen = {}
+
+    async def fake_retrieve(mode, limit, chunks, graph, allowed, **kwargs):
+        seen.update(mode=mode, limit=limit, kwargs=kwargs)
+        chunk_hits = await chunks()
+        lex_hits = await kwargs['lexical']()
+        await graph()
+        allowed(chunk_hits + lex_hits)
+        seen['rerank'] = await kwargs['rerank'](['a']) if kwargs.get('rerank') else None
+        seen['adjust'] = await kwargs['adjust'](['a']) if kwargs.get('adjust') else None
+        kwargs['observe']('CHUNKS', 1)
+        return {'hits': [{'text': 'result'}], 'fallback': None}
+    module.retrieve = fake_retrieve
+    payload = SimpleNamespace(query='Привет', role='agent', datasets=['proj'],
+                              search_type='HYBRID', top_k=2, details=False, budget_seconds=30)
+    assert asyncio.run(route(payload, user=user)) == [{'text': 'result'}]
+    assert seen['rerank'] == ['ranked']
+    assert seen['adjust'] == ['adjusted']
+    assert module.context_factor.call_count == 1
+    assert deps.metrics.channel.called
+    assert module.graph_sources.called
+    assert module.store.weights.call_args.args == ('owner', 'ds-id')
+
+    monkeypatch.setenv('AX_MULTILINGUAL_MODEL', '')
+    seen.clear()
+    payload = SimpleNamespace(query='plain', role='agent', datasets=['proj'],
+                              search_type='CHUNKS', top_k=1, details=True, budget_seconds=30)
+    assert asyncio.run(route(payload, user=user)) == {'hits': [{'text': 'result'}], 'fallback': None}
+    assert seen['rerank'] is None
+    assert seen['adjust'] is None
+
+
+def test_health_api_recall_route_guards(health_api, monkeypatch):
+    import time as time_module
+    module, deps = health_api
+    user = SimpleNamespace(id='owner')
+    app = _fake_app()
+    module.install(app)
+    route = app.routes['post', '/api/v1/popot/recall']
+    ds = SimpleNamespace(id='ds-id', name='proj')
+    module.scan_dataset = AsyncMock()
+    module.retrieve = AsyncMock(return_value={'hits': [], 'fallback': None})
+    module.metrics = deps.metrics
+    payload = SimpleNamespace(query='plain', role='agent', datasets=['proj'],
+                              search_type='CHUNKS', top_k=1, details=False, budget_seconds=30)
+    module.get_datasets = AsyncMock(return_value=[])
+    call = route(payload, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert exc.value.status_code == 404
+
+    module.get_datasets = AsyncMock(return_value=[ds])
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=time_module.time,
+                                                       monotonic=Mock(side_effect=[0.0, 100.0])))
+    call = route(payload, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert exc.value.status_code == 504
+
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=time_module.time,
+                                                       monotonic=Mock(side_effect=[0.0, 1.0])))
+    module.retrieve = AsyncMock(side_effect=RuntimeError('down'))
+    call = route(payload, user=user)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(call)
+    assert exc.value.status_code == 503

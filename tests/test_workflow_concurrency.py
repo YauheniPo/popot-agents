@@ -77,6 +77,41 @@ class WorkflowConcurrencyTests(unittest.TestCase):
         with response:
             return response.status, json.load(response)
 
+    def test_explicit_recovery_restores_checkpoint_once_without_expanding_authority(self):
+        sid, run = 'a' * 16, 'b' * 32
+        child = 'c' * 16
+        meta = {'state': 'blocked', 'run_id': run, 'deadlineAt': 1000, 'original_task': 'publish once',
+                'authorization': ['publish once', 'no merge'],
+                'outcome': {'status': 'blocked', 'reason': 'workflow_no_progress',
+                            'remaining_work': ['Resume the existing qa_engineer child with session_id=' + child]},
+                'checkpoint': {'run_id': run, 'messages': [{'role': 'user', 'content': 'publish once'}],
+                               'failed_delegations': [[['qa_engineer', 'review'],
+                                  {'session_id': child, 'role': 'qa_engineer', 'resumable': True,
+                                   'outcome': {'evidence': ['commit verified']}}]]}}
+        with self.running_server() as (server, _, _, release, starts, sends):
+            server.store.save(sid, 'test', [], 'planner', {'agent': 'test', '_workflow': meta})
+            release.set()
+            with request.urlopen(f'http://127.0.0.1:{server.server_port}/chats/{sid}', timeout=3) as response:
+                remaining = json.load(response)['workflow']['result']['outcome']['remaining_work']
+            self.assertIn('replaces_session_id=' + child, str(remaining))
+            self.assertNotIn('Resume the existing', str(remaining))
+            payload = {'sessionId': sid, 'resumeRunId': run}
+            with patch.object(Chat, 'restore') as restore:
+                self.assertEqual(self.post(server, payload, '/messages')[0], 200)
+                self.assertEqual(self.post(server, payload, '/messages')[0], 409)
+            current = server.store.get(sid)['roleConfig']['_workflow']
+            self.assertNotEqual(run, current['run_id'])
+            self.assertEqual(current['authorization'], meta['authorization'])
+            self.assertEqual(starts, [sid])
+            self.assertEqual(len(sends), 1)
+            self.assertNotIn('Resume the existing', sends[0])
+            self.assertIn('replaces_session_id', sends[0])
+            restored = restore.call_args.kwargs['checkpoint']
+            self.assertEqual(restored['run_id'], current['run_id'])
+            lost = restored['failed_delegations'][0][1]
+            self.assertFalse(lost['resumable'])
+            self.assertEqual(lost['outcome']['evidence'], ['commit verified'])
+
     def test_same_request_id_is_claimed_before_worker_startup(self):
         payload = {'role': 'planner', 'task': 'publish once', 'requestId': 'same-operation'}
         with self.running_server() as (server, _, entered, release, starts, sends):

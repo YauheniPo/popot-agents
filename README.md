@@ -346,7 +346,7 @@ test tools. The `build` group pins pip after bootstrapping group support in olde
 base images. Rebuild the MCP and worker images together after SDK upgrades.
 
 Configure a Streamable HTTP client with `http://127.0.0.1:8003/mcp`.
-The gateway exposes `run_task`, `send_message`, `list_chats` and `get_chat`.
+The gateway exposes `run_task`, `send_message`, `answer_questions`, `list_chats` and `get_chat`.
 
 ### Run a task with curl
 
@@ -401,13 +401,26 @@ message length limit still applies (`limits.message_chars`, currently 30000).
 
 `TASK` is the request. Empty `ROLE` uses `config/runtime.json → mcp.default_role`;
 set a role such as `backend_engineer` to select it explicitly.
-With one full GitHub PR URL and an empty `SESSION_ID`, the launcher looks for
-suspended, unfinished root sessions for that role whose saved report references
-the same PR. In a terminal, choose a session by number or enter `0` to start
-fresh. In batch mode, available choices are printed and the launcher exits
-with status 2 before starting work. Set `SESSION_ID=<id>` to continue or
-`NEW_SESSION=true` to start fresh. Requests with no matches start normally.
-An explicit `CALL_ID` skips discovery so a retry reaches the original request.
+Omit `SESSION_ID` or leave it empty to start a new session, even for a PR
+you have worked on before. Set `SESSION_ID=<id>` to continue a specific session.
+Reuse a `CALL_ID` only to replay the same request.
+
+When an agent needs a decision, the terminal shows the task, root and requesting
+session IDs, and the question. Choose a number or enter your own answer. Enter
+or `0` defers the group. Use `bash ax_local/run-mcp-task.sh --pending` to list
+waiting sessions and `bash ax_local/run-mcp-task.sh --respond <root-session-id>`
+to return. Publication approval uses the same menu and requires an explicit
+selection of the exact operation and revision. AX compares a proposed push
+with the current remote branch. A verified rejection requires fresh approval.
+An uncertain result blocks replay. See [terminal decisions](ax_local/README.md#подтверждение-в-терминале).
+
+For `user_input_required`, MCP clients show `outcome.questions` and pass the
+user's replies to `answer_questions(session_id, run_id, answers)`. Use the root
+`sessionId`, the current `inputRunId` and a map of question IDs to answer text.
+After a disconnect, read `get_chat(session_id).workflow.result`. Submitting
+answers resumes the same task and cannot authorize publication. Keep secrets
+out of questions and replies.
+
 MCP clients can use `list_chats(task=...)` for read-only discovery.
 Set `DISABLE_DELEGATION=true` to make the selected agent work alone with its own
 tools. This is fixed for the session; omit it when continuing that session.

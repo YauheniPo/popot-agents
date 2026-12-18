@@ -11,7 +11,7 @@ from popot_agents.progress import redact_text
 from popot_agents.work_evidence import pr_progress_keys, tool_progress_receipt
 
 
-from popot_agents.workflow_config import POLICY, validate_policy, role_policy
+from popot_agents.workflow_config import INPUT_REASONS, POLICY, validate_policy, role_policy
 
 
 def public_outcome_reason(outcome):
@@ -39,6 +39,8 @@ def public_workflow(saved, *, include_result=False):
         messages = saved.get('messages', [])
         answer = messages[-1]['content'] if messages and messages[-1]['role'] == 'assistant' else ''
         result['result'] = {'answer': meta.get('blocked_message', answer), 'outcome': meta.get('outcome')}
+        if result.get('reason') in INPUT_REASONS:
+            result['result']['inputRunId'] = meta['run_id']
     return result
 
 
@@ -72,6 +74,8 @@ class WorkflowRun:
         self.meta.update(state='running', phase='executing', turns=self.meta['turns'] + increment)
 
     def record(self, result, checkpoint, *, yield_for_verification=False):
+        if self.meta.get('childQuestions') and (result.get('outcome') or {}).get('questions'):
+            self.meta['rootQuestions'] = result['outcome']['questions']
         if stopped := self.dependency_stop():
             if isinstance(checkpoint, dict):
                 self.meta['checkpoint'] = checkpoint
@@ -144,6 +148,22 @@ class WorkflowRun:
         return None
 
     def dependency_stop(self):
+        if groups := self.meta.get('childQuestions'):
+            self.meta.update(awaiting_children=False, waiting_for='user')
+            questions = [*self.meta.get('rootQuestions', []),
+                         *(item for group in groups.values() for item in group)]
+            prompts = [item['question'] for item in questions]
+            prior = self.meta.get('outcome') or {}
+            return self.stop({'answer': '\n'.join(prompts), 'outcome': {
+                **prior, 'questions': questions, 'remaining_work': prompts}}, 'user_input_required')
+        if block := self.meta.get('publicationBlock'):
+            self.meta.update(awaiting_children=False, waiting_for=None)
+            instruction = ('Approve the exact revision in the AX terminal or use Approve and Continue in Sessions.'
+                           if block['reason'] == 'publication_approval_required'
+                           else 'Verify the remote effect before continuing. Do not replay the write.')
+            detail = f"Child session {block['session']}. {instruction}"
+            prior = self.meta.get('outcome') or {}
+            return self.stop({'answer': detail, 'outcome': {**prior, 'remaining_work': [detail]}}, block['reason'])
         if child := self.meta.get('providerDnsBlock'):
             self.meta.update(awaiting_children=False, waiting_for=None)
             detail = f'Provider DNS recovery failed in child session {child}'
@@ -178,6 +198,8 @@ class WorkflowRun:
         self.meta.update(state='blocked', phase='finished', outcome=outcome,
                          finished_at=datetime.now(timezone.utc).isoformat(),
                          outcomeRecordedAt=datetime.now(timezone.utc).isoformat())
+        if reason in INPUT_REASONS:
+            self.meta['waiting_for'] = 'user'
         self.meta['blocked_message'] = 'Autonomous workflow blocked (' + reason + ').\n' + result.get('answer', '')
         return {**result, 'answer': self.meta['blocked_message'],
                 'outcome': outcome}
@@ -189,8 +211,8 @@ class WorkflowRun:
                   'Continue the same authorized task from the saved checkpoint. Do not repeat completed '
                   'actions, implementation, publications or completed child tasks. Reconcile uncertain effects '
                   'before any write. Finish missing review/QA and read back requested publication/CI results. '
-                  'Do not request confirmation already granted. Return blocked for a real user decision, '
-                  'missing permission or unsafe recovery. Respond in the original user language.\n' +
+                  'Use ask_user when available for unresolved user decisions. Do not ask again for answered '
+                  'questions. Return blocked for missing permission or unsafe recovery. Respond in the original user language.\n' +
                   ('Original authorization remains in the server-provided scope and saved checkpoint.\n'
                    if compact else 'Original task and authorization (unchanged):\n' + self.meta['original_task']) +
                   '\nSaved reported evidence and remaining work (verify before relying on it):\n')
@@ -217,7 +239,7 @@ def run_history(saved, current):
     history = list(config.get('_workflow_runs', []))
     previous = config.get('_workflow')
     if previous and previous.get('run_id') != current.meta['run_id']:
-        entry = {k:previous.get(k) for k in ('run_id','started_at','finished_at','deadlineAt','state','turns')}
+        entry = {k:previous.get(k) for k in ('run_id','started_at','finished_at','deadlineAt','state','turns','publication_scope')}
         entry['run_id'] = entry['run_id'] or 'legacy-' + (saved or {})['sessionId']
         entry['reason'] = previous.get('outcome', {}).get('reason')
         history = [item for item in history if item.get('run_id') != entry['run_id']] + [entry]

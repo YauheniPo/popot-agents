@@ -54,7 +54,8 @@ def apply_archive(archive, path, client, delete):
             if doc.get('imported'):
                 continue
             print(f"Indexing {dataset['name']} / {doc['row']['id']}", flush=True)
-            result = client.remember(doc['text'], dataset['name'], run_in_background=False)
+            result = client.remember(doc['text'], dataset['name'], run_in_background=False,
+                                     replaces_document_id=doc['row']['id'])
             if result.get('status') != 'completed':
                 raise RuntimeError('Cognee indexing did not complete; backup retained')
             doc['imported'] = True

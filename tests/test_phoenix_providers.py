@@ -72,6 +72,28 @@ class PhoenixProviderTests(unittest.TestCase):
         self.assertFalse(api.writes)
         self.assertEqual(result, [{'name': 'Test', 'status': 'skipped_missing_key'}])
 
+    def test_phoenix_model_names_only_overrides_managed_chat_models(self):
+        types = SimpleNamespace(CHAT='CHAT', DECISION='DECISION')
+
+        async def original(provider, info, model_type=types.CHAT):
+            return ['native-' + model_type]
+
+        field = SimpleNamespace(python_name='model_names', base_resolver=SimpleNamespace(wrapped_func=original))
+        provider = SimpleNamespace(__strawberry_definition__=SimpleNamespace(fields=[field]),
+                                   name=AsyncMock(return_value='Test'))
+        with patch.dict('sys.modules', {
+            'openai': SimpleNamespace(AsyncOpenAI=type('Client', (), {})),
+            'phoenix.server.api.types.GenerativeModelCustomProvider':
+                SimpleNamespace(GenerativeModelCustomProvider=provider),
+            'phoenix.server.api.types.ModelType': SimpleNamespace(ModelType=types),
+        }):
+            self.module.install_runtime(self.settings)
+        resolve = field.base_resolver.wrapped_func
+        self.assertEqual(asyncio.run(resolve(provider, None, model_type=types.CHAT)), ['test/model'])
+        self.assertEqual(asyncio.run(resolve(provider, None, model_type=types.DECISION)), ['native-DECISION'])
+        provider.name.return_value = 'unmanaged'
+        self.assertEqual(asyncio.run(resolve(provider, None, model_type=types.CHAT)), ['native-CHAT'])
+
     def test_bad_catalog_readback_fails_deployment(self):
         api = FakeAPI()
         query = api.query

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 
 from popot_agents.child_results import completed_answer  # Compatibility import for existing callers.
 from popot_agents.prompts import render_prompt
@@ -9,6 +10,55 @@ from popot_agents.runtime_config import RUNTIME
 from popot_agents.tools import ToolInputError
 from popot_agents.work_evidence import executed_commands
 from .turn_memory import scrub
+from .verification import requested_pull_request
+
+
+WORK_KEY_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
+
+
+def take_work_identity(arguments):  # NOSONAR (S8495)
+    """Keep the caller's work key in the parent checkpoint, outside the child API."""
+    if 'work_key' not in arguments:
+        return None
+    key = arguments.pop('work_key')
+    if not isinstance(key, str) or not re.fullmatch(WORK_KEY_PATTERN, key):
+        raise ToolInputError('work_key requires 1-64 letters, digits, underscores or hyphens')
+    scope = [arguments.get('scope', 'subtask'), str(arguments.get('revision', '')).lower(),
+             arguments.get('depends_on'), arguments.get('repository_path')]
+    return key, json.dumps(scope)
+
+
+def _legacy_repair_target(arguments, requirements):
+    """Preserve single-owner routing for existing unkeyed PR repair callers."""
+    if (not requirements or not requirements.get('repair')
+            or arguments['role'] not in ('backend_engineer', 'frontend_engineer')):
+        return None
+    target = {key: requirements[key] for key in ('repository', 'pullRequest')}
+    if requested_pull_request([{'role': 'assigning_agent', 'content': arguments['task']}]) == target:
+        return target
+    return None
+
+
+def pending_assignment(arguments, identity, children, requirements):  # NOSONAR (S3776)
+    task = arguments.get('task')
+    if ('session_id' in arguments or 'replaces_session_id' in arguments
+            or not isinstance(task, str) or not task.strip()):
+        return None
+    target = None
+    if not identity:
+        if arguments.get('scope', 'subtask') != 'subtask' or {'depends_on', 'repository_path'} & arguments.keys():
+            return None
+        target = _legacy_repair_target(arguments, requirements)
+    for key, child in children.items():
+        if key[0] != arguments['role'] or not child.get('pending') or key[2:] != (identity or ()):
+            continue
+        if 'revision' in arguments and str(arguments['revision']).lower() != child.get('target_revision'):
+            continue
+        if identity or key[1] == task.strip():
+            return child
+        if target and requested_pull_request([{'role': 'assigning_agent', 'content': key[1]}]) == target:
+            return child
+    return None
 
 
 class DelegationContextError(ToolInputError):
@@ -59,20 +109,23 @@ def _global_option_step(program, rest, operands):
     return None
 
 
-def check_publication_owner(name, arguments, context):
+def check_publication_owner(name, arguments, context, *, needs_readback=False):
     """Coordinate branch publication; role credentials remain the security boundary."""
     writes = ({_publication_command(words) for words in executed_commands(arguments.get('command'))}
               if name == 'bash' else set())
     if context and context.get('role') == 'code_reviewer':
         if writes & {'commit', 'commit-tree'}:
             raise ToolInputError('The code reviewer cannot create commits; delegate authorized fixes to backend_engineer.')
-    if context is None or 'publication_owner' not in context or context.get('publication_owner') == context.get('session_id'):
-        return
     branch_write = name.rsplit('__',1)[-1] in {
         'push_files','create_or_update_file','delete_file','create_branch',
         'create_pull_request','merge_pull_request','update_pull_request_branch'}
     if name == 'bash':
         branch_write = 'push' in writes
+    if branch_write and needs_readback:
+        raise ToolInputError('Recovery requires a fresh read of the requested PR head before publication. '
+                             'Use pull_request_read with method=get or report the blocker.')
+    if context is None or 'publication_owner' not in context or context.get('publication_owner') == context.get('session_id'):
+        return
     if branch_write:
         raise ToolInputError('Branch publication belongs to integration owner '+
             str(context.get('publication_owner') or 'not assigned')+

@@ -17,6 +17,106 @@ TASK = 'Review https://github.com/Owner/Repo/pull/68'
 
 
 class TurnMemoryTests(unittest.TestCase):
+    def test_resume_replaces_broken_checkpoint_memory_before_sending(self):
+        from popot_agents.prompts import render_prompt
+        client = Mock()
+        client.recall.return_value = [{'text': 'new evidence'}]
+        old = render_prompt('memory/context') + '\n["broken old record'
+        state = {'messages': [{'role': 'user', 'content': old}, {'role': 'user', 'content': TASK}],
+                 'outcome': {'status': 'blocked'}}
+        bodies = []
+        def respond(call, **kwargs):
+            bodies.append(json.loads(call.data))
+            return io.BytesIO(json.dumps({'choices': [{'message': {'content': json.dumps({
+                'answer': 'OK', 'status': 'completed', 'evidence': [], 'errors': [],
+                'remaining_work': [], 'memories': []})}}]}).encode())
+        with patch.dict(os.environ, ENV, clear=True), \
+             patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
+            run_http(TASK, ROLE, state=state)
+        messages = [m['content'] for m in bodies[0]['messages']]
+        self.assertNotIn(old, messages)
+        self.assertTrue(any('new evidence' in m for m in messages))
+
+    def test_conflicts_and_old_check_results_are_flagged_without_deletion(self):
+        client = Mock()
+        record = {'recorded_at': '2024-01-01T10:00:00Z', 'memories': [{'kind':'check'}]}
+        client.recall.return_value = [
+            {'text': 'CACHE_SIZE=10', 'raw': {'external_metadata': {'popot_memory': {'record': record}}}},
+            {'text': 'CACHE_SIZE=20'}, {'text': 'CACHE_SIZE_OTHER=30'}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            self.assertEqual(len(json.loads(memory.context(60).split('\n', 1)[1])), 3)
+        first, second, unrelated = memory.progress['inspection']['results']
+        self.assertEqual(len(first['warnings']), 2)
+        self.assertIn('CACHE_SIZE', second['warnings'][0])
+        self.assertFalse(unrelated.get('warnings'))
+
+    def test_inspector_links_ranked_results_to_model_request_without_credentials(self):
+        client = Mock()
+        chunk_id = 'e56ad283-43aa-42cd-92b5-5848e308597f'
+        item = {'text': 'Review private-password', 'score': 0.41, 'raw': {'id': chunk_id}}
+        client.recall.return_value = [item, item, {'text': 'x' * 4100}]
+        calls = []
+        def respond(call, **kwargs):
+            calls.append(call)
+            reply = 'OK' if len(calls) == 1 else '{"memories":[]}'
+            return io.BytesIO(json.dumps({'choices': [{'message': {'content': reply}}]}).encode())
+        with patch.dict(os.environ, ENV, clear=True), \
+             patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
+            self.assertEqual(run_http(TASK, ROLE), 'OK')
+        info = client.memory_progress.call_args.args[1]['inspection']
+        self.assertEqual(info['query'], TASK)
+        self.assertEqual([r['decision'] for r in info['results']], ['selected', 'duplicate', 'record_limit'])
+        self.assertEqual(info['results'][0]['id'], chunk_id)
+        self.assertNotIn('private-password', str(info))
+        self.assertEqual(info['requests'][0]['id'], calls[0].get_header('X-popot-request-id'))
+        self.assertTrue(info['requests'][0]['included'])
+        self.assertEqual(info['requests'][0]['response'], 'OK')
+
+    def test_recall_packs_only_complete_ranked_records_inside_both_limits(self):
+        client = Mock()
+        client.recall.return_value = [
+            {'text': 'A' * 26}, {'text': 'B' * 41}, {'text': 'C' * 32},
+            {'text': 'D' * 6}, {'text': 'A' * 26}]
+        with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, chunk_chars=40, context_chars=50):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            body = memory.context(60).split('\n', 1)[1]
+        self.assertLessEqual(len(body), 50)
+        self.assertEqual(json.loads(body), ['A' * 26, 'D' * 6])
+
+    def test_memory_progress_separates_recall_proposal_and_acknowledgement(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'private history'}]
+        client.remember.return_value = {'status': 'running'}
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            memory.start_session()
+            memory.context(60)
+            memory.observe('call', 'bash', {}, 'evidence only')
+            memory.save({'memories': [{'kind': 'fix', 'source': 'call', 'quote': 'evidence only',
+                                      'text': 'Use the shared cache.'}]}, task_status='completed')
+        events = [c.args[1] for c in client.memory_progress.call_args_list]
+        self.assertEqual([e['read'] for e in events[:2]], ['requesting', 'useful'])
+        self.assertEqual(events[1]['chunks'], 1)
+        self.assertEqual([e['write'] for e in events[-2:]], ['saving', 'accepted'])
+        self.assertEqual(events[-1]['notes'], [{'kind': 'fix', 'text': 'Use the shared cache.'}])
+        self.assertNotIn('private history', str(events))
+        self.assertNotIn('evidence only', str(events))
+
+    def test_memory_progress_timeout_does_not_prevent_recall(self):
+        client = Mock()
+        client.memory_progress.side_effect = TimeoutError()
+        client.recall.return_value = [{'text': 'prior note'}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            memory.start_session()
+            self.assertIn('prior note', memory.context(60))
+        self.assertTrue(client.memory_progress.called)
+
     def test_short_turn_bounds_both_memory_session_events(self):
         client = Mock()
         timeouts = []
@@ -417,6 +517,31 @@ class TurnMemoryTests(unittest.TestCase):
                 self.assertEqual(response_events[0]['content_chars'], len(note))
                 self.assertNotIn('private reasoning must not be logged', str(trace.call_args_list))
                 self.assertIn('truncated_summary', str(trace.call_args_list))
+
+    def test_hybrid_search_reports_fallback_without_injecting_routing_details(self):
+        client = Mock()
+        client.recall.return_value = {'mode': 'HYBRID', 'fallback': 'graph_timeout',
+                                      'hits': [{'text': 'Original document', 'retrieval': 'chunks'}]}
+        with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, recall_mode='HYBRID'):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            memory.start_session()
+            context = memory.context(20)
+        self.assertIn('Original document', context)
+        self.assertNotIn('graph_timeout', context)
+        self.assertTrue(client.recall.call_args.kwargs['details'])
+        self.assertEqual(client.recall.call_args.kwargs['mode'], 'HYBRID')
+        inspection = client.memory_progress.call_args.args[1]['inspection']
+        self.assertEqual(inspection['fallback'], 'graph_timeout')
+        self.assertEqual(inspection['results'][0]['retrieval'], 'chunks')
+
+    def test_all_oversized_results_do_not_count_as_useful(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'x' * 100}]
+        with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, chunk_chars=30):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+            self.assertEqual(memory.context(20), '')
+        self.assertEqual(memory.progress['read'], 'empty')
+        self.assertEqual(memory.progress['inspection']['results'][0]['decision'], 'record_limit')
 
     def test_recall_distinguishes_useful_empty_and_warming_up(self):
         for result, outcome, count in [
@@ -999,3 +1124,34 @@ class TurnMemoryTests(unittest.TestCase):
                     self.assertTrue(all('unavailable' in error for error in errors))
                     self.assertFalse(any('repository URL' in error for error in errors))
                     self.assertIn('dataset_name=popot-agents', calls[0]['messages'][0]['content'])
+
+
+def test_ax_role_and_observed_failures_reach_project_memory_without_raw_error_logs():
+    client = Mock()
+    client.recall.return_value = []
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory({**ROLE, '_ax_role':'designer'}, [{'role':'user','content':'[project: alpha] layout'}],
+                            client=client)
+        memory.context(10)
+        memory.observe('call','render',{},json.dumps({'isError':True,'code':'bad_font','error':'private detail'}))
+        memory.observe('guide','read_file',{},'GUIDE.md specifies SVG exports')
+        memory.save({'memories': [
+            {'kind':'fix','source':'call','text':'bad fix','quote':'bad_font'},
+            {'kind':'rule','source':'user','text':'invented','quote':'layout'},
+            {'kind':'rule','source':'guide','text':'Export SVG under GUIDE.md','quote':'SVG exports'},
+            {'kind':'failure','source':'call','text':'render failed with bad_font','quote':'bad_font'}]})
+    assert client.recall.call_args.kwargs['role'] == 'designer'
+    assert 'private detail' not in str(memory.summary_messages('blocked'))
+    record = json.loads(client.remember.call_args.args[0])
+    assert record['agent_role'] == 'designer'
+    assert [m['kind'] for m in record['memories']] == ['rule','failure']
+
+
+def test_nonzero_shell_exit_cannot_be_saved_as_a_fix():
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        memory.observe('probe', 'bash', {}, 'exit_code=2\nprivate diagnostic details')
+        assert memory.save({'memories': [{'kind': 'fix', 'source': 'probe', 'text': 'resolved',
+                                         'quote': 'exit_code=2'}]}) == 0
+        assert 'private diagnostic' not in str(memory.summary_messages('blocked'))
+        assert memory.tools[-1]['status'] == 'error'

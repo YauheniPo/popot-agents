@@ -1309,6 +1309,49 @@ class DelegationTests(unittest.TestCase):
             self.assertEqual(failure['status'],'blocked')
             self.assertFalse(failure['pending'])
 
+    def test_child_question_reaches_root_and_answer_returns_to_retained_worker(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun, POLICY
+        from popot_agents.orchestrator.recovery import continue_run
+
+        self.store.save(self.parent, 'test', [], 'tech_lead', self.roles['tech_lead'])
+        workflow = WorkflowRun(POLICY, 'Prepare a document')
+        workflow.meta['checkpoint'] = {'messages': [{'role': 'user', 'content': 'Prepare a document'}]}
+        observed = []
+
+        def child(chat, task):
+            if task == 'Prepare the layout':
+                return {'answer': 'Page size?', 'outcome': {'status': 'blocked', 'reason': 'user_input_required',
+                        'questions': [{'id': 'q', 'question': 'Page size?', 'options': ['A4', 'Letter']}],
+                        'remaining_work': ['Page size?'], 'errors': [], 'evidence': []}}
+            observed.append(self.service.turn_context(chat.session_id)['user_answers'])
+            return {'answer': 'Layout ready', 'outcome': {'status': 'completed', 'evidence': ['A4'],
+                                                           'remaining_work': [], 'errors': []}}
+
+        self.runner.callback = child
+        with self.service.workflow(self.parent, workflow.deadline, max_turns=4, metadata=workflow.meta):
+            with self.service.turn(self.parent, 3):
+                sid = self.send(task='Prepare the layout')['id']
+            self.wait_task_internal(sid)
+            result = workflow.dependency_stop()
+            question, = result['outcome']['questions']
+            self.assertEqual(question['requester'], sid)
+            self.assertEqual(question['role'], 'backend_engineer')
+        saved = self.store.get(sid)
+        saved['roleConfig']['_ax_delegation']['deadlineAt'] = time.time() - 86400
+        self.store.save(sid, 'test', saved['messages'], saved['role'], saved['roleConfig'])
+        resumed = continue_run(POLICY, workflow.meta, {sid}, {'q': 'A4'})
+        with self.service.workflow(self.parent, resumed.deadline, max_turns=4, metadata=resumed.meta):
+            with self.service.turn(self.parent, 3):
+                decision, = self.service.turn_context(self.parent)['user_answers']
+                self.assertEqual(decision['answer'], 'A4')
+                params = {'message': {'messageId': 'resume-layout', 'role': 'ROLE_USER',
+                                      'taskId': sid, 'parts': [{'text': 'Finish the layout'}]}}
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', params)
+            self.wait_task_internal(sid)
+        self.assertEqual(observed, [[decision]])
+        self.assertEqual(len(self.runner.chats), 1)
+        self.assertEqual(resumed.meta['authorization'], ['Prepare a document'])
+
     def test_turn_context_excludes_closed_child_sandboxes(self):
         self.runner.callback = lambda *_: {'answer': 'Check the remote head', 'outcome': {
             'status': 'blocked', 'evidence': ['push may have succeeded'], 'errors': [],

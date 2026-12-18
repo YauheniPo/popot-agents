@@ -83,6 +83,14 @@ class SessionStore:
         path.unlink(missing_ok=True)
         return True
 
+    def workflow_children(self, root_id, run_id):
+        children = []
+        for saved in self.list_chats():
+            child = (saved.get('roleConfig') or {}).get('_ax_delegation') or {}
+            if child.get('root_session_id') == root_id and child.get('run_id') == run_id:
+                children.append(saved)
+        return sorted(children, key=lambda saved: (saved.get('createdAt', ''), saved['sessionId']))
+
     def list_chats(self) -> list[dict]:
         if not self.directory.exists():
             return []
@@ -95,24 +103,27 @@ class SessionStore:
         with self._write_lock:
             self._save(session_id, agent, messages, role, role_config)
 
-    def _save(self, session_id, agent, messages, role, role_config, *, evidence=None,
-              interventions=None):
-        path = self._path(session_id)
-        if path is None:
-            raise ValueError("invalid session ID")
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.directory, 0o700)
-        now = datetime.now(timezone.utc).isoformat()
+    @staticmethod
+    def _previous_session(path):
+        if not path.exists():
+            return None
         try:
-            previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+            return json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise OSError("invalid session file") from exc
-        created_at = (previous.get("createdAt", previous["updatedAt"])
-                      if previous else now)
-        prior_evidence = ((previous or {}).get('roleConfig') or {}).get('_work_evidence')
-        if evidence is not None or prior_evidence is not None:
-            role_config = {**(role_config or {}), '_work_evidence':
-                           evidence if evidence is not None else prior_evidence}
+
+    @staticmethod
+    def _stored_role_config(role_config, evidence, previous):
+        prior = ((previous or {}).get('roleConfig') or {}).get('_work_evidence')
+        if evidence is None and prior is None:
+            return role_config
+        return {**(role_config or {}), '_work_evidence': evidence if evidence is not None else prior}
+
+    @staticmethod
+    def _session_payload(session_id, agent, messages, role, role_config, now,
+                         previous, interventions, run_details):
+        created_at = previous.get("createdAt", previous["updatedAt"]) if previous else now
+        saved_interventions = (previous or {}).get('interventions', []) if interventions is None else interventions
         payload = {
             "sessionId": session_id,
             "agent": agent,
@@ -121,8 +132,25 @@ class SessionStore:
             "messages": messages,
             "createdAt": created_at,
             "updatedAt": now,
-            "interventions": (previous or {}).get('interventions', []) if interventions is None else interventions,
+            "interventions": saved_interventions,
         }
+        prior_details = (previous or {}).get('runDetails')
+        if run_details is not None or prior_details:
+            payload['runDetails'] = run_details if run_details is not None else prior_details
+        return payload
+
+    def _save(self, session_id, agent, messages, role, role_config, *, evidence=None,  # NOSONAR (S3776)
+              interventions=None, run_details=None):
+        path = self._path(session_id)
+        if path is None:
+            raise ValueError("invalid session ID")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+        now = datetime.now(timezone.utc).isoformat()
+        previous = self._previous_session(path)
+        role_config = self._stored_role_config(role_config, evidence, previous)
+        payload = self._session_payload(session_id, agent, messages, role, role_config, now,
+                                        previous, interventions, run_details)
         descriptor, temporary = tempfile.mkstemp(prefix=f".{session_id}-", dir=self.directory)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -133,6 +161,20 @@ class SessionStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def run_details(self, session_id, run_id, update=None):
+        """Atomically update run metadata independently of transcript saves."""
+        with self._write_lock:
+            saved = self.get(session_id)
+            if not saved:
+                raise ValueError('unknown session')
+            runs = saved.get('runDetails', {})
+            details = runs.setdefault(run_id, {})
+            if update is not None:
+                update(details)
+                self._save(session_id, saved['agent'], saved['messages'], saved['role'],
+                           saved['roleConfig'], run_details=runs)
+            return details
 
     def record_evidence(self, session_id, receipt):
         from popot_agents.work_evidence import retain_evidence

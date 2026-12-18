@@ -285,6 +285,17 @@ def test_coverage_threshold_detection_is_line_scoped_and_linear():
     assert time.monotonic() - started < 5
 
 
+def test_prepare_request_detection_is_linear_in_whitespace():
+    from popot_agents.worker.verification import _prepares_pr_checks
+    for accepted in ('prepare the PR with green CI', 'prepare , this pull request with passing checks',
+                     'подготовь чтобы не было никаких падений в CI'):
+        assert _prepares_pr_checks({'content': accepted}), accepted
+    assert not _prepares_pr_checks({'content': 'prepare the release notes with green CI'})
+    started = time.monotonic()
+    assert not _prepares_pr_checks({'content': 'prepare' + ' ' * 40000 + 'x'})
+    assert time.monotonic() - started < 5
+
+
 def test_assessment_only_accepts_valid_scoped_receipts(remote):
     from popot_agents.worker.verification import requires_issue_check
     assert requires_issue_check([{'role': 'user', 'content': 'не должно быть открытых issues'}])
@@ -436,14 +447,15 @@ def test_run_preserves_explicit_new_coverage_and_zero_issues():
         'minimum_coverage': 100, 'issues': True, 'repair': True}
 
 
-def test_prepare_pr_with_acceptance_criteria_without_saying_merge():
+@pytest.mark.parametrize('repository,number', [('Example/Payments', 3), ('AnotherOrg/service.api', 12345)])
+def test_prepare_pr_with_acceptance_criteria_without_saying_merge(repository, number):
     from popot_agents.orchestrator.workflow import WorkflowRun
 
-    task = ('https://github.com/YauheniPo/popot-agents/pull/90 подготовь чтобы не было никаких '
+    task = (f'https://github.com/{repository}/pull/{number} подготовь чтобы не было никаких '
             'падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем')
     run = WorkflowRun({'total_seconds': 60}, task)
     assert run.meta['pr_requirements'] == {
-        'repository': 'yauhenipo/popot-agents', 'pullRequest': 90, 'coverage_scope': 'patch',
+        'repository': repository.lower(), 'pullRequest': number, 'coverage_scope': 'patch',
         'minimum_coverage': 100, 'issues': True, 'repair': True}
     run.set_authorization([task, 'Только проверь, ничего не исправляй'])
     assert run.meta['pr_requirements']['repair'] is False
@@ -466,6 +478,41 @@ def test_read_only_follow_up_revokes_repair_intent():
     assert run.meta['pr_requirements']['minimum_coverage'] == 100
     run.set_authorization(['Can I merge this fix? https://github.com/team/repo/pull/74'])
     assert not run.meta['pr_requirements']['repair']
+
+
+@pytest.mark.parametrize('second_role,number,expected_calls', [
+    ('backend_engineer', 74, 1),
+    ('backend_engineer', 75, 2),
+    ('frontend_engineer', 74, 2),
+])
+def test_parallel_pr_repairs_wait_for_the_same_implementer(second_role, number, expected_calls):
+    from unittest.mock import Mock
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    sid = 'a' * 16
+    delegate = Mock(side_effect=[
+        json.dumps({'sessionId': session, 'role': role, 'pending': True, 'state': 'TASK_STATE_WORKING'})
+        for session, role in [(sid, 'backend_engineer'), ('b' * 16, second_role)]])
+
+    def repair(call, role, task):
+        return {'tool_calls': [{'id': call, 'function': {'name': 'delegate_task',
+            'arguments': json.dumps({'role': role, 'stage': 'subtask', 'scope': 'subtask', 'task': task})}}]}
+
+    wait = {'tool_calls': [{'id': 'wait', 'function': {'name': 'await_tasks',
+        'arguments': json.dumps({'session_ids': [sid]})}}]}
+    _, state, bodies = AgentReliabilityTests().run_sequence([
+        repair('first', 'backend_engineer', 'Fix CI and coverage https://github.com/team/repo/pull/74'),
+        repair('second', second_role, f'https://github.com/Team/Repo/pull/{number} исправь проверки CI'),
+        wait], delegate=delegate, delegation_roles=('backend_engineer', 'frontend_engineer'),
+        run_context={'run_id': 'run', 'authorization': [INCIDENT]})
+    assert delegate.call_count == expected_calls
+    assert state['await_tasks']['session_ids'] == [sid]
+    if expected_calls == 1:
+        receipt = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'second')
+        assert receipt['sessionId'] == sid
+        assert receipt['pending'] is True
+        assert receipt['executed'] is False
+        assert 'await_tasks' in receipt['next_step']
 
 
 def test_rephrased_assessment_uses_pending_session_after_checkpoint():

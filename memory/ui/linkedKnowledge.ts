@@ -41,8 +41,13 @@ export function safeSourceUrl(value: string): string | null {
   } catch { return null; }
 }
 
-export function linkedKnowledge(entityId: string, graph?: GraphPayload | null): KnowledgeRecord[] {
+export function linkedKnowledge(entityId: string, graph?: GraphPayload | null, details?: GraphPayload): KnowledgeRecord[] {
   if (!graph || !graph.nodes.some(node => node.id === entityId)) return [];
+  // The compact stream owns membership and links. Only hydrate matching nodes.
+  if (details) {
+    const full = new Map(details.nodes.map(node => [node.id, node]));
+    graph = { ...graph, nodes: graph.nodes.map(node => full.get(node.id) ?? node) };
+  }
   const byId = new Map(graph.nodes.map(node => [node.id, node]));
   const neighbors = (id: string): GraphNode[] => {
     const ids = new Set<string>();
@@ -76,7 +81,9 @@ export function linkedKnowledge(entityId: string, graph?: GraphPayload | null): 
     return {
       id: chunk.id, text,
       documentId: document?.id ?? '', documentName: string(document?.name) || string(chunk.document_name),
-      sourceUri: safeSourceUrl(string(reference) || string(provenance.pr)) || sourceUri(chunk) || sourceUri(document),
+      sourceUri: safeSourceUrl(string(reference) || string(provenance.pr)) ||
+        string(references.find(value => typeof value === 'string' && !value.includes(':'))) ||
+        sourceUri(chunk) || sourceUri(document),
       createdAt: timestamp && Number.isFinite(timestamp.getTime()) ? timestamp.toISOString() : '',
       recordedAt: string(provenance.recorded_at) || string(parsedObject(text).recorded_at),
       provenance,

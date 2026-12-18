@@ -14,7 +14,32 @@ def pin_upstream_tree(root):
     (business / 'panels').mkdir(parents=True)
     (business / 'layers').mkdir()
     sessions = root / 'src/app/(app)/sessions'
-    sessions.mkdir(parents=True)
+    (sessions / 'partials').mkdir(parents=True)
+    (business / 'getBrainGraph.ts').write_text('function requestGraph(')
+    (sessions / 'partials/SelfImprovementCard.tsx').write_text(
+        '{ datasetId, runs, loading }: { datasetId:\n'
+        'As a session accumulates turns or goes idle, Cognee automatically runs improve():\n'
+        'No graph enrichment yet. Improve runs automatically once this session accumulates turns or goes idle.\n'
+        'color: "rgba(237,236,234,0.55)", lineHeight: 1.5')
+    for path, body in {
+        'modules/tenant/LocalProvider.tsx': '"use client";\nwindow.location.href = "/local-login";',
+        'app/(auth)/local-login/partials/LocalSignInForm.tsx': '"use client";\nwindow.location.href = "/";',
+        'utils/handleServerErrors.ts': 'import { redirect }\nwindow.location.href = "/local-login";',
+        'app/(app)/datasets/partials/DocumentsPanel.tsx': '<DocumentList docs={docs}',
+        'app/(app)/datasets/[id]/DatasetDetailPage.tsx': '<FilesTable\n',
+        'app/(app)/datasets/partials/DocumentList.tsx': (
+            'import type { ReactElement }\n  docs,\n  docs: Document[];\n'
+            '<span style={{ flex: 1, fontSize: 13, color: "#EDECEA", overflow: "hidden", '
+            'textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{displayName}</span>'),
+        'app/(app)/datasets/[id]/partials/FilesTable.tsx': (
+            'import type { ReactElement }\n  files,\n  files: File[];\n'
+            'flex: 1, display: "flex", alignItems: "center", gap: 10\n'
+            '<span title={repository ?? undefined} style={{ fontSize: 13, fontWeight: 500, '
+            'color: "#EDECEA" }}>{displayName}</span>'),
+    }.items():
+        target = root / 'src' / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body)
     (business / 'panels/NodePanel.tsx').write_text(
         'interface NodePanelProps {\n'
         '  entity, docCount, connectionCount, events, onClose,\n'
@@ -32,7 +57,12 @@ def pin_upstream_tree(root):
         'import { TrackPageView } from "./track";\n'
         'const text = "Agent runs that wrote to your memory";\n'
         '  const dur = durationSeconds(detail);\n'
-        '          {detail.last_model &&\n')
+        '          {detail.last_model &&\n'
+        '<SelfImprovementCard datasetId=\n'
+        '  const [range, setRange]\n'
+        '      {/* Header + range filter */}\n'
+        'rgba(188,155,255,0.60) rgba(237,236,234,0.25)\n'
+        + 'rgba(237,236,234,0.35)\n' * 9 + 'rgba(237,236,234,0.45)\n' * 5)
 
 
 def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
@@ -44,18 +74,19 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     for name in ('linkedKnowledge.ts', 'KnowledgePanel.tsx', 'knowledgeLabels.ts'):
         assert (business / name).read_text() == (OVERLAY / name).read_text()
     sessions = tmp_path / 'src/app/(app)/sessions'
-    for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx'):
+    for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx', 'WorkflowCard.tsx', 'MemoryActivity.tsx', 'MemoryHealth.tsx'):
         assert (sessions / name).read_text() == (OVERLAY / name).read_text()
 
     panel = (business / 'panels/NodePanel.tsx').read_text()
-    assert 'import KnowledgePanel from "../KnowledgePanel";' in panel
-    assert 'knowledge: KnowledgeRecord[];' in panel
+    assert 'export function requestGraph(' in (business / 'getBrainGraph.ts').read_text()
+    assert 'knowledge?: React.ReactNode;' in panel
     assert 'entity, knowledge, docCount, connectionCount, events, onClose,' in panel
     assert 'w-[420px] max-w-[calc(100%-2rem)]' in panel
-    assert '<KnowledgePanel records={knowledge} />' in panel
+    assert '{knowledge}' in panel
     view = (tmp_path / 'src/app/(app)/business/BusinessView.tsx').read_text()
-    assert 'import { linkedKnowledge } from "@/modules/business/linkedKnowledge";' in view
-    assert 'knowledge={linkedKnowledge(selection.selectedEntity.id,' in view
+    assert 'import KnowledgePanel from "@/modules/business/KnowledgePanel";' in view
+    assert '<KnowledgePanel instance={cogniInstance} datasetId={scene.activeDatasetId}' in view
+    assert 'entityId={selection.selectedEntity.id} graph={scene.layerData[CONTENT_LAYER_ID]}' in view
     layer = (business / 'layers/contentLayer.ts').read_text()
     assert 'import { useMemo } from "react";' in layer
     assert 'const labeled = useMemo(' in layer

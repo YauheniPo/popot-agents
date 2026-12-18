@@ -11,6 +11,7 @@ from popot_agents.role_env import validate_role_env_names
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "runtime.json"
 MEMORY_PATH = Path(__file__).resolve().parents[1] / "memory" / "config.json"
+RECALL_MODES = ('CHUNKS', 'GRAPH_COMPLETION', 'HYBRID')
 MEMORY_FIELDS = {"summary_attempts", "summary_max_tokens", "summary_retry_max_tokens", "recall_top_k",
                  "task_chars", "query_chars", "chunk_chars", "context_chars", "answer_chars",
                  "max_memories", "text_chars", "quote_chars", "trace_tool_limit"}
@@ -46,8 +47,10 @@ def load_memory_config(path: str | Path | None = None) -> dict:
 
 
 def _validate_memory_settings(settings):
-    if not isinstance(settings, dict) or set(settings) != MEMORY_FIELDS | {'timeouts'}:
+    if not isinstance(settings, dict) or set(settings) != MEMORY_FIELDS | {'timeouts', 'recall_mode'}:
         raise ValueError('memory config has invalid x-agent fields')
+    if settings['recall_mode'] not in RECALL_MODES:
+        raise ValueError('memory config has invalid recall_mode')
     for key in MEMORY_FIELDS:
         _validate_memory_int_field(key, settings[key])
     _validate_memory_timeouts(settings['timeouts'])

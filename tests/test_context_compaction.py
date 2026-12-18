@@ -3,6 +3,25 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_context_retains_prior_tool_results_without_a_repository(self):
+        from unittest.mock import patch
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+
+        helper = AgentReliabilityTests()
+        memory = 'project evidence ' * 1000
+        with patch('popot_agents.worker.http_harness.TurnMemory.context', return_value=memory), \
+             patch('popot_agents.worker.http_harness.HISTORY_BUDGET_CHARS', 32000), \
+             patch('popot_agents.worker.http_harness.execute_tool', side_effect=['x' * 9000, 'y' * 9000]):
+            _, _, requests = helper.run_sequence([
+                call('read_file', {'path': 'billing.csv'}, 'billing'),
+                call('read_file', {'path': 'shipping.csv'}, 'shipping'), helper.result()],
+                role={'tools': ['read_file']})
+        results = {m['tool_call_id']: m['content'] for m in requests[-1]['messages'] if m['role'] == 'tool'}
+        self.assertEqual(list(results), ['billing', 'shipping'])
+        self.assertTrue(json.loads(results['billing'])['context_compacted'])
+        self.assertEqual(results['shipping'], 'y' * 9000)
+
     def test_request_archives_old_exchanges_with_large_assistant_arguments(self):
         import io
         from unittest.mock import patch

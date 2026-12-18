@@ -1,0 +1,42 @@
+.diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #dedce6;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.diagnostics strong {
+  color: #faf9ff;
+  font-weight: 600;
+}
+
+.diagnostics code {
+  color: #c9c4da;
+  font-size: 0.95em;
+}
+
+.diagnostics summary,
+.diagnostics a,
+.diagnostics button {
+  color: #d3baff;
+  cursor: pointer;
+}
+
+.diagnostics a,
+.diagnostics button {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.diagnostics button:disabled {
+  color: #b6b2c2;
+  cursor: wait;
+}
+
+.diagnostics ul {
+  list-style: disc;
+  padding-inline-start: 1.5em;
+}
