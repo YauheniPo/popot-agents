@@ -69,11 +69,13 @@ class AgentGraph:
     def finish(self, run):
         with self.lock:
             now = time.monotonic()
-            for sid, node in list(self.nodes.items()):
-                if node.labels['root_session_id'] == run.root_id:
-                    node.waits = node.times(now)
-                    node.reason = None
-                    self.finished.append(self.nodes.pop(sid))
+            stale = [sid for sid, node in self.nodes.items()
+                     if node.labels['root_session_id'] == run.root_id]
+            for sid in stale:
+                node = self.nodes.pop(sid)
+                node.waits = node.times(now)
+                node.reason = None
+                self.finished.append(node)
 
     def snapshot(self):
         with self.lock:

@@ -389,10 +389,13 @@ class ToolBatch:
                             and native in {'get_commit', 'pull_request_read', 'list_pull_requests'}
                             and (session.run_context or {}).get('publication_journal')):
                         # Internal lookups must parse the complete JSON before tool output clipping.
-                        captured = []
+                        captured = ""
+                        def capture_result(_, raw):
+                            nonlocal captured
+                            captured = raw
                         mcp_client.call_tool(session.mcp_servers['github'], native, params,
-                            timeout_seconds=session.tool_seconds(), on_result=lambda _, raw: captured.append(raw))
-                        return captured[0]
+                            timeout_seconds=session.tool_seconds(), on_result=capture_result)
+                        return captured
                     return mcp_client.call_tool(session.mcp_servers[selected['server']], native, params,
                                                 timeout_seconds=session.tool_seconds())
 
