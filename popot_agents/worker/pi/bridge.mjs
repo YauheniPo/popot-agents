@@ -30,9 +30,12 @@ function assistant(wire, finishReason, usage) {
   const content = wire.content ? [{ type: "text", text: wire.content }, ...calls] : calls;
   const input = usage?.prompt_tokens ?? 0;
   const output = usage?.completion_tokens ?? 0;
+  let stopReason = "stop";
+  if (finishReason === "length") stopReason = "length";
+  else if (calls.length) stopReason = "toolUse";
   return {
     ...model, role: "assistant", content, timestamp: Date.now(),
-    stopReason: finishReason === "length" ? "length" : calls.length ? "toolUse" : "stop",
+    stopReason,
     usage: { input, output, totalTokens: usage?.total_tokens ?? input + output,
       cacheRead: 0, cacheWrite: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     // Preserve provider-specific fields and original argument strings for replay.

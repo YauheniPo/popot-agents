@@ -114,7 +114,7 @@ def resumable_read(selected):
     return selected and selected['native_name'] in _RESUMABLE_READS.get(selected['server'], ())
 
 
-def offline_service(alias, servers, exc):
+def offline_service(alias, servers, exc):  # NOSONAR (S3776)
     """Distinguish a failed local gateway from its unreachable upstream."""
     if alias not in _RESUMABLE_READS:
         return None

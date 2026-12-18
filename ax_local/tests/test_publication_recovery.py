@@ -658,7 +658,8 @@ def test_manual_resume_retries_only_a_transient_probe(tmp_path, monkeypatch, ope
             assert worker.resume.call_count == 2
             assert len(requests) == 1
         else:
-            assert card['requestFailed'] and card['requestStatus'] == expected
+            assert card['requestFailed']
+            assert card['requestStatus'] == expected
             assert 'private diagnostic' not in str(card)
             assert worker.resume.call_count == 1
             assert not requests

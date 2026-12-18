@@ -322,12 +322,16 @@ def test_pi_replays_recorded_checks_and_assessment_after_archive():
         helper.result('partial', remaining=['Repair the check'])],
         state=state, role={'tools': ['calculate'], 'max_tool_rounds': 1},
         run_context={'run_id': run, 'authorization': ['Fix the failing check']})
-    assert len(bodies) == 2 and 'tools' not in bodies[-1]
+    assert len(bodies) == 2
+    assert 'tools' not in bodies[-1]
     for body in bodies:
         text = json.dumps(body['messages'])
-        assert '2 failed, 42 passed' in text and 'patch coverage 81%' in text
-        assert '2025-01-01T10:00:00Z' in text and '.tool-results/' in text
-        assert 'private invocation' not in text and 'invented success' not in text
+        assert '2 failed, 42 passed' in text
+        assert 'patch coverage 81%' in text
+        assert '2025-01-01T10:00:00Z' in text
+        assert '.tool-results/' in text
+        assert 'private invocation' not in text
+        assert 'invented success' not in text
         assert text.count('head observed') == 1
 
 

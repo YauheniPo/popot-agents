@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import chain
 
 from evals.metrics import _post
 
@@ -33,7 +34,7 @@ class Node:
                                   'subtitle': labels['session_id']}, sum(times.values())
         for reason, seconds in times.items():
             yield 'popot_agent_wait_seconds', {**labels, 'reason': reason}, seconds
-        for source in ([self.parent] if self.parent else []) + list(self.dependencies):
+        for source in chain(([self.parent] if self.parent else []), self.dependencies):
             relation = 'delegates' if source == self.parent else 'prerequisite'
             yield 'popot_agent_edge', {**labels, 'source': key + source, 'target': identifier,
                                       'id': identifier + '/' + source, 'mainstat': relation,

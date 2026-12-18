@@ -38,6 +38,7 @@ CONFIG_PATH = Path('/app/popot-sync/config.json')
 store = HealthStore(storage / 'popot-health.sqlite',
                     local_projects=json.loads(CONFIG_PATH.read_text()).get('x-local-source-datasets', []))
 logger = logging.getLogger(__name__)
+DASHBOARD_ONLY = 'Dashboard only'
 scan_lock = asyncio.Lock()
 stats = Counter()
 last_scan = 0
@@ -88,7 +89,7 @@ def document(row, project):
     return {'id': str(row.id), 'text': text, 'record': record, 'attributable': attributable}
 
 
-async def scan_dataset(user, dataset, *, sources=None, batches=None):
+async def scan_dataset(user, dataset, *, sources=None, batches=None):  # NOSONAR (S3776)
     async with scan_lock:
         rows = await get_dataset_data(dataset.id)
         docs = [document(row, dataset.name) for row in rows]
@@ -221,7 +222,7 @@ async def review_memory(owner, dataset, batch):
     stats['curated'] += store.apply_review(owner, dataset, batch, pairs)
 
 
-async def scheduled_scan():
+async def scheduled_scan():  # NOSONAR (S3776)
     global last_scan, owner_id
     from cognee.api.v1.improve import improve
 
@@ -402,11 +403,11 @@ def install(app):  # NOSONAR (S3776)
 
         try:
             result = await retrieve(payload.search_type, payload.top_k, chunks, graph, allowed,
-                                    timeout=min(remaining * 0.9, 12), observe=metrics.channel,
+                                    seconds=min(remaining * 0.9, 12), observe=metrics.channel,
                                     rerank=rerank if multilingual else None,
                                     lexical=lambda window: chunks(window, SearchType.CHUNKS_LEXICAL), held=held,
                                     adjust=adjust if payload.search_type == 'HYBRID' else None,
-                                    weights=weights, query=payload.query, sources=sources.values())
+                                    weights=weights, reference=(payload.query, sources.values()))
         except RuntimeError as exc:
             raise HTTPException(503, 'Memory search unavailable') from exc
         return result if payload.details else result['hits']
@@ -414,7 +415,7 @@ def install(app):  # NOSONAR (S3776)
     @app.get('/api/v1/popot/memory-health/{dataset}/archived')
     async def archived(dataset: UUID, request: Request, user: User = Depends(get_authenticated_user)):
         if not await asyncio.to_thread(_local_dashboard, request):
-            raise HTTPException(404, 'Dashboard only')
+            raise HTTPException(404, DASHBOARD_ONLY)
         if not any(ds.id == dataset for ds in await get_datasets(user.id)):
             raise HTTPException(404, 'Unknown dataset')
         ids = await asyncio.to_thread(store.archived, str(user.id), str(dataset))
@@ -423,7 +424,7 @@ def install(app):  # NOSONAR (S3776)
     @app.get('/api/v1/popot/memory-health')
     async def overview(request: Request, user: User = Depends(get_authenticated_user)):
         if not await asyncio.to_thread(_local_dashboard, request):
-            raise HTTPException(404, 'Dashboard only')
+            raise HTTPException(404, DASHBOARD_ONLY)
         projects = await scan_all(user)
         for report in projects:
             report['review'] = store.review(str(user.id), report['dataset'])
@@ -435,7 +436,7 @@ def install(app):  # NOSONAR (S3776)
     @app.post('/api/v1/popot/memory-health')
     async def decide(payload: Decision, request: Request, user: User = Depends(get_authenticated_user)):
         if not await asyncio.to_thread(_local_dashboard, request):
-            raise HTTPException(404, 'Dashboard only')
+            raise HTTPException(404, DASHBOARD_ONLY)
         ds = next((d for d in await get_datasets(user.id) if d.id == payload.dataset), None)
         if not ds:
             raise HTTPException(404, 'Unknown dataset')

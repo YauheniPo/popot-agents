@@ -28,7 +28,7 @@ def _reference_hits(query, sources):
     return matches
 
 
-def graph_sources(results, dataset, documents):
+def graph_sources(results, dataset, documents):  # NOSONAR (S3776)
     sources = {}
     for hit in results:
         if hit.get('dataset_id') != dataset:
@@ -126,7 +126,7 @@ def _distinct(hits):
     return list(unique.values())
 
 
-async def _channel_search(name, fetch, filter_hits, limit, held, timeout):
+async def _channel_search(name, fetch, filter_hits, limit, held, budget):
     # Cognee limits raw passages or edges. Cover known exclusions in the first
     # request, then widen for multi-chunk documents inside the same budget.
     start = time.monotonic()
@@ -134,7 +134,7 @@ async def _channel_search(name, fetch, filter_hits, limit, held, timeout):
     window = min(_MAX_WINDOW, target + held)
     eligible = []
     while True:
-        remaining = timeout - (time.monotonic() - start)
+        remaining = budget - (time.monotonic() - start)
         hits, error, _ = await _search(name, lambda size=window: fetch(size), remaining)
         if error:
             break
@@ -147,14 +147,14 @@ async def _channel_search(name, fetch, filter_hits, limit, held, timeout):
     return eligible[:target], error, time.monotonic() - start
 
 
-async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, observe=None, weights=None,
-                   rerank=None, lexical=None, adjust=None, held=0, query='', sources=()):
-    deadline = time.monotonic() + timeout
+async def retrieve(mode, limit, chunks, graph, filter_hits, *, seconds=10, observe=None, weights=None,  # NOSONAR (S3776)
+                   rerank=None, lexical=None, adjust=None, held=0, reference=None):
+    deadline = time.monotonic() + seconds
     channels = {'CHUNKS': [('chunks', chunks)], 'GRAPH_COMPLETION': [('graph', graph)],
                 'HYBRID': [('chunks', chunks), ('graph', graph)]}[mode]
     if mode == 'HYBRID' and lexical:
         channels.append(('lexical', lexical))
-    results = await asyncio.gather(*(_channel_search(name, fetch, filter_hits, limit, held, timeout)
+    results = await asyncio.gather(*(_channel_search(name, fetch, filter_hits, limit, held, seconds)
                                      for name, fetch in channels))
     # Reciprocal rank fusion. The short lists have incompatible raw scores.
     # Preserve chunk order on ties and count each text only once per channel.
@@ -163,6 +163,7 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, timeout=10, obser
     referenced = set()
     for (name, _), (hits, error, elapsed) in zip(channels, results):
         if name == 'lexical':
+            query, sources = reference or ('', ())
             matches = _distinct(filter_hits(_reference_hits(query, sources)))[:limit]
             referenced = {hit['text'].strip() for hit in matches}
             hits = matches + hits

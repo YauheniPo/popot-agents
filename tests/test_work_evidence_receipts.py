@@ -176,7 +176,8 @@ def test_repeated_reads_keep_latest_checks_and_assessment_only_for_the_current_r
         for index in range(MAX_RECEIPTS + 1):
             receipts = retain_evidence(receipts, {**scope, 'runId': run, 'kind': 'revision',
                                                  'callId': f'{run}-{index}'})
-        assert len(receipts) == MAX_RECEIPTS and old not in receipts
+        assert len(receipts) == MAX_RECEIPTS
+        assert old not in receipts
         if run == 'one':
             assert receipts[:2] == [suite, assessment]
         else:
