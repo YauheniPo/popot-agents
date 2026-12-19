@@ -1,6 +1,5 @@
 """Opt-in lifecycle check against local AX/Substrate, without any model calls."""
 
-import base64
 import hashlib
 import json
 import os
@@ -21,8 +20,8 @@ from popot_agents.orchestrator.main import create_server
 
 
 class LifecycleRunner(AxAgentRunner):
-    def task_manifest(self, chat_id, role_config=None):
-        manifest = super().task_manifest(chat_id, role_config)
+    def worker_launch(self, chat_id, role_config=None):
+        manifest = super().worker_launch(chat_id, role_config)
         # Use the production conversation server with a deterministic answer.
         # A workspace marker distinguishes snapshot restore from a new worker.
         script = '''
@@ -44,10 +43,7 @@ def answer(messages, *args, **kwargs):
 worker.run_session = answer
 main()
 '''
-        # Keep multiline code out of the Task's YAML command serialization.
-        encoded = base64.b64encode(script.encode()).decode()
-        manifest['spec']['command'] = [
-            'python', '-u', '-c', "import base64; exec(base64.b64decode('" + encoded + "'))"]
+        manifest['command'] = ['python', '-u', '-c', script]
         return manifest
 
 
@@ -58,11 +54,11 @@ class LiveSessionLifecycleTests(unittest.TestCase):
         environment = {}
         if not image:
             root = Path(__file__).resolve().parents[2]
-            image = (root / 'ax_local/.local/worker-image').read_text().strip()
-            environment = {'PATH': str(root / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH'],
-                           'KUBECONFIG': str(root / 'ax_local/.local/kubeconfig')}
+            image = (root / 'ax_local/.local/ax04/worker-image').read_text().strip()
+            environment = {'PATH': str(root / 'ax_local/.local/ax04/bin') + os.pathsep + os.environ['PATH'],
+                           'KUBECONFIG': os.getenv('AX_LOCAL_KUBECONFIG', str(root / 'ax_local/.local/ax04/kubeconfig'))}
         with patch.dict(os.environ, environment), tempfile.TemporaryDirectory() as directory:
-            runner = LifecycleRunner(image=image, model='unused', base_url='http://localhost:1/v1')
+            runner = LifecycleRunner(image=image, model='unused', base_url='http://unused.internal:1/v1')
             server = create_server({'test': runner}, port=0, session_dir=directory,
                 roles={'planner': {'agent': 'test', 'instructions': '', 'tools': [], 'coordination': {}}})
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -96,13 +92,17 @@ class LiveSessionLifecycleTests(unittest.TestCase):
     def test_unconfirmed_suspend_waits_for_native_snapshot_before_continuing(self):
         root = Path(__file__).resolve().parents[2]
         image = os.getenv('AX_TEST_WORKER_IMAGE') or (
-            root / 'ax_local/.local/worker-image').read_text().strip()
-        environment = {'PATH': str(root / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH'],
-                       'KUBECONFIG': str(root / 'ax_local/.local/kubeconfig')}
+            root / 'ax_local/.local/ax04/worker-image').read_text().strip()
+        environment = {'PATH': str(root / 'ax_local/.local/ax04/bin') + os.pathsep + os.environ['PATH'],
+                       'KUBECONFIG': os.getenv('AX_LOCAL_KUBECONFIG', str(root / 'ax_local/.local/ax04/kubeconfig'))}
         with patch.dict(os.environ, environment), patch.dict(AX_CONFIG, {'snapshot_mode': 'data'}):
-            runner = LifecycleRunner(image=image, model='unused', base_url='http://localhost:1/v1')
+            runner = LifecycleRunner(image=image, model='unused', base_url='http://unused.internal:1/v1')
             chat = runner.start_chat(uuid.uuid4().hex[:16])
             try:
+                # Larger than the old argv limit, including multi-byte UTF-8.
+                payload = {'action': 'ping', 'padding': '界' * 190000}
+                self.assertEqual(runner.remote(chat.container_name, payload, on_progress=self.fail),
+                                 {'status': 'ok'})
                 self.assertEqual(chat.send('remember 137')['answer'], 'fresh|remember 137')
                 command = runner._run
                 def lose_suspend_reply(*args, **kwargs):
@@ -122,33 +122,21 @@ class LiveSessionLifecycleTests(unittest.TestCase):
                 chat.close()
                 runner.shutdown_worker_queue()
                 runner.maintenance()
-                # AX retains golden actors after removing a custom Task. This
-                # fixture's unique template cannot belong to another session.
-                actors = subprocess.run(['kubectl-ate', '--context=' + AX_CONFIG['context'],
-                    'get', 'actors', '-A', '-o', 'json'], capture_output=True,
-                    text=True, check=True, timeout=30)
-                prefix = chat.container_name + '-tmpl-'
-                for actor in json.loads(actors.stdout)['actors']:
-                    template = actor.get('actorTemplate', {})
-                    if (template.get('atespace') == AX_CONFIG['atespace']
-                            and template.get('name', '').startswith(prefix)):
-                        metadata = actor['metadata']
-                        subprocess.run(['kubectl-ate', '--context=' + AX_CONFIG['context'],
-                            'delete', 'actor', metadata['name'], '-a', metadata['atespace'],
-                            '--any-state'], capture_output=True, text=True, check=True, timeout=30)
+
+            self.assertIsNone(runner.task_status(chat.container_name)[0])
 
     def test_suspend_continuation_and_expiry_restore_context(self):
         from tests import test_chat as chat_tests
         root = Path(__file__).resolve().parents[2]
         image = os.getenv('AX_TEST_WORKER_IMAGE') or (
-            root / 'ax_local/.local/worker-image').read_text().strip()
-        environment = {'PATH': str(root / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH'],
-                       'KUBECONFIG': str(root / 'ax_local/.local/kubeconfig')}
-        mode = os.getenv('AX_TEST_SNAPSHOT_MODE', AX_CONFIG['snapshot_mode'])
-        self.assertIn(mode, ('data', 'full'))
+            root / 'ax_local/.local/ax04/worker-image').read_text().strip()
+        environment = {'PATH': str(root / 'ax_local/.local/ax04/bin') + os.pathsep + os.environ['PATH'],
+                       'KUBECONFIG': os.getenv('AX_LOCAL_KUBECONFIG', str(root / 'ax_local/.local/ax04/kubeconfig'))}
+        mode = AX_CONFIG['snapshot_mode']
+        self.assertEqual(mode, 'data')
         with patch.dict(os.environ, environment), patch.dict(AX_CONFIG, {'snapshot_mode': mode}), \
              tempfile.TemporaryDirectory() as directory:
-            runner = LifecycleRunner(image=image, model='unused', base_url='http://localhost:1/v1')
+            runner = LifecycleRunner(image=image, model='unused', base_url='http://unused.internal:1/v1')
             server = create_server({'test': runner}, port=0, session_dir=directory)
             try:
                 def post(payload):

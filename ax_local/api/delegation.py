@@ -77,7 +77,7 @@ def _revision_observations(saved):
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
               'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool', 'coverageScope',
-              'minimumCoverage', 'issuesChecked', 'summary'}
+              'minimumCoverage', 'issuesChecked', 'pullRequestState', 'mergedChecksPassed', 'summary'}
     observations = []
     for r in config.get('_work_evidence', []):
         if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):

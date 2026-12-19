@@ -172,11 +172,11 @@ class ProjectOperations:
         result['roles'] = {n: {k: v for k, v in r.items() if k in
             {'agent', 'harness2', 'timeout_seconds', 'max_tool_rounds'}} for n, r in self.roles.items()}
         result['worker_pool'] = {'source_type': 'configuration',
-            **{key: AX_CONFIG[key] for key in ('atespace', 'worker_pool_name', 'warm_workers', 'max_workers')}}
+            **{key: AX_CONFIG[key] for key in ('atespace', 'worker_namespace', 'worker_pool_name', 'warm_workers', 'max_workers')}}
         return result
 
     def _kubernetes(self, kind, params):
-        namespace = params.get('namespace', AX_CONFIG['atespace'])
+        namespace = params.get('namespace', AX_CONFIG['worker_namespace'])
         if namespace not in self.namespaces:
             raise ValueError('namespace is outside the local project')
         pod = params.get('pod')

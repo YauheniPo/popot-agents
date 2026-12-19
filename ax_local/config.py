@@ -14,8 +14,8 @@ DEFAULT_PATH = Path(__file__).with_name("config.json")
 def _validate_ax_config(settings: dict, timeouts: dict) -> None:
     ax = settings
     if not isinstance(ax, dict) or set(ax) != {
-            "delegation", "proxy",
-            "context", "atespace", "workspace_name", "tool_mode", "task_resources", "task_debug",
+            "delegation", "proxy", "https_hosts",
+            "context", "atespace", "worker_namespace", "tool_mode", "task_resources", "task_debug",
             "cli_timeout_seconds", "route_timeout_seconds", "startup_timeout_seconds",
             "startup_probe_interval_seconds", "session_backend", "probe_timeout_seconds",
             "restore_timeout_seconds", "response_margin_seconds", "delete_timeout_seconds",
@@ -28,20 +28,23 @@ def _validate_ax_config(settings: dict, timeouts: dict) -> None:
             r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', ax['worker_pool_name']):
         raise ValueError('AX config worker_pool_name must be a Kubernetes DNS label')
     if not all(isinstance(ax[key], str) and re.fullmatch(r"[a-z0-9-]+", ax[key])
-               for key in ("atespace", "workspace_name")):
-        raise ValueError("AX config has invalid atespace or workspace name")
+               for key in ("atespace", "worker_namespace")):
+        raise ValueError("AX config has invalid atespace or worker namespace")
+    hosts = ax["https_hosts"]
+    if not isinstance(hosts, list) or not all(isinstance(host, str) and re.fullmatch(
+            r"(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+", host) for host in hosts):
+        raise ValueError("AX config https_hosts must contain DNS names")
     resources = ax["task_resources"]
-    if not isinstance(resources, dict) or set(resources) != {"requests", "limits"} or any(
-            not isinstance(resources[key], dict) or set(resources[key]) != {"cpu", "memory"}
-            or not all(isinstance(value, str) and value for value in resources[key].values())
-            for key in ("requests", "limits")):
+    if (not isinstance(resources, dict) or set(resources) != {"limits"}
+            or not isinstance(resources["limits"], dict) or set(resources["limits"]) != {"cpu", "memory"}
+            or not all(isinstance(value, str) and value for value in resources["limits"].values())):
         raise ValueError("AX config has invalid task resources")
     if type(ax["task_debug"]) is not bool:
         raise ValueError("AX config task_debug must be boolean")
     if type(ax['tool_mode']) is not bool:
         raise ValueError('AX config tool_mode must be boolean')
-    if ax['snapshot_mode'] not in ('data', 'full'):
-        raise ValueError('AX config snapshot_mode must be data or full')
+    if ax['snapshot_mode'] != 'data':
+        raise ValueError('AX config snapshot_mode must be data for AX volume snapshots')
     for key in ("cli_timeout_seconds", "route_timeout_seconds", "startup_timeout_seconds",
                 "startup_probe_interval_seconds", "probe_timeout_seconds",
                 "restore_timeout_seconds", "response_margin_seconds", "delete_timeout_seconds",

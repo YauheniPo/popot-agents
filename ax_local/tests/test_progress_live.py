@@ -1,5 +1,4 @@
 """Opt-in real AX progress transport without model calls."""
-import base64
 import json
 import os
 from pathlib import Path
@@ -8,6 +7,8 @@ import uuid
 import tempfile
 
 from ax_local.api.ax_runner import AxAgentRunner
+from ax_local.api.server import kind_control_plane_host
+from ax_local.config import AX_CONFIG
 from popot_agents.progress import observe_progress
 from popot_agents.orchestrator.session_store import SessionStore
 from ax_local.api.delegation import DelegationService, start_a2a_server
@@ -15,8 +16,8 @@ from ax_local.api.provider_proxy import network_address_toward
 
 
 class ProgressLiveRunner(AxAgentRunner):
-    def task_manifest(self, chat_id, role_config=None):
-        manifest = super().task_manifest(chat_id, role_config)
+    def worker_launch(self, chat_id, role_config=None):
+        manifest = super().worker_launch(chat_id, role_config)
         script = '''
 import time
 import popot_agents.worker.session_worker as worker
@@ -30,14 +31,13 @@ def answer(*args, **kwargs):
 worker.run_session = answer
 worker.serve()
 '''
-        encoded = base64.b64encode(script.encode()).decode()
-        manifest['spec']['command'] = ['python', '-u', '-c', "import base64; exec(base64.b64decode('"+encoded+"'))"]
+        manifest['command'] = ['python', '-u', '-c', script]
         return manifest
 
 
 class DelegatedProgressLiveRunner(AxAgentRunner):
-    def task_manifest(self, chat_id, role_config=None):
-        manifest = super().task_manifest(chat_id, role_config)
+    def worker_launch(self, chat_id, role_config=None):
+        manifest = super().worker_launch(chat_id, role_config)
         script = '''
 import json, os, time
 import popot_agents.worker.session_worker as worker
@@ -60,18 +60,19 @@ def answer(*args, **kwargs):
     _trace('tool_call', name='mcp__github__pull_request_read', arguments={'token': 'PRIVATE'})
     time.sleep(1)
     _trace('tool_call', name='read_file')
+    kwargs['state']['outcome'] = {'status': 'completed', 'reason': 'answer_returned',
+                                'evidence': ['progress emitted'], 'remaining_work': [], 'errors': []}
     return 'delegated-progress-live-result'
 worker.run_session = answer
 worker.serve(extra_tools=tools)
 '''
-        encoded = base64.b64encode(script.encode()).decode()
-        manifest['spec']['command'] = ['python', '-u', '-c', "import base64; exec(base64.b64decode('"+encoded+"'))"]
+        manifest['command'] = ['python', '-u', '-c', script]
         return manifest
 
 
 class ReasoningLiveRunner(AxAgentRunner):
-    def task_manifest(self, chat_id, role_config=None):
-        manifest = super().task_manifest(chat_id, role_config)
+    def worker_launch(self, chat_id, role_config=None):
+        manifest = super().worker_launch(chat_id, role_config)
         script = '''
 import io, json
 import popot_agents.worker.session_worker as worker
@@ -80,15 +81,15 @@ def respond(call, timeout):
     body = json.loads(call.data)
     assert body['reasoning'] == {'effort': 'high', 'exclude': False}, 'reasoning was not forwarded'
     return io.BytesIO(json.dumps({'model': 'provider-model', 'choices': [{'message': {
-        'role': 'assistant', 'content': 'reasoning-live-result',
+        'role': 'assistant', 'content': json.dumps({'status': 'completed', 'answer': 'reasoning-live-result',
+            'evidence': ['reasoning options verified'], 'remaining_work': [], 'errors': []}),
         'reasoning': 'Provider reasoning fixture.',
         'reasoning_details': [{'type': 'reasoning.summary', 'summary': 'Provider summary fixture.'}]
     }}]}).encode())
 harness.request.urlopen = respond
 worker.serve()
 '''
-        encoded = base64.b64encode(script.encode()).decode()
-        manifest['spec']['command'] = ['python', '-u', '-c', "import base64; exec(base64.b64decode('"+encoded+"'))"]
+        manifest['command'] = ['python', '-u', '-c', script]
         return manifest
 
 
@@ -97,7 +98,7 @@ class LiveAXProgressTests(unittest.TestCase):
     def test_reasoning_configuration_and_provider_output_in_real_sandbox(self):
         runner = ReasoningLiveRunner(
             image=Path(os.environ['AX_LOCAL_WORKER_IMAGE_FILE']).read_text().strip(),
-            model='unused', base_url='http://localhost:1/v1',
+            model='unused', base_url='http://popot-api.internal:1/v1',
             model_parameters={'reasoning': {'effort': 'high', 'exclude': False}})
         messages, chat = [], None
         try:
@@ -118,10 +119,10 @@ class LiveAXProgressTests(unittest.TestCase):
             runner.maintenance()
 
     def test_parent_and_child_sandboxes_forward_role_progress(self):
-        host = network_address_toward('popot-ax-control-plane', 6443)
+        host = network_address_toward(kind_control_plane_host(AX_CONFIG['context']), 6443)
         runner = DelegatedProgressLiveRunner(
             image=Path(os.environ['AX_LOCAL_WORKER_IMAGE_FILE']).read_text().strip(),
-            model='unused', base_url='http://localhost:1/v1')
+            model='unused', base_url='http://popot-api.internal:1/v1')
         roles = {role: {'agent': 'test', '_ax_role': role, 'instructions': role,
                         'tools': [], 'timeout_seconds': 60}
                  for role in ['backend_engineer', 'code_reviewer']}
@@ -129,7 +130,7 @@ class LiveAXProgressTests(unittest.TestCase):
         policy = {'max_depth': 2, 'max_calls_per_turn': 4, 'turn_timeout_seconds': 60,
                   'poll_interval_seconds': .1}
         with tempfile.TemporaryDirectory() as directory:
-            service = DelegationService(roles, policy, {config['agent']: runner for config in roles.values()}, SessionStore(directory), 'http://' + host)
+            service = DelegationService(roles, policy, {config['agent']: runner for config in roles.values()}, SessionStore(directory), 'http://popot-api.internal:0')
             runner.delegation = service
             server = start_a2a_server(service, host, 0)
             messages, chat = [], None
@@ -162,7 +163,7 @@ class LiveAXProgressTests(unittest.TestCase):
 
     def test_real_sandbox_reports_before_answer_and_cleans_up(self):
         runner = ProgressLiveRunner(image=Path(os.environ['AX_LOCAL_WORKER_IMAGE_FILE']).read_text().strip(),
-                                    model='unused', base_url='http://localhost:1/v1')
+                                    model='unused', base_url='http://popot-api.internal:1/v1')
         messages = []
         chat = None
         try:

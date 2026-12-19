@@ -185,8 +185,8 @@ def start_server(directory, model, *, parameters=None, tool_mode='configured', w
     from popot_agents.orchestrator.main import AgentProfile, create_server, load_roles
     from popot_agents.workflow_config import POLICY
 
-    os.environ['PATH'] = str(ROOT / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH']
-    os.environ.setdefault('KUBECONFIG', os.getenv('AX_LOCAL_KUBECONFIG', str(ROOT / 'ax_local/.local/kubeconfig')))
+    os.environ['PATH'] = str(ROOT / 'ax_local/.local/ax04/bin') + os.pathsep + os.environ['PATH']
+    os.environ.setdefault('KUBECONFIG', os.getenv('AX_LOCAL_KUBECONFIG', str(ROOT / 'ax_local/.local/ax04/kubeconfig')))
     configure_ax_server_tunnel(AX_CONFIG['context'], AX_CONFIG['atespace'])
     host = network_address_toward(kind_control_plane_host(AX_CONFIG['context']), 6443)
     profiles = json.loads((ROOT / 'config/agents.json').read_text())
@@ -200,11 +200,10 @@ def start_server(directory, model, *, parameters=None, tool_mode='configured', w
         profiles = {name: {**profile, 'model_parameters': checked} for name, profile in profiles.items()}
     roles = load_roles(ROOT / 'config/roles', {k: AgentProfile(**v) for k, v in profiles.items()})
     image = worker_image or Path(os.getenv(
-        'AX_LOCAL_WORKER_IMAGE_FILE', str(ROOT / 'ax_local/.local/worker-image'))).read_text().strip()
+        'AX_LOCAL_WORKER_IMAGE_FILE', str(ROOT / 'ax_local/.local/ax04/worker-image'))).read_text().strip()
     routes, runners = {}, {}
     queue = WorkerQueue(AX_CONFIG['max_workers'], AX_CONFIG['worker_queue_timeout_seconds'])
-    pool = WorkerPoolController(KubernetesWorkerPool(AX_CONFIG['context'], AX_CONFIG['atespace'],
-        AX_CONFIG['worker_pool_name'], os.environ['KUBECONFIG']), warm_workers=AX_CONFIG['warm_workers'],
+    pool = WorkerPoolController(KubernetesWorkerPool(AX_CONFIG['context'], AX_CONFIG['worker_namespace'], AX_CONFIG['worker_pool_name'], os.environ['KUBECONFIG']), warm_workers=AX_CONFIG['warm_workers'],
         max_workers=AX_CONFIG['max_workers'], idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
     pool.start()
     # Keep model parameters from each role's profile; freeze the routed model.
@@ -219,7 +218,7 @@ def start_server(directory, model, *, parameters=None, tool_mode='configured', w
     proxy = start_proxy(routes, host=host, port=0,
                         tracer=ModelCapture(directory / 'model-spans.jsonl', route if profile else None))
     for runner in runners.values():
-        runner.base_url = f'http://{host}:{proxy.server_port}/v1'
+        runner.base_url = f'http://popot-api.internal:{proxy.server_port}/v1'
     for name, role in roles.items():
         role['_ax_role'] = name
         if 'harness2' in role:
@@ -245,7 +244,7 @@ def start_server(directory, model, *, parameters=None, tool_mode='configured', w
                            roles=roles, workflow_policy={**POLICY,
                                'max_concurrent': SETTINGS['workflow']['max_concurrent']})
     server.baseline_pool = pool
-    os.environ['AX_LOCAL_BASE_URL'] = f'http://{host}:{proxy.server_port}/v1'
+    os.environ['AX_LOCAL_BASE_URL'] = f'http://popot-api.internal:{proxy.server_port}/v1'
     policy = {**AX_CONFIG['delegation'], 'port': 0}
     configure_delegation(server, roles, policy, runners)
     a2a = start_a2a_server(server.delegation, host, 0)

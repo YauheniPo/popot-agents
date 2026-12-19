@@ -48,10 +48,14 @@ output = "reports/coverage.xml"
 directory = "reports/coverage-html"
 
 [tool.popot.build]
-AX_VERSION = "v0.3.1"
-AX_COMMIT = "e70162a34037c221fe6fadefd98308c05a4ad8f3"
-SUBSTRATE_COMMIT = "672533541dbfcd29084e4de2475267088bda3651"
-KO_VERSION = "v0.19.1"
+AX_VERSION = "v0.4.0"
+AX_COMMIT = "b3cb1cce3856b71025cc2212802bcd538ed865f2"
+# Upstream AX installer with Substrate 1.1 and the patched gVisor runtime.
+AX_INSTALLER_COMMIT = "049b56ea6337daa90395542ad668e4626d063abb"
+SUBSTRATE_COMMIT = "16a64bfcacc70d0c151d3a4be810fe87632f34a5"
+SUBSTRATE_VERSION = "v1.1.0"
+AX_SERVER_IMAGE = "ghcr.io/google/ax/ax-server@sha256:9f40596dac13bcaea1266d468070093a40ebddaff5086771fca9732ede6f7e31"
+AX_RUNNER_VOLUME_IMAGE = "ghcr.io/google/ax/ax-runner-volume@sha256:b9c3410f6a99bbf436b49af0912c84b00671c91f97a31d7356efc635343ed3ff"
 KUBECTL_VERSION = "v1.37.2"
 OMNIROUTE_VERSION = "3.8.51"
 HOLMES_VERSION = "0.43.0"

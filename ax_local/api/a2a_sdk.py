@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+from urllib.parse import urlsplit
 
 import uvicorn
 from google.protobuf.json_format import MessageToDict, ParseDict
@@ -240,7 +241,7 @@ class A2AServer:
             self.server_address = self.socket.getsockname()
             self.server_port = self.server_address[1]
             if port == 0:
-                service.base_url = f"http://{host}:{self.server_port}"
+                service.base_url = f"http://{urlsplit(service.base_url).hostname or host}:{self.server_port}"
             app = create_a2a_app(service)
             self.server = uvicorn.Server(uvicorn.Config(
                 app, log_config=None, access_log=False, log_level="warning", lifespan="off",

@@ -7,15 +7,15 @@ from ax_local.cluster.container_kubeconfig import rewrite_for_container
 class ContainerKubeconfigTests(unittest.TestCase):
     def test_rewrites_only_local_kind_endpoint_and_preserves_credentials(self):
         config = {
-            "current-context": "kind-popot-ax",
-            "contexts": [{"name": "kind-popot-ax", "context": {
-                "cluster": "kind-popot-ax", "user": "kind-popot-ax",
+            "current-context": "kind-popot-ax04",
+            "contexts": [{"name": "kind-popot-ax04", "context": {
+                "cluster": "kind-popot-ax04", "user": "kind-popot-ax04",
             }}],
-            "clusters": [{"name": "kind-popot-ax", "cluster": {
+            "clusters": [{"name": "kind-popot-ax04", "cluster": {
                 "server": "https://127.0.0.1:54931",
                 "certificate-authority-data": "encoded-ca",
             }}],
-            "users": [{"name": "kind-popot-ax", "user": {
+            "users": [{"name": "kind-popot-ax04", "user": {
                 "client-certificate-data": "encoded-cert",
                 "client-key-data": "encoded-key",
             }}],
@@ -24,7 +24,7 @@ class ContainerKubeconfigTests(unittest.TestCase):
         result = rewrite_for_container(config)
 
         self.assertEqual(result["clusters"][0]["cluster"]["server"],
-                         "https://popot-ax-control-plane:6443")
+                         "https://popot-ax04-control-plane:6443")
         self.assertEqual(result["clusters"][0]["cluster"]["tls-server-name"],
                          "127.0.0.1")
         self.assertEqual(result["users"], config["users"])
@@ -33,11 +33,11 @@ class ContainerKubeconfigTests(unittest.TestCase):
 
     def test_rejects_nonlocal_cluster_endpoint(self):
         config = {
-            "current-context": "kind-popot-ax",
-            "contexts": [{"name": "kind-popot-ax", "context": {
-                "cluster": "kind-popot-ax",
+            "current-context": "kind-popot-ax04",
+            "contexts": [{"name": "kind-popot-ax04", "context": {
+                "cluster": "kind-popot-ax04",
             }}],
-            "clusters": [{"name": "kind-popot-ax", "cluster": {
+            "clusters": [{"name": "kind-popot-ax04", "cluster": {
                 "server": "https://production.example:443",
             }}],
         }

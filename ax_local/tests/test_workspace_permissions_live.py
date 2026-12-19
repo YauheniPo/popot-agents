@@ -1,6 +1,5 @@
 """Opt-in workspace isolation and DATA-resume checks in a real AX sandbox."""
 
-import base64
 import json
 import os
 from pathlib import Path
@@ -11,8 +10,8 @@ from ax_local.api.ax_runner import AxAgentRunner
 
 
 class PermissionsRunner(AxAgentRunner):
-    def task_manifest(self, chat_id, role_config=None):
-        manifest = super().task_manifest(chat_id, role_config)
+    def worker_launch(self, chat_id, role_config=None):
+        manifest = super().worker_launch(chat_id, role_config)
         script = r'''
 import json, os, stat, subprocess, sys
 from pathlib import Path
@@ -23,9 +22,9 @@ from popot_agents.worker.mcp_client import discover_tools
 
 def answer(*args, **kwargs):
     info = os.stat('/workspace')
-    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (10001, 10001, 0o700)
+    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (10001, 0, 0o710)
     marker = Path('/workspace/permission-marker')
-    previous = marker.read_text() if marker.exists() else 'fresh'
+    previous = _file_action('read', {'path': marker.name}) if marker.exists() else 'fresh'
     _file_action('write', {'path': 'permission-marker', 'content': 'kept'})
     assert 'kept' in _file_action('read', {'path': 'permission-marker'})
     child = subprocess.run([sys.executable, '-c', """
@@ -84,24 +83,22 @@ for operation in (lambda: Path('/workspace/permission-marker').read_text(),
                                       'tools': ['recall']}}, timeout_seconds=10)
     assert 'mcp__memory__recall' in tools
     return json.dumps({'previous': previous, 'tool_uid': 10001, 'capabilities': 0,
-                       'workspace_mode': '0700', 'other_uid_denied': True,
+                       'workspace_mode': '0710', 'other_uid_denied': True,
                        'control_socket_protected': True, 'mcp': 'ok'})
 worker.run_session = answer
 main()
 '''
-        encoded = base64.b64encode(script.encode()).decode()
-        manifest['spec']['command'] = ['python', '-u', '-c',
-                                      'import base64; exec(base64.b64decode(' + repr(encoded) + '))']
+        manifest['command'] = ['python', '-u', '-c', script]
         return manifest
 
 
 @unittest.skipUnless(os.getenv('AX_TEST_WORKSPACE_PERMISSIONS_LIVE'),
-                     'requires local AX and the updated controller/worker image')
+                     'requires local AX and the worker image')
 class WorkspacePermissionsLiveTests(unittest.TestCase):
     def test_tool_access_is_private_and_survives_data_resume(self):
         image = os.getenv('AX_TEST_WORKER_IMAGE') or Path(
             os.environ['AX_LOCAL_WORKER_IMAGE_FILE']).read_text().strip()
-        runner = PermissionsRunner(image=image, model='unused', base_url='http://localhost:1/v1')
+        runner = PermissionsRunner(image=image, model='unused', base_url='http://unused.internal:1/v1')
         runner.snapshot_mode = 'data'
         chat = None
         try:
@@ -110,12 +107,12 @@ class WorkspacePermissionsLiveTests(unittest.TestCase):
             for previous in ('fresh', 'kept'):
                 result = json.loads(chat.send('check permissions')['answer'])
                 self.assertEqual(result, {'previous': previous, 'tool_uid': 10001,
-                                         'capabilities': 0, 'workspace_mode': '0700',
+                                         'capabilities': 0, 'workspace_mode': '0710',
                                          'other_uid_denied': True,
                                          'control_socket_protected': True, 'mcp': 'ok'})
                 chat.after_turn()
                 self.assertEqual(chat.status, 'suspended')
-            print('AX workspace 0700: file/MCP tools work; other UID and socket access denied; DATA resume passed')
+            print('AX workspace 0710: file/MCP tools work; other UID and socket access denied; DATA resume passed')
         finally:
             if chat:
                 chat.close()

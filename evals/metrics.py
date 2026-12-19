@@ -234,7 +234,7 @@ def _post(body):
     if not AX_CONFIG['context'].startswith('kind-'):
         raise ValueError('Eval monitoring requires the local kind cluster')
     env = dict(os.environ)
-    kubeconfig = Path(__file__).resolve().parents[1] / 'ax_local/.local/kubeconfig'
+    kubeconfig = Path(__file__).resolve().parents[1] / 'ax_local/.local/ax04/kubeconfig'
     if 'KUBECONFIG' not in env and kubeconfig.is_file():
         env['KUBECONFIG'] = str(kubeconfig)
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)

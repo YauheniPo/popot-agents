@@ -107,19 +107,6 @@ class UpScriptTests(unittest.TestCase):
             "import os\nfrom pathlib import Path\n"
             "with Path(os.environ['CALLS']).open('a') as f: f.write('worker-health\\n')\n"
             "raise SystemExit(int(os.environ.get('HEALTH_FAIL', '0')))\n")
-        (cluster / 'substrate_api.py').write_text(
-            "import os\nfrom pathlib import Path\n"
-            "with Path(os.environ['CALLS']).open('a') as f: f.write('substrate-api\\n')\n"
-            "raise SystemExit(int(os.environ.get('SUBSTRATE_API_FAIL', '0')))\n")
-        (cluster / 'gvisor_runtime.py').write_text(
-            "import os\nfrom pathlib import Path\n"
-            "with Path(os.environ['CALLS']).open('a') as f: f.write('gvisor-runtime\\n')\n"
-            "raise SystemExit(int(os.environ.get('GVISOR_FAIL', '0')))\n")
-        (cluster / "substrate_cleanup.py").write_text(
-            "import os, sys\nfrom pathlib import Path\n"
-            "assert sys.argv[1:] == ['--apply']\n"
-            "with Path(os.environ['CALLS']).open('a') as f: f.write('substrate-cleanup\\n')\n"
-            "raise SystemExit(int(os.environ.get('CLEANUP_FAIL', '0')))\n")
         (cluster / 'deployment_cleanup.py').write_text(
             "import os\nfrom pathlib import Path\n"
             "with Path(os.environ['CALLS']).open('a') as f: f.write('deployment-cleanup\\n')\n"
@@ -133,14 +120,10 @@ class UpScriptTests(unittest.TestCase):
             json.dumps({"context": "kind-popot-ax", "route_timeout_seconds": 330}), encoding="utf-8")
         (self.root / ".env").write_text("POPOT_DB_PASSWORD=test\n", encoding="utf-8")
         self.calls = self.root / "calls"
-        for name in ("bootstrap.sh", "rebuild-worker.sh"):
-            script = f"#!/usr/bin/env bash\nprintf '{name}\\n' >> \"$CALLS\"\n"
-            if name == 'rebuild-worker.sh':
-                script += 'python3 "$(dirname "$0")/cluster/resource_monitoring.py" install\n'
-            (self.ax / name).write_text(
-                script,
-                encoding="utf-8",
-            )
+        (self.ax / "bootstrap.sh").write_text(
+            'echo bootstrap.sh >> "$CALLS"\nmkdir -p "$(dirname "$0")/.local/ax04"\n'
+            'echo ready > "$(dirname "$0")/.local/ax04/kubeconfig-container"\n')
+        shutil.copyfile(SOURCE.parent / "rebuild-worker.sh", self.ax / "rebuild-worker.sh")
         fake_bin = self.root / "bin"
         fake_bin.mkdir()
         (fake_bin / 'python3').symlink_to(sys.executable)
@@ -152,6 +135,11 @@ class UpScriptTests(unittest.TestCase):
             "  exit 0\n"
             "fi\n"
             "printf 'docker %s\\n' \"$*\" >> \"$CALLS\"\n"
+            "if [[ $1 == build && -n ${BUILD_ERROR:-} ]]; then\n"
+            "  if [[ ${FAIL_ONCE:-} != 1 || $(grep -c '^docker build ' \"$CALLS\") == 1 ]]; then\n"
+            "    echo \"$BUILD_ERROR\" >&2; exit 17\n"
+            "  fi\n"
+            "fi\n"
             "if [[ -n ${OMNIROUTE_HASH_FILE:-} ]]; then printf '%s' \"${POPOT_OMNIROUTE_CONFIG_SHA256:-}\" > \"$OMNIROUTE_HASH_FILE\"; fi\n"
             "if [[ $1 == inspect ]]; then\n"
             "  if [[ ${DOCKER_STOPPED:-} == kind-registry && $4 == kind-registry ]]; then\n"
@@ -162,6 +150,12 @@ class UpScriptTests(unittest.TestCase):
             "fi\n",
             encoding="utf-8",
         )
+        with docker.open("a") as script:
+            script.write('if [[ $1 == image ]]; then echo "localhost:5001/popot-agent-ax@sha256:'
+                         + 'a' * 64 + '"; fi\n')
+        go = fake_bin / "go"
+        go.write_text("#!/usr/bin/env bash\necho arm64\n")
+        go.chmod(0o755)
         docker.chmod(0o755)
         kubectl = fake_bin / "kubectl"
         kubectl.write_text(
@@ -181,13 +175,13 @@ class UpScriptTests(unittest.TestCase):
                               text=True, capture_output=True, check=False)
 
     def prepare_local(self) -> None:
-        local = self.ax / ".local"
+        local = self.ax / ".local/ax04"
         (local / "bin").mkdir(parents=True)
         (local / "src/ax/.git").mkdir(parents=True)
         (local / "src/substrate/.git").mkdir(parents=True)
         for name in ("kubeconfig", "kubeconfig-container", "worker-image"):
             (local / name).write_text("ready\n", encoding="utf-8")
-        for name in ("ax", "ko"):
+        for name in ("ax", "kubectl-ate"):
             binary = local / "bin" / name
             binary.write_text("ready\n", encoding="utf-8")
             binary.chmod(0o755)
@@ -197,13 +191,11 @@ class UpScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
         self.assertEqual(calls[:2], ["phoenix-up", "bootstrap.sh"])
-        self.assertIn("substrate-cleanup", calls)
-        self.assertLess(calls.index("substrate-cleanup"), calls.index("worker-health"))
-        self.assertLess(calls.index('worker-health'), calls.index('memory-up'))
-        self.assertEqual(calls[-5:-3], ['memory-up', 'docker volume create popot-workflow-cards'])
+        self.assertLess(calls.index('memory-up'), calls.index('worker-health'))
+        self.assertLess(calls.index('worker-health'), next(i for i, call in enumerate(calls) if call.startswith('docker build')))
         self.assertIn("compose --env-file", calls[-3])
-        self.assertIn("up --build -d --wait --wait-timeout 300 mcp-server", calls[-3])
-        self.assertEqual(calls[-2:], ['deployment-cleanup', 'resource-monitoring'])
+        self.assertIn("up --build --force-recreate -d --wait --wait-timeout 300 api mcp-server", calls[-3])
+        self.assertEqual(calls[-2:], ['resource-monitoring', 'deployment-cleanup'])
         self.assertTrue(any("--kubeconfig=" in call and "--context=kind-popot-ax" in call
                             for call in calls if call.startswith("kubectl ")))
 
@@ -307,23 +299,8 @@ class UpScriptTests(unittest.TestCase):
         result = self.run_up()
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(calls[-3:], ["rebuild-worker.sh", 'resource-monitoring', 'deployment-cleanup'])
-        self.assertIn("substrate-cleanup", calls)
+        self.assertEqual(calls[-2:], ["resource-monitoring", "deployment-cleanup"])
         self.assertNotIn("bootstrap.sh", calls)
-
-    def test_cleanup_failure_prevents_api_start_on_fresh_and_repeat_run(self):
-        self.env["CLEANUP_FAIL"] = "1"
-        for prepared in (False, True):
-            with self.subTest(prepared=prepared):
-                if prepared:
-                    self.prepare_local()
-                    self.calls.write_text("")
-                result = self.run_up()
-                self.assertNotEqual(result.returncode, 0)
-                calls = self.calls.read_text()
-                self.assertIn("substrate-cleanup", calls)
-                self.assertNotIn("compose", calls)
-                self.assertNotIn("rebuild-worker.sh", calls)
 
     def test_repeat_run_starts_stopped_local_registry(self) -> None:
         self.prepare_local()
@@ -332,38 +309,48 @@ class UpScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
         self.assertIn("docker start kind-registry", calls)
-        self.assertEqual(calls[-3:], ["rebuild-worker.sh", 'resource-monitoring', 'deployment-cleanup'])
+        self.assertEqual(calls[-2:], ["resource-monitoring", "deployment-cleanup"])
+
+    def test_worker_build_retries_only_registry_dns_failures(self):
+        self.prepare_local()
+        sleep = self.root / 'bin' / 'sleep'
+        sleep.write_text('#!/usr/bin/env bash\necho "wait $1" >> "$CALLS"\n')
+        sleep.chmod(0o755)
+        dns_error = ('ERROR: failed to solve: failed to resolve source metadata for '
+                     'docker.io/library/golang:1.27.3-bookworm: dial tcp: '
+                     'lookup registry-1.docker.io: no such host')
+        for error, once, attempts, code in (
+            (dns_error, '1', 2, 0),
+            (dns_error.replace('no such host', 'i/o timeout'), '1', 2, 0),
+            (dns_error, '0', 3, 17),
+            ('failed to resolve source metadata for docker.io/library/golang: unauthorized', '0', 1, 17),
+            ('RUN npm ci: lookup registry.npmjs.org: no such host', '0', 1, 17),
+        ):
+            with self.subTest(error=error, once=once):
+                self.calls.write_text('')
+                self.env.update(BUILD_ERROR=error, FAIL_ONCE=once)
+                result = self.run_up()
+                calls = self.calls.read_text().splitlines()
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(sum(c.startswith('docker build ') for c in calls), attempts)
+                self.assertEqual([c for c in calls if c.startswith('wait ')], ['wait 5', 'wait 10'][:attempts - 1])
+                self.assertEqual(calls.count('memory-up'), 1)
+                self.assertEqual(sum(c.startswith('docker push ') for c in calls), int(code == 0))
+                self.assertEqual(calls.count('resource-monitoring'), int(code == 0))
 
     def test_rebuild_checks_workers_before_starting_api(self):
         self.prepare_local()
-        shutil.copyfile(SOURCE.parent / "rebuild-worker.sh", self.ax / "rebuild-worker.sh")
-        (self.ax / "cluster/controller_tools.sh").write_text("exit 0\n")
-        fake_bin = self.root / "bin"
-        go = fake_bin / "go"
-        go.write_text("#!/usr/bin/env bash\necho arm64\n")
-        go.chmod(0o755)
-        with (fake_bin / "docker").open("a") as f:
-            f.write('if [[ $1 == image ]]; then echo "localhost:5001/popot-agent-ax@sha256:'
-                    + 'a' * 64 + '"; fi\n')
         result = self.run_up()
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text().splitlines()
         self.assertIn("worker-health", calls)
-        self.assertLess(calls.index('gvisor-runtime'), calls.index('worker-health'))
-        self.assertLess(calls.index('worker-health'), calls.index('substrate-api'))
-        self.assertLess(calls.index('substrate-api'), next(i for i, call in enumerate(calls) if call.startswith('docker build')))
+        self.assertLess(calls.index('worker-health'), next(i for i, call in enumerate(calls) if call.startswith('docker build')))
         self.assertIn("up --build --force-recreate -d --wait --wait-timeout 300 api mcp-server", calls[-3])
         self.assertIn('compose.omniroute.yaml --profile omniroute', calls[-3])
         self.assertEqual(calls.count('resource-monitoring'), 1)
         self.assertEqual(calls[-2:], ['resource-monitoring', 'deployment-cleanup'])
         self.calls.write_text('')
-        self.env['SUBSTRATE_API_FAIL'] = '1'
-        result = subprocess.run(['bash', str(self.ax / 'rebuild-worker.sh')], env=self.env,
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines(), ['gvisor-runtime', 'worker-health', 'substrate-api'])
-        self.env.pop('SUBSTRATE_API_FAIL')
-        self.calls.write_text("")
         self.env["MONITORING_FAIL"] = "1"
         result = subprocess.run(["bash", str(self.ax / "rebuild-worker.sh")], env=self.env,
                                 capture_output=True, text=True)
@@ -375,14 +362,7 @@ class UpScriptTests(unittest.TestCase):
         result = subprocess.run(["bash", str(self.ax / "rebuild-worker.sh")], env=self.env,
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines(), ['gvisor-runtime', "worker-health"])
-        self.env.pop('HEALTH_FAIL')
-        self.calls.write_text('')
-        self.env['GVISOR_FAIL'] = '1'
-        result = subprocess.run(['bash', str(self.ax / 'rebuild-worker.sh')], env=self.env,
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines(), ['gvisor-runtime'])
+        self.assertEqual(self.calls.read_text().splitlines()[-1], "worker-health")
 
     def test_cleanup_failure_is_visible_as_failed_up(self):
         self.prepare_local()

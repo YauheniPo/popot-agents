@@ -1,6 +1,5 @@
 """Prepare AX's durable workspace for the unprivileged tool user, then serve chat."""
 
-import json
 import os
 import socket
 import stat
@@ -10,19 +9,6 @@ from popot_agents.worker.session_worker import SOCKET_PATH, serve
 from .delegation import make_tools
 from .project_tools import make_tools as make_project_tools
 from .process_metrics import ProcessMetrics
-
-
-def load_capabilities() -> None:
-    value = os.environ.pop('AX_CAPABILITIES_JSON', None)
-    if value is None:
-        return
-    capabilities = json.loads(value)
-    if not isinstance(capabilities, dict) or any(
-            not key.startswith(('AX_DELEGATION_', 'AX_HARNESS2_', 'HARNESS2_',
-                                'POPOT_RESOURCE_METRICS_'))
-            or not isinstance(item, str) for key, item in capabilities.items()):
-        raise ValueError('Invalid AX capability environment')
-    os.environ.update(capabilities)
 
 
 def prepare_socket(path: str) -> None:
@@ -48,20 +34,26 @@ def prepare_directory(path: str, *, tool_user: bool) -> None:
     original = os.lstat(path)
     if not stat.S_ISDIR(original.st_mode):
         raise OSError(errno.ELOOP, 'Expected a directory without symlinks', path)
+    # The fixed AX mount is owned by UID 1000 on every restore. The
+    # supervisor can chown it, but lacks CAP_DAC_OVERRIDE and CAP_FOWNER.
+    if path == "/workspace":
+        os.chown(path, 0, 0, follow_symlinks=False)
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino):
             raise OSError(errno.ESTALE, 'Directory changed while opening', path)
-        os.fchmod(descriptor, 0o700)
+        workspace = path == "/workspace" and tool_user
+        # AX starts control commands in /workspace. Allow the supervisor
+        # group to traverse it without granting access to unrelated UIDs.
+        os.fchmod(descriptor, 0o710 if workspace else 0o700)
         if tool_user:
-            os.fchown(descriptor, 10001, 10001)
+            os.fchown(descriptor, 10001, 0 if workspace else 10001)
     finally:
         os.close(descriptor)
 
 
 def main() -> None:
-    load_capabilities()
     os.makedirs("/workspace", mode=0o700, exist_ok=True)
     if os.geteuid() == 0:
         # Substrate creates the private overlay root as 0700. UID 10001 needs

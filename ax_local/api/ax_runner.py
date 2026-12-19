@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 from contextlib import nullcontext
 import json
@@ -10,14 +9,13 @@ import os
 import re
 import selectors
 import signal
-import socket
 import subprocess
 import sys
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError
 from popot_agents.role_env import selected_role_env
@@ -110,18 +108,31 @@ class AxAgentRunner:
             raise self._command_error(args[0], result)
         return result
 
-    @staticmethod
-    def workspace_manifest() -> dict:
+    def gateway_manifest(self, role_config: dict | None = None) -> dict:
+        internet = (role_config or {}).get('permissions', {}).get('internet') is True
+        proxy = urlsplit(self.base_url)
+        ports = [proxy.port or 80]
+        if self.delegation:
+            ports.append(urlsplit(self.delegation.base_url).port)
+        rules = [
+            {"http": {"hostnames": [proxy.hostname], "ports": {"numbers": ports}}},
+            {"http": {"hostnames": ["popot-cognee.internal"], "ports": {"numbers": [8000]}}},
+            {"http": {"hostnames": ["opentelemetry-collector.otel-system.svc.cluster.local"],
+                      "ports": {"numbers": [4318]}}},
+        ]
+        if internet:
+            rules.extend([
+                {"http": {"hostnames": ["host.docker.internal"], "ports": {"numbers": [6006, 8065]}}},
+                {"tlsPassthrough": {"ports": {"numbers": [443]}, "hostnames": AX_CONFIG['https_hosts']}},
+            ])
+        name = "popot-tools" if internet else "popot-local"
         return {
-            "apiVersion": "ax.io/v1alpha1", "kind": "Workspace",
-            "metadata": {"name": AX_CONFIG["workspace_name"],
-                         "atespace": AX_CONFIG["atespace"]},
-            "spec": {},
+            "apiVersion": "ax.io/v1alpha1", "kind": "Gateway",
+            "metadata": {"name": name, "atespace": AX_CONFIG["atespace"]},
+            "spec": {"egress": rules},
         }
 
-    def task_manifest(self, chat_id: str, role_config: dict | None = None) -> dict:
-        if not re.fullmatch(SESSION_ID_RE, chat_id):
-            raise ValueError("invalid session ID")
+    def worker_launch(self, chat_id: str, role_config: dict | None = None) -> dict:
         role_config = role_config or {}
         if self.tool_mode is False and not role_config.get('_ax_harness2_probe'):
             role_config = {**role_config, 'tools': expand_local_tools(role_config)}
@@ -145,7 +156,7 @@ class AxAgentRunner:
             "HARNESS_CHAT_ID": chat_id,
             "HARNESS_SOCKET_PATH": "/run/popot/chat.sock",
             "POPOT_SESSION_SNAPSHOT": self.snapshot_mode,
-            "POPOT_RESOURCE_METRICS_URL": "http://opentelemetry-collector.otel-system.svc:4318/v1/metrics",
+            "POPOT_RESOURCE_METRICS_URL": "http://opentelemetry-collector.otel-system.svc.cluster.local:4318/v1/metrics",
             "POPOT_RESOURCE_METRICS_TASK": f"popot-chat-{chat_id}",
             "POPOT_RESOURCE_METRICS_ROLE": role_config.get("_ax_role") or "unassigned",
             "POPOT_RESOURCE_METRICS_AGENT": role_config.get("agent") or "unassigned",
@@ -180,45 +191,33 @@ class AxAgentRunner:
             names = [name for name in role_config.get("env_names", [])
                      if name in RUNTIME["role_env_names"]]
             env.update(selected_role_env(names))
-            # Docker DNS names are not available inside AX's Substrate sandbox.
-            # Cognee also joins kind; resolve its kind-network address in the API.
-            if 'COGNEE_API_URL' in env:
-                memory_url = urlsplit(env['COGNEE_API_URL'])
-                if memory_url.hostname == 'cognee':
-                    try:
-                        memory_host = socket.gethostbyname('cognee')
-                    except socket.gaierror:
-                        # Memory is optional. Its tools will report the outage;
-                        # a stopped memory service must not block the main task.
-                        pass
-                    else:
-                        env['COGNEE_API_URL'] = urlunsplit(memory_url._replace(
-                            netloc=f"{memory_host}:{memory_url.port or 8000}"))
             env["HARNESS_TOOL_ENV_NAMES_JSON"] = json.dumps(names)
             if role_config.get('_ax_harness2_probe') and 'github' in role_config.get('mcpServers', {}):
                 env['AX_HARNESS2_GITHUB_TOKEN'] = os.environ['GITHUB_PERSONAL_ACCESS_TOKEN']
         except ValueError as exc:
             raise AgentConfigurationError(str(exc)) from exc
-        # Substrate permits at most 32 env entries. Restore internal capabilities
-        # in the entrypoint, keeping role/tool credentials under their own names.
-        capabilities = {key: value for key, value in env.items()
-                        if key.startswith(('AX_DELEGATION_', 'AX_HARNESS2_', 'HARNESS2_',
-                                           'POPOT_RESOURCE_METRICS_'))}
-        for key in capabilities:
-            del env[key]
-        if capabilities:
-            env['AX_CAPABILITIES_JSON'] = json.dumps(capabilities)
+        return {"command": ["python", "-u", "-m", "ax_local.worker.entrypoint"], "env": env}
+
+    def task_manifest(self, chat_id: str, role_config: dict | None = None) -> dict:
+        if not re.fullmatch(SESSION_ID_RE, chat_id):
+            raise ValueError("invalid session ID")
+        # AX exposes spec to the guest metadata API. Keep grants and role
+        # credentials out of it and deliver them only to the private chat.
         return {
             "apiVersion": "ax.io/v1alpha1", "kind": "Task",
             "metadata": {"name": f"popot-chat-{chat_id}",
                          "atespace": AX_CONFIG["atespace"]},
             "spec": {
-                "image": self.image,
-                "command": ["python", "-u", "-m", "ax_local.worker.entrypoint"],
-                "env": [{"name": key, "value": value} for key, value in env.items()],
-                "resources": AX_CONFIG["task_resources"],
-                "workspaces": [{"name": AX_CONFIG["workspace_name"],
-                                "path": "/workspace"}],
+                "sessionId": chat_id,
+                "profile": {"image": self.image, "resources": AX_CONFIG["task_resources"]},
+                "gateway": {"name": self.gateway_manifest(role_config)["metadata"]["name"]},
+                # AX restores the mount as UID 1000. Allow SSH to enter it
+                # before the supervisor takes ownership and locks it down.
+                "commands": ["chmod", "0711", "/workspace"],
+                "env": [
+                    {"name": "HARNESS_SOCKET_PATH", "value": "/run/popot/chat.sock"},
+                    {"name": "HARNESS_TURN_TIMEOUT_SECONDS", "value": str(RUNTIME["timeouts"]["max_turn_seconds"])},
+                ],
                 "debug": AX_CONFIG["task_debug"],
             },
         }
@@ -246,7 +245,8 @@ class AxAgentRunner:
                     {'action': 'recover', 'request_id': request_id} if recovering else payload,
                     remaining, on_progress=on_progress)
             except AxCommandError as exc:
-                recovering, attempt = self._transport_retry(
+                recovering = True
+                attempt = self._transport_retry(
                     exc, deadline, timeout, attempt, on_progress)
                 continue
             if attempt and not result.get('error') and on_progress:
@@ -254,10 +254,9 @@ class AxAgentRunner:
             return result
 
     def _transport_retry(self, exc, deadline, timeout, attempt, on_progress):
-        """Back off after an Unavailable transport error; return (recovering, attempt)."""
+        """Back off after an Unavailable transport error; return the attempt number."""
         if 'rpc error: code = Unavailable' not in exc.diagnostic.get('stderr', ''):
             raise exc
-        recovering = not getattr(exc, 'request_not_sent', False)
         attempt += 1
         if on_progress:
             on_progress(format_progress('worker_reconnecting', attempt=attempt,
@@ -266,37 +265,18 @@ class AxAgentRunner:
         if remaining <= 0:
             raise subprocess.TimeoutExpired(['ax', 'ssh'], timeout) from exc
         time.sleep(min(2, .5 * attempt, remaining))
-        return recovering, attempt
+        return attempt
 
     def _remote_payload(self, task_name: str, payload: dict, timeout: int = 60, *, on_progress=None) -> dict:
-        raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        if len(raw) + 1 > RUNTIME['limits']['socket_message_bytes']:
+        data = json.dumps(payload, ensure_ascii=False) + '\n'
+        if len(data.encode('utf-8')) > RUNTIME['limits']['socket_message_bytes']:
             raise AgentRunError('AX request is too large')
-        encoded = base64.urlsafe_b64encode(raw).decode('ascii')
-        if len(encoded) <= 48000:
-            return self._remote_command(task_name, encoded, timeout=timeout, on_progress=on_progress)
-        deadline = time.monotonic() + timeout
+        return self._remote_command(task_name, data, timeout=timeout, on_progress=on_progress)
 
-        def remaining():
-            budget = deadline - time.monotonic()
-            if budget <= 0:
-                raise subprocess.TimeoutExpired(['ax', 'ssh'], timeout)
-            return budget
-
-        request_id = payload.get('request_id') or uuid.uuid4().hex
-        try:
-            for offset in range(0, len(encoded), 48000):
-                self._remote_command(task_name, "--chunk", request_id,
-                                     str(offset), encoded[offset:offset + 48000], timeout=remaining())
-        except AxCommandError as exc:
-            exc.request_not_sent = True  # --consume was never invoked.
-            raise
-        return self._remote_command(task_name, "--consume", request_id, timeout=remaining(), on_progress=on_progress)
-
-    def _remote_command(self, task_name: str, *arguments: str, timeout: int, on_progress=None) -> dict:
-        args = ("ssh", task_name, "--", "python", "/app/ax_local/worker/remote_client.py", *arguments)
-        result = (self._stream_command(args, timeout, on_progress) if on_progress
-                  else self._run(*args, timeout=timeout))
+    def _remote_command(self, task_name: str, data: str, *, timeout: float, on_progress=None) -> dict:
+        args = ("ssh", task_name, "--", "python", "/app/ax_local/worker/remote_client.py")
+        result = (self._stream_command(args, timeout, on_progress, data) if on_progress
+                  else self._run(*args, input=data, timeout=timeout))
         for line in reversed(result.stdout.splitlines()):
             if line.startswith(RESPONSE_PREFIX):
                 try:
@@ -307,11 +287,11 @@ class AxAgentRunner:
                     return answer
         raise AgentRunError("AX worker returned no response")
 
-    def _stream_command(self, args, timeout, on_progress):
+    def _stream_command(self, args, timeout, on_progress, data):
         """Drain both CLI pipes with a wall-clock deadline and bounded buffers."""
         command = ['ax', f'--context={self.context}', f'--atespace={AX_CONFIG["atespace"]}', *args]
         try:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, start_new_session=True)
         except FileNotFoundError as exc:
             raise AgentConfigurationError('AX CLI is not installed') from exc
@@ -320,6 +300,8 @@ class AxAgentRunner:
         line_limit = RUNTIME['limits']['socket_message_bytes']
         try:
             with selectors.DefaultSelector() as selector:
+                request = memoryview(data.encode('utf-8'))
+                selector.register(process.stdin, selectors.EVENT_WRITE, 'in')
                 selector.register(process.stdout, selectors.EVENT_READ, 'out')
                 selector.register(process.stderr, selectors.EVENT_READ, 'err')
                 while selector.get_map():
@@ -329,6 +311,17 @@ class AxAgentRunner:
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(['ax', 'ssh'], timeout)
                     for key, _ in selector.select(min(remaining, .2)):
+                        if key.data == 'in':
+                            try:
+                                sent = os.write(process.stdin.fileno(), request[:4096])
+                                request = request[sent:]
+                            except BrokenPipeError:
+                                # Drain stderr and collect the CLI failure below.
+                                request = b''
+                            if not request:
+                                selector.unregister(process.stdin)
+                                process.stdin.close()
+                            continue
                         chunk = os.read(key.fileobj.fileno(), 65536)
                         if not chunk:
                             selector.unregister(key.fileobj)
@@ -366,6 +359,7 @@ class AxAgentRunner:
                 except ProcessLookupError:
                     pass
                 process.wait(timeout=3)
+            process.stdin.close()
             process.stdout.close()
             process.stderr.close()
 
@@ -378,7 +372,7 @@ class AxAgentRunner:
         reason = None
         in_conditions = False
         for line in result.stdout.splitlines():
-            if line.startswith("Phase:"):
+            if line.startswith("State:"):
                 candidate = line.partition(":")[2].strip()
                 if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", candidate):
                     phase = candidate
@@ -390,21 +384,6 @@ class AxAgentRunner:
                         and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", fields[2]):
                     reason = fields[2]
         return phase, reason
-
-    def _capacity_unavailable(self, task_name, timeout):
-        result = self._run('describe', 'task', task_name, timeout=timeout, allow_failure=True)
-        if result.returncode:
-            return False
-        conditions = False
-        for line in result.stdout.splitlines():
-            if line == 'Conditions:':
-                conditions = True
-            elif conditions:
-                fields = line.split(maxsplit=3)
-                if len(fields) == 4 and fields[:3] == ['Ready', 'False', 'ActorResumeFailed']:
-                    return ('code = ResourceExhausted' in fields[3]
-                            and 'no free workers available' in fields[3])
-        return False
 
     def _reject_ungranted_delegation(self, chat_id: str, role_config: dict | None) -> None:
         if (role_config or {}).get('_ax_delegation') and self.delegation \
@@ -486,7 +465,7 @@ class AxAgentRunner:
                 raise AgentRunError(
                     f"Timed out deleting previous AX task {task_name} after {exc.timeout:g}s; "
                     "session restart blocked before worker startup. "
-                    "Check AX task status and ax-controller logs for cleanup errors."
+                    "Check AX task status and ax-server logs for cleanup errors."
                 ) from None
             except (AgentRunError, AgentConfigurationError, OSError):
                 self._defer_cleanup(task_name, lease)
@@ -495,16 +474,23 @@ class AxAgentRunner:
                       (role_config or {}).get("timeout_seconds",
                                               RUNTIME["timeouts"]["turn_seconds"]),
                       slot_token=lease,
+                      launch=self.worker_launch(chat_id, role_config),
                       repository_bundle=(role_config or {}).get('_ax_delegation', {}).get('repository_bundle'))
         try:
-            self._run("apply", "-f", "-", input=json.dumps(self.workspace_manifest()),
+            self._run("apply", "-f", "-", input=json.dumps(self.gateway_manifest(role_config)),
                       timeout=remaining(AX_CONFIG["cli_timeout_seconds"]))
             self._run("apply", "-f", "-", input=json.dumps(self.task_manifest(chat_id, role_config)),
                       timeout=remaining(AX_CONFIG["cli_timeout_seconds"]))
+            self._start_worker(chat, remaining)
             return self._wait_for_chat(chat, remaining, deadline)
         except Exception:
             chat.close()
             raise
+
+    def _start_worker(self, chat, remaining):
+        self._run("resume", "task", chat.container_name, timeout=remaining(AX_CONFIG["startup_timeout_seconds"]))
+        self._run("ssh", chat.container_name, "--", "python", "-I", "/app/ax_local/worker/start.py",
+                  input=json.dumps(chat.launch), timeout=remaining(AX_CONFIG["cli_timeout_seconds"]))
 
     def _wait_for_chat(self, chat: AxChat, remaining, outer_deadline: float | None,
                        *, resuming: bool = False) -> AxChat:
@@ -515,7 +501,6 @@ class AxAgentRunner:
         last_phase = None
         last_reason = None
         last_report = None
-        capacity_retry_at, capacity_attempt = 0, 0
         while True:
             try:
                 if chat.is_alive(timeout_seconds=remaining(AX_CONFIG["probe_timeout_seconds"])):
@@ -534,24 +519,7 @@ class AxAgentRunner:
                 last_report = report
             if phase:
                 last_phase, last_reason = phase, reason
-            if phase == 'Failed' and reason == 'ActorResumeFailed':
-                if time.monotonic() >= deadline:
-                    break
-                if self._capacity_unavailable(task_name, remaining(min(
-                        AX_CONFIG['probe_timeout_seconds'], deadline-time.monotonic()))):
-                    now = time.monotonic()
-                    if now >= deadline:
-                        break
-                    if now >= capacity_retry_at:
-                        # Resume was rejected before allocation; no agent message
-                        # has been submitted, so retry the same Task and deadline.
-                        self._run('resume', 'task', task_name, timeout=remaining(min(
-                            AX_CONFIG['cli_timeout_seconds'], deadline-now)))
-                        capacity_attempt += 1
-                        capacity_retry_at = now + 1
-                        emit_progress('worker_capacity_wait', task=task_name, attempt=capacity_attempt)
-                    phase = 'Pending'
-            if phase in {"Failed", "Completed", "Terminating"}:
+            if phase in {"Crashed", "Deleting", "Terminating"}:
                 if not resuming:
                     chat.close()
                 detail = f"AX task entered {phase} before chat worker became ready"
@@ -561,11 +529,6 @@ class AxAgentRunner:
                 failure.diagnostic = {'task': task_name, 'phase': phase, 'reason': reason,
                                       'probe': chat.probe_issue, 'operation': 'wait_for_chat'}
                 raise failure
-            if resuming and self.snapshot_mode == 'full' and phase == "Running" \
-                    and chat.probe_issue == "AX chat socket unavailable":
-                # A full checkpoint already contains the listening socket. If
-                # SSH works but that socket is gone, the restored child exited.
-                raise AgentRunError("AX resumed task lost its chat process")
             if time.monotonic() >= deadline:
                 break
             try:
@@ -659,10 +622,10 @@ class AxAgentRunner:
     def _retry_suspension(self, chat):
         if chat._suspend_pending and not chat.closed:
             limit = AX_CONFIG['delete_timeout_seconds']
-            phase, reason = self.task_status(chat.container_name, timeout=limit)
+            phase, _ = self.task_status(chat.container_name, timeout=limit)
             if phase == 'Suspended':
                 chat._mark_suspended()
-            elif chat._can_retry_suspend(phase, reason):
+            elif phase == 'Running':
                 self._run('suspend', 'task', chat.container_name, timeout=limit)
             if chat._suspend_pending:
                 return
@@ -716,6 +679,7 @@ class AxChat:
     awaiting_user_input: bool = False
     _checkpoint: dict[str, object] = field(default_factory=dict, repr=False)
     repository_bundle: dict | None = field(default=None, repr=False)
+    launch: dict = field(default_factory=dict, repr=False)
 
     @property
     def idle_timeout_seconds(self) -> int:
@@ -757,7 +721,7 @@ class AxChat:
                               f"snapshot={self.runner.snapshot_mode} elapsed_seconds={elapsed}",
                               file=sys.stderr, flush=True)
                         return
-                    if phase in {"Failed", "Completed", "Terminating"}:
+                    if phase in {"Crashed", "Deleting", "Terminating"}:
                         raise AgentRunError("AX task could not suspend")
                     time.sleep(min(AX_CONFIG["startup_probe_interval_seconds"],
                                    max(0, deadline - time.monotonic())))
@@ -780,11 +744,6 @@ class AxChat:
         if self.runner.worker_pool is not None:
             self.runner.worker_pool.release(self.container_name)
 
-    @staticmethod
-    def _can_retry_suspend(phase, reason):
-        return phase == 'Running' or (phase == 'Failed' and reason in {
-            'ActorSuspendFailed', 'AtespaceCreationFailed'})
-
     def _confirm_suspended(self, remaining) -> None:
         """Finish an uncertain suspend before changing AX's desired state."""
         retry_at, retry_delay = 0, 1
@@ -804,10 +763,10 @@ class AxChat:
             if phase == 'Suspended':
                 self._suspend_pending = False
                 return
-            if self._can_retry_suspend(phase, reason):
+            if phase == 'Running':
                 if time.monotonic() >= retry_at:
                     retry_at, retry_delay = self._retry_suspend(budget, diagnostic, retry_delay)
-            elif phase in {'Failed', 'Completed', 'Terminating'}:
+            elif phase in {'Crashed', 'Deleting', 'Terminating'}:
                 raise self._suspension_failure(diagnostic)
             time.sleep(budget(AX_CONFIG['startup_probe_interval_seconds']))
 
@@ -865,17 +824,15 @@ class AxChat:
                     operation = 'acquire_worker'
                     self.runner.worker_pool.acquire(self.container_name, deadline=deadline)
                 operation = 'resume_task'
-                self.runner._run("resume", "task", self.container_name,
-                                 timeout=remaining(AX_CONFIG["cli_timeout_seconds"]))
+                self.runner._start_worker(self, remaining)
                 self.suspended = False
                 operation = 'wait_for_chat'
                 self.runner._wait_for_chat(self, remaining, deadline, resuming=True)
-                if self.runner.snapshot_mode == 'data':
-                    # DATA restores the actor's workspace and boots a new chat
-                    # process. Replay only the committed dialogue, never a turn.
-                    operation = 'restore_history'
-                    self.restore(self._messages, timeout_seconds=remaining(
-                        AX_CONFIG['restore_timeout_seconds']))
+                # DATA restores the actor's workspace and boots a new chat
+                # process. Replay only the committed dialogue, never a turn.
+                operation = 'restore_history'
+                self.restore(self._messages, timeout_seconds=remaining(
+                    AX_CONFIG['restore_timeout_seconds']))
                 self._snapshot_issue = None
                 elapsed = round(time.monotonic() - started, 3)
                 emit_progress('snapshot_restored', mode=self.runner.snapshot_mode,
@@ -1033,11 +990,10 @@ class AxChat:
         if (run and run.persistent and self._checkpoint.get('network_pause')
                 and result.get('outcome', {}).get('reason') == 'waiting_for_network'):
             return {'network_pause': self._checkpoint['network_pause'].get('service', True)}
-        if self.runner.snapshot_mode == 'data':
-            self._messages = self._messages + [
-                {'role': 'user', 'content': message.strip()},
-                {'role': 'assistant', 'content': result['answer']},
-            ]
+        self._messages = self._messages + [
+            {'role': 'user', 'content': message.strip()},
+            {'role': 'assistant', 'content': result['answer']},
+        ]
         return {key: result[key] for key in ('answer', 'outcome', 'interventionIds') if key in result}
 
     def close(self) -> None:
@@ -1057,5 +1013,5 @@ class AxChat:
     def _report_cleanup_failure(self, reason: str) -> None:
         # CLI output and exception strings can include environment or command data.
         print(f"AX task cleanup not confirmed: task={self.container_name} reason={reason}; "
-              "check AX task status and ax-controller logs",
+              "check AX task status and ax-server logs",
               file=sys.stderr, flush=True)

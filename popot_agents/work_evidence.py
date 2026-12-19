@@ -1160,13 +1160,27 @@ def observe_tool_result(name, arguments, output, call_id):
         states = {k: criteria.get(k, {}).get('state') for k in sorted(required | criteria.keys())}
         passed = data.get('current') is True and data.get('ready') is True and all(
             v == 'passed' or (k == 'ci' and scope == 'none' and v == 'not_configured') for k, v in states.items())
+        lifecycle = (criteria.get('mergeable') or {}).get('value')
+        closed = isinstance(lifecycle, dict) and lifecycle.get('state') == 'closed'
+        lifecycle_fields = {}
+        if closed:
+            pr_state = 'merged' if lifecycle.get('merged') is True else 'closed'
+            lifecycle_fields['pullRequestState'] = pr_state
+            # A merged PR is never a candidate for another merge or publication.
+            # Verify its quality criteria separately, retaining unknown and missing checks.
+            states.pop('mergeable')
+            if pr_state == 'merged' and data.get('current') is True and all(v == 'passed' for v in states.values()):
+                lifecycle_fields['mergedChecksPassed'] = True
         summary = _readiness_summary(criteria, states)
+        if closed:
+            summary = f'PR {pr_state}, {summary}'[:320]
         return {'callId': str(call_id)[:128], 'tool': name, 'kind': name, 'source': 'tool_result',
                 'status': 'passed' if passed else 'failed', 'observedAt': datetime.now(timezone.utc).isoformat(),
                 'outputSha256': hashlib.sha256(output.encode()).hexdigest(), 'revision': data['revision'].lower(),
                 'repository': data['repository'].lower(), 'pullRequest': data['pull_request'],
                 'coverageScope': scope, 'minimumCoverage': data['minimum_coverage'],
                 'issuesChecked': security <= criteria.keys(),
+                **lifecycle_fields,
                 **({'revisionSource': 'pr_assessment'} if data.get('current') is True else {}),
                 'summary': summary}
     if name == 'bash':
@@ -1348,6 +1362,10 @@ def evidence_event(message):
     if value.get('revisionSource') in {'pr_head', 'repository_content', 'pr_assessment', 'pr_checks'}:
         result['revisionSource'] = value['revisionSource']
     if result['kind'] == 'pr_readiness' and result['tool'] == 'pr_readiness':
+        if value.get('pullRequestState') in ('merged', 'closed'):
+            result['pullRequestState'] = value['pullRequestState']
+            if value['pullRequestState'] == 'merged' and value.get('mergedChecksPassed') is True:
+                result['mergedChecksPassed'] = True
         if value.get('coverageScope') in ('none', 'project', 'patch') and type(value.get('minimumCoverage')) in (int, float):
             result.update(coverageScope=value['coverageScope'], minimumCoverage=value['minimumCoverage'],
                           issuesChecked=value.get('issuesChecked') is True)

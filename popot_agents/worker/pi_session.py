@@ -734,6 +734,9 @@ class PiSession:
             return turn_result.partial_answer(self)
         if offline := self.refresh_publication():
             return turn_result.wait_for_network(self, round_number, offline)
+        self.include_interventions()
+        if stopped := turn_result.closed_pr_repair(self):
+            return stopped
         # Leave a useful model-call window, including on short resumed turns.
         remaining = self.remaining_or_none()
         if remaining is None:
@@ -786,6 +789,7 @@ class PiSession:
                     self.model_failure = str(exc)
                     progress.trace_event('model_final_fallback', round=round_number, reason=self.model_failure)
                 self.forced_final = True
+                self.include_interventions()
                 result = yield from turn_request.completion(self, round_number, True, plan_roles, plan_limit)
         except _NetworkOffline:
             return turn_result.wait_for_network(self, round_number)

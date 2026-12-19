@@ -34,8 +34,8 @@ class ContinuationRunner(AxAgentRunner):
             print('Deterministic fixture error:', result['error'], flush=True)
         return result
 
-    def task_manifest(self, chat_id, role_config=None):
-        manifest = super().task_manifest(chat_id, role_config)
+    def worker_launch(self, chat_id, role_config=None):
+        manifest = super().worker_launch(chat_id, role_config)
         script = '''
 import io, json
 from popot_agents.worker import model_transport
@@ -102,9 +102,7 @@ model_transport.request.urlopen = respond
 main()
 '''
         script = script.replace('__SCREENSHOT_SCRIPT__', repr(SCREENSHOT_SCRIPT))
-        encoded = base64.b64encode(script.encode()).decode()
-        manifest['spec']['command'] = ['python', '-u', '-c',
-            "import base64; exec(base64.b64decode('" + encoded + "'))"]
+        manifest['command'] = ['python', '-u', '-c', script]
         return manifest
 
 
@@ -116,7 +114,7 @@ class LiveDelegationContinuationTests(unittest.TestCase):
         import sys
         host = network_address_toward(kind_control_plane_host(AX_CONFIG['context']), 6443)
         runner = ContinuationRunner(image=os.environ['AX_TEST_WORKER_IMAGE'], model='fixture',
-                                    base_url='http://localhost:1/v1')
+                                    base_url='http://popot-api.internal:1/v1')
         roles = {name: {'agent': 'fixture', '_ax_role': name, 'instructions': name,
                         'tools': ['write_file', 'bash'], 'max_tool_rounds': 5,
                         'permissions': {'workspace': 'persistent', 'shell': True, 'internet': True}}
@@ -128,7 +126,7 @@ class LiveDelegationContinuationTests(unittest.TestCase):
                   'poll_interval_seconds': .1}
         with tempfile.TemporaryDirectory() as directory:
             store = SessionStore(directory)
-            service = DelegationService(roles, policy, {'fixture': runner}, store, f'http://{host}:0')
+            service = DelegationService(roles, policy, {'fixture': runner}, store, 'http://popot-api.internal:0')
             runner.delegation = service
             server = start_a2a_server(service, host, 0)
             environment = service.worker_environment(uuid.uuid4().hex[:16], roles['parent'])
@@ -178,7 +176,7 @@ finally:
     def test_unfinished_child_restores_same_data_snapshot_and_tool_history(self):
         host = network_address_toward(kind_control_plane_host(AX_CONFIG['context']), 6443)
         runner = ContinuationRunner(image=os.environ['AX_TEST_WORKER_IMAGE'], model='fixture',
-                                    base_url='http://localhost:1/v1')
+                                    base_url='http://popot-api.internal:1/v1')
         self.assertEqual(runner.snapshot_mode, 'data')
         roles = {name: {'agent': 'fixture', '_ax_role': name, 'instructions': name,
                         'tools': ['write_file', 'read_file'], 'max_tool_rounds': 2}
@@ -189,7 +187,7 @@ finally:
                   'poll_interval_seconds': 0.1}
         parent_id = uuid.uuid4().hex[:16]
         with tempfile.TemporaryDirectory() as directory:
-            service = DelegationService(roles, policy, {'fixture': runner}, SessionStore(directory), f'http://{host}:0')
+            service = DelegationService(roles, policy, {'fixture': runner}, SessionStore(directory), 'http://popot-api.internal:0')
             runner.delegation = service
             server = start_a2a_server(service, host, 0)
             environment = service.worker_environment(parent_id, roles['parent'])

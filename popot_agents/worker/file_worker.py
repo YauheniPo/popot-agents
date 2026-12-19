@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -176,6 +178,24 @@ def _export(action, arguments):
     return collect_artifacts(WORKSPACE_ROOT)
 
 
+def _finish_checkout(action, arguments):
+    # Keep the raw staging path. Resolving a symlink before cleanup could delete another checkout.
+    name = arguments['path']
+    staged = WORKSPACE_ROOT / name
+    if not re.fullmatch(r'pr-checkout-[0-9a-f]{32}', name) or staged.is_symlink():
+        raise ValueError('invalid checkout staging directory')
+    if action == 'discard_checkout':
+        shutil.rmtree(staged)
+        return
+    destination = arguments['destination']
+    if not re.fullmatch(r'pr-[0-9]+\.[a-z0-9-]+\.[a-z0-9_.-]+', destination):
+        raise ValueError('invalid checkout destination')
+    target = WORKSPACE_ROOT / destination
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(destination)
+    staged.rename(target)
+
+
 def main() -> None:
     action = sys.argv[1]
     if action == 'save_output':
@@ -187,6 +207,9 @@ def main() -> None:
         sys.stdout.write(str(path.relative_to(WORKSPACE_ROOT.resolve())))
         return
     arguments = json.load(sys.stdin)
+    if action in {'install_checkout', 'discard_checkout'}:
+        _finish_checkout(action, arguments)
+        return
     if action == 'receive_repository':
         from popot_agents.repository_handoff import receive_repository
         sys.stdout.write(json.dumps(receive_repository(arguments)))

@@ -2,8 +2,9 @@
 services:
   cognee:
     networks:
-      - default
-      - kind
+      default: {}
+      kind:
+        aliases: [popot-cognee.internal]
 
 networks:
   kind:

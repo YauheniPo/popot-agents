@@ -252,7 +252,6 @@ class AxLifecycleTests(unittest.TestCase):
             model='test', base_url='http://localhost:1/v1',
         )
         self.chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 12)
-        self.runner.snapshot_mode = 'full'
 
     def test_multibyte_checkpoint_uses_same_limit_as_worker(self):
         checkpoint = {'messages': [{'content': chr(1103) * 40000}] * 35}
@@ -371,12 +370,13 @@ class AxLifecycleTests(unittest.TestCase):
         self.chat.suspended = True
         self.runner.worker_pool = RecordingWorkerPool()
         with patch.object(self.runner, '_run', return_value=subprocess.CompletedProcess([], 0)) as run, \
-             patch.object(self.runner, 'remote', side_effect=[{'status': 'ok'}, {'answer': 'continued'}]) as remote:
+             patch.object(self.runner, 'remote', side_effect=[{'status': 'ok'}, {'status': 'ok'}, {'answer': 'continued'}]) as remote:
             self.assertEqual(self.chat.send('continue'), {'answer': 'continued'})
         self.assertEqual(run.call_args_list[0].args[:3],
                          ('resume', 'task', self.chat.container_name))
         self.assertEqual(remote.call_args_list[0].args[1], {'action': 'ping'})
-        self.assertEqual(remote.call_args_list[1].args[1]['message'], 'continue')
+        self.assertEqual(remote.call_args_list[1].args[1]['action'], 'restore')
+        self.assertEqual(remote.call_args_list[2].args[1]['message'], 'continue')
         self.assertEqual(self.runner.worker_pool.acquired, [self.chat.container_name])
 
     def test_suspend_failure_keeps_worker_and_answer_and_checks_it_on_next_message(self):
@@ -394,7 +394,7 @@ class AxLifecycleTests(unittest.TestCase):
              patch.object(self.runner, 'task_status', return_value=('Suspended', None)), \
              patch.object(self.runner, 'remote', return_value={'status': 'ok'}):
             self.chat.resume()
-        self.assertEqual(run.call_args.args[0], 'resume')
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['resume', 'ssh'])
         self.assertEqual(self.chat.status, 'running')
 
     def test_maintenance_parks_a_retained_worker_without_another_user_turn(self):
@@ -435,7 +435,7 @@ class AxLifecycleTests(unittest.TestCase):
              patch('ax_local.api.ax_runner.time.sleep'):
             self.chat.resume(timeout_seconds=10)
         self.assertEqual(observed, ['Suspending', 'Suspended'])
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['resume', 'ssh'])
         self.assertEqual(self.chat.status, 'running')
 
     def test_unconfirmed_suspend_timeout_never_resumes_or_sends_a_turn(self):
@@ -502,7 +502,7 @@ class AxLifecycleTests(unittest.TestCase):
         clock = [100.0]
         def sleep(seconds):
             clock[0] += seconds
-        with patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorSuspendFailed')), \
+        with patch.object(self.runner, 'task_status', return_value=('Running', 'TaskRunning')), \
              patch.object(self.runner, '_run', return_value=subprocess.CompletedProcess([], 0)) as run, \
              patch.object(self.runner, 'remote') as remote, \
              patch('ax_local.api.ax_runner.time.monotonic', side_effect=lambda: clock[0]), \
@@ -511,8 +511,8 @@ class AxLifecycleTests(unittest.TestCase):
                 self.chat.resume(timeout_seconds=5)
         self.assertEqual([call.args[0] for call in run.call_args_list], ['suspend'] * 3)
         self.assertEqual(clock[0], 105)
-        self.assertEqual(caught.exception.diagnostic['phase'], 'Failed')
-        self.assertEqual(caught.exception.diagnostic['reason'], 'ActorSuspendFailed')
+        self.assertEqual(caught.exception.diagnostic['phase'], 'Running')
+        self.assertEqual(caught.exception.diagnostic['reason'], 'TaskRunning')
         remote.assert_not_called()
 
     def test_unconfirmed_suspend_retries_transient_status_failure_within_deadline(self):
@@ -529,26 +529,26 @@ class AxLifecycleTests(unittest.TestCase):
     def test_unconfirmed_suspend_terminal_failure_does_not_issue_resume(self):
         self.chat.suspended = True
         self.chat._snapshot_issue = 'snapshot_unconfirmed'
-        with patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorCreationFailed')), \
+        with patch.object(self.runner, 'task_status', return_value=('Crashed', 'SandboxCrashed')), \
              patch.object(self.runner, '_run') as run, \
              patch.object(self.runner, 'remote') as remote:
             with self.assertRaises(orchestrator.AgentResumeError) as caught:
                 self.chat.resume(timeout_seconds=10)
         run.assert_not_called()
         remote.assert_not_called()
-        self.assertEqual(caught.exception.diagnostic['phase'], 'Failed')
-        self.assertEqual(caught.exception.diagnostic['reason'], 'ActorCreationFailed')
+        self.assertEqual(caught.exception.diagnostic['phase'], 'Crashed')
+        self.assertEqual(caught.exception.diagnostic['reason'], 'SandboxCrashed')
 
     def test_unconfirmed_suspend_recovers_controller_failure_before_resume(self):
         self.chat.suspended = True
         self.chat._snapshot_issue = 'snapshot_unconfirmed'
         with patch.object(self.runner, 'task_status', side_effect=[
-                ('Failed', 'ActorSuspendFailed'), ('Suspended', 'TaskSuspended')]), \
+                ('Running', 'TaskRunning'), ('Suspended', 'TaskSuspended')]), \
              patch.object(self.runner, '_run', return_value=subprocess.CompletedProcess([], 0)) as run, \
              patch.object(self.runner, 'remote', return_value={'status': 'ok'}), \
              patch('ax_local.api.ax_runner.time.sleep'):
             self.chat.resume(timeout_seconds=10)
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['suspend', 'resume'])
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['suspend', 'resume', 'ssh'])
         self.assertEqual(self.chat.status, 'running')
 
     def test_unconfirmed_suspend_reissues_request_that_may_not_have_arrived(self):
@@ -560,9 +560,9 @@ class AxLifecycleTests(unittest.TestCase):
              patch.object(self.runner, 'remote', return_value={'status': 'ok'}), \
              patch('ax_local.api.ax_runner.time.sleep'):
             self.chat.resume(timeout_seconds=10)
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['suspend', 'resume'])
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['suspend', 'resume', 'ssh'])
 
-    def test_unconfirmed_suspend_recovers_atespace_failure_without_replaying_work(self):
+    def test_unconfirmed_suspend_recovers_running_actor_without_replaying_work(self):
         self.runner.snapshot_mode = 'data'
         self.runner.worker_pool = RecordingWorkerPool()
         self.chat.suspended = True
@@ -570,7 +570,7 @@ class AxLifecycleTests(unittest.TestCase):
         self.chat._snapshot_issue = 'resume_failed'
         self.chat._messages = [{'role': 'user', 'content': 'saved task'}]
         self.chat._checkpoint = {'outcome': {'evidence': ['saved child receipts']}}
-        phases = [('Failed', 'AtespaceCreationFailed'), ('Suspended', 'TaskSuspended')]
+        phases = [('Running', 'TaskRunning'), ('Suspended', 'TaskSuspended')]
         commands = []
         def command(*args, **kwargs):
             commands.append(args[0])
@@ -582,7 +582,7 @@ class AxLifecycleTests(unittest.TestCase):
              patch.object(self.runner, 'remote', return_value={'status': 'ok'}) as remote, \
              patch('ax_local.api.ax_runner.time.sleep'):
             self.chat.resume(timeout_seconds=5)
-        self.assertEqual(commands, ['suspend', 'resume'])
+        self.assertEqual(commands, ['suspend', 'resume', 'ssh'])
         self.assertEqual([c.args[1]['action'] for c in remote.call_args_list], ['ping', 'restore'])
         self.assertEqual(remote.call_args.args[1]['checkpoint'], self.chat._checkpoint)
         self.assertEqual(self.runner.worker_pool.acquired, [self.chat.container_name])
@@ -590,14 +590,14 @@ class AxLifecycleTests(unittest.TestCase):
         self.assertEqual(self.chat.status, 'running')
         self.assertFalse(self.chat._suspend_pending)
 
-    def test_atespace_suspend_retries_stop_at_the_original_deadline(self):
+    def test_running_actor_suspend_retries_stop_at_the_original_deadline(self):
         self.chat.suspended = True
         self.chat._snapshot_issue = 'snapshot_unconfirmed'
         self.chat._checkpoint = {'outcome': {'evidence': ['saved child receipts']}}
         clock = [100.0]
         def sleep(seconds):
             clock[0] += seconds
-        with patch.object(self.runner, 'task_status', return_value=('Failed', 'AtespaceCreationFailed')), \
+        with patch.object(self.runner, 'task_status', return_value=('Running', 'TaskRunning')), \
              patch.object(self.runner, '_run', return_value=subprocess.CompletedProcess([], 0)) as run, \
              patch.object(self.runner, 'remote') as remote, \
              patch('ax_local.api.ax_runner.time.monotonic', side_effect=lambda: clock[0]), \
@@ -606,7 +606,7 @@ class AxLifecycleTests(unittest.TestCase):
                 self.chat.resume(timeout_seconds=5)
         self.assertEqual([c.args[0] for c in run.call_args_list], ['suspend'] * 3)
         self.assertEqual(clock[0], 105)
-        self.assertEqual(caught.exception.diagnostic['reason'], 'AtespaceCreationFailed')
+        self.assertEqual(caught.exception.diagnostic['reason'], 'TaskRunning')
         self.assertEqual(self.chat._checkpoint['outcome']['evidence'], ['saved child receipts'])
         self.assertTrue(self.chat._suspend_pending)
         self.assertFalse(self.chat.closed)
@@ -626,23 +626,16 @@ class AxLifecycleTests(unittest.TestCase):
         self.assertTrue(self.chat.is_alive())  # Listing cannot erase the saved actor.
         remote.assert_not_called()
 
-    def test_resume_retries_capacity_when_workspace_is_already_ready(self):
-        ready = '  Ready False ActorResumeFailed rpc error: code = ResourceExhausted desc = no free workers available'
-        workspace = '  WorkspaceReady True SetupComplete workspace initialized'
-        for conditions in ((ready, workspace), (workspace, ready)):
-            with self.subTest(first=conditions[0]):
-                self.chat.suspended = True
-                self.chat._checkpoint = {'run_id': 'saved'}
-                failed = subprocess.CompletedProcess([], 0, 'Phase: Failed\nConditions:\n' + '\n'.join(conditions))
-                with patch.object(self.runner, '_run', return_value=failed) as command, \
-                     patch.object(self.chat, 'is_alive', side_effect=[False, True]), \
-                     patch.object(self.runner, 'remote') as remote, patch('ax_local.api.ax_runner.time.sleep'):
-                    self.chat.resume()
-                self.assertEqual([call.args for call in command.call_args_list],
-                                 [(verb, 'task', self.chat.container_name)
-                                  for verb in ('resume', 'describe', 'describe', 'resume')])
-                self.assertEqual(self.chat.get_checkpoint(), {'run_id': 'saved'})
-                remote.assert_not_called()
+    def test_failed_ssh_bootstrap_does_not_repeat_resume_or_send_a_turn(self):
+        self.chat.suspended = True
+        self.chat._checkpoint = {'run_id': 'saved'}
+        ok = subprocess.CompletedProcess([], 0)
+        with patch.object(self.runner, '_run', side_effect=[ok, AgentRunError("startup failed")]) as run, \
+             patch.object(self.runner, 'remote') as remote, self.assertRaises(orchestrator.AgentResumeError):
+            self.chat.resume()
+        self.assertEqual([call.args[0] for call in run.call_args_list], ['resume', 'ssh'])
+        self.assertEqual(self.chat.get_checkpoint(), {'run_id': 'saved'})
+        remote.assert_not_called()
 
     def test_resume_readiness_timeout_preserves_phase_and_transport_diagnostic(self):
         self.chat.suspended = True
@@ -665,22 +658,17 @@ class AxLifecycleTests(unittest.TestCase):
         self.assertEqual(self.chat._checkpoint['outcome']['evidence'], ['saved receipt'])
         self.assertEqual(self.chat.status, 'resume_failed')
 
-    def test_resumed_task_with_missing_chat_socket_fails_without_full_startup_wait(self):
+    def test_crashed_task_stops_probing_and_preserves_checkpoint(self):
         self.chat.suspended = True
         with patch.object(self.runner, '_run', return_value=subprocess.CompletedProcess([], 0)), \
-             patch.object(self.runner, 'task_status', return_value=('Running', None)), \
-             patch.object(self.runner, 'remote', side_effect=AgentRunError(
-                 'FileNotFoundError: [Errno 2] No such file or directory')) as remote, \
+             patch.object(self.runner, 'task_status', return_value=('Crashed', 'SandboxCrashed')), \
+             patch.object(self.runner, 'remote', side_effect=AgentRunError("No response")) as remote, \
              patch('ax_local.api.ax_runner.time.sleep', side_effect=AssertionError('must fail promptly')):
             with self.assertRaises(AgentRunError):
                 self.chat.resume()
         self.assertFalse(self.chat.closed)
         self.assertEqual(self.chat.status, 'resume_failed')
         self.assertEqual(remote.call_count, 1)
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 def test_worker_deletion_releases_ownership_only_after_not_found(tmp_path):

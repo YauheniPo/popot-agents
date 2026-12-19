@@ -1,6 +1,5 @@
 """Session worker socket protocol: result_details surfaces the harness outcome."""
 
-import base64
 import json
 import os
 import socket
@@ -170,9 +169,9 @@ class ResultDetailsProtocolTests(unittest.TestCase):
             subprocess.run([sys.executable, '-c', 'import time; time.sleep(5)',
                             'private-command-argument'], timeout=.05, check=True)
 
-        encoded = base64.urlsafe_b64encode(json.dumps({
+        encoded = json.dumps({
             'action': 'message', 'message': 'continue', 'result_details': True,
-        }).encode()).decode()
+        })
         with patch.object(session_worker, 'run_session', side_effect=timed_out) as answer:
             result = remote_client.call(encoded)
             answer.assert_called_once()
@@ -235,7 +234,7 @@ class ResultDetailsProtocolTests(unittest.TestCase):
         actions = []
 
         def drop_response(task, encoded, **kwargs):
-            actions.append(json.loads(base64.urlsafe_b64decode(encoded))['action'])
+            actions.append(json.loads(encoded)['action'])
             result = remote_client.call(encoded)
             if len(actions) == 1:
                 raise runner._command_error('ssh', subprocess.CompletedProcess([], 1, '',

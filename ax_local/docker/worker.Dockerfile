@@ -4,18 +4,6 @@ COPY pyproject.toml ./
 COPY ax_local/cluster/build_versions.py ax_local/cluster/build_versions.py
 RUN python ax_local/cluster/build_versions.py > /build-versions.env
 
-FROM --platform=$BUILDPLATFORM go-base AS ax-runner
-
-ARG TARGETOS
-ARG TARGETARCH
-COPY --from=build-versions /build-versions.env /build-versions.env
-RUN . /build-versions.env \
-    && git clone --depth 1 --branch "$AX_VERSION" https://github.com/google/ax.git /src/ax \
-    && test "$(git -C /src/ax rev-parse HEAD)" = "$AX_COMMIT"
-WORKDIR /src/ax
-RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
-    go build -trimpath -o /ax-task-runner ./cmd/ax-task-runner
-
 FROM python-base
 LABEL com.popot.project="popot-agents"
 COPY --from=build-versions /build-versions.env /tmp/build-versions.env
@@ -47,8 +35,6 @@ RUN python -m playwright install --with-deps chromium \
 # and passwd lookups (Ansible expands ~agent independently of the environment).
 RUN mkdir /workspace && useradd --no-create-home --home-dir /workspace --uid 10001 agent \
     && mkdir -m 0700 /run/popot
-COPY --from=ax-runner /ax-task-runner /usr/local/bin/ax-task-runner
-COPY --from=ax-runner /src/ax/cmd/ax-task-runner/antigravity_bootstrap.py /usr/local/bin/antigravity_bootstrap.py
 COPY popot_agents/__init__.py popot_agents/tools.py popot_agents/runtime_config.py popot_agents/role_env.py /app/popot_agents/
 COPY popot_agents/skills.py /app/popot_agents/
 COPY popot_agents/prompts.py /app/popot_agents/
@@ -69,4 +55,4 @@ COPY config/prompts /app/config/prompts
 COPY evals/__init__.py evals/runtime.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
 RUN python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint'
 ENV PYTHONPATH=/app
-ENTRYPOINT ["/usr/local/bin/ax-task-runner"]
+ENTRYPOINT ["python", "-u", "-m", "ax_local.worker.entrypoint"]

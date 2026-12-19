@@ -13,7 +13,7 @@
 | [roles/](roles/) | Роли, инструкции, инструменты, память, делегирование, Harness² и бюджеты выполнения |
 | [prompts/](prompts/) | Markdown-шаблоны общих инструкций: делегирование, ревью, отчёт, память, Harness2, skills и Holmes |
 | [runtime.json](runtime.json) | Роль MCP по умолчанию (`mcp.default_role`), лимиты координации (`workflow`), общие таймауты, ограничения сообщений/инструментов и доказательств, разрешённые имена env |
-| [../ax_local/config.json](../ax_local/config.json) | Контекст kind, namespace/workers, ресурсы AX Task, глобальный режим инструментов `tool_mode`, прокси и backend сессий |
+| [../ax_local/config.json](../ax_local/config.json) | Контекст kind, namespace/workers, разрешённые HTTPS-домены инструментов (`https_hosts`), ресурсы AX Task, глобальный режим инструментов `tool_mode`, прокси и backend сессий |
 | [../evals/config.json](../evals/config.json) | Phoenix, общие настройки и варианты `x-evals`; `x-tracing`: постоянный проект трейсов AX, endpoint, очередь и повторы доставки |
 | [../memory/config.json](../memory/config.json) | Сервисы Cognee, UI и шлюза; `x-agent`: recall/capture, summary, журнал и таймауты памяти |
 | [../pyproject.toml](../pyproject.toml) | Версии образов и зависимостей, включая Phoenix, OmniRoute, Cognee, Holmes, Grafana и kube-state-metrics |

@@ -53,7 +53,7 @@ class KubernetesWorkerPoolTests(unittest.TestCase):
             finally:
                 pool.close()
 
-    def backend(self, *, pod_ready=True, worker_ip='10.0.0.1',
+    def backend(self, *, pod_ready=True, worker_ip='10.0.0.1', runtime=True,
                 actor_pool='counter', actor_namespace=NAMESPACE):
         self.calls = []
 
@@ -76,37 +76,42 @@ class KubernetesWorkerPoolTests(unittest.TestCase):
             return completed(command, {'workers': [
                 {'workerPodUid': 'u0', 'workerPod': 'popot-workers-0',
                  'workerNamespace': NAMESPACE, 'workerPool': 'counter',
-                 'ip': worker_ip, 'status': {'state': 'WORKER_STATE_ACTIVE'}}]})
+                 'status': {'ips': [worker_ip], 'state': 'WORKER_STATE_ACTIVE', 'sandboxClasses': [
+                     {'sandboxClass': 'gvisor', 'defaultRuntime': {'version': {}}}] if runtime else []}}]})
 
         return KubernetesWorkerPool('kind-popot-ax', NAMESPACE, 'counter',
                                     '/tmp/kubeconfig'), run
 
-    def test_startup_recovers_legacy_tasks_with_a_saved_session(self):
+    def test_startup_recovers_only_orphans_with_a_local_lease(self):
         old = 'popot-chat-' + 'a' * 16
         foreign = 'popot-chat-' + 'b' * 16
         active = 'popot-chat-' + 'c' * 16
         with tempfile.TemporaryDirectory() as root, mock.patch.dict('os.environ', {'AX_WORKER_LEASE_DIR': root}):
             backend, _ = self.backend()
-            backend.legacy_session = lambda session: session in {old[11:], active[11:]}
+            backend.ownership.claim(old)
+            backend.ownership.release(old, confirmed=False)
             backend.ownership.claim(active)
             try:
-                listing = f'NAME PHASE\n{old} Running\n{foreign} Running\n{active} Running\n'
                 with mock.patch('subprocess.run', side_effect=[
-                    subprocess.CompletedProcess([], 0, listing, ''),
-                    subprocess.CompletedProcess([], 0, 'Phase: Running', ''),
+                    subprocess.CompletedProcess([], 0, 'State: Running', ''),
                     subprocess.CompletedProcess([], 0, '', ''),
                 ]) as run:
                     backend.recover_workers()
                 self.assertEqual([call.args[0][3:] for call in run.call_args_list],
-                                 [['get', 'tasks'], ['describe', 'task', old], ['suspend', 'task', old]])
+                                 [['describe', 'task', old], ['suspend', 'task', old]])
                 self.assertTrue((backend.ownership.directory / old).exists())
                 self.assertFalse((backend.ownership.directory / foreign).exists())
                 with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(
-                        [], 0, 'Phase: Suspended', '')) as run:
+                        [], 0, 'State: Suspended', '')) as run:
                     backend.recover_workers()
                 self.assertEqual(run.call_args.args[0][3:], ['describe', 'task', old])
             finally:
                 backend.ownership.release(active)
+
+    def test_active_registration_without_sandbox_runtime_cannot_admit_tasks(self):
+        backend, run = self.backend(runtime=False)
+        with mock.patch('subprocess.run', side_effect=run):
+            self.assertEqual(backend.inspect()['ready'], 0)
 
     def test_inspect_counts_ready_registered_workers_and_busy_actors(self):
         backend, run = self.backend()
@@ -144,14 +149,12 @@ class KubernetesWorkerPoolTests(unittest.TestCase):
         self.assertEqual(kw['timeout'], 20)
 
 
-def test_legacy_recovery_retries_failed_listing(tmp_path, monkeypatch):
+def test_fresh_cluster_does_not_adopt_untracked_tasks(tmp_path, monkeypatch):
     monkeypatch.setenv('AX_WORKER_LEASE_DIR', str(tmp_path))
-    known = mock.Mock(return_value=True)
-    backend = KubernetesWorkerPool('kind-fixture', NAMESPACE, 'counter', '/tmp/config', legacy_session=known)
-    with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', 'unavailable')):
+    backend = KubernetesWorkerPool('kind-fixture', NAMESPACE, 'counter', '/tmp/config')
+    with mock.patch('subprocess.run') as cli:
         backend.recover_workers()
-    assert backend.legacy_session is known
-    known.assert_not_called()
+    cli.assert_not_called()
 
 
 def test_waiting_worker_retries_a_peer_demand_lock(tmp_path, monkeypatch):

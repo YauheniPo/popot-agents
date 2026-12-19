@@ -130,8 +130,7 @@ class Harness2ExecutionTests(unittest.TestCase):
         config = self.runner.chats[-1].config
         runner = AxAgentRunner('image@sha256:' + 'a' * 64, 'test', 'http://model.test/v1')
         with patch.dict('os.environ', {'GITHUB_PERSONAL_ACCESS_TOKEN': 'fake-github-token'}):
-            env = {item['name']: item['value'] for item in runner.task_manifest('2222222222222222', config)['spec']['env']}
-        env.update(json.loads(env['AX_CAPABILITIES_JSON']))
+            env = runner.worker_launch('2222222222222222', config)['env']
         self.assertNotIn('GITHUB_PERSONAL_ACCESS_TOKEN', env)
         self.assertEqual(env['AX_HARNESS2_GITHUB_TOKEN'], 'fake-github-token')
         self.assertEqual(json.loads(env['HARNESS_TOOL_ENV_NAMES_JSON']), [])
@@ -143,11 +142,11 @@ class Harness2ExecutionTests(unittest.TestCase):
         runner = AxAgentRunner('image@sha256:' + 'a' * 64, 'test', 'http://model.test/v1')
         role = {'tools':['bash'], 'env_names':['GITGUARDIAN_API_KEY','SONAR_TOKEN']}
         with patch.dict('os.environ', {'GITGUARDIAN_API_KEY':'test-guardian','SONAR_TOKEN':'test-sonar'}):
-            env = {item['name']: item['value'] for item in runner.task_manifest('2222222222222222', role)['spec']['env']}
+            env = runner.worker_launch('2222222222222222', role)['env']
         self.assertEqual(env['GITGUARDIAN_API_KEY'], 'test-guardian')
         self.assertEqual(env['SONAR_TOKEN'], 'test-sonar')
 
-    def test_capabilities_fit_substrate_env_limit_and_are_restored_inside_worker(self):
+    def test_capabilities_are_sent_only_to_the_private_worker(self):
         role = {**self.roles['backend_engineer'], 'env_names': [
             'GITHUB_PERSONAL_ACCESS_TOKEN','COGNEE_API_URL','COGNEE_PASSWORD',
             'GITGUARDIAN_API_KEY','SONAR_TOKEN']}
@@ -157,17 +156,14 @@ class Harness2ExecutionTests(unittest.TestCase):
         runner.harness2_environment = {'HARNESS2_IMPROVER_MODEL':'ax-free',
             'HARNESS2_PROXY_TOKEN':'improver-token','HARNESS2_MODEL_PARAMETERS_JSON':'{}'}
         with patch.dict('os.environ', {name:'test-' + name for name in role['env_names']}):
-            manifest = runner.task_manifest('4444444444444444', role)
-        env = {item['name']:item['value'] for item in manifest['spec']['env']}
-        self.assertLessEqual(len(env), 32)
-        from ax_local.worker.entrypoint import load_capabilities
-        with patch.dict('os.environ', env, clear=True):
-            load_capabilities()
-            import os
-            self.assertEqual(os.environ['HARNESS2_PROXY_TOKEN'], 'improver-token')
-            self.assertIn('AX_HARNESS2_TOKEN', os.environ)
-            self.assertIn('AX_DELEGATION_TOKEN', os.environ)
-            self.assertNotIn('AX_CAPABILITIES_JSON', os.environ)
+            manifest = runner.worker_launch('4444444444444444', role)
+        env = manifest['env']
+        self.assertEqual(env['HARNESS2_PROXY_TOKEN'], 'improver-token')
+        self.assertIn('AX_HARNESS2_TOKEN', env)
+        self.assertIn('AX_DELEGATION_TOKEN', env)
+        task = json.dumps(runner.task_manifest('4444444444444444', role))
+        for key in ('HARNESS2_PROXY_TOKEN', 'AX_HARNESS2_TOKEN', 'AX_DELEGATION_TOKEN', 'AX_PROXY_TOKEN'):
+            self.assertNotIn(env[key], task)
 
     def test_worker_probe_uses_real_a2a_transport_and_returns_evidence(self):
         from ax_local.worker.delegation import run_probe

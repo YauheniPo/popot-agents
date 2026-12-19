@@ -11,7 +11,7 @@ import tempfile
 from ax_local.cluster.holmes import IMAGE, NAMESPACE, manifests, investigation_job, scope, wait_for_pod, ensure_image, main
 
 
-CONFIG = {'context': 'kind-popot-ax', 'atespace': 'ate-demo-counter'}
+CONFIG = {'context': 'kind-popot-ax', 'worker_namespace': 'ate-demo-counter'}
 TEST_MODEL = 'selected-free-combo'
 
 
@@ -74,7 +74,7 @@ class HolmesTests(unittest.TestCase):
     def test_long_diagnosis_logs_keep_streaming_and_key_only_uses_stdin(self):
         def run(args, **kwargs):
             if 'nodes' in args:
-                output = {'items': [{'metadata': {'name': 'popot-ax-control-plane'},
+                output = {'items': [{'metadata': {'name': 'popot-ax04-control-plane'},
                                      'status': {'nodeInfo': {'architecture': 'arm64'}}}]}
             elif 'create' in args:
                 output = {'metadata': {'name': 'test-job'}}
@@ -123,9 +123,9 @@ class HolmesTests(unittest.TestCase):
     def test_cached_kind_image_does_not_trigger_a_download(self):
         with patch('ax_local.cluster.holmes.subprocess.run') as run:
             run.return_value.stdout = 'docker.io/' + IMAGE + '\n'
-            ensure_image('popot-ax-control-plane', 'arm64')
+            ensure_image('popot-ax04-control-plane', 'arm64')
         run.assert_called_once()
-        self.assertEqual(run.call_args.args[0][:3], ['docker', 'exec', 'popot-ax-control-plane'])
+        self.assertEqual(run.call_args.args[0][:3], ['docker', 'exec', 'popot-ax04-control-plane'])
 
     def test_pending_pod_has_a_finite_startup_deadline(self):
         kube = Mock(return_value=json.dumps({'items': []}))
@@ -153,7 +153,7 @@ class HolmesTests(unittest.TestCase):
         self.assertEqual(scope(CONFIG), ('ax-system', 'ate-system', 'ate-demo-counter',
                                         'otel-system', 'ax-diagnostics', 'kube-system'))
         for config in ({**CONFIG, 'context': 'production'},
-                       {**CONFIG, 'atespace': '../production'}):
+                       {**CONFIG, 'worker_namespace': '../production'}):
             with self.assertRaises(ValueError):
                 scope(config)
 

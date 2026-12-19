@@ -45,7 +45,8 @@ class ResourceMonitoringTests(unittest.TestCase):
         containers = [{'name': 'sidecar'}, original]
         cluster.get.return_value = {'spec': {'template': {'spec': {'containers': containers}}}}
         monitoring.configure_jaeger(cluster)
-        self.assertEqual(original['args'], ['--log-level=info', '--memory.max-traces=10000'])
+        self.assertEqual(original['args'], [
+            '--log-level=info', '--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=10000'])
         self.assertEqual(original['resources'], {'requests': {'cpu': '50m'}, 'limits': {'memory': '512Mi'}})
         self.assertEqual(containers[0], {'name': 'sidecar'})
         cluster.patch.assert_called_once()
@@ -261,6 +262,31 @@ class ResourceMonitoringTests(unittest.TestCase):
         self.assertIn('receivers: [otlp]', result)
         self.assertEqual(result, monitoring.without_collector_debug(result))
 
+    def test_ax_collector_keeps_the_only_log_exporter_without_detailed_output(self):
+        original = ('processors:\n  batch: {}\nexporters:\n  debug:\n    verbosity: detailed\n'
+                    '  prometheus: {}\nservice:\n  pipelines:\n'
+                    '    metrics:\n      receivers: [otlp]\n      processors: [batch]\n'
+                    '      exporters: [prometheus, debug]\n'
+                    '    logs:\n      receivers: [otlp]\n      processors: [batch]\n'
+                    '      exporters: [debug]\n'
+                    '    logs/count:\n      receivers: [otlp]\n      exporters: [count]\n')
+        result = monitoring.with_eval_retention(monitoring.without_collector_debug(original))
+        self.assertIn('      exporters: [debug]\n    logs/count:', result)
+        self.assertIn('  debug:\n    verbosity: basic\n', result)
+        self.assertNotIn('detailed', result)
+        self.assertIn('exporters: [count]', result)
+        self.assertIn('exporters: [prometheus]', result)
+        self.assertEqual(result, monitoring.with_eval_retention(monitoring.without_collector_debug(result)))
+
+    def test_collector_handles_block_exporter_lists(self):
+        original = ('exporters:\n  debug:\n    verbosity: detailed\n  otlp/jaeger: {}\n'
+                    'service:\n  pipelines:\n    traces:\n      exporters:\n'
+                    '        - debug\n        - otlp/jaeger\n    logs:\n      exporters:\n        - debug\n')
+        result = monitoring.without_collector_debug(original)
+        self.assertIn('    traces:\n      exporters: [otlp/jaeger]\n', result)
+        self.assertIn('    logs:\n      exporters: [debug]\n', result)
+        self.assertIn('verbosity: basic', result)
+
     def test_invalid_collector_config_is_not_applied(self):
         cluster = MagicMock()
         cluster.get.side_effect = [
@@ -440,14 +466,20 @@ class ResourceMonitoringTests(unittest.TestCase):
 
     def test_failed_history_copy_resumes_writer_and_removes_helper(self):
         cluster = MagicMock(command=['kubectl'])
-        prom = {'spec': {'template': {'spec': {'securityContext': {},
+        prom = {'metadata': {'creationTimestamp': '2026-12-19T10:00:00Z'},
+                'spec': {'template': {'spec': {'securityContext': {},
                 'volumes': [{'name': 'storage', 'emptyDir': {}}],
                 'containers': [{'image': 'prometheus'}]}}}}
-        with patch('ax_local.cluster.resource_monitoring.subprocess.Popen') as source, \
+        with patch.object(monitoring.prometheus_history, 'restore', return_value=0) as restore, \
+             patch('ax_local.cluster.resource_monitoring.subprocess.Popen') as source, \
              patch('ax_local.cluster.resource_monitoring.subprocess.run',
                    side_effect=subprocess.TimeoutExpired('tar', 30)):
+            source.return_value.poll.return_value = None
             with self.assertRaises(subprocess.TimeoutExpired):
                 migrate_prometheus_storage(cluster, prom)
+        source.return_value.kill.assert_called_once_with()
+        source.return_value.communicate.assert_called_once_with()
+        restore.assert_called_once_with(cluster, 'popot-prometheus-migrate', '2026-12-19T10:00:00Z')
         calls = [c.args for c in cluster.run.call_args_list]
         self.assertIn(('-n', 'otel-system', 'exec', 'deployment/prometheus', '--', 'kill', '-CONT', '1'), calls)
         self.assertEqual(calls[-1], ('-n', 'otel-system', 'delete', 'pod', 'popot-prometheus-migrate', '--wait=false'))

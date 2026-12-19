@@ -26,13 +26,13 @@ class WorkerOwnershipTests(unittest.TestCase):
             recovery = WorkerOwnership(directory)
             with self.assertRaises(BlockingIOError):
                 recovery.claim(live)
-            run = Mock(side_effect=[subprocess.CompletedProcess([], 0, 'Phase: Running\n', ''),
+            run = Mock(side_effect=[subprocess.CompletedProcess([], 0, 'State: Running\n', ''),
                                     subprocess.CompletedProcess([], 0, '', '')])
             recovery.reconcile(run)
             self.assertEqual([c.args for c in run.call_args_list],
                              [('describe', 'task', dead), ('suspend', 'task', dead)])
             self.assertTrue((directory / dead).exists(), 'suspend still needs confirmation')
-            run = Mock(return_value=subprocess.CompletedProcess([], 0, 'Phase: Suspended\n', ''))
+            run = Mock(return_value=subprocess.CompletedProcess([], 0, 'State: Suspended\n', ''))
             recovery.reconcile(run)
             self.assertTrue((directory / dead).exists())
             with patch('ax_local.api.worker_ownership.time.time',
@@ -50,7 +50,7 @@ class WorkerOwnershipTests(unittest.TestCase):
             marker = Path(root, name)
             marker.touch()
             ownership = WorkerOwnership(Path(root))
-            run = Mock(side_effect=[subprocess.CompletedProcess([], 0, 'Phase: Terminating\n', ''),
+            run = Mock(side_effect=[subprocess.CompletedProcess([], 0, 'State: Deleting\n', ''),
                                     subprocess.TimeoutExpired('ax', 5)])
             ownership.reconcile(run)
             self.assertEqual(run.call_args.args, ('delete', 'task', name))
@@ -73,7 +73,7 @@ class WorkerOwnershipTests(unittest.TestCase):
             recovery = WorkerOwnership(Path(root))
             run = Mock(return_value=subprocess.CompletedProcess([], 1, '', 'code = NotFound'))
             recovery.reconcile(run)
-            run.return_value = subprocess.CompletedProcess([], 0, 'Phase: Running', '')
+            run.return_value = subprocess.CompletedProcess([], 0, 'State: Running', '')
             recovery.reconcile(run)
             self.assertEqual(run.call_args.args, ('suspend', 'task', name))
             self.assertEqual(marker.read_text(), '')
@@ -125,17 +125,15 @@ def test_claim_retries_vanished_marker_but_not_vanished_directory(tmp_path):
         ownership.claim(name)
 
 
-def test_discovery_ignores_racing_marker_creation_and_inconclusive_status(tmp_path, caplog):
+def test_recovery_preserves_marker_on_inconclusive_status(tmp_path, caplog):
     ownership = WorkerOwnership(tmp_path)
     name = 'popot-chat-' + 'b' * 16
-    with patch.object(Path, 'touch', side_effect=FileExistsError):
-        ownership.adopt_legacy(name, lambda _session: True)
     ownership.reconcile(Mock())
     (tmp_path / name).touch()
     run = Mock(return_value=subprocess.CompletedProcess([], 0, 'not a task phase', ''))
     ownership.reconcile(run)
     assert run.call_args.args == ('describe', 'task', name)
-    run.side_effect = [subprocess.CompletedProcess([], 0, 'Phase: Running', ''),
+    run.side_effect = [subprocess.CompletedProcess([], 0, 'State: Running', ''),
                        subprocess.CompletedProcess([], 1, '', 'not available')]
     ownership.reconcile(run)
     assert (tmp_path / name).exists()

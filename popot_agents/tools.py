@@ -5,7 +5,6 @@ import json
 import operator
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -354,10 +353,13 @@ def prepare_pr_checkout(repository: str, number: int, assigned: str | None, time
     try:
         base, head = _prepare_pr_tree(worktree, url, ref, assigned, deadline, exists)
         if not exists:
-            worktree.rename(destination)
+            _file_action('install_checkout', {'path': worktree.name, 'destination': directory})
     finally:
         if not exists and worktree.exists():
-            shutil.rmtree(worktree)
+            try:
+                _file_action('discard_checkout', {'path': worktree.name})
+            except (ToolExecutionError, OSError, subprocess.TimeoutExpired) as exc:
+                trace_event('pr_checkout_cleanup_failed', reason=type(exc).__name__)
     return {'directory': directory, 'repository': repository, 'pull_request': number,
             'pr_head_at_setup': base, 'local_head_at_setup': head}
 
