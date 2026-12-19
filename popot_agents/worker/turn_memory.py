@@ -189,6 +189,7 @@ class TurnMemory:
         self.recall_context = ''
         self.progress = {'read': 'pending', 'write': 'pending', 'chunks': 0, 'notes': []}
         self.session_started = False
+        self.scope_changed = False
         self.session_request_limit = session_request_limit
         self.run_complete = True
         self.outcome = None
@@ -200,6 +201,9 @@ class TurnMemory:
         elif 'cognee' in role.get('mcpServers', {}):
             trace('memory_skipped', reason='no_project_or_credentials')
 
+    def _offline(self, exc):
+        return self.network_recovery and isinstance(exc, MemoryConnectionError) and not reachable(self.client.api_url)
+
     def start_session(self):
         if not self.enabled:
             return
@@ -209,7 +213,7 @@ class TurnMemory:
                 'dataset_name': self.dataset, 'role': self.role, 'status': 'running'})
             self.session_started = True
         except Exception as exc:
-            if self.network_recovery and isinstance(exc, MemoryConnectionError) and not reachable(self.client.api_url):
+            if self._offline(exc):
                 raise NetworkSetupUnavailable('cognee') from None
             self.enabled = False
             self.warnings.append('Project memory is unavailable; main work continues without memory.')
@@ -269,7 +273,7 @@ class TurnMemory:
             if self.progress.get('inspection', {}).get('attempts', 0) > 1:
                 self.memory_progress()
             outcome = self.outcome or {}
-            errors = [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
+            errors = [] if self.scope_changed else [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
             checkpoint = (outcome.get('status') == 'partial'
                           and outcome.get('reason') in {'work_budget_exhausted', 'child_pending'})
             failed = (outcome.get('status') in {'failed', 'blocked'} or (bool(errors) and not checkpoint)
@@ -325,15 +329,15 @@ class TurnMemory:
             outcome = 'useful' if chunks else 'warming_up' if warming_up else 'empty'
             self.tools.append({'name': 'cognee.recall', 'status': 'success',
                                'output_chars': len(json.dumps(result)),
-                               'recall_outcome': outcome, 'chunks': len(results)})
-            self.memory_progress(read=outcome, chunks=len(results))
+                               'recall_outcome': outcome, 'chunks': len(chunks)})
+            self.memory_progress(read=outcome, chunks=len(chunks))
             trace('memory_selection', selected=len(chunks), excluded=len(results) - len(chunks),
                   mode=inspection['mode'], fallback=inspection.get('fallback'),
                   elapsed_ms=inspection['elapsed_ms'], context_chars=inspection['context_chars'])
-            trace('memory_recalled', dataset=self.dataset, chunks=len(results), outcome=outcome)
+            trace('memory_recalled', dataset=self.dataset, chunks=len(chunks), outcome=outcome)
             return self.recall_context
         except Exception as exc:
-            if self.network_recovery and isinstance(exc, MemoryConnectionError) and not reachable(self.client.api_url):
+            if self._offline(exc):
                 raise NetworkSetupUnavailable('cognee') from None
             self.enabled = False
             self.warnings.append('Project memory recall failed; using current sources and tools.')
@@ -353,6 +357,9 @@ class TurnMemory:
             parsed = json.loads(output)
             is_error = bool(parsed.get('isError'))
             error_code = parsed.get('code')
+            if name == 'run_checks' and (parsed.get('exit_code') != 0 or parsed.get('timed_out') or parsed.get('error')):
+                is_error = True
+                error_code = 'check_failed'
         except (ValueError, AttributeError, TypeError):
             pass
         if name == 'bash' and (failed := re.match(r'exit_code=(-?[1-9]\d{0,3})(?:\n|$)', output)):
@@ -371,7 +378,7 @@ class TurnMemory:
             output = f'{name[:100]} failed with {error_code}'
         self.evidence[call_id] = scrub(output)[:RUNTIME["limits"]["tool_evidence_chars"]]
         inspection = arguments.get('kind') if name == 'project_inspect' else None
-        if inspection == 'holmes':
+        if inspection == 'holmes' or name in {'delegate_task', 'delegate_plan', 'await_tasks'}:
             source_type = 'analysis'
         elif is_error:
             source_type = 'error'
@@ -399,6 +406,8 @@ class TurnMemory:
         ]
 
     def save(self, result: dict, *, task_status: str = 'completed') -> int:
+        if self.scope_changed:
+            return 0
         accepted = []
         seen = set()
         items = result.get('memories', [])

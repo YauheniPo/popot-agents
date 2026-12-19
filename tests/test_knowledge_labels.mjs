@@ -11,6 +11,7 @@ const raw = { nodes: [
   { id: 'c', stage: 'chunk', document_id: 'd', text: 'Retry waits 60 seconds.', external_metadata: metadata },
   { id: 's', stage: 'summary', source_chunk_id: 'c', text: 'Retries' },
 ], links: [{ source: 'c', target: 'e' }, { source: 'c', target: 'd' }, { source: 's', target: 'c' }] };
+assert.deepEqual(activeGraph(raw, ['d']).nodes.map(node => node.id), ['e']);
 const graph = knowledgeLabels(raw);
 assert.equal(graph.nodes[1].name, 'PR #70 retry policy');
 assert.equal(graph.nodes[2].name, 'Fragment · PR #70 retry policy');

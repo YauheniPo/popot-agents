@@ -220,6 +220,32 @@ def test_curation_archives_only_expired_checks_and_full_duplicates_and_respects_
     assert not store.archived('other', 'ds')
 
 
+def test_undo_survives_reclassification_and_restart_for_the_same_content(tmp_path):
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+
+    path = tmp_path / 'health.db'
+    store = HealthStore(path)
+    docs = [capture('a', 'original result', 'check')]
+    with patch('memory.health.datetime', wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 1, 10, tzinfo=timezone.utc)
+        assert store.scan('u', 'ds', 'project', docs)['counts'] == {'active': 1}
+        store.curate('u', 'ds', docs)
+        assert store.archived('u', 'ds') == ['a']
+        store.decide('u', 'ds', 'a', store.history('u', 'ds', 'a')[0]['revision'], 'undo')
+
+        store = HealthStore(path)
+        clock.now.return_value = datetime(2026, 2, 2, tzinfo=timezone.utc)
+        assert store.scan('u', 'ds', 'project', docs)['counts'] == {'stale': 1}
+        store.curate('u', 'ds', docs)
+        assert store.archived('u', 'ds') == []
+
+        changed = [capture('a', 'updated result', 'check')]
+        store.scan('u', 'ds', 'project', changed)
+        store.curate('u', 'ds', changed)
+        assert store.archived('u', 'ds') == ['a']
+
+
 def test_model_requires_live_survivor_in_same_scope_and_protects_decisions(tmp_path):
     store = HealthStore(tmp_path / 'health.db')
     docs = [capture('a', 'first'), capture('b', 'second'), capture('c', 'third'),
@@ -258,3 +284,44 @@ def test_archived_setting_does_not_quarantine_live_setting(tmp_path):
     report = store.scan('u', 'ds', 'repo', docs)
     store.decide('u', 'ds', 'a', report['items'][0]['revision'], 'archive')
     assert store.scan('u', 'ds', 'repo', docs)['counts'] == {'archived': 1, 'active': 1}
+
+
+def test_age_does_not_archive_manually_approved_check_after_rescan(tmp_path):
+    store = HealthStore(tmp_path / 'ledger')
+    docs = [capture('a', 'Historical check', 'check')]
+    report = store.scan('u', 'ds', 'project', docs, {'a': 'result'})
+    store.decide('u', 'ds', 'a', report['items'][0]['revision'], 'verify')
+    store.scan('u', 'ds', 'project', docs)
+    store.curate('u', 'ds', docs)
+    assert not store.archived('u', 'ds')
+    changed = [capture('a', 'Different check', 'check')]
+    store.scan('u', 'ds', 'project', changed)
+    store.curate('u', 'ds', changed)
+    assert store.archived('u', 'ds') == ['a']
+
+
+def test_curation_compares_instants_and_rejects_undated_replacements(tmp_path):
+    store = HealthStore(tmp_path / 'ledger')
+    docs = [capture('a', 'Latest'), capture('b', 'Older'), capture('c', 'Unknown'),
+            capture('d', 'Same'), capture('e', 'Same')]
+    for doc, stamp in zip(docs, ['10:00:00Z', '11:00:00+02:00', '14:00:00', '10:00:00Z', '11:00:00+02:00']):
+        doc['record']['recorded_at'] = '2026-03-01T' + stamp
+    store.scan('u', 'ds', 'project', docs)
+    batch = store.curate('u', 'ds', docs)
+    assert store.archived('u', 'ds') == ['e']
+    assert store.apply_review('u', 'ds', batch, [('a', 'b')]) == 0
+    assert store.apply_review('u', 'ds', batch, [('a', 'c')]) == 0
+    assert store.apply_review('u', 'ds', batch, [('b', 'a')]) == 1
+
+
+def test_review_rejects_changed_scope_and_timestamp(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    for field, value in [('references', ['https://github.com/o/r/pull/2']), ('recorded_at', '2026-03-01T00:00:00Z')]:
+        docs = [capture('a', 'first'), capture('b', 'second')]
+        store.scan('u', field, 'project', docs)
+        batch = store.curate('u', field, docs)
+        assert set(batch) == {'a', 'b'}
+        docs[0]['record'][field] = value
+        store.scan('u', field, 'project', docs)
+        assert store.apply_review('u', field, batch, [('a', 'b')]) == 0
+        assert not store.archived('u', field)

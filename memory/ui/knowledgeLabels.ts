@@ -21,6 +21,9 @@ export function activeGraph<T extends { nodes: Node[]; links: Link[] }>(graph: T
       hidden.add(edge.source);
     }
   }
+  for (const node of graph.nodes) {
+    if (node.stage === "summary" && hidden.has(String(node.source_chunk_id))) hidden.add(node.id);
+  }
   const removed = new Set<string>();
   const kept = new Set<string>();
   for (const edge of graph.links) {

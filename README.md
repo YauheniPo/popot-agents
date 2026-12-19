@@ -142,7 +142,7 @@ to the repository's branch rules; this workflow does not change branch protectio
 
 ### Verify merge readiness
 
-For a GitHub PR, the `pr_readiness` role tool returns a separate verdict for each requested check and the observed head SHA. When checking coverage, choose `patch` or `project` explicitly. The project threshold uses the Codecov commit report. The patch threshold uses Codecov's PR comparison, with separately labelled SonarCloud new-code measurements if the comparison service is unavailable. An outstanding GitGuardian incident or an unavailable required result prevents a positive verdict.
+For a GitHub PR, the `pr_readiness` role tool returns a separate verdict for each requested check and the observed head SHA. When checking coverage, choose `patch` or `project` explicitly. The project threshold uses the Codecov commit report. The patch threshold uses Codecov's PR comparison. If a check run or commit status identifies Codecov, a missing comparison leaves the verdict unconfirmed. Otherwise, when the comparison service is unavailable, the report labels SonarCloud new-code coverage as a fallback. An outstanding GitGuardian incident or an unavailable required result prevents a positive verdict.
 
 Run the same read-only check locally using your GitHub CLI login or `GH_TOKEN`. Set `GITGUARDIAN_API_KEY` if an older GitGuardian check still links to incidents whose current dispositions need verification.
 
@@ -361,7 +361,7 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/102 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
+https://github.com/YauheniPo/popot-bot-2.0/pull/118 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
 TASK_TEXT
 )" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"

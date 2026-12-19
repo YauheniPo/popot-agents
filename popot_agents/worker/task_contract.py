@@ -1,12 +1,12 @@
 """Model interpretation of acceptance criteria, bounded by explicit resource identifiers."""
 import json
 import re
-import uuid
+import time
 from urllib import request
 
 from popot_agents.artifacts import MAX_ARTIFACTS
 from popot_agents.prompts import render_prompt
-from popot_agents.runtime_config import RUNTIME
+from . import model_transport
 from .verification import requested_pull_request
 
 
@@ -15,7 +15,26 @@ class ContractError(ValueError):
 
     @property
     def offline(self):
-        return (getattr(self.__cause__, 'headers', None) or {}).get('X-Popot-Network') == 'offline'
+        return isinstance(self.__cause__, model_transport._NetworkOffline)
+
+    @property
+    def rate_limited(self):
+        return getattr(self.__cause__, 'http_status', None) == 429
+
+
+def rate_limit_result(checkpoint):
+    detail = 'Model endpoint returned HTTP 429 during task interpretation.'
+    outcome = {'status': 'blocked', 'reason': 'model_rate_limited',
+               'remaining_work': ['Resume task interpretation after the provider cooldown.'],
+               'errors': [detail], 'evidence': []}
+    if artifacts := checkpoint.get('outcome', {}).get('artifacts'):
+        outcome['artifacts'] = artifacts
+    return {'answer': detail, 'outcome': outcome}
+
+
+def answer_texts(answers):
+    # Only the user's answer can supply identifiers, never the agent's question.
+    return [a['answer'] for a in answers if isinstance(a, dict) and isinstance(a.get('answer'), str)]
 
 
 _PATH = re.compile(r'(?<![\w/.-])(?:/workspace/)?artifacts/([a-zA-Z0-9][a-zA-Z0-9._-]{0,199})(?![\w./-])')
@@ -61,10 +80,11 @@ def _artifacts(items, names, texts):
 
 
 def interpret(texts, complete, *, artifacts_only=False, answers=()):
-    target = None if artifacts_only else requested_pull_request([{'role': 'user', 'content': t} for t in texts])
+    supplied = [*texts, *answer_texts(answers)]
+    target = None if artifacts_only else requested_pull_request([{'role': 'user', 'content': t} for t in supplied])
     if not isinstance(target, dict):
         target = None
-    names = {path for text in texts for path in _PATH.findall(text)}
+    names = {path for text in supplied for path in _PATH.findall(text)}
     names.update(path.removesuffix('.') for path in list(names))
     if not target and not names:
         return {'pr_requirements': None, 'artifact_requirements': {}}
@@ -73,12 +93,12 @@ def interpret(texts, complete, *, artifacts_only=False, answers=()):
                 {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
     try:
         result = json.loads(complete(messages))
-    except (TypeError, ValueError, KeyError, IndexError, OSError) as exc:
+    except (TypeError, ValueError, KeyError, IndexError, OSError, model_transport._ModelRequestError) as exc:
         raise ContractError('Task criteria unavailable. No action taken.') from exc
     if not isinstance(result, dict) or set(result) != {'pr', 'artifacts'}:
         raise ContractError('Invalid task criteria')
     return {'pr_requirements': _readiness(target, result['pr']),
-            'artifact_requirements': _artifacts(result['artifacts'], names, texts)}
+            'artifact_requirements': _artifacts(result['artifacts'], names, supplied)}
 
 
 def model_contract(texts, *, base_url, model, headers, timeout, parameters, **options):
@@ -88,7 +108,9 @@ def model_contract(texts, *, base_url, model, headers, timeout, parameters, **op
         payload = {**parameters, 'model': model, 'messages': messages, 'stream': False,
                    'tool_choice': 'none', 'response_format': {'type': 'json_object'}}
         call = request.Request(base_url + '/chat/completions', data=json.dumps(payload).encode(),
-                               headers={**headers, 'X-Popot-Request-Id': uuid.uuid4().hex})
-        with request.urlopen(call, timeout=min(timeout, RUNTIME['timeouts']['model_request_seconds'])) as response:
-            return json.load(response)['choices'][0]['message']['content']
+                               headers=headers)
+        deadline = time.monotonic() + timeout
+        result = model_transport._model_request(call, round_number=0, messages=messages, schemas=[],
+            remaining_seconds=lambda: deadline - time.monotonic(), model=model)
+        return result['choices'][0]['message']['content']
     return interpret(texts, complete, **options)

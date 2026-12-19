@@ -45,10 +45,10 @@ def github(endpoint, body=None):
     return api('api.github.com', '/' + endpoint, {'Authorization': 'Bearer ' + token}, body)
 
 
-def pages(endpoint, field=None):
+def pages(endpoint, field=None, *, first_page=None):
     rows = []
     for page in range(1, 101):
-        result = github(endpoint + f'&page={page}')
+        result = first_page if page == 1 and first_page is not None else github(endpoint + f'&page={page}')
         items = result[field] if field else result
         if not isinstance(items, list):
             raise ValueError('Invalid GitHub page')
@@ -325,7 +325,13 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     if full_assessment and not project:
         project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
     guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
-    combined = github(f'{root}/commits/{sha}/status?per_page=100')
+    endpoint = f'{root}/commits/{sha}/status?per_page=100'
+    combined = github(endpoint)
+    statuses = combined.get('statuses', [])
+    if combined['total_count'] > 100:
+        statuses = pages(endpoint, 'statuses', first_page=combined)
+    if any(str(item.get('context', '')).casefold().partition('/')[0] == 'codecov' for item in statuses):
+        apps.add('codecov')
     criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
     revisions = {sha, initial.get('merge_commit_sha')} - {None}
     criteria.update(_assessment_criteria(repository, number, sha, project, scope, minimum,

@@ -43,6 +43,37 @@ def test_read_resumes_once_without_replaying_prior_call(alias, native):
     assert 'network_pause' not in state
 
 
+def test_repeated_read_outage_preserves_checkout_guard_before_retry():
+    harness = test_agent_reliability.AgentReliabilityTests()
+    name = 'mcp__github__get_commit'
+    schema = {'server': 'github', 'native_name': 'get_commit', 'schema': {
+        'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+    requirements = {'repository': 'owner/repo', 'pullRequest': 1, 'repair': True,
+                    'coverage_scope': 'patch', 'minimum_coverage': 100, 'issues': True}
+    call = {'id': 'read', 'type': 'function', 'function': {'name': name, 'arguments': '{}'}}
+    state = {'run_id': 'same', 'auto_pr_checkout': True, 'pr_tree': 'original',
+             'messages': [{'role': 'user', 'content': 'Check PR'},
+                          {'role': 'assistant', 'tool_calls': [call]},
+                          {'role': 'tool', 'tool_call_id': 'read', 'content': 'offline'}],
+             'outcome': {'status': 'partial', 'reason': 'waiting_for_network'},
+             'network_pause': {'round': 2, 'directory': 'checkout', 'retry_read': 'read',
+                               'service': 'github', 'requirements': requirements, 'artifact_requirements': {}}}
+    kwargs = {'role': {'tools': [], 'mcpServers': {'github': {'url': 'https://fixture.invalid/mcp'}}},
+              'run_context': {'network_recovery': True, 'run_id': 'same', 'pr_requirements': requirements}}
+    with patch.object(mcp_client, 'discover_tools', return_value={name: schema}), \
+         patch.object(mcp_client, 'call_tool', side_effect=mcp_client.MCPTransportError('broken')) as invoke, \
+         patch('socket.create_connection', side_effect=OSError), \
+         patch('popot_agents.tools.pr_tree_digest', side_effect=['original', 'changed']):
+        _, state, _ = harness.run_sequence([], state=state, **kwargs)
+        assert state['outcome']['reason'] == 'waiting_for_network'
+        assert state['network_pause']['directory'] == 'checkout'
+        assert state['pr_tree'] == 'original'
+        _, state, bodies = harness.run_sequence([], state=state, **kwargs)
+    assert state['outcome']['reason'] == 'workspace_changed_during_network_wait'
+    assert not bodies
+    invoke.assert_called_once()
+
+
 @pytest.mark.parametrize('alias', ['github', 'sonarqube'])
 def test_discovery_can_park_before_model(alias):
     config = {alias: {'url': 'https://fixture.invalid/mcp', 'optional': alias == 'sonarqube'}}

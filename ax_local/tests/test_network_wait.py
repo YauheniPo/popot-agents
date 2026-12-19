@@ -226,3 +226,31 @@ def test_arbitrary_probe_rejected(tmp_path):
     with pytest.raises(RuntimeError, match='Unconfigured'):
         context.service.wait_for_network(SESSION, context.worker, 'https://untrusted.invalid')
     assert not context.job.run.network_waiters
+
+
+def test_repeated_setup_expiry_still_allows_resume():
+    from popot_agents.orchestrator.recovery import can_continue, continue_run
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.workflow_config import POLICY
+
+    workflow = WorkflowRun(POLICY, 'review')
+    for _ in range(3):
+        workflow.record(report('blocked', reason='network_wait_expired'), workflow.meta.get('checkpoint', {}))
+        assert can_continue(workflow.meta)
+        workflow = continue_run(POLICY, workflow.meta, set())
+
+
+@pytest.mark.parametrize('waiting_for', ['dependencies', 'capacity'])
+def test_queue_budget_is_current_between_network_probes(monkeypatch, waiting_for):
+    from ax_local.api import delegation
+
+    run = Run(105, root_id='root', network_tick=100, network_waiters={'root'})
+    job = Job('queued', {'_ax_delegation': {'parent_session_id': 'root'}}, 'task', run, 105, waiting_for=waiting_for)
+    service = delegation.DelegationService({}, {}, {}, Mock(), 'http://fixture')
+    service.jobs[job.session_id] = job
+    clock = SimpleNamespace(monotonic=lambda: 106)
+    monkeypatch.setattr(network_wait, 'time', clock)
+    monkeypatch.setattr(delegation, 'time', clock)
+    assert service._startup_remaining(job) == 5
+    assert service._startup_remaining(job) == 5
+    assert run.metadata['networkWaitSeconds'] == 6

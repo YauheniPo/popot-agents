@@ -6,12 +6,12 @@ JSON-экранирования и дополнительных библиоте
 
 | Каталог | Что менять | Основные файлы |
 | --- | --- | --- |
-| `delegation/` | Выбор специалиста, передача контекста, продолжение задачи | [instructions.md](delegation/instructions.md), [handoff.md](delegation/handoff.md), [review_routing.md](delegation/review_routing.md) |
-| `workflow/` | Координация и использование общего бюджета реализации и проверок | [task_contract.md](workflow/task_contract.md), [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md) |
+| `delegation/` | Выбор специалиста, передача контекста, продолжение задачи | [instructions.md](delegation/instructions.md), [handoff.md](delegation/handoff.md), [review_routing.md](delegation/review_routing.md), [selection.md](delegation/selection.md), [disabled.md](delegation/disabled.md), [reconcile.md](delegation/reconcile.md) |
+| `workflow/` | Координация и использование общего бюджета реализации и проверок | [task_contract.md](workflow/task_contract.md), [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md), [continuation.md](workflow/continuation.md), [repair_turn.md](workflow/repair_turn.md), [saved_results.md](workflow/saved_results.md), [standalone.md](workflow/standalone.md), [publication_owner.md](workflow/publication_owner.md), [verification_owner.md](workflow/verification_owner.md), [verification_contributor.md](workflow/verification_contributor.md), [approved_publication.md](workflow/approved_publication.md), [dependency_results.md](workflow/dependency_results.md) |
 | `review/` | Проверка исходников, публикация, checkpoint и продолжение ревью | [source_and_publication.md](review/source_and_publication.md), [verification.md](review/verification.md), [checkpoint_instructions.md](review/checkpoint_instructions.md), [focus.md](review/focus.md) |
-| `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [standalone.md](reporting/standalone.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md) |
-| `memory/` | Использование исторической памяти и извлечение новых записей | [lifecycle.md](memory/lifecycle.md), [extract.md](memory/extract.md) |
-| `harness2/` | Планирование, улучшение инструкций и выбор результата | [planning.md](harness2/planning.md), [improver.md](harness2/improver.md), [selection.md](harness2/selection.md) |
+| `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [standalone.md](reporting/standalone.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md), [short_result.md](reporting/short_result.md) |
+| `memory/` | Использование исторической памяти и извлечение новых записей | [lifecycle.md](memory/lifecycle.md), [extract.md](memory/extract.md), [curation.md](memory/curation.md), [limitations.md](memory/limitations.md) |
+| `harness2/` | Планирование, улучшение инструкций и выбор результата | [planning.md](harness2/planning.md), [improver.md](harness2/improver.md), [selection.md](harness2/selection.md), [probe.md](harness2/probe.md) |
 | `skills/` | Общие правила использования подключённых skills | [references.md](skills/references.md) |
 | `tools/` | Осмотр исходников, документация, контекст репозитория и восстановление после недоступного инструмента | [shell.md](tools/shell.md), [inspection.md](tools/inspection.md), [documentation.md](tools/documentation.md), [repository_context.md](tools/repository_context.md), [unavailable.md](tools/unavailable.md) |
 | `holmes/` | Диагностика AX и финальный отчёт Holmes | [diagnosis.md](holmes/diagnosis.md), [final_report.md](holmes/final_report.md) |
@@ -47,6 +47,9 @@ You are {{role}}.
 | --- | --- |
 | `delegation/instructions` | `role`, `review_routing` |
 | `delegation/handoff` | `handoff`, `context` |
+| `workflow/publication_owner` | `owner`, `session_id` |
+| `workflow/verification_owner`, `workflow/verification_contributor` | `owner` |
+| `workflow/dependency_results` | `results` — JSON результатов зависимостей |
 | `workflow/budget` | `budget` — JSON серверного остатка времени и состояния проверки |
 | `workflow/child_checks` | `checks` — результаты команд в дочерних сессиях с SHA и сводкой тестов |
 | `workflow/published_pr` | `observation` — HEAD и результат чтения проверок PR после push |

@@ -82,8 +82,9 @@ def requested_pull_request(messages, *, https_only=False):
     """Find the PR identified by the user or the delegated assignment."""
     targets = set()
     pattern = _HTTPS_PULL_REQUEST if https_only else _PULL_REQUEST
+    roles = {'user', 'assigning_agent', 'clarification'}
     for message in messages or ():
-        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
+        if not isinstance(message, dict) or message.get('role') not in roles:
             continue
         content = message.get('content')
         if isinstance(content, str):
@@ -337,6 +338,11 @@ def readiness_observation(receipts, target, head, requirement, *, issues=False):
             and (not r.get('repository') or (r.get('repository') == target['repository']
                                              and r.get('pullRequest') == target['pullRequest']))
             and _fresh(r, checked_at) for r in receipts):
+        return None
+    if any(r.get('revisionSource') == 'pr_checks' and r.get('source') == 'tool_result'
+           and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']
+           and (not r.get('revision') or r['revision'] == latest.get('revision'))
+           and r.get('status') != 'passed' and _fresh(r, checked_at) for r in receipts):
         return None
     if head and latest.get('revision') != head:
         return None

@@ -519,6 +519,18 @@ class PlannerPlanTests(unittest.TestCase):
                     role={'tools': ['calculate'], '_ax_role': role}, run_context=context)
                 self.assertNotIn('delegate_plan', [t['function']['name'] for t in bodies[0]['tools']])
 
+    def test_plan_limits_review_and_qa_to_verification_owner(self):
+        helper = reliability.AgentReliabilityTests()
+        roles = ['backend_engineer', 'qa_engineer', 'code_reviewer']
+        for owner, expected in [('planner', roles), ('other', ['backend_engineer'])]:
+            with self.subTest(owner=owner):
+                _, _, bodies = helper.run_sequence([helper.result()], delegate=Mock(), delegation_roles=roles,
+                    role={'tools': ['calculate'], '_ax_role': 'planner'},
+                    run_context={'run_id': 'example', 'session_id': 'planner', 'verification_owner': owner})
+                plan = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_plan')
+                step = plan['parameters']['properties']['steps']['items']
+                self.assertCountEqual(step['properties']['role']['enum'], expected)
+
     def test_running_child_is_selectable_as_dependency(self):
         helper = reliability.AgentReliabilityTests()
         _, _, bodies = helper.run_sequence([helper.delegate_call(),

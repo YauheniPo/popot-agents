@@ -211,6 +211,13 @@ class ModelTimeoutTests(unittest.TestCase):
         self.assertIn('Verified partial result', answer)
         self.assertIn('partial result', answer.lower())
 
+    def test_rate_limit_survives_final_reserve_without_retry_header(self):
+        from popot_agents.worker.model_transport import _FinalAnswerRequired, _ModelRequestError, _remaining_retry_budget
+        error = _ModelRequestError('limited', retryable=True, http_status=429)
+        with self.assertRaises(_ModelRequestError) as raised:
+            _remaining_retry_budget(Mock(side_effect=_FinalAnswerRequired), error)
+        self.assertIs(raised.exception, error)
+
     def test_batched_tool_call_after_deadline_returns_partial_answer(self):
         now, state = [0.0], {}
         def respond(call, timeout):
@@ -230,7 +237,9 @@ class ModelTimeoutTests(unittest.TestCase):
         self.assertEqual(tool.call_count, 1)
         self.assertTrue(answer.startswith('Partial result:'))
         self.assertEqual(state['outcome']['status'], 'partial')
-        self.assertTrue(state['messages'])
+        replies = [m for m in state['messages'] if m['role'] == 'tool']
+        self.assertEqual([m['tool_call_id'] for m in replies], ['first', 'second'])
+        self.assertIs(json.loads(replies[1]['content'])['executed'], False)
 
     def test_real_tool_timeout_in_a_batch_keeps_a_partial_checkpoint(self):
         """A tool that really spends the turn must not abort the coordination turn."""

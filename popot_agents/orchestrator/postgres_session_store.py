@@ -106,6 +106,69 @@ class PostgresSessionStore:
             """, (root_id, run_id, SESSION_RETENTION)).fetchall()
         return [self._saved(row) for row in rows]
 
+    def running_workflows(self):
+        with self._connect() as connection:
+            return connection.execute("""
+                SELECT session_id, role_config #>> '{_workflow,run_id}' FROM agent_sessions
+                WHERE role_config #>> '{_workflow,state}' = 'running'
+                  AND (created_at > now() - %s::interval OR role_config->>'ttl_seconds' = '0'
+                       OR role_config->>'_retain_history' = 'true')
+            """, (SESSION_RETENTION,)).fetchall()
+
+    def request_chats(self, request_id):
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT session_id, agent, role, role_config, messages, created_at, updated_at
+                FROM agent_sessions WHERE role_config #>> '{_workflow,request_id}' = %s
+                  AND (created_at > now() - %s::interval OR role_config->>'ttl_seconds' = '0'
+                       OR role_config->>'_retain_history' = 'true')
+                ORDER BY updated_at DESC LIMIT 1
+            """, (request_id, SESSION_RETENTION)).fetchall()
+        return [self._saved(row) for row in rows]
+
+    def related_chats(self, root_id):
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT session_id, agent, role, jsonb_strip_nulls(jsonb_build_object(
+                    '_work_evidence', role_config->'_work_evidence',
+                    '_ax_delegation', (role_config->'_ax_delegation') - 'workflow' ||
+                        jsonb_build_object('workflow', jsonb_build_object('turns',
+                            role_config #> '{_ax_delegation,workflow,turns}')),
+                    '_workflow', (role_config->'_workflow') - 'checkpoint')),
+                    '[]'::jsonb, created_at, updated_at
+                FROM agent_sessions
+                WHERE (session_id = %s OR role_config #>> '{_ax_delegation,root_session_id}' = %s)
+                  AND (created_at > now() - %s::interval OR role_config->>'ttl_seconds' = '0'
+                       OR role_config->>'_retain_history' = 'true')
+            """, (root_id, root_id, SESSION_RETENTION)).fetchall()
+        return [self._saved(row) for row in rows]
+
+    def chat_summaries(self):
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT session_id, agent, role, jsonb_strip_nulls(jsonb_build_object(
+                    'ttl_seconds', role_config->'ttl_seconds',
+                    '_retain_history', role_config->'_retain_history',
+                    '_workflow_runs', role_config->'_workflow_runs',
+                    '_workflow', CASE WHEN w IS NOT NULL THEN jsonb_build_object(
+                        'state', w->'state', 'phase', w->'phase', 'turns', w->'turns',
+                        'run_id', w->'run_id', 'started_at', w->'started_at', 'finished_at', w->'finished_at',
+                        'waiting_for', w->'waiting_for', 'deadlineAt', w->'deadlineAt',
+                        'outcome', jsonb_build_object('reason', w #> '{outcome,reason}')) END,
+                    '_ax_delegation', jsonb_build_object(
+                        'state', d->'state', 'parent_session_id', d->'parent_session_id',
+                        'root_session_id', d->'root_session_id', 'run_id', d->'run_id',
+                        'outcome', jsonb_build_object('status', d #> '{outcome,status}',
+                                                      'reason', d #> '{outcome,reason}')))),
+                    '[]'::jsonb, created_at, updated_at, jsonb_array_length(messages)
+                FROM agent_sessions, LATERAL (SELECT role_config->'_workflow' AS w,
+                                                    role_config->'_ax_delegation' AS d) fields
+                WHERE created_at > now() - %s::interval OR role_config->>'ttl_seconds' = '0'
+                      OR role_config->>'_retain_history' = 'true'
+                ORDER BY updated_at DESC
+            """, (SESSION_RETENTION,)).fetchall()
+        return [dict(self._saved(row), turns=row[7] // 2) for row in rows]
+
     def list_chats(self) -> list[dict]:
         with self._connect() as connection:
             rows = connection.execute("""

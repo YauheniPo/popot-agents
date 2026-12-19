@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from popot_agents.prompts import render_prompt
 from popot_agents.orchestrator.main import AgentProfile, create_server, load_dotenv, load_roles
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
@@ -154,14 +155,7 @@ def make_server():
             config["timeout_seconds"] = max(config.get("timeout_seconds", 60),
                                             policy["turn_timeout_seconds"])
             config["instructions"] += (
-                " When delegate_task is available, its schema lists the currently available "
-                "specialists and their descriptions. Choose a specialist whose description matches "
-                "the subtask, delegate with relevant context, and incorporate its result. "
-                "Send changed code to code_reviewer before reporting it complete when that role "
-                "is available. Workspaces are separate: include the diff and relevant source, "
-                "requirements and checks, or a readable repository/ref/PR. If the tool is absent "
-                "or a review fails, explicitly report that limitation. Do not claim delegation "
-                "or approval without a successful delegate_task result.")
+                ' ' + render_prompt('delegation/selection'))
     store = _session_store()
     server = create_server(
         runners,

@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from ax_local.api.delegation import A2AError, DelegationService, start_a2a_server
 from ax_local.api.ax_runner import AxAgentRunner, AxChat
 from ax_local.tests.test_worker_queue import wait_for
+from popot_agents.child_results import ChildResults
 from popot_agents.orchestrator.main import create_server
 from popot_agents.orchestrator.session_store import SessionStore
 from popot_agents.progress import emit_progress, observe_progress
@@ -1412,12 +1413,24 @@ class DelegationTests(unittest.TestCase):
                      'target': 'feature', 'state': 'confirmed'}
         self.store.save(self.parent, 'test', [], 'tech_lead', self.roles['tech_lead'])
 
-        def recover(*, role='backend_engineer', pin=None, last=None, check=None, later=(), newer=False):
-            previous = {'role': role, 'session_id': sid, 'outcome': {
-                'reason': 'publication_approval_required', 'revision': old}}
-            pending = dict(previous, pending=True, target_revision=old, previous_failure=previous)
+        first = '1' * 16
+
+        def recover(*, role='backend_engineer', pin=None, last=None, check=None, later=(), newer=False,
+                    replaced=False, approval_revision=old, reason='publication_approval_required'):
+            children = ChildResults()
+            key = (role, 'repair')
+            if replaced:
+                children.record_response(key, json.dumps({
+                    'role': role, 'sessionId': first, 'answer': 'worker failed',
+                    'outcome': {'status': 'failed', 'reason': 'worker_failed', 'revision': old}}), revision=old)
+            pending = json.dumps({'sessionId': sid, 'role': role, 'pending': True})
+            children.record_response(key, pending, revision=old)
+            children.deliver_reports({sid: {
+                'sessionId': sid, 'role': role, 'answer': 'waiting', 'resumable': True,
+                'outcome': {'status': 'blocked', 'reason': reason, 'revision': approval_revision}}})
+            children.record_response(key, pending, session_id=sid, revision=old)
             parent = Mock(runner=None)
-            parent.get_checkpoint.return_value = {'failed_delegations': [[[role, 'repair'], pending]]}
+            parent.get_checkpoint.return_value = children.snapshot()
             records = {'first': dict(operation, base=old, sha=middle, updated='2026-01-01T09:00:00Z'),
                        'second': {**operation, 'base': middle, 'sha': head,
                                   'updated': '2026-01-01T10:00:00Z', **(last or {})}}
@@ -1434,13 +1447,22 @@ class DelegationTests(unittest.TestCase):
             return parent.restore.call_args.kwargs['checkpoint']
 
         with self.service.workflow(self.parent, time.monotonic() + 5, max_turns=4, metadata=metadata):
-            accepted = recover()
-            self.assertFalse(accepted['failed_delegations'])
-            self.assertEqual(accepted['resolved_delegations'][0]['revision'], head)
-            self.assertIn(sid, accepted['completed_delegations'])
+            for replaced in (False, True):
+                for revision in (old, middle):
+                    with self.subTest(replaced=replaced, approval_revision=revision):
+                        accepted = recover(replaced=replaced, approval_revision=revision)
+                        self.assertFalse(accepted['failed_delegations'])
+                        resolution = accepted['resolved_delegations'][0]
+                        self.assertEqual(resolution['revision'], head)
+                        self.assertEqual(resolution['session_id'], first if replaced else sid)
+                        self.assertEqual(resolution['resolved_by'], sid)
+                        self.assertIn(sid, accepted['completed_delegations'])
             stale = dict(base, kind='revision', revisionSource='pr_head', status='observed',
                          revision=middle, observedAt='2026-01-01T10:00:03Z')
             for case in ({'pin': old}, {'role': 'qa_engineer'}, {'later': [stale]}, {'newer': True},
+                         {'replaced': True, 'approval_revision': '0' * 40},
+                         {'replaced': True, 'reason': 'workflow_turn_limit'},
+                         {'replaced': True, 'pin': old, 'approval_revision': middle},
                          {'last': {'target': 'other'}}, {'last': {'repo': 'other/app'}},
                          {'last': {'actor': self.parent}}, {'last': {'claimedRun': scope}},
                          {'last': {'state': 'unknown'}}, {'last': {'base': '0' * 40}},

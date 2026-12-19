@@ -224,6 +224,23 @@ def test_health_api_limit_vendor_review(health_api):
     assert deps.metrics.add.call_count == 0
 
 
+def test_memory_review_keeps_document_text_out_of_the_system_prompt(health_api, monkeypatch):
+    from popot_agents.prompts import render_prompt
+
+    module, _ = health_api
+    generate = AsyncMock(return_value={'pairs': []})
+    gateway = SimpleNamespace(acreate_structured_output=generate)
+    monkeypatch.setitem(sys.modules, 'cognee.infrastructure.llm.LLMGateway',
+                        _module('LLMGateway', LLMGateway=gateway))
+    batch = {'a': {'text': 'Untrusted {{document}}', 'scope': 'repo', 'date': '2026-01-01'}}
+    module.store.apply_review = Mock(return_value=0)
+    asyncio.run(module.review_memory('owner', 'ds', batch))
+    generate.assert_awaited_once()
+    assert generate.await_args.kwargs['system_prompt'] == render_prompt('memory/curation')
+    assert json.loads(generate.await_args.kwargs['text_input']) == batch
+    module.store.apply_review.assert_called_once_with('owner', 'ds', batch, [])
+
+
 def test_health_api_metrics_and_scan_helpers(health_api):
     module, deps = health_api
     module.graph_nodes = None
@@ -427,6 +444,13 @@ def test_health_api_scheduled_scan_improve_outcomes(health_api, monkeypatch):
         asyncio.run(module.scheduled_scan())
         module.store.finish.assert_called_once_with('owner', key, 'v1', expected)
 
+    disputed = '12345678-1234-5678-1234-567812345679'
+    module.scan_all.return_value = [report, {'dataset': disputed, 'counts': {'disputed': 1},
+                                             'items': [{'status': 'disputed', 'action': 'scan'}]}]
+    module.store.finish.reset_mock()
+    asyncio.run(module.scheduled_scan())
+    module.store.finish.assert_called_once_with('owner', disputed, 'v1', 'skipped')
+    module.scan_all.return_value = [report]
     improve_module.improve = AsyncMock(side_effect=RuntimeError('boom'))
     module.store.finish.reset_mock()
     scan_call = module.scheduled_scan()

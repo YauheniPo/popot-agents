@@ -195,6 +195,7 @@ def test_known_implementation_revision_shares_checks_without_requiring_repeated_
     from tests.test_harness_loops import tool_call
     helper = reliability.AgentReliabilityTests()
     receipt = {'kind': 'checks', 'source': 'tool_result', 'status': 'passed',
+               'tool': 'run_checks', 'workingTreeClean': True,
                'revision': REVISION, 'exitCode': 0, 'summary': '921 passed'}
     child = {'sessionId': 'a' * 16, 'role': 'backend_engineer', 'outcome': {
         'status': 'completed', 'revision': REVISION, 'evidence': ['implemented'], 'checks': [receipt]}}

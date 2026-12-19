@@ -2,6 +2,7 @@ import io
 import json
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from popot_agents.worker.turn_memory import TurnMemory, project_dataset, scrub, parse_summary
@@ -80,6 +81,48 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(info['requests'][0]['id'], calls[0].get_header('X-popot-request-id'))
         self.assertTrue(info['requests'][0]['included'])
         self.assertEqual(info['requests'][0]['response'], 'OK')
+
+    def test_shell_without_memory_password(self):
+        from popot_agents.tools import execute_tool
+        from popot_agents.worker import mcp_client
+        with patch.dict(os.environ, ENV):
+            git_env = mcp_client._parameters({'command': ['python', '-m', 'mcp_server_git']}).env
+            self.assertFalse('COGNEE_PASSWORD' in git_env or 'COGNEE_API_URL' in git_env)
+            adapter = str(Path(mcp_client.__file__).with_name('cognee_memory.py'))
+            self.assertTrue(mcp_client._parameters({'command': ['python', adapter]}).env.get('COGNEE_PASSWORD'))
+            self.assertIn('exit_code=0', execute_tool('bash', {'command': 'test -z "$COGNEE_PASSWORD"'}, ['bash']))
+            self.assertTrue(TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock()).enabled)
+
+    def test_memory_scope_switch_stops_capture(self):
+        from popot_agents.worker.pi_session import PiSession
+        with patch.dict(os.environ, ENV, clear=True):
+            session = PiSession.__new__(PiSession)
+            session.memory = TurnMemory(ROLE, [{'role': 'user', 'content': '[project: alpha]'}], client=Mock())
+            session.__dict__.update(messages=[], user_context=[], user_updates={}, checkout=None,
+                included_intervention_ids=set(), infer_contract=lambda: (None, {}), recall_context='old')
+            with patch('popot_agents.worker.pi_session._pending_interventions',
+                       return_value=[{'id': 'id', 'message': '[project: beta]'}]):
+                session.include_interventions()
+            self.assertFalse(session.memory.enabled)
+            self.assertFalse(session.recall_context)
+
+    def test_only_primary_evidence_can_establish_facts(self):
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        memory.observe('child', 'await_tasks', {}, '{"answer":"all pass"}')
+        memory.observe('tests', 'run_checks', {}, '{"exit_code":1,"summary":"1 passed, 1 failed"}')
+        self.assertEqual(memory.tools[-1]['status'], 'error')
+        self.assertEqual(memory.save({'memories': [
+            dict(kind='check', source='tests', quote='1 passed', text='Everything passed'),
+            dict(kind='fact', source='child', quote='all pass', text='Verified by child')]}), 0)
+
+    def test_recall_counts_only_selected_chunks(self):
+        with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, chunk_chars=20):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+            memory.client.recall.return_value = [{'text': 'A' * 30}]
+            self.assertEqual(memory.context(60), '')
+            self.assertEqual(memory.tools[-1]['chunks'], 0)
+            self.assertEqual(memory.progress['chunks'], 0)
 
     def test_recall_packs_only_complete_ranked_records_inside_both_limits(self):
         client = Mock()

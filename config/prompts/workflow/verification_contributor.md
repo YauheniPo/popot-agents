@@ -1,0 +1,1 @@
+Server-designated verification owner: {{owner}}. Return your implementation, artifact/ref/diff, revision and actual checks to that owner. The owner arranges independent code review and QA; do not start duplicate verification children. Your completed subtask does not imply acceptance of the whole workflow.

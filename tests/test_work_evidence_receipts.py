@@ -189,3 +189,22 @@ def test_invalid_check_arguments_do_not_count_as_running_another_suite():
     rejected = observe_tool_result('run_checks', {}, '{"isError":true,"error":"invalid arguments"}', 'bad')
     assert rejected['status'] == 'failed'
     assert not pr_progress_keys([rejected])
+
+
+def test_saved_json_is_not_a_live_head():
+    payload = {'number': 118, 'head': {'sha': SHA}, 'base': {'repo': {'full_name': 'team/repo'}}}
+    assert bash(json.dumps(payload), 'cat previous-pr.json') is None
+
+
+def test_checkout_or_amend_cannot_relabel_tests():
+    from popot_agents.work_evidence import reusable_checks
+    for change in ('git checkout feature', 'git commit --amend --no-edit'):
+        receipt = bash(f'2 passed\n{SHA}\n', f'pytest -q; {change}; git rev-parse HEAD')
+        assert not reusable_checks([receipt], SHA)
+
+
+def test_require_before_and_after_checkout_for_check_reuse():
+    from popot_agents.work_evidence import reusable_checks
+    receipt = bash(f'2 passed\n{SHA}\nDIRTY=0\n', 'pytest -q; git rev-parse HEAD; echo DIRTY=0')
+    assert receipt['status'] == 'passed'
+    assert not reusable_checks([receipt], SHA)

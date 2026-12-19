@@ -17,7 +17,7 @@ from pathlib import Path
 from popot_agents.network import NetworkSetupUnavailable, reachable, service_url
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.progress import trace_event
-from popot_agents.tools import MAX_TOOL_OUTPUT, preserve_tool_output, safe_tool_env
+from popot_agents.tools import MAX_TOOL_OUTPUT, command_env, preserve_tool_output, safe_tool_env
 
 
 _discovery_state = ContextVar('mcp_discovery_state', default=None)
@@ -145,6 +145,13 @@ def _bearer_token(config):
     return safe_tool_env().get(name)
 
 
+def _stdio_env(command):
+    adapter = Path(__file__).with_name('cognee_memory.py')
+    if len(command) == 2 and command[0] in ('python', sys.executable) and Path(command[1]) == adapter:
+        return safe_tool_env()
+    return command_env()
+
+
 def _parameters(config: dict):
     from mcp import StdioServerParameters
 
@@ -152,7 +159,7 @@ def _parameters(config: dict):
     return StdioServerParameters(command=sys.executable,
                                  args=["-I", str(Path(__file__).with_name("tool_launcher.py")),
                                        *command],
-                                 env=safe_tool_env())
+                                 env=_stdio_env(command))
 
 
 @asynccontextmanager
@@ -281,7 +288,7 @@ class DiscoveryCache:
         self.warnings = []
 
     def key(self, config):
-        credentials = _bearer_token(config) if 'url' in config else safe_tool_env()
+        credentials = _bearer_token(config) if 'url' in config else _stdio_env(config['command'])
         return hashlib.sha256(json.dumps([config, credentials], sort_keys=True).encode()).hexdigest()
 
     def invalidate(self, alias):

@@ -262,3 +262,38 @@ def test_duplicate_text_cannot_crowd_out_distinct_passages():
     fetch = AsyncMock(side_effect=lambda size: hits[:size])
     result = asyncio.run(retrieve('CHUNKS', 2, fetch, None, list))
     assert [h['text'] for h in result['hits']] == ['repeated', 'distinct']
+
+
+def test_graph_replenishes_after_multiple_edges_resolve_to_one_active_document():
+    docs = {key: chunk(key, key) for key in ('a', 'b')}
+    refs = [{'dataset_id': 'ds', 'kind': 'segment', 'data_id': key} for key in ['a'] * 14 + ['b']]
+
+    async def graph(top_k):
+        hits = [{'dataset_id': 'ds', 'metadata': {'evidence': refs[:top_k]}}]
+        return graph_sources(hits, 'ds', docs, distinct=False)
+
+    result = asyncio.run(retrieve('GRAPH_COMPLETION', 2, None, graph, list))
+    assert [h['text'] for h in result['hits']] == ['a', 'b']
+
+
+def test_exact_references_are_ranked_before_limit():
+    url = 'https://github.com/team/app/pull/12'
+    docs = [chunk(key, key) for key in ('a', 'b')]
+    for hit in docs:
+        hit['raw']['external_metadata'] = {'popot_memory': {'record': {'references': [url]}}}
+    for limit in (1, 2):
+        result = asyncio.run(retrieve('HYBRID', limit, AsyncMock(return_value=[docs[1]]),
+            AsyncMock(return_value=[]), list, lexical=AsyncMock(return_value=[]), query=url, sources=docs))
+        assert result['hits'][0]['text'] == 'b'
+
+
+def test_expand_graph_after_unmapped_evidence():
+    docs = {'a': chunk('a', 'a')}
+    refs = [{'dataset_id': 'ds', 'kind': 'segment', 'data_id': key} for key in ['unknown'] * 18 + ['a']]
+
+    async def graph(top_k):
+        hits = [{'dataset_id': 'ds', 'metadata': {'evidence': refs[:top_k]}}]
+        return graph_sources(hits, 'ds', docs, distinct=False)
+
+    result = asyncio.run(retrieve('GRAPH_COMPLETION', 1, None, graph, list))
+    assert [h['text'] for h in result['hits']] == ['a']

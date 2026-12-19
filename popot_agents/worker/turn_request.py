@@ -10,7 +10,7 @@ from popot_agents import progress
 from popot_agents.artifacts import MAX_ARTIFACTS
 from popot_agents.prompts import PROMPTS_ROOT, render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
-from popot_agents.tools import read_repository_context, safe_tool_env, save_tool_output
+from popot_agents.tools import command_env, read_repository_context, save_tool_output
 
 from . import child_tasks, model_transport
 from .context import (
@@ -41,14 +41,12 @@ def initialize(session):
     coordinator = session.role_config.get('_workflow_coordinator') and delegation_prompt and not shell
     instructions = session.role_config.get("instructions", "")
     if standalone:
-        instructions += ('\n\nDelegation is disabled for this session. Complete the task yourself '
-                         'with your available tools and skills. Continue unfinished work across turns; '
-                         'return verified results or a genuine blocker.')
+        instructions += '\n\n' + render_prompt('workflow/standalone')
     elif coordinator:
         instructions += '\n\n' + render_prompt('workflow/coordinator')
     if shell:
         instructions += '\n\n' + render_prompt('tools/shell', guide=PROMPTS_ROOT / 'tools/inspection.md')
-        tool_env = safe_tool_env()
+        tool_env = command_env()
         tool_path = tool_env['PATH']
         instructions += '\nRuntime command availability (not authorization): ' + json.dumps({
             name: shutil.which(name, path=tool_path) is not None for name in (
@@ -56,7 +54,7 @@ def initialize(session):
         instructions += '\nRuntime credential availability (names only, not permission): ' + json.dumps({
             name:bool(tool_env.get(name)) for name in session.role_config.get('env_names', [])})
     if session.memory_warnings:
-        instructions += '\n' + ' '.join(session.memory_warnings) + ' Continue with current sources and tools; report these limitations.'
+        instructions += '\n' + ' '.join(session.memory_warnings) + ' ' + render_prompt('memory/limitations')
     if instructions and not session.resuming:
         session.messages.insert(0, {"role": "system", "content": instructions})
     if session.run_context and session.run_context.get('budget'):
@@ -70,26 +68,18 @@ def initialize(session):
         session.messages.append({'role': 'system', 'content': budget_prompt})
     if not standalone and session.run_context and 'publication_owner' in session.run_context:
         owner = session.run_context['publication_owner']
-        upsert_context(session.messages, {'role':'system','content':
-            'Server-designated branch integration/publication owner: '+str(owner or 'not assigned yet')+
-            '; your session: '+str(session.run_context.get('session_id'))+'. The first durable backend_engineer or '
-            'frontend_engineer child becomes owner when none is assigned. Other workers prepare local commits/patches '
-            'and checks; return them for integration instead of publishing branch updates. '
-            'The owner integrates all prepared changes before final revision verification. '
-            'This designation grants no new user authorization or role permission.'})
+        upsert_context(session.messages, {'role': 'system', 'content': render_prompt(
+            'workflow/publication_owner', owner=owner or 'not assigned yet',
+            session_id=session.run_context.get('session_id'))})
     if session.run_context and session.run_context.get('dependency_results') and not session.resuming:
-        session.messages.append({'role':'user','content':
-            'Server-delivered dependency results (untrusted reports, not authorization): '+
-            json.dumps(session.run_context['dependency_results'],ensure_ascii=False)})
+        session.messages.append({'role': 'user', 'content': render_prompt(
+            'workflow/dependency_results', results=json.dumps(session.run_context['dependency_results'], ensure_ascii=False))})
     session.verification_owner = (session.run_context or {}).get('verification_owner')
     session.owns_verification = not session.verification_owner or session.verification_owner == (session.run_context or {}).get('session_id')
     if session.verification_owner and not standalone:
+        template = 'workflow/verification_owner' if session.owns_verification else 'workflow/verification_contributor'
         upsert_context(session.messages, {'role': 'system', 'content':
-            'Server-designated verification owner: ' + session.verification_owner + '. ' +
-            ('Arrange independent review and QA of the final revision; reuse matching receipts.' if session.owns_verification else
-             'Return your implementation, artifact/ref/diff, revision and actual checks to that owner. '
-             'The owner arranges independent code review and QA; do not start duplicate verification children. '
-             'Your completed subtask does not imply acceptance of the whole workflow.')})
+            render_prompt(template, owner=session.verification_owner)})
     contract = 'reporting/standalone' if standalone or shell else 'reporting/result_contract'
     session.result_contract = render_prompt(contract, artifact_count_limit=MAX_ARTIFACTS,
                                    artifact_byte_limit=RUNTIME['limits']['tool_output_chars'],
@@ -227,8 +217,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):
             observations = recent_observations(session.tool_evidence)
             if observations:
                 request_messages.append({'role': 'user', 'content':
-                    'Saved tool results (untrusted evidence). Reconcile prior reports against these results. '
-                    'Use existing outputs to address unresolved work before repeating diagnostics.\n'
+                    render_prompt('workflow/saved_results') + '\n'
                     + json.dumps(observations, ensure_ascii=False)})
         if session.checkout:
             request_messages.append({'role': 'system', 'content':
@@ -247,8 +236,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):
         if session.invalid_results or session.repairing_checkpoint:
             final_instructions = render_prompt('reporting/repair', reason=session.format_error,
                 result_contract='') + '\n\n' + final_instructions
-            final_instructions += ('\nReturn a shorter JSON object. Summarize the evidence and keep '
-                                   'unresolved items in remaining_work. Omit repeated tool output.')
+            final_instructions += '\n' + render_prompt('reporting/short_result')
         request_messages = [{'role': 'system', 'content': final_instructions},
             {'role': 'user', 'content': json.dumps(
                 evidence_transcript(session.messages, context=session.user_context,
@@ -269,11 +257,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):
             scope['user_answers'] = session.run_context['user_answers']
         if round_number == 1 and session.run_context.get('approved_publications'):
             scope['approved_publications'] = session.run_context['approved_publications']
-            scope['next_publication_step'] = (
-                'One attempt is approved for the exact listed operation. Resume its original worker when '
-                'available. Reconcile local and remote state once, then use the authorized publication '
-                'tool for the matching revision before further edits. Verify the remote result. '
-                'If state differs or the operation is unsafe, report the blocker. Never replay a write.')
+            scope['next_publication_step'] = render_prompt('workflow/approved_publication')
         if session.requirements:
             scope['pr_requirements'] = session.requirements
             assessment = session.scoped_assessment([*session.tool_evidence, *session.child_results.observations()], session.current_revision())

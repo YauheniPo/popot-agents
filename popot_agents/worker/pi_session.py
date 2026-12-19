@@ -44,7 +44,7 @@ from popot_agents.network import NetworkSetupUnavailable
 from . import mcp_client, tool_calls, turn_request, turn_result
 from .context import refresh_repository_handoff, upsert_context
 from .delegation_plan import DelegationPlan
-from .delegation_policy import WORK_KEY_PATTERN, available_roles
+from .delegation_policy import WORK_KEY_PATTERN, available_roles, verification_allows_role
 from .final_result import without_format_repairs
 from .model_transport import (
     _FinalAnswerRequired,
@@ -57,8 +57,8 @@ from .pi_harness import ModelReply, run_pi
 from .review_progress import NAME as REVIEW_CHECKPOINT
 from .review_progress import SCHEMA as REVIEW_SCHEMA
 from .review_progress import ReviewProgress
-from .task_contract import ContractError, model_contract
-from .turn_memory import TurnMemory
+from .task_contract import ContractError, answer_texts, model_contract, rate_limit_result
+from .turn_memory import TurnMemory, project_dataset
 from .user_input import question_tool
 from .verification import (
     acceptance_revision,
@@ -155,8 +155,24 @@ def run_session(task: str | list[dict[str, str]], role_config: dict | None = Non
         except ContractError as exc:
             if exc.offline and (run_context or {}).get('network_recovery'):
                 raise NetworkSetupUnavailable from exc
+            if exc.rate_limited and state is not None and run_context:
+                if not _checkpoint_matches_run(state, run_context):
+                    state.clear()
+                result = rate_limit_result(state)
+                memory.outcome = result['outcome']
+                state.update(run_id=run_context.get('run_id'), outcome=memory.outcome)
+                return result['answer']
             raise
-        answer = session.run()
+        try:
+            answer = session.run()
+        except ContractError as exc:
+            if state is None:
+                raise
+            if exc.offline and (run_context or {}).get('network_recovery'):
+                return turn_result.wait_for_network(session, session.current_round)
+            if exc.rate_limited:
+                return turn_result.contract_rate_limit(session)
+            raise
         success = memory.run_complete
         return answer
     except Exception as exc:
@@ -219,6 +235,8 @@ class PiSession:
             self.final_reserve = 0
         self.forced_final = False
         self.model_failure = None
+        self.model_http_status = None
+        self.current_round = 1
         self.format_error = 'invalid final result in the saved checkpoint' if self.repairing_checkpoint else None
         self.final_validation_error = self.format_error
         self.invalid_results = 0
@@ -242,6 +260,9 @@ class PiSession:
         if self.run_context is not None:
             self.user_context = [{'role': 'user', 'content': text} for text in self.run_context.get('authorization', [])]
             self.user_context.extend({'role': 'assigning_agent', 'content': text} for text in self.run_context.get('assignments', []))
+            # Bind receipts to clarified targets without expanding delegation authority.
+            self.user_context.extend({'role': 'clarification', 'content': text}
+                                     for text in answer_texts(self.run_context.get('user_answers', [])))
             previous_answer = next((m for m in reversed(self.messages) if m.get('role')=='assistant'),None)
             if previous_answer:
                 self.user_context.append(previous_answer)
@@ -259,6 +280,9 @@ class PiSession:
         self.delivered_intervention_ids = set(self.state.get('intervention_ids', [])) if self.resuming else set()
         self.user_updates = dict(self.state.get('user_updates', {})) if self.resuming else {}
         self.initial_updates = len(self.user_updates)
+        if self.resuming and self.state.get('memory_scope_changed'):
+            self.memory.enabled = False
+            self.memory.scope_changed = True
         self.updates_sent_to_child = {}
         for text in self.user_updates.values():
             if not any(m.get('role') == 'user' and m.get('content') == text for m in self.user_context):
@@ -378,9 +402,7 @@ class PiSession:
                              for child in self.child_results.failed.values() if child.get('continuation_unavailable')]
             if lost_children:
                 self.messages.append({'role': 'system', 'content': workspace_header + '\n' +
-                    json.dumps(lost_children) + '\nReconcile saved child evidence and prior external effects. '
-                    'If replacement is needed, pass the matching role and replaces_session_id to delegate_task '
-                    'with a concrete task limited to remaining work.'})
+                    json.dumps(lost_children) + '\n' + render_prompt('delegation/reconcile')})
         self.child_recoveries = dict(self.state.get('child_recoveries', {})) if self.resuming else {}
         self.handoff_recoveries = set(self.state.get('handoff_recoveries', [])) if self.resuming else set()
         self.tool_evidence = list(self.state.get('tool_evidence', [])) if self.resuming else []
@@ -589,8 +611,7 @@ class PiSession:
             observation=json.dumps({**target, 'head': head and head['revision'],
                                     'check_runs': checks and checks['status']}))})
 
-    def interrupted_pi(self, detail):
-        progress.trace_event('turn_partial', reason='pi_interrupted', error=detail)
+    def complete_tool_exchange(self):
         # Complete the assistant/tool exchange for providers that reject a
         # checkpoint with missing tool results. Existing results stay intact.
         completed_calls = set()
@@ -604,6 +625,10 @@ class PiSession:
                     self.messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': json.dumps({
                         'isError': True, 'executed': False, 'error': 'Pi stopped before dispatching this tool.'})})
             break
+
+    def interrupted_pi(self, detail):
+        progress.trace_event('turn_partial', reason='pi_interrupted', error=detail)
+        self.complete_tool_exchange()
         report = {'evidence': turn_result.report_receipts(self) if self.state is not None else [], 'errors': [detail],
                   'remaining_work': ['Resume from the saved evidence and reconcile prior effects before repeating writes.']}
         if any(value.get('pending') for value in self.child_results.failed.values()):
@@ -613,10 +638,22 @@ class PiSession:
     def include_interventions(self):
         for item in _pending_interventions():
             if item['id'] not in self.included_intervention_ids:
-                self.messages.append({'role': 'user', 'content': item['message']})
-                self.user_context.append({'role': 'user', 'content': item['message']})
+                message = {'role': 'user', 'content': item['message']}
+                self.user_context.append(message)
+                try:
+                    self.requirements, self.artifact_requirements = self.infer_contract()
+                except ContractError:
+                    # An undelivered intervention stays queued for the next turn.
+                    self.user_context.pop()
+                    raise
+                if self.memory.enabled and project_dataset([message], default=self.memory.dataset) != self.memory.dataset:
+                    self.memory.enabled = False
+                    self.memory.scope_changed = True
+                    self.messages = [m for m in self.messages if not (m.get('role') == 'user'
+                                     and self.recall_context and m.get('content') == self.recall_context)]
+                    self.recall_context = ''
+                self.messages.append(message)
                 self.user_updates[item['id']] = item['message']
-                self.requirements, self.artifact_requirements = self.infer_contract()
                 if self.checkout and (not self.requirements or not self.requirements.get('repair')
                                  or self.requirements['repository'] != self.checkout['repository']
                                  or self.requirements['pullRequest'] != self.checkout['pull_request']):
@@ -692,6 +729,7 @@ class PiSession:
         """Apply AX policy to one turn requested by Pi, including any tool callbacks."""
         if self.network_pause:
             round_number += self.network_pause['round'] - 1
+        self.current_round = round_number
         if round_number > self.max_tool_rounds + 2:
             return turn_result.partial_answer(self)
         if offline := self.refresh_publication():
@@ -723,7 +761,7 @@ class PiSession:
                 and 'await_tasks' in self.extra_tools and not self.role_config.get('_disable_delegation')
                 and (self.run_context or {}).get('can_delegate') is not False):
             plan_roles = [role for role in available_roles(self.extra_tools)
-                          if self.owns_verification or role not in {'qa_engineer', 'code_reviewer'}]
+                          if verification_allows_role(role, self.owns_verification)]
             wait_schema = self.extra_tools['await_tasks']['schema']['function']['parameters']
             limit = wait_schema['properties']['session_ids']['maxItems']
             plan_limit = min(limit, self.run_context.get('delegations_remaining', limit))
@@ -736,7 +774,8 @@ class PiSession:
                 if isinstance(exc, (_NetworkOffline, _ProviderDnsBlocked)):
                     raise
                 if isinstance(exc, _ModelRequestError):
-                    rate_limited = str(exc) == 'model endpoint returned HTTP 429'
+                    self.model_http_status = exc.http_status
+                    rate_limited = exc.http_status == 429
                     if rate_limited or exc.retry_after or self.remaining_or_none() is None:
                         self.model_failure = str(exc)
                         progress.trace_event('turn_partial', round=round_number, error=self.model_failure,
@@ -762,6 +801,7 @@ class PiSession:
                 isinstance(exc, _ModelRequestError) and exc.retryable or 'timed out' in str(exc))
             if deadline_exhausted or retryable_final_failure:
                 self.model_failure = str(exc)
+                self.model_http_status = getattr(exc, 'http_status', None)
                 reason = 'turn_deadline_exhausted' if deadline_exhausted else 'final_model_timeout'
                 if isinstance(exc, _ModelRequestError) and 'timed out' not in self.model_failure:
                     reason = 'final_model_error'

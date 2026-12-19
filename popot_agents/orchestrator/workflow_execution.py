@@ -407,13 +407,18 @@ class _ChildExecution:
             self.advance(result)
             self.service._remaining(job)
         workflow.begin()
-        job.config['_ax_delegation']['workflow'] = {key: workflow.meta[key]
-            for key in ('state', 'turns', 'checkpoint') if key in workflow.meta}
+        self._snapshot_workflow()
         self.service._save(job, 'TASK_STATE_WORKING')
 
+    def _snapshot_workflow(self, *, pause=False):
+        fields = ('state', 'turns', 'checkpoint')
+        if pause:
+            fields += ('phase', 'waiting_for')
+        meta = self.workflow.meta
+        self.job.config['_ax_delegation']['workflow'] = {key: meta[key] for key in fields if key in meta}
+
     def save_pause(self):
-        self.job.config['_ax_delegation']['workflow'] = {key: self.workflow.meta[key]
-            for key in ('state', 'turns', 'phase', 'waiting_for', 'checkpoint')}
+        self._snapshot_workflow(pause=True)
         self.service._save(self.job, 'TASK_STATE_WORKING')
 
     def send(self, spent=0):
@@ -437,8 +442,7 @@ class _ChildExecution:
             _at_implementation_boundary(self.service.implementation_remaining(job.session_id)))
         meta['outcome'] = workflow.meta['outcome']
         meta['outcomeRecordedAt'] = workflow.meta['outcomeRecordedAt']
-        meta['workflow'] = {key: workflow.meta[key]
-            for key in ('state', 'turns', 'checkpoint') if key in workflow.meta}
+        self._snapshot_workflow()
         if terminal is not None:
             return terminal
         servers = job.config.get('mcpServers', {})

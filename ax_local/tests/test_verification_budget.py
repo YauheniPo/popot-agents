@@ -116,10 +116,15 @@ def test_expired_child_deadline_is_reported_while_parent_still_has_time(helper):
         assert len(helper.runner.chats) == 1
 
 
-def test_nested_work_inherits_implementation_cutoff_even_after_a_review(helper):
+@pytest.mark.parametrize('pause', [0, 1000])
+def test_nested_work_inherits_implementation_cutoff_even_after_a_review(helper, pause):
     observed = []
     def callback(chat, _task):
         if chat.config['_ax_role'] == 'backend_engineer':
+            from ax_local.api.network_wait import _extend
+            job = helper.service.jobs[chat.session_id]
+            _extend(job.run, job.run.metadata, pause)
+            _extend(job, job.config['_ax_delegation'], pause)
             save_verification(helper, chat.runner.delegation.grants[chat.session_id].run)
             budget = helper.service.turn_context(chat.session_id)['budget']
             assert budget['verification_started'] is True
