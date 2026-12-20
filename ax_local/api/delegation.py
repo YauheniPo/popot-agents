@@ -24,7 +24,9 @@ from dataclasses import dataclass, field
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.artifacts import validate_artifacts
-from popot_agents.repository_handoff import validate_bundle, bundle_from_artifacts
+from popot_agents.repository_handoff import (
+    REVIEW_REPOSITORY_BUNDLE, REVIEW_REPOSITORY_JSON, validate_bundle, bundle_from_artifacts,
+)
 from popot_agents.child_results import ChildResults
 from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS, pr_progress_keys
 from ax_local.config import AX_CONFIG
@@ -75,7 +77,7 @@ def _publication_observation_fields(r, fields):
 def _revision_observations(saved):
     config = saved.get('roleConfig') or {}
     run_id = config.get('_ax_delegation', {}).get('run_id')
-    fields = {'kind', 'source', 'status', 'revision', 'revisionSource', 'repository',
+    fields = {'kind', 'source', 'status', 'revision', 'baseRevision', 'revisionSource', 'repository',
               'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool', 'coverageScope',
               'minimumCoverage', 'issuesChecked', 'pullRequestState', 'mergedChecksPassed', 'summary'}
     observations = []
@@ -87,7 +89,7 @@ def _revision_observations(saved):
             check_fields = {'kind', 'source', 'status', 'revision', 'runId', 'callId', 'observedAt', 'tool',
                             'command', 'commandSha256', 'commandTruncated', 'outputSha256', 'exitCode', 'summary',
                             'workingTreeClean', 'skipCount', 'skippedTests', 'skipsTruncated',
-                            'unknownSkipReasons', 'outcomeUnknown'}
+                            'unknownSkipReasons', 'outcomeUnknown', 'suiteKey'}
             observations.append({**{key: r[key] for key in check_fields if key in r}, 'sourceSessionId': saved['sessionId']})
             continue
         selected = _publication_observation_fields(r, fields)
@@ -295,6 +297,8 @@ class Job:
     waiting_for: str | None = None
     progress_model: ProgressModel = field(default_factory=ProgressModel)
     workflow: WorkflowRun | None = field(default=None, repr=False)
+    dependency_artifacts: dict = field(default_factory=dict, repr=False)
+    dependency_checks: list = field(default_factory=list, repr=False)
 
 
 class DelegationService:
@@ -429,6 +433,8 @@ class DelegationService:
                     'verification_reserve_seconds':run.metadata.get('verificationReserveSeconds', 0),
                     'implementation_limited':cutoff is not None,
                     'verification_started':verification_started},
+                **({'dependency_artifacts': job.dependency_artifacts} if job and job.dependency_artifacts else {}),
+                **({'dependency_checks': job.dependency_checks} if job and job.dependency_checks else {}),
                 'dependency_results':meta.get('dependency_results',[])}
 
     def verification_completed(self, run):
@@ -1653,6 +1659,25 @@ class DelegationService:
                             raise
             run.lane_condition.notify_all()
 
+    @staticmethod
+    def _dependency_exports(job, reports, exports):
+        # Keep payloads out of persisted assignments and model prompts.
+        target = job.config['_ax_delegation'].get('revision')
+        for report, artifacts in zip(reports, exports):
+            if not artifacts:
+                continue
+            if target and target != report['outcome'].get('revision'):
+                report['artifacts_unavailable'] = 'Dependency revision does not match assignment'
+                continue
+            files = [a for a in validate_artifacts(artifacts)
+                     if a['name'] not in {REVIEW_REPOSITORY_BUNDLE, REVIEW_REPOSITORY_JSON}]
+            if files:
+                job.dependency_artifacts[report['sessionId']] = files
+                report['artifacts'] = [{k:v for k,v in a.items() if k != 'content'} for a in files]
+        # Apply the normal combined budget even when producers use the same filename.
+        validate_artifacts([{**item, 'name': str(i)} for i, item in enumerate(
+            item for files in job.dependency_artifacts.values() for item in files)])
+
     def _wait_dependencies(self, job):
         ids=job.config['_ax_delegation'].get('depends_on',[])
         if not ids:return
@@ -1661,6 +1686,8 @@ class DelegationService:
         while True:
             self._startup_remaining(job)
             reports=[]
+            exports=[]
+            suites=[]
             with self.lock:
                 for sid in ids:
                     saved=self.store.get(sid)
@@ -1672,12 +1699,21 @@ class DelegationService:
                     if meta.get('outcome',{}).get('status')!='completed':
                         raise DependencyBlocked('Dependency did not complete successfully: '+sid)
                     outcome=meta.get('outcome',{})
+                    exports.append(outcome.get('artifacts', []))
+                    suites.extend(r for r in _revision_observations(saved)
+                                  if r.get('suiteKey') and r.get('tool') == 'run_checks'
+                                  and r.get('revision') == outcome.get('revision'))
                     reports.append({'sessionId':sid,'role':saved['role'],
                         'answer':meta.get('answer','')[:2000],
                         'outcome':{**{k:v for k,v in outcome.items() if k in {'status','reason','revision'}},
                             'evidence':[text[:400] for text in outcome.get('evidence',[])[:4] if isinstance(text,str)],
                             'checks':outcome.get('checks',[])[:4]}})
             if len(reports)==len(ids):
+                try:
+                    self._dependency_exports(job, reports, exports)
+                except ValueError as exc:
+                    raise DependencyBlocked('Dependency export failed: ' + str(exc)) from exc
+                job.dependency_checks = sorted(suites, key=lambda r:r['observedAt'])[-4:]
                 job.config['_ax_delegation']['dependency_results']=reports
                 job.waiting_for=None
                 return

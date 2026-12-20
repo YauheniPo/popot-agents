@@ -98,7 +98,7 @@ class GitRevisionTests(unittest.TestCase):
         self.assertIn(local_head, str(resumed[0]['messages']))
         self.assertEqual((checkout / 'version.txt').read_text(), 'unfinished edit')
 
-    def test_missing_report_can_be_read_from_the_checkout_after_repeated_errors(self):
+    def test_missing_report_recovers_from_checkout_without_shadowing_workspace_files(self):
         from tests.test_agent_reliability import AgentReliabilityTests
         from tests.test_harness_loops import tool_call
 
@@ -113,7 +113,8 @@ class GitRevisionTests(unittest.TestCase):
         calls = [
             tool_call('generate', 'bash', {'command': 'printf verified > report.txt'}),
             tool_call('read', 'read_file', {'path': 'report.txt'}),
-            tool_call('inspect', 'bash', {'command': 'git status --porcelain'}),
+            tool_call('page', 'read_file', {'path': 'report.txt', 'offset': 2, 'limit': 3}),
+            tool_call('inspect', 'bash', {'command': 'printf original > ../report.txt'}),
             tool_call('repeat', 'read_file', {'path': 'report.txt'}),
             tool_call('correct', 'read_file', {'path': path}),
         ]
@@ -122,8 +123,10 @@ class GitRevisionTests(unittest.TestCase):
             role=role, run_context=context, env={'PATH': os.environ['PATH']})
         self.assertNotEqual(state['outcome']['reason'], 'output_read_loop')
         outputs = {m['tool_call_id']: m['content'] for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
-        for key in ('read', 'repeat'):
-            self.assertIn(path, json.loads(outputs[key])['next_step'])
+        self.assertIn(path, outputs['read'])
+        self.assertTrue(outputs['read'].endswith('verified'))
+        self.assertIn('rif', outputs['page'])
+        self.assertEqual(outputs['repeat'], 'original')
         self.assertEqual(outputs['correct'], 'verified')
 
     def test_checkout_remains_editable_after_fifteen_shell_inspections(self):

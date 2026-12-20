@@ -128,6 +128,10 @@ def dashboard():
           'round(sum by(context) (increase(popot_memory_requests_total[1h])))', legend='{{context}}',
           description='Included means the selected memory block was present in the request. '
                       'This does not prove that the model relied on it.')
+    panel('Recalled paths matched by successful actions · last hour',
+          'round(sum by(status) (increase(popot_memory_action_matches_total[1h])))', legend=STATUS_LEGEND,
+          description='One observation per included passage. Unknown means no unique new path matched a successful '
+                      'file read or check. A match does not establish that the passage caused success.')
     for item in panels[inventory_start:]:
         item['options'] = {'legend': {'displayMode': 'table', 'placement': 'bottom', 'calcs': ['lastNotNull']},
                            'tooltip': {'mode': 'multi', 'sort': 'desc'}}

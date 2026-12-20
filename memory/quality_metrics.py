@@ -12,7 +12,8 @@ class MemoryMetrics:
             ('selected', 'source', ['chunks', 'graph', 'both', 'lexical', 'chunks+lexical', 'graph+lexical', 'all']),
             ('fallback', 'reason', ['graph_timeout', 'chunks_timeout', 'graph_empty', 'chunks_empty',
                                     'graph_error', 'chunks_error', 'lexical_error', 'lexical_timeout']),
-            ('recalls', 'status', ['useful', 'empty', 'warming_up', 'failed']),
+            ('recalls', 'status', ['retrieved', 'useful', 'empty', 'warming_up', 'failed']),
+            ('action_matches', 'status', ['read_file', 'run_checks', 'unknown']),
             ('records', 'decision', ['selected', 'context_limit', 'record_limit', 'duplicate']),
             ('candidates', 'decision', ['kept', 'excluded']),
             ('requests', 'context', ['included', 'absent']),
@@ -86,6 +87,10 @@ class MemoryMetrics:
         self.add('saved_notes_total', payload.memories_saved)
         for record in info['results']:
             self.add(f'records_total{{decision="{record["decision"]}"}}')
+            if record['decision'] == 'selected' and info['with_memory']:
+                match = record.get('action_match')
+                status = match if match in ('read_file', 'run_checks') else 'unknown'
+                self.add(f'action_matches_total{{status="{status}"}}')
             self.add('review_flags_total', int(bool(record.get('warnings'))))
         included = info['with_memory']
         self.add('requests_total{context="included"}', included)

@@ -38,7 +38,7 @@ class ToolStep(BaseModel):
     name: str = Field(min_length=1, max_length=200, pattern=r'^[a-zA-Z0-9_.:-]+$')
     status: Literal['success', 'error']
     output_chars: int = Field(default=0, ge=0, le=100000000)
-    recall_outcome: Literal['useful', 'empty', 'warming_up'] | None = None
+    recall_outcome: Literal['retrieved', 'useful', 'empty', 'warming_up'] | None = None
     chunks: int | None = Field(default=None, ge=0, le=20)
     error_type: str | None = Field(default=None, max_length=200, pattern=r'^[a-zA-Z0-9_.]+$')
     phase: Literal['summary', 'save'] | None = None
@@ -265,6 +265,7 @@ class MemoryNote(BaseModel):
 
 
 class RecallResult(BaseModel):
+    action_match: Literal['read_file', 'run_checks'] | None = None
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     id: str = Field(pattern=r'^(?:[a-f0-9-]{36}|[a-f0-9]{64})$')
     rank: int = Field(ge=1, le=20)
@@ -305,7 +306,7 @@ class MemoryInspection(BaseModel):
 class MemoryProgress(BaseModel):
     model_config = ConfigDict(extra='forbid')
     inspection: MemoryInspection | None = None
-    read: Literal['pending', 'requesting', 'useful', 'empty', 'warming_up', 'failed']
+    read: Literal['pending', 'requesting', 'retrieved', 'useful', 'empty', 'warming_up', 'failed']
     chunks: int = Field(ge=0, le=20)
     tool_read: Literal['requesting', 'failed', 'returned'] | None = None
     write: Literal['pending', 'summarizing', 'saving', 'accepted', 'summary_failed',

@@ -250,6 +250,10 @@ class PiSession:
         self.output_read_loop = None
         self.rejected_final_formats = set()
         self.check_cache = {}
+        if not self.resuming and self.run_id and self.run_context.get('target_revision'):
+            for receipt in self.run_context.get('dependency_checks', []):
+                if receipt['runId'] == self.run_id and receipt['revision'] == self.run_context['target_revision']:
+                    self.check_cache[receipt['suiteKey']] = receipt
         # Pi yields at the turn deadline unless the role explicitly limits rounds.
         self.max_tool_rounds = self.role_config.get('max_tool_rounds', math.inf)
         self.submission_budget = 10 if self.run_context is not None else 60
@@ -383,7 +387,8 @@ class PiSession:
             self.allowed = [*self.allowed, 'read_tool_output']
             self.schemas.append(TOOL_SCHEMAS['read_tool_output'])
         self.turn_id = uuid.uuid4().hex
-        self.child_results = ChildResults(self.state if self.resuming else None)
+        self.child_results = ChildResults(self.state if self.resuming else None,
+            dependency_artifacts=(self.run_context or {}).get('dependency_artifacts'))
         if 'write_file' in self.allowed:
             self.extra_tools['copy_child_artifact'] = {'schema': COPY_CHILD_ARTIFACT_SCHEMA, 'call': self.copy_child_artifact}
         if 'read_tool_output' in self.allowed:
@@ -459,9 +464,10 @@ class PiSession:
                                  'a non-negative integer offset and a bounded positive integer limit.')
         session_id = arguments.get('session_id')
         try:
-            source, artifact = self.child_results.artifact(arguments['name'], session_id=session_id)
+            source, artifact = self.child_results.artifact(arguments['name'], session_id=session_id,
+                                                           include_dependencies=True)
         except ValueError as exc:
-            available = [item for item in self.child_results.artifact_catalog()
+            available = [item for item in self.child_results.artifact_catalog(include_dependencies=True)
                          if session_id is None or item['session_id'] == session_id]
             return json.dumps({'isError': True, 'error': str(exc), 'available_artifacts': available,
                 'next_step': ('Use the exact name and session_id from available_artifacts, or use the child report.'
@@ -469,6 +475,7 @@ class PiSession:
                                                'Use the retained child report and continue independent work.')})
         content = artifact['content']
         return json.dumps({'sourceSessionId': source, 'name': artifact['name'], 'sha256': artifact['sha256'],
+            **({'encoding': artifact['encoding']} if 'encoding' in artifact else {}),
             'offset': offset, 'total_chars': len(content),
             'next_offset': offset + limit if offset + limit < len(content) else None,
             'content': content[offset:offset + limit]}, ensure_ascii=False)

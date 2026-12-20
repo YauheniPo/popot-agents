@@ -58,6 +58,9 @@ function Inspector({ info, sessionId }: { info: NonNullable<MemorySnapshot["insp
       {info.results.map(r => <details key={r.rank} style={{paddingBlock:4}}>
         <summary>#{r.rank} · {decisions[r.decision]} · {r.chars} chars{r.retrieval && ` · ${r.retrieval}`}
           {r.score != null && ` · score ${r.score.toFixed(4)}`}{!!r.warnings?.length && " · Check source"}</summary>
+        {r.decision === "selected" && <div>{r.action_match
+          ? "Path matched a successful " + r.action_match + " call · influence unverified"
+          : "Influence unknown"}</div>}
         {r.warnings?.map(w => <div key={w} style={{color:"#ffce85"}}>{w}</div>)}
         <div style={{whiteSpace:"pre-wrap"}}>{r.text || "Text preview unavailable"}{r.text && r.chars > 4000 && "…"}</div>
         {r.source && <div>Source · {r.source}</div>}

@@ -33,6 +33,10 @@ class ToolExecutionError(RuntimeError):
     """A completed tool reported failure; inspect effects before choosing another step."""
 
 
+class MissingWorkspaceFile(ToolExecutionError):
+    """A read failed with ENOENT in the unprivileged file worker."""
+
+
 class ReadinessOffline(ToolExecutionError):
     """The read-only assessment could not reach a dependency."""
 
@@ -90,7 +94,8 @@ TOOL_SCHEMAS.update({
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
         "Full suites can run before committing changes, here or in bash. "
-        "A reused result reports reused=true with its original log. Use focused tests to investigate failures. "
+        "A reused result identifies the local log or sourceSessionId of a verified dependency. "
+        "It is not a new verification. Use focused tests to investigate failures. "
         "Set fresh=true when a new full execution is needed to verify a suspected flaky check. "
         "Set postgres=true for a fresh isolated PostgreSQL 17 cluster; it is removed afterward. "
         "Provider/GitHub/Sonar credentials are excluded from the check environment.",
@@ -154,7 +159,7 @@ def expand_local_tools(role):
 
 
 READ_CHILD_ARTIFACT_SCHEMA = _tool(
-    'read_child_artifact', 'Read an exported text artifact already received from a direct child. '
+    'read_child_artifact', 'Read a direct child text export or a declared dependency export (binary pages use base64). '
     'Use its returned name and optional source session_id; this does not read child files or internal logs.',
     {'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
      'session_id': {'type': 'string', 'pattern': '^[a-f0-9]{16}$'},
@@ -698,6 +703,8 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
 
 def _action_failure(action, completed):
     """The error for a failed file-worker action, carrying its diagnostics."""
+    if action == 'read' and completed.returncode == 3:
+        return MissingWorkspaceFile('File not found in this workspace.')
     if action in {'export_artifacts', 'export_repository'} and completed.returncode == 2:
         failure = _artifact_failure(completed.stdout)
         if failure:

@@ -429,6 +429,29 @@ class ToolBatch:
                     'Project memory is unavailable; continue using current sources.') from None
         return output
 
+    def read_workspace(self, call):
+        session = self.session
+        try:
+            if self.reads:
+                return self.futures[call.call_id].result()
+            return tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds())
+        except tools.MissingWorkspaceFile as missing:
+            path = call.arguments['path']
+            directory = (session.checkout or {}).get('directory')
+            parts = path.split('/')
+            if (not directory or parts[0] in {'', directory, 'artifacts', '.tool-results'}
+                    or '..' in parts or posixpath.normpath(path) != path):
+                raise
+            candidate = posixpath.join(directory, path)
+            corrected = {**call.arguments, 'path': candidate}
+            try:
+                output = tools.execute_tool('read_file', corrected, session.allowed, timeout_seconds=session.tool_seconds())
+            except (ToolInputError, ToolExecutionError):
+                raise missing from None
+            call.arguments = corrected
+            progress.trace_event('checkout_read_recovered', call_id=call.call_id, path=redact_text(candidate))
+            return f'[Read from PR checkout: {json.dumps(candidate)}]\n{output}'
+
     def call_local(self, call):
         session = self.session
         exported = (re.fullmatch(r'(?:/workspace/)?artifacts/([A-Za-z0-9][A-Za-z0-9._-]{0,199})',
@@ -439,6 +462,8 @@ class ToolBatch:
                 raise ToolInputError('Unexpected exported-artifact read arguments.')
             output = session.read_child_artifact({**{k: v for k, v in call.arguments.items() if k != 'path'},
                                           'name': exported[1]})
+        elif call.name == 'read_file':
+            return self.read_workspace(call)
         elif call.name == 'bash' and (session.run_context or {}).get('publication_journal'):
             output = shell_publication(call.arguments, lambda params: tools.execute_tool(
                 'bash', params, session.allowed, timeout_seconds=session.tool_seconds()))
@@ -449,8 +474,7 @@ class ToolBatch:
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds(),
                                         check_cache=session.check_cache)
         else:
-            output = (self.futures[call.call_id].result() if self.reads else
-                      tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds()))
+            output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds())
             if call.name in {'git_clone', 'write_file'}:
                 session.repository_context = ''
             if session.checkout and call.name == 'write_file':

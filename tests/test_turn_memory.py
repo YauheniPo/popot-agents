@@ -147,7 +147,7 @@ class TurnMemoryTests(unittest.TestCase):
             memory.save({'memories': [{'kind': 'fix', 'source': 'call', 'quote': 'evidence only',
                                       'text': 'Use the shared cache.'}]}, task_status='completed')
         events = [c.args[1] for c in client.memory_progress.call_args_list]
-        self.assertEqual([e['read'] for e in events[:2]], ['requesting', 'useful'])
+        self.assertEqual([e['read'] for e in events[:2]], ['requesting', 'retrieved'])
         self.assertEqual(events[1]['chunks'], 1)
         self.assertEqual([e['write'] for e in events[-2:]], ['saving', 'accepted'])
         self.assertEqual(events[-1]['notes'], [{'kind': 'fix', 'text': 'Use the shared cache.'}])
@@ -590,9 +590,48 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(memory.progress['read'], 'empty')
         self.assertEqual(memory.progress['inspection']['results'][0]['decision'], 'record_limit')
 
-    def test_recall_distinguishes_useful_empty_and_warming_up(self):
+    def test_recall_matches_only_subsequent_successful_calls_with_new_paths(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'See ' + path} for path in
+            ['src/real.py', 'src/known.py', 'src/missing.py', 'src/other.py', 'src/real.py']]
+        messages = [{'role':'user', 'content':TASK + ' src/known.py'}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, messages, client=client)
+            memory.start_session()
+            recalled = memory.context(60)
+            calls = [{'id': key, 'function': {'name':'read_file'}} for key in ('real', 'known', 'missing')]
+            memory.record_request('a'*32, [*messages, {'role':'user','content':recalled}],
+                {'choices':[{'message':{'tool_calls':calls}}]}, None, 1)
+            for key in ('real', 'known', 'missing', 'other'):
+                memory.observe(key, 'read_file', {'path': 'src/' + key + '.py'},
+                               '{"isError":true}' if key == 'missing' else 'contents')
+            memory.finish_session(True)
+        snapshot = client.memory_progress.call_args.args[1]
+        records = snapshot['inspection']['results']
+        self.assertEqual([r.get('action_match') for r in records],
+                         ['read_file', None, None, None, None])
+        self.assertNotIn('src/real.py', str(snapshot))
+
+    def test_only_new_successful_checks_match_recalled_paths(self):
+        client = Mock()
+        reports = {'fresh': {'exit_code': 0}, 'failed': {'exit_code': 1},
+                   'cached': {'exit_code': 0, 'reused': True}, 'skipped': {'exit_code': 0, 'executed': False}}
+        client.recall.return_value = [{'text': f'Run tests/{key}.py'} for key in reports]
+        messages = [{'role': 'user', 'content': TASK}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, messages, client=client)
+            recalled = memory.context(60)
+            calls = [{'id': key, 'function': {'name': 'run_checks'}} for key in reports]
+            memory.record_request('a' * 32, [*messages, {'role': 'user', 'content': recalled}],
+                                  {'choices': [{'message': {'tool_calls': calls}}]}, None, 1)
+            for key, report in reports.items():
+                memory.observe(key, 'run_checks', {'command': ['pytest', f'tests/{key}.py']}, json.dumps(report))
+        records = memory.progress['inspection']['results']
+        self.assertEqual([r.get('action_match') for r in records], ['run_checks', None, None, None])
+
+    def test_recall_distinguishes_retrieved_empty_and_warming_up(self):
         for result, outcome, count in [
-                ([{'text': 'Verified fact'}], 'useful', 1),
+                ([{'text': 'Verified fact'}], 'retrieved', 1),
                 ([], 'empty', 0),
                 ({'status': 'empty', 'memories': []}, 'empty', 0),
                 ([{'source': 'system', 'status': 'memory_warming_up',

@@ -111,7 +111,7 @@ def test_turn_memory_provenance_review_flags_and_pack_recall():
 
 
 def test_turn_memory_record_request_and_rejected_document():
-    obj = tm.TurnMemory.__new__(tm.TurnMemory)
+    obj = tm.TurnMemory({}, [])
     obj.recall_context = None
     obj.progress = {'inspection': {
         'attempts': 0, 'with_memory': 0,

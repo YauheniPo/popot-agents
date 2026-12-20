@@ -1,6 +1,7 @@
 """Check receipts must describe failures, preserve logs and isolate test databases."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -136,6 +137,41 @@ def test_full_suite_runs_before_commit_and_reuses_only_clean_results(tmp_path):
     assert changed['revision'] != first['revision']
     assert not changed.get('reused')
     assert (tmp_path / 'calls').read_text() == 'xxxx'
+
+
+def test_dependency_suite_reused_only_for_an_identical_clean_checkout(tmp_path, monkeypatch):
+    from popot_agents.worker import checks
+    from popot_agents.work_evidence import observe_tool_result
+    from ax_local.api.delegation import _revision_observations
+    directory = tools.WORKSPACE_ROOT / 'repo'
+    subprocess.run(['git', 'init', '-q', str(directory)], check=True)
+    (directory / 'test_example.py').write_text('fixture')
+    subprocess.run(['git', '-C', str(directory), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(directory), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                    'commit', '-qm', 'Fixture'], check=True)
+    clone = tools.WORKSPACE_ROOT / 'copy'
+    subprocess.run(['git','clone','-q',str(directory),str(clone)], check=True)
+    script = tmp_path / 'pytest'
+    script.write_text('#!/bin/sh\nprintf x >> ' + str(tmp_path / 'count') + '\necho "1 passed"\n')
+    script.chmod(0o700)
+    monkeypatch.setenv('PATH', str(tmp_path) + ':' + os.environ['PATH'])
+    args = {'directory':'repo', 'command':['pytest','-q']}
+    first = checks.run_checks(args, tools.WORKSPACE_ROOT, 10)
+    receipt = observe_tool_result('run_checks', args, json.dumps(first), 'suite')
+    saved = {'sessionId':'a'*16, 'roleConfig':{'_ax_delegation':{'run_id':'r'},
+             '_work_evidence':[{**receipt,'runId':'r'}]}}
+    cached = _revision_observations(saved)
+    def repeat(**options):
+        return checks.run_checks({**args, 'directory':'copy', **options}, tools.WORKSPACE_ROOT, 10, cached=cached)
+    result = repeat()
+    assert result['reused'] and result['sourceSessionId'] == 'a'*16
+    assert 'output_path' not in result and result['executed'] is False
+    assert observe_tool_result('run_checks', args, json.dumps(result), 'copy') is None
+    assert not repeat(fresh=True).get('reused')
+    assert not repeat(command=['pytest','-v']).get('reused')
+    (clone / 'test_example.py').write_text('changed')
+    assert not repeat().get('reused')
+    assert (tmp_path / 'count').read_text() == 'xxxx'
 
 
 def test_reused_check_does_not_create_new_evidence():

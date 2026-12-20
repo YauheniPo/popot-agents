@@ -18,7 +18,7 @@ from .delegation_policy import (
     verification_allows_role,
 )
 from .review_progress import NAME as REVIEW_CHECKPOINT
-from .verification import COMMIT_SHA, requested_pull_request
+from .verification import COMMIT_SHA, requested_pull_request, reusable_assessment
 
 _LOOP_REASONS = {'inspection_loop', 'repeated_read_loop', 'tool_loop_detected', 'output_read_loop', 'workflow_no_progress'}
 
@@ -341,6 +341,8 @@ def _handoff(session, call, assessment_key, continued_child):
     if session.user_updates:
         scope_assignment += '\nAdditional user requirements:\n' + '\n'.join(session.user_updates.values())
     checks = reusable_checks([*session.tool_evidence, *session.child_results.handoff_checks()], call.revision)
+    if not assessment_key and (assessment := reusable_assessment(session, call.revision)):
+        checks.append(assessment)
     call.arguments = {**call.arguments, 'task': handoff_task(
         task_text, session.user_context, session.role_config,
         previous_attempt=session.child_results.failed.get(call.delegation_key), checks=checks)}
@@ -357,6 +359,17 @@ def _delegate(session, call):
                              'next_step': 'Use await_tasks with this sessionId. No new instructions '
                                           'were sent. Reconcile any remaining work after the result.'})
     assignment, session_id = _select_child(session, call, assessment_key)
+    if (assessment_key and not session_id and call.delegation_scope == 'subtask'
+            and not {'depends_on', 'replaces_session_id', 'repository_path'} & call.arguments.keys()
+            and (prior := reusable_assessment(session, call.revision))
+            and (source := prior.get('sourceSessionId')) in session.child_results.completed):
+        child = session.child_results.completed[source]
+        if child.get('stage') == 'pr_readiness' and child['outcome'].get('revision') == call.revision:
+            progress.trace_event('pr_assessment_reused', session_id=source, revision=call.revision)
+            return json.dumps({'sessionId': source, 'role': child['role'], 'executed': False,
+                'stage': 'pr_readiness', 'state': 'TASK_STATE_COMPLETED', 'revision': call.revision,
+                'observedAt': prior['observedAt'], 'answer': prior['summary'],
+                'notice': 'Reused prior observation. Omit revision to refresh the live PR.'})
     continued_key = next((key for key, value in session.child_results.failed.items()
         if value.get('session_id') == session_id and key[0] == call.arguments['role']),
         None) if session_id else None

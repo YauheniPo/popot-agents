@@ -176,6 +176,7 @@ export type MemorySnapshot = {
     query: string; elapsed_ms?: number; context_chars: number; attempts: number; with_memory: number;
     results: {rank: number; id: string; retrieval?: string; decision: "selected"|"duplicate"|"record_limit"|"context_limit";
       text: string; chars: number; score?: number; recorded_at?: string; source?: string; warnings?: string[];
+      action_match?: "read_file" | "run_checks" | null;
       mentioned?: boolean; rating?: PassageRating}[];
     requests: {id: string; included: boolean; elapsed_ms: number; response: string; tools: string[]; error: string}[];
   };
@@ -190,7 +191,7 @@ function baseReadState(data: MemorySnapshot, history: ReturnType<typeof sessionD
   if (data.active && data.read === "requesting") return "Requesting memory";
   if (data.read === "failed") return "Recall failed";
   if (data.read === "pending" && !history) return data.active ? "Waiting for recall" : "Not requested";
-  if (data.read && ["useful", "warming_up", "empty"].includes(data.read))
+  if (data.read && ["retrieved", "useful", "warming_up", "empty"].includes(data.read))
     return readLabel({status:"success", recall_outcome:data.read, chunks:data.chunks});
   return history?.memoryRead ?? "Not recorded";
 }

@@ -21,6 +21,24 @@ def test_prometheus_counts_finished_turns_without_record_contents():
     assert dashboard()['uid'] == 'popot-memory'
 
 
+def test_memory_action_counts_are_bounded_and_exclude_unseen_records():
+    from memory.quality_metrics import MemoryMetrics
+    from ax_local.cluster.memory_dashboard import dashboard
+
+    metrics = MemoryMetrics()
+    info = {'with_memory':1, 'attempts':1, 'context_chars':200, 'results':[
+        {'decision':'selected', 'action_match':'read_file'}, {'decision':'selected'},
+        {'decision':'duplicate', 'action_match':'run_checks'}]}
+    payload = SimpleNamespace(outcome='completed', memories_saved=0, errors=[])
+    metrics.turn(payload, {'read':'retrieved', 'write':'skipped', 'inspection':info})
+    info['with_memory'] = 0
+    metrics.turn(payload, {'read':'retrieved', 'write':'skipped', 'inspection':info})
+    assert 'popot_memory_action_matches_total{status="read_file"} 1\n' in metrics.render()
+    assert 'popot_memory_action_matches_total{status="unknown"} 1\n' in metrics.render()
+    assert 'popot_memory_action_matches_total{status="run_checks"} 0\n' in metrics.render()
+    assert 'popot_memory_action_matches_total' in str(dashboard())
+
+
 def test_synthetic_search_scores_rank_and_checks_identical_paired_questions():
     from evals.memory_quality import evaluate, CASES, DISTRACTORS
 
@@ -42,6 +60,7 @@ def test_synthetic_search_scores_rank_and_checks_identical_paired_questions():
         assert left[-1] == right[-1]
         assert abs(len(left) - len(right)) == 1
     assert all(not row['correct'] for row in report['runs'])
+    assert report['paired_effect'] == {'helped':0, 'hurt':0, 'unchanged':len(CASES)}
 
 
 def test_dashboard_tracks_inventory_and_changes_separately():
@@ -53,6 +72,22 @@ def test_dashboard_tracks_inventory_and_changes_separately():
     for metric in ('inventory_documents', 'inventory_notes', 'graph_nodes', 'document_changes_total',
                    'unreplaced_documents', 'corrections_total', 'inventory_seconds'):
         assert 'popot_health_' + metric in queries
+
+
+def test_paired_effect_uses_context_flag_in_both_trial_orders():
+    from evals.memory_quality import evaluate, CASES
+
+    def recall(question):
+        return [{'text':next(text for q, text, _ in CASES if q == question)}]
+
+    def answer(messages):
+        question = messages[-1]['content']
+        expected = next(value for q, _, value in CASES if q == question)
+        correct = (len(messages) == 3) == (question == CASES[0][0])
+        return {'answer': expected if correct else 'unknown'}
+
+    assert evaluate(recall, answer)['paired_effect'] == {'helped':1, 'hurt':1, 'unchanged':0}
+    assert evaluate(recall)['paired_effect'] is None
 
 
 def test_retrieval_metrics_count_real_inclusions_and_bound_labels():

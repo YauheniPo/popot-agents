@@ -1180,6 +1180,8 @@ def observe_tool_result(name, arguments, output, call_id):
                 'repository': data['repository'].lower(), 'pullRequest': data['pull_request'],
                 'coverageScope': scope, 'minimumCoverage': data['minimum_coverage'],
                 'issuesChecked': security <= criteria.keys(),
+                **({'baseRevision': data['base_revision'].lower()}
+                   if re.fullmatch(_SHA, str(data.get('base_revision', ''))) else {}),
                 **lifecycle_fields,
                 **({'revisionSource': 'pr_assessment'} if data.get('current') is True else {}),
                 'summary': summary}
@@ -1278,6 +1280,9 @@ def observe_tool_result(name, arguments, output, call_id):
             receipt['repository'] = content_reference
         elif data.get('headRefOid') or isinstance(data.get('head'),dict) and data['head'].get('sha'):
             receipt['revisionSource'] = 'pr_head'
+            base = data.get('baseRefOid') or (data['base'].get('sha') if isinstance(data.get('base'), dict) else None)
+            if isinstance(base, str) and re.fullmatch(_SHA, base):
+                receipt['baseRevision'] = base.lower()
             pull = _pull_reference(data, arguments)
             if pull:
                 receipt['repository'], receipt['pullRequest'] = pull
@@ -1293,6 +1298,8 @@ def observe_tool_result(name, arguments, output, call_id):
         receipt['workingTreeClean'] = all(int(value) == 0 for value in dirty)
     if name == 'run_checks':
         receipt['workingTreeClean'] = data.get('dirty') == 0 and data.get('dirty_after') == 0
+        if revision and isinstance(data.get('suite_key'), str) and re.fullmatch('[a-f0-9]{64}', data['suite_key']):
+            receipt['suiteKey'] = data['suite_key']
         path = data.get('output_path')
         if isinstance(path, str) and re.fullmatch(r'\.tool-results/[a-f0-9]{32}\.txt', path):
             receipt['outputArtifact'] = path
@@ -1352,7 +1359,8 @@ def evidence_event(message):
         return None
     result = {}
     for key, size in (('callId',128),('tool',160),('kind',32),('status',32),('source',32),
-                      ('summary',320),('observedAt',64),('command',512),('commandSha256',64),('outputSha256',64),('runId',64)):
+                      ('summary',320),('observedAt',64),('command',512),('commandSha256',64),('outputSha256',64),
+                      ('suiteKey',64),('runId',64)):
         if isinstance(value.get(key), str):
             result[key] = redact_text(value[key])[:size]
     if not all(result.get(k) for k in ('callId','tool','observedAt','summary')):
@@ -1361,6 +1369,8 @@ def evidence_event(message):
         result['revision'] = value['revision'].lower()
     if value.get('revisionSource') in {'pr_head', 'repository_content', 'pr_assessment', 'pr_checks'}:
         result['revisionSource'] = value['revisionSource']
+        if isinstance(value.get('baseRevision'), str) and re.fullmatch(_SHA, value['baseRevision']):
+            result['baseRevision'] = value['baseRevision'].lower()
     if result['kind'] == 'pr_readiness' and result['tool'] == 'pr_readiness':
         if value.get('pullRequestState') in ('merged', 'closed'):
             result['pullRequestState'] = value['pullRequestState']
