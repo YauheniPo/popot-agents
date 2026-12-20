@@ -557,7 +557,7 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
 
     deps.session._local_dashboard.return_value = True
     module.scan_all = AsyncMock(return_value=[{'dataset': 'ds', 'items': [{'id': 'doc'}]}])
-    module.store = SimpleNamespace(review=Mock(return_value={'status': 'ok'}),
+    module.store = SimpleNamespace(review=Mock(return_value={'status': 'ok'}), queue_status=Mock(return_value={}),
                                    history=Mock(return_value=[{'action': 'verify'}]))
     response = asyncio.run(overview(None, user=user))
     assert response.headers == {'Cache-Control': 'no-store'}
@@ -690,3 +690,136 @@ def test_health_api_recall_route_guards(health_api, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(call)
     assert exc.value.status_code == 503
+
+
+def test_cleanup_rechecks_version_backs_up_before_purge_and_restores(health_api, monkeypatch):
+    from memory import reindex
+    module, deps = health_api
+    monkeypatch.setitem(sys.modules, 'reindex', reindex)
+    monkeypatch.setenv('AX_MEMORY_REVIEW_CALLS', '1')
+    monkeypatch.setenv('IMPROVE_REVIEW_CONFLICTS', 'true')
+    monkeypatch.setenv('LLM_API_KEY', 'fixture')
+    user = SimpleNamespace(id='owner')
+    dataset = SimpleNamespace(id='ds', name='example')
+    note = {'memories': [{'kind': 'check', 'text': 'Old check'}], 'task_status': 'completed',
+            'recorded_at': '2020-01-01T00:00:00Z', 'project': dataset.name}
+    digest = hashlib.md5(b'Check: Old check', usedforsecurity=False).hexdigest()
+    row = SimpleNamespace(id='doc', content_hash=digest, external_metadata={'popot_memory': {'record': note}})
+    deps.get_dataset_data.return_value = [row]
+    decision = {'id': 'doc', 'action': 'delete', 'reason': 'Obsolete check', 'keep': []}
+    generate = AsyncMock(return_value={'decisions': [decision]})
+    gateway = SimpleNamespace(acreate_structured_output=generate)
+    monkeypatch.setitem(sys.modules, 'cognee.infrastructure.llm.LLMGateway',
+                        _module('LLMGateway', LLMGateway=gateway))
+    backups = module.storage / 'memory-backups'
+
+    async def delete(ds, key, actor):
+        assert (ds, key, actor) == ('ds', 'doc', user)
+        assert len(list(backups.glob('*.json'))) == 1
+        return {'status': 'success', 'data_remaining': False, 'data_id': key, 'dataset_id': ds}
+
+    remove = AsyncMock(side_effect=delete)
+    monkeypatch.setattr(sys.modules['cognee'], 'datasets', SimpleNamespace(delete_data=remove), raising=False)
+    report = asyncio.run(module.scan_dataset(user, dataset, batches={}))
+    job = report['jobs'][0]
+    row.content_hash = 'changed'
+    asyncio.run(module.maintain_memory(user, [report], {}, 100))
+    assert module.store.queue_status('owner', 'ds')['doc']['state'] == 'waiting'
+    module.store.decide('owner', 'ds', 'doc', job['revision'], 'approve_delete')
+    asyncio.run(module.purge(user, dataset, job))
+    assert 'Old check' in generate.await_args.kwargs['text_input']
+    assert 'Old check' not in generate.await_args.kwargs['system_prompt']
+    remove.assert_not_awaited()
+    row.content_hash = digest
+    with patch.object(reindex, 'save_archive', side_effect=OSError('full')):
+        with pytest.raises(OSError):
+            asyncio.run(module.purge(user, dataset, job))
+    remove.assert_not_awaited()
+    report = asyncio.run(module.scan_dataset(user, dataset, batches={}))
+    asyncio.run(module.maintain_memory(user, [report], {}, 102))
+    remove.assert_awaited_once()
+    assert not module.store.queue_status('owner', 'ds')
+    assert 'popot_health_purged_total 1' in module.store.metrics('owner')
+    path, = backups.glob('*.json')
+    assert path.stat().st_mode & 0o777 == 0o600
+    client, delete_again = Mock(), Mock()
+    client.remember.return_value = {'status': 'completed'}
+    reindex.apply_archive(json.loads(path.read_text()), path, client, delete_again)
+    delete_again.assert_not_called()
+    assert json.loads(client.remember.call_args.args[0]) == note
+    generate.assert_awaited_once()
+
+
+def test_expired_review_precedes_pending_and_model_errors_do_not_delete(health_api, monkeypatch):
+    module, _ = health_api
+    monkeypatch.setenv('LLM_API_KEY', 'fixture')
+    monkeypatch.setenv('IMPROVE_REVIEW_CONFLICTS', 'true')
+    monkeypatch.setenv('AX_MEMORY_REVIEW_CALLS', '4')
+    user = SimpleNamespace(id='u')
+    dataset = SimpleNamespace(id='ds', name='project')
+    doc = {'id': 'x', 'attributable': True, 'text': 'Fact: X', 'record': {
+        'memories': [{'kind': 'fact', 'text': 'X'}], 'project': 'project', 'task_status': 'completed'}}
+    module.store.scan('u', 'ds', 'project', [doc], {'x': 'test'})
+    job, = module.store.enqueue('u', 'ds', 'project', [doc], 1)
+    module.store.resolve('u', 'ds', job, 'ask', 'Conflicting facts', [], 2)
+    jobs = module.store.enqueue('u', 'ds', 'project', [doc], 3)
+    reports = [{'source_dataset': SimpleNamespace(id='other'), 'jobs': [{'state': 'pending', 'deadline': None, 'queued': 1}]},
+               {'source_dataset': dataset, 'jobs': jobs}]
+    generate = AsyncMock(side_effect=[TimeoutError(), {'decisions': []},
+                          {'decisions': [{'id': 'x', 'action': 'restore', 'keep': [], 'reason': 'Useful'}]}])
+    gateway = SimpleNamespace(acreate_structured_output=generate)
+    monkeypatch.setitem(sys.modules, 'cognee.infrastructure.llm.LLMGateway',
+                        _module('LLMGateway', LLMGateway=gateway))
+    for exc in (TimeoutError, ValueError):
+        with pytest.raises(exc):
+            asyncio.run(module.maintain_memory(user, reports, {}, 700000))
+        assert module.store.queue_status('u', 'ds')['x']['state'] == 'waiting'
+    asyncio.run(module.maintain_memory(user, reports, {}, 700000))
+    assert json.loads(generate.await_args.kwargs['text_input'])['x']['final'] is True
+    assert module.store.history('u', 'ds', 'x')[0]['action'] == 'restore'
+
+
+def test_legacy_lesson_comparison_and_backup(health_api, monkeypatch, tmp_path):
+    from memory import reindex
+    module, deps = health_api
+    monkeypatch.setitem(sys.modules, 'reindex', reindex)
+    monkeypatch.setenv('DATA_ROOT_DIRECTORY', str(tmp_path))
+    path = tmp_path / 'lesson.txt'
+    path.write_text('Some earlier lesson\n')
+    meta = {'node_set': ['session_learnings']}
+    row = SimpleNamespace(raw_data_location=path.as_uri(), external_metadata=meta,
+                          content_hash=hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest(),
+                          id='doc', name='text')
+    dataset = SimpleNamespace(id='ds', name='example')
+    doc = module.document(row, 'example')
+    store = module.store
+    store.scan('owner', 'ds', 'example', [doc])
+    store.decide('owner', 'ds', 'doc', 1, 'archive')
+    store.include_existing('owner')
+    asyncio.run(module.load_lessons([row], [doc]))
+    job, = store.enqueue('owner', 'ds', 'example', [doc], 100)
+    deps.ranker.neighbours = Mock(return_value=[[0]])
+    inputs = asyncio.run(module.comparison_input({'doc': job}, [{'text': 'New lesson'}]))
+    assert inputs['doc']['current'] == [{'text': 'New lesson'}]
+    assert inputs['doc']['notes'][0]['text'] == path.read_text()
+    name = module.backup_document(job, dataset, doc)
+    backup = json.loads((module.storage / 'memory-backups' / name).read_text())
+    assert backup['original_lesson'] == {'metadata': meta, 'raw': path.read_text()}
+    path.write_text('has changed')
+    assert module.archived_lesson(row) is None
+
+
+def test_expired_decisions_are_batched_per_project_before_new_work(health_api):
+    module, _ = health_api
+    user = SimpleNamespace(id='owner')
+    first, second = SimpleNamespace(id='one'), SimpleNamespace(id='two')
+    reports = [{'source_dataset': ds, 'comparison': [ds.id]} for ds in (first, second)]
+    jobs = [(first if i < 40 else second, {'state': 'waiting', 'deadline': i, 'revision': i})
+            for i in range(43)]
+    jobs.insert(0, (second, {'state': 'pending', 'deadline': None, 'queued': 0, 'revision': 43}))
+    review = module.review_candidates = AsyncMock(return_value=True)
+    asyncio.run(module.review_due(user, jobs, reports))
+    assert [(call.args[1].id, len(call.args[2])) for call in review.await_args_list] == [
+        ('one', 14), ('one', 14), ('one', 12), ('two', 3)]
+    assert [job['revision'] for call in review.await_args_list for job in call.args[2]] == list(range(43))
+    assert all(call.args[3] == [call.args[1].id] for call in review.await_args_list)

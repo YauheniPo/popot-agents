@@ -165,6 +165,7 @@ def test_pi_session_turn_early_exits_and_forced_final_fallback():
     session.run_context = None
     session.requirements = None
     session.remaining_or_none = lambda: 100
+    session.recall_context = ''
     session.final_reserve = 0
     session.turn_timeout = 100
     session.repository_handoff = False

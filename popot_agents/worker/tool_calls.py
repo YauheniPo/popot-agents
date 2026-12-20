@@ -130,6 +130,7 @@ class ToolCall:
     invalid_child_session: bool = False
     review_action: str | None = None
     unavailable_tool: bool = False
+    directory_corrected: bool = False
     revision: str | None = None
     names: list = field(default_factory=list)
 
@@ -248,6 +249,11 @@ class ToolBatch:
                 function['arguments'] = json.dumps(call.arguments, ensure_ascii=False)
             if session.checkout and call.name == 'bash' and not {'directory', 'workdir'} & call.arguments.keys():
                 call.arguments['directory'] = session.checkout['directory']
+            if session.checkout and call.name == 'run_checks' and call.arguments.get('directory', '.') in ('.', './'):
+                call.arguments['directory'] = session.checkout['directory']
+                session.memory.correction_attempts += 1
+                call.directory_corrected = True
+                progress.trace_event('check_directory_corrected', call_id=call.call_id)
             if (session.checkout and call.name == 'git_clone' and 'commit_sha' not in call.arguments
                     and call.arguments.get('directory') != session.checkout['directory']
                     and isinstance(call.arguments.get('url'), str)
@@ -447,11 +453,13 @@ class ToolBatch:
                 raise
             candidate = posixpath.join(directory, path)
             corrected = {**call.arguments, 'path': candidate}
+            session.memory.correction_attempts += 1
             try:
                 output = tools.execute_tool('read_file', corrected, session.allowed, timeout_seconds=session.tool_seconds())
             except (ToolInputError, ToolExecutionError):
                 raise missing from None
             call.arguments = corrected
+            session.memory.corrections += 1
             progress.trace_event('checkout_read_recovered', call_id=call.call_id, path=redact_text(candidate))
             return f'[Read from PR checkout: {json.dumps(candidate)}]\n{output}'
 
@@ -476,6 +484,8 @@ class ToolBatch:
         elif call.name == 'run_checks':
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds(),
                                         check_cache=session.check_cache)
+            if call.directory_corrected:
+                session.memory.corrections += 1
         else:
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds())
             if call.name in {'git_clone', 'write_file'}:

@@ -2,7 +2,10 @@ FROM --platform=$BUILDPLATFORM python-base AS build-versions
 WORKDIR /build
 COPY pyproject.toml ./
 COPY ax_local/cluster/build_versions.py ax_local/cluster/build_versions.py
-RUN python ax_local/cluster/build_versions.py > /build-versions.env
+# Keep unrelated service pins out of the expensive OS and browser layers.
+RUN python ax_local/cluster/build_versions.py > /pins \
+    && grep '^POSTGRES_VERSION=' /pins > /build-versions.env \
+    && sed '/^\[tool\./,$d' pyproject.toml > /dependencies.toml
 
 FROM python-base
 LABEL com.popot.project="popot-agents"
@@ -17,7 +20,7 @@ RUN . /tmp/build-versions.env \
     && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/postgres" /usr/local/bin/postgres \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY pyproject.toml ./
+COPY --from=build-versions /dependencies.toml pyproject.toml
 RUN python -m pip install --no-cache-dir --only-binary=:all: --upgrade pip==26.3 \
     && python -m pip install --no-cache-dir --only-binary=:all: \
         --group ci --group browser
@@ -35,6 +38,9 @@ RUN python -m playwright install --with-deps chromium \
 # and passwd lookups (Ansible expands ~agent independently of the environment).
 RUN mkdir /workspace && useradd --no-create-home --home-dir /workspace --uid 10001 agent \
     && mkdir -m 0700 /run/popot
+COPY popot_agents/worker/pi/package*.json /app/popot_agents/worker/pi/
+RUN npm ci --prefix /app/popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
+COPY pyproject.toml ./
 COPY popot_agents/__init__.py popot_agents/tools.py popot_agents/runtime_config.py popot_agents/role_env.py /app/popot_agents/
 COPY popot_agents/skills.py /app/popot_agents/
 COPY popot_agents/prompts.py /app/popot_agents/
@@ -46,13 +52,13 @@ COPY popot_agents/artifacts.py /app/popot_agents/
 COPY popot_agents/repository_handoff.py /app/popot_agents/
 COPY skills /app/skills
 COPY popot_agents/worker /app/popot_agents/worker
-RUN npm ci --prefix /app/popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
 COPY ax_local/__init__.py /app/ax_local/
 COPY ax_local/worker /app/ax_local/worker
 COPY config/runtime.json /app/config/runtime.json
 COPY memory/config.json /app/memory/config.json
 COPY config/prompts /app/config/prompts
 COPY evals/__init__.py evals/runtime.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
-RUN python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint'
+COPY --from=cognee-base /app/.venv/bin/enola /usr/local/bin/enola
+RUN ENOLA_NO_UPDATE_CHECK=1 enola --version && python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint'
 ENV PYTHONPATH=/app
 ENTRYPOINT ["python", "-u", "-m", "ax_local.worker.entrypoint"]

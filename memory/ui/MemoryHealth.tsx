@@ -6,7 +6,8 @@ import { healthTotals } from "./sessionDiagnostics";
 import styles from "./sessions.module.css";
 
 type Change = { revision:number; status:string; reason:string; action:string; at:number; replacement:string };
-type Item = Change & { id:string; text:string; history:Change[] };
+type Item = Change & { id:string; text:string; history:Change[];
+  cleanup?:{state:string; reason:string; deadline:number|null} };
 type Report = { checked:number; scheduled:number; projects:{
   project:string; dataset:string; counts:Record<string,number>; items:Item[];
   review:{at:number; status:string} | null;
@@ -40,7 +41,10 @@ export default function MemoryHealth() {
       }
     }
     void read();
-    return () => controller.abort();
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void read();
+    }, 300000);
+    return () => { controller.abort(); clearInterval(timer); };
   }, [cogniInstance, nonce]);
 
   async function decide(dataset:string, item:Item, action:string) {
@@ -59,16 +63,20 @@ export default function MemoryHealth() {
   }
 
   const totals = healthTotals(data?.projects ?? []);
+  const approvals = data?.projects.flatMap(p => p.items).filter(i =>
+    i.cleanup?.state === "waiting" && (i.cleanup.deadline ?? 0) > data.checked).length ?? 0;
   return <section className={styles.diagnostics} style={{padding:"10px 32px", flexShrink:0,
     maxHeight:"42vh", overflowY:"auto", background:"#201d2b", borderBottom:"1px solid #494356"}}>
     {error && <div role="alert">{error} <button disabled={busy} onClick={() => refresh(n => n+1)}>Refresh</button></div>}
     {!data && !error && "Checking memory…"}
     {data && <details>
       <summary><strong>Memory Health</strong> · {totals.total} records · <strong style={{
-        color:totals.pending ? "#ffd491" : "#91e5c1"}}>{totals.pending} need review</strong> · {totals.corrected} corrected
+        color:approvals ? "#ffd491" : "#91e5c1"}}>{approvals} awaiting your decision</strong> · {totals.pending} held
+        {" · "}{totals.corrected} corrected
         {" · "}{totals.archived} archived · {date(data.checked)}</summary>
       <div style={{marginBlock:8}}>
-        AX skips disputed, stale and archived records. Corrections apply to search results. Graph keeps the original.
+        AX skips disputed, stale and archived records. Corrections apply to search results.
+        <div>After seven days without a reply, the model decides whether to delete, restore or update the record.</div>
         <div>Scheduled check · {data.scheduled ? date(data.scheduled) : "Pending"} ·{" "}
           <button disabled={busy} onClick={() => {setBusy(true); refresh(n => n+1);}}>Recheck sources</button>
           {" · "}<a href="http://127.0.0.1:3002/d/popot-memory/agent-memory-quality" target="_blank" rel="noreferrer">Grafana ↗</a>
@@ -78,9 +86,17 @@ export default function MemoryHealth() {
         <strong>{p.project}</strong> · {Object.entries(p.counts).map(([k,n]) => (typeof n === "number" ? String(n) : "")+" "+k).join(" · ")}
         {p.review && <div>Graph review · {p.review.status} · {date(p.review.at)}</div>}
         {p.items.map(item => <details key={item.id} style={{paddingBlock:4}}>
-          <summary>{item.status} · {item.reason} · {item.text.slice(0,80)}</summary>
+          <summary>{item.cleanup && <strong>{item.cleanup.state} · </strong>}{item.status} · {item.reason} · {item.text.slice(0,80)}</summary>
           <div style={{whiteSpace:"pre-wrap"}}>{item.text}</div>
           {item.replacement && <strong>Sent to AX · {item.replacement}</strong>}
+          {item.cleanup?.reason && <div>Review · {item.cleanup.reason}</div>}
+          {item.cleanup?.state === "waiting" && item.cleanup.deadline ? (
+            item.cleanup.deadline > data.checked ? <div>
+              <div>Decide by {date(item.cleanup.deadline)}. Deletion removes the document from Cognee after backup.</div>
+              <button disabled={busy} onClick={() => decide(p.dataset,item,"keep")}>Keep in memory</button>
+              <button disabled={busy} onClick={() => decide(p.dataset,item,"approve_delete")}>Approve deletion</button>
+            </div> : <div>Deadline passed. Awaiting a final model decision.</div>
+          ) : item.cleanup?.state === "approved" ? <div>Deletion approved. Waiting for backup and cleanup.</div> :
           <div style={{display:"flex", gap:14, flexWrap:"wrap"}}>
             {["disputed","stale"].includes(item.status) &&
               <button disabled={busy} onClick={() => decide(p.dataset,item,"verify")}>Approve original</button>}
@@ -90,7 +106,7 @@ export default function MemoryHealth() {
               <button disabled={busy} onClick={() => decide(p.dataset,item,"archive")}>Archive</button>}
             {item.action !== "scan" &&
               <button disabled={busy} onClick={() => decide(p.dataset,item,"undo")}>Undo decision</button>}
-          </div>
+          </div>}
           <details><summary>History · {item.id}</summary>
             {item.history.map(h => <div key={h.revision}>{date(h.at)} · {h.action} · {h.status} · {h.reason} {h.replacement}</div>)}
           </details>

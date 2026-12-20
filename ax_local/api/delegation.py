@@ -262,6 +262,40 @@ class Run:
     network_waiters: set = field(default_factory=set)
     network_tick: float = 0
     resuming_network_turn: bool = False
+    suites: dict = field(default_factory=dict, repr=False)
+
+    def remember_suites(self, job):
+        meta = job.config['_ax_delegation']
+        outcome = meta.get('outcome', {})
+        if not meta.get('parent_session_id') or not meta.get('run_id') or self.metadata.get('run_id') != meta['run_id']:
+            return
+        saved = {'sessionId': job.session_id, 'roleConfig': job.config}
+        for item in _revision_observations(saved):
+            if not isinstance(item.get('suiteKey'), str) or not item['suiteKey'] or item.get('tool') != 'run_checks':
+                continue
+            key = meta['parent_session_id'], item['revision'], item['suiteKey']
+            if self.suites.get(key, {}).get('observedAt', '') > item['observedAt']:
+                continue
+            self.suites.pop(key, None)
+            if (outcome.get('status') == 'completed' and outcome.get('revision') == item['revision']
+                    and item.get('status') == 'passed' and item.get('workingTreeClean') is True
+                    and item.get('exitCode') == 0 and item.get('summary')):
+                fields = ('revision', 'suiteKey', 'runId', 'observedAt', 'sourceSessionId', 'tool',
+                          'kind', 'status', 'source', 'workingTreeClean', 'exitCode')
+                self.suites[key] = {k: item[k] for k in fields}
+                self.suites[key]['summary'] = 'Full pytest passed on the same clean revision.'
+            if len(self.suites) > MAX_RECEIPTS:
+                self.suites.pop(next(iter(self.suites)))
+
+    def checks_for(self, job):
+        if not job or 'run_checks' not in job.config.get('tools', []):
+            return []
+        meta = job.config['_ax_delegation']
+        matching = [r for (parent, sha, _), r in self.suites.items()
+                    if sha == meta.get('revision') and parent == meta.get('parent_session_id')
+                    and r['sourceSessionId'] != job.session_id]
+        checks = sorted([*matching, *job.dependency_checks], key=lambda r: r['observedAt'])
+        return list({r['suiteKey']: r for r in checks}.values())[-4:]
 
 
 @dataclass
@@ -434,7 +468,7 @@ class DelegationService:
                     'implementation_limited':cutoff is not None,
                     'verification_started':verification_started},
                 **({'dependency_artifacts': job.dependency_artifacts} if job and job.dependency_artifacts else {}),
-                **({'dependency_checks': job.dependency_checks} if job and job.dependency_checks else {}),
+                **({'dependency_checks': shared} if (shared := run.checks_for(job)) else {}),
                 'dependency_results':meta.get('dependency_results',[])}
 
     def verification_completed(self, run):
@@ -1534,6 +1568,7 @@ class DelegationService:
                     self._save(job, state, answer if state == "TASK_STATE_COMPLETED" else None,
                                issue, failure)
                     if job.run.persistent and not job.config.get('_ax_harness2_probe'):
+                        job.run.remember_suites(job)
                         self._record_child_block(job.run.metadata, job.session_id, job.config)
                         if (failure or {}).get('code') == 'mcp_discovery_failed':
                             saved = self.store.get(job.session_id)

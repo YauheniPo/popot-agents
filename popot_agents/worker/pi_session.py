@@ -225,7 +225,9 @@ class PiSession:
                    'resuming': bool(self.state), 'run_id': (self.run_context or {}).get('run_id')}))
 
         self._restore(task)
+        self.memory.resumed = self.resuming
         self._configure_tools()
+        self.recall_context = None
         turn_request.initialize(self)
         readback = self.network_pause or (self.run_context or {}).get('resumed_from')
         self.recovery_target = requested_pull_request(self.user_context) if readback else None
@@ -249,14 +251,26 @@ class PiSession:
         self.repeated_results = 0
         self.output_read_loop = None
         self.rejected_final_formats = set()
-        self.check_cache = {}
-        if not self.resuming and self.run_id and self.run_context.get('target_revision'):
-            for receipt in self.run_context.get('dependency_checks', []):
-                if receipt['runId'] == self.run_id and receipt['revision'] == self.run_context['target_revision']:
-                    self.check_cache[receipt['suiteKey']] = receipt
+        self.check_cache = self._initial_checks()
         # Pi yields at the turn deadline unless the role explicitly limits rounds.
         self.max_tool_rounds = self.role_config.get('max_tool_rounds', math.inf)
         self.submission_budget = 10 if self.run_context is not None else 60
+
+    def _initial_checks(self):
+        if not self.run_id:
+            return {}
+        if not self.resuming:
+            target = self.run_context.get('target_revision')
+            return {r['suiteKey']: r for r in self.run_context.get('dependency_checks', [])
+                    if target and r['runId'] == self.run_id and r['revision'] == target}
+        key = self.state.get('last_passed_suite')
+        source = self.run_context.get('session_id')
+        if not key or not source or self.state.get('run_id') != self.run_id:
+            return {}
+        for receipt in reversed(self.tool_evidence):
+            if receipt.get('suiteKey') == key and receipt.get('runId') == self.run_id:
+                return {key: dict(receipt, sourceSessionId=source)}
+        return {}
 
     def _restore(self, task):  # NOSONAR (S3776)
         self.messages = [{"role": "user", "content": task}] if isinstance(task, str) else list(task)
@@ -660,8 +674,6 @@ class PiSession:
                 if self.memory.enabled and project_dataset([message], default=self.memory.dataset) != self.memory.dataset:
                     self.memory.enabled = False
                     self.memory.scope_changed = True
-                    self.messages = [m for m in self.messages if not (m.get('role') == 'user'
-                                     and self.recall_context and m.get('content') == self.recall_context)]
                     self.recall_context = ''
                 self.messages.append(message)
                 self.user_updates[item['id']] = item['message']
@@ -671,6 +683,41 @@ class PiSession:
                     self.checkout = None
                 self.included_intervention_ids.add(item['id'])
                 progress.trace_event('intervention_included', intervention_id=item['id'])
+
+    def readiness_only(self):
+        context = self.run_context or {}
+        return (self.role_config.get('_ax_role') == 'planner' and self.run_id and self.state is not None
+                and context.get('root_session_id')
+                and context.get('root_session_id') == context.get('session_id')
+                and (self.requirements or {}).get('readiness_only') is True
+                and self.requirements.get('coverage_scope') in {'none', 'patch', 'project'}
+                and not (self.artifact_requirements or self.user_updates or self.published_pr
+                         or self.network_pause or self.repairing_checkpoint or self.needs_readback
+                         or context.get('approved_publications') or context.get('assignments')))
+
+    def _start_assessment(self):
+        if (self.resuming or self.role_config.get('_disable_delegation') or not self.readiness_only()
+                or not self.run_context.get('can_delegate') or not self.run_context.get('delegations_remaining', 1)
+                or 'await_tasks' not in self.extra_tools or 'delegate_task' not in self.extra_tools):
+            return None
+        roles = available_roles(self.extra_tools)
+        role = next((r for r in ('code_reviewer', 'qa_engineer') if r in roles
+                     and verification_allows_role(r, self.owns_verification)), None)
+        if not role:
+            return None
+        self.include_interventions()
+        if self.user_updates:
+            return None
+        args = {'role': role, 'stage': 'pr_readiness', 'task': 'Assess current pull request readiness.'}
+        call = {'id': self.turn_id, 'type': 'function',
+                'function': {'name': 'delegate_task', 'arguments': json.dumps(args)}}
+        progress.trace_event('pr_assessment_started', role=role, call_id=self.turn_id)
+        self.messages.append({'role': 'assistant', 'tool_calls': [call]})
+        batch = tool_calls.ToolBatch(self, 1, None, None, {})
+        batch.invoke(call, rejected=False)
+        if any(child.get('pending') for child in self.child_results.failed.values()):
+            return turn_result.wait_for_children(self)
+        return batch.finish([call])
 
     def run(self):  # NOSONAR (S3776)
         if self.network_pause and self.network_pause.get('directory'):
@@ -713,6 +760,8 @@ class PiSession:
             return turn_result.save_result(self, detail, 'partial', 'pr_assessment_unavailable', {
                 'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
 
+        if answer := self._start_assessment():
+            return answer
         permissions = self.role_config.get('permissions', {})
         can_prepare_checkout = (self.repository_handoff and (not self.resuming or self.auto_checkout) and 'git_clone' in self.allowed
                                 and permissions.get('internet') is True and permissions.get('workspace') == 'persistent'
@@ -748,6 +797,10 @@ class PiSession:
         self.include_interventions()
         if stopped := turn_result.closed_pr_repair(self):
             return stopped
+        if self.readiness_only() and (answer := turn_result.verified_readiness(self)):
+            return answer
+        if self.recall_context is None:
+            self.recall_context = turn_request.recall(self)
         # Leave a useful model-call window, including on short resumed turns.
         remaining = self.remaining_or_none()
         if remaining is None:

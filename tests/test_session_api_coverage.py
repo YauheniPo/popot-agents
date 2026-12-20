@@ -58,7 +58,7 @@ def _session_env():
         cache=SimpleNamespace(get_value=AsyncMock(return_value=None), set_value=AsyncMock()),
         feedback_status=AsyncMock(return_value=None),
         schedule_feedback=AsyncMock(),
-        metrics=SimpleNamespace(turn=Mock(), render=Mock(return_value='metrics\n')),
+        metrics=SimpleNamespace(agent=Mock(), turn=Mock(), render=Mock(return_value='metrics\n')),
         health_metrics=Mock(return_value='health_metrics\n'),
         observe_turn=Mock(), rate=Mock(), ratings=Mock(return_value={}), reviewable=Mock(return_value=[]),
         content_hash_predicates=Mock(return_value=[]),
@@ -169,6 +169,7 @@ def test_finish_session_metrics_and_feedback_branches(session_env):
     asyncio.run(module._finish_session(payload, tasks, user, 'ds-id', sm))
     deps.schedule_feedback.assert_awaited_once()
     deps.mark_ended.assert_awaited_once()
+    deps.metrics.agent.assert_called_once_with(payload)
     deps.metrics.turn.assert_called_once()
     deps.observe_turn.assert_called_once()
 

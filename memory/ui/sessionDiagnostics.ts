@@ -174,7 +174,7 @@ export type MemorySnapshot = {
   inspection?: {
     mode?: string; fallback?: string | null;
     query: string; elapsed_ms?: number; context_chars: number; attempts: number; with_memory: number;
-    results: {rank: number; id: string; retrieval?: string; decision: "selected"|"duplicate"|"record_limit"|"context_limit";
+    results: {rank: number; id: string; retrieval?: string; decision: "selected"|"duplicate"|"record_limit"|"context_limit"|"revision_mismatch";
       text: string; chars: number; score?: number; recorded_at?: string; source?: string; warnings?: string[];
       action_match?: "read_file" | "run_checks" | null;
       mentioned?: boolean; rating?: PassageRating}[];
