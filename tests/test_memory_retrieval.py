@@ -222,7 +222,7 @@ def test_hybrid_finds_exact_pull_request_in_local_metadata_even_outside_bm25():
     generic = [chunk('other', 'general advice')]
     result = asyncio.run(retrieve('HYBRID', 2, AsyncMock(return_value=generic),
         AsyncMock(return_value=[]), lambda hits: [h for h in hits if h['text'] != 'archived'],
-        lexical=AsyncMock(return_value=[]), query=f'Проверь {url}/files', sources=docs))
+        lexical=AsyncMock(return_value=[]), reference=(f'Проверь {url}/files', docs)))
     assert [h['text'] for h in result['hits']] == ['match', 'general advice']
 
 
@@ -283,7 +283,7 @@ def test_exact_references_are_ranked_before_limit():
         hit['raw']['external_metadata'] = {'popot_memory': {'record': {'references': [url]}}}
     for limit in (1, 2):
         result = asyncio.run(retrieve('HYBRID', limit, AsyncMock(return_value=[docs[1]]),
-            AsyncMock(return_value=[]), list, lexical=AsyncMock(return_value=[]), query=url, sources=docs))
+            AsyncMock(return_value=[]), list, lexical=AsyncMock(return_value=[]), reference=(url, docs)))
         assert result['hits'][0]['text'] == 'b'
 
 

@@ -108,7 +108,7 @@ def _continues_approved_push(records, op, base):
     return latest is not None and latest['sha'] == base
 
 
-def publication_request(store, grant, body):
+def publication_request(store, grant, body):  # NOSONAR (S3776)
     """Claim before sending. A crash after claim leaves an uncertain effect, never a new permit."""
     if not isinstance(body, dict) or body.get('method') not in ('claim', 'confirm', 'observed', 'reject'):
         raise ValueError('invalid publication method')

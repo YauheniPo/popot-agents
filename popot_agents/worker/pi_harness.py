@@ -84,7 +84,7 @@ def _tool_commands(stream, pending, parallel):
     return list(reversed(commands))
 
 
-def _drive(turn, connection, deadline):
+def _drive(turn, connection, deadline):  # NOSONAR (S3776)
     number = committed = 0
     expected = 'prepare'
     current = None

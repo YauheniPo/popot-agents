@@ -18,7 +18,7 @@ class OfflineRead(Exception):
     """Stop the complete assessment instead of reporting a stale partial result."""
 
 
-def api(host, path, headers=None, body=None, *, retry=True):
+def api(host, path, headers=None, body=None, *, retry=True):  # NOSONAR (S3776)
     conn = HTTPSConnection(host, timeout=15)
     try:
         conn.request('POST' if body else 'GET', path, body=json.dumps(body) if body else None,

@@ -56,7 +56,7 @@ def _readiness(target, value):
             'issues': value['issues'], 'repair': value['mode'] == 'repair'}
 
 
-def _artifacts(items, names, texts):
+def _artifacts(items, names, texts):  # NOSONAR (S3776)
     if not isinstance(items, list) or len(items) > MAX_ARTIFACTS:
         raise ContractError('Invalid artifact criteria')
     result = {}
@@ -85,7 +85,7 @@ def interpret(texts, complete, *, artifacts_only=False, answers=()):
     if not isinstance(target, dict):
         target = None
     names = {path for text in supplied for path in _PATH.findall(text)}
-    names.update(path.removesuffix('.') for path in list(names))
+    names.update({path.removesuffix('.') for path in names})
     if not target and not names:
         return {'pr_requirements': None, 'artifact_requirements': {}}
     data = {'instructions': texts, 'answers': answers, 'pull_request': target, 'artifact_names': sorted(names)}

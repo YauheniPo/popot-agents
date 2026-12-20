@@ -84,12 +84,16 @@ def install():
     subprocess.run(['launchctl', 'bootstrap', domain, str(plist)], check=True)
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install', action='store_true', help='Install weekly cleanup for this macOS login')
-    if parser.parse_args().install:
+    if parser.parse_args(argv).install:
         install()
     else:
         clean_files(LOCAL)
         prune()
         report(LOCAL)
+
+
+if __name__ == '__main__':
+    main()
