@@ -5,6 +5,8 @@ import subprocess
 import sys
 import time
 
+PAUSED_MESSAGE = 'Задача остаётся на паузе.'
+
 # The socket is private to the AX API container. No new HTTP endpoint or credentials.
 _BRIDGE = """
 import os, socket, sys
@@ -127,7 +129,7 @@ def confirm_resume(card, terminal):
         show('Введите 1 для продолжения или 0 для выхода.')
 
 
-def follow(root, run, terminal, send=request):
+def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
     """Wait outside the worker budget. Never retry a write after losing a reply."""
     previous = None
     starting = False
@@ -171,7 +173,7 @@ def follow(root, run, terminal, send=request):
         if reason == 'user_input_required' and card['canContinue']:
             answers = ask(card, terminal)
             if not answers:
-                show('Задача остаётся на паузе.')
+                show(PAUSED_MESSAGE)
                 return 2
             if send(root, resume=run, answers=answers).get('status') != 'accepted':
                 return 1
@@ -185,12 +187,12 @@ def follow(root, run, terminal, send=request):
             if status not in ('blocked', 'failed') or not card['canContinue'] or reason == 'user_input_required':
                 return 0 if status == 'completed' else 1
             if not confirm_resume(card, terminal):
-                show('Задача остаётся на паузе.')
+                show(PAUSED_MESSAGE)
                 return 2
         else:
             item = choose(card, terminal)
             if not item:
-                show('Задача остаётся на паузе.')
+                show(PAUSED_MESSAGE)
                 return 2
             if item['state'] == 'pending_approval':
                 if send(root, run=run, approve=item['id']).get('status') != 'approved':

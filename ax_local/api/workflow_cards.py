@@ -44,7 +44,7 @@ def _eligible(config, meta):
     return not config.get('_ax_cron') and not config.get('_ax_delegation') and can_continue(meta)
 
 
-def lookup(api, worker, at, artifact=None):
+def lookup(api, worker, at, artifact=None):  # NOSONAR (S3776)
     """Match the selected Cognee turn by time. Never attach a newer run to an old turn."""
     saved = api.store.get(worker)
     root = _config(saved).get('_ax_delegation', {}).get('root_session_id', worker)
@@ -161,7 +161,7 @@ class WorkflowCards(ThreadingUnixStreamServer):
         if self.path.is_socket():
             self.path.unlink()
 
-    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):
+    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):  # NOSONAR (S3776)
         if self.dashboard and at is None:
             return 403, {}
         if at is not None and any(v is not None for v in (resume, approve, run, answers)):

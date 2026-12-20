@@ -211,7 +211,7 @@ class HealthStore:
     def curate(self, owner, dataset, documents):
         """Archive unambiguous cases first. Return one bounded project for semantic review."""
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             rows = self._current(db, owner, dataset)
             seen = set()
             batch = {}
@@ -255,10 +255,10 @@ class HealthStore:
         """Only hide a whole document if the retained version is still present."""
         drops = dict(pairs)
         if (len(drops) != len(pairs) or set(drops).intersection(drops.values())
-                or not (set(drops) | set(drops.values())) <= batch.keys()):
+                or not (set(drops) | set(drops.values())).issubset(batch.keys())):
             return 0
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute(BEGIN_IMMEDIATE)
             rows = self._current(db, owner, dataset)
             if any(rows.get(k, {}).get('revision') != item['revision'] for k, item in batch.items()):
                 return 0

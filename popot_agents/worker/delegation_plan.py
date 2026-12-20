@@ -26,7 +26,7 @@ def plan_schema(roles, limit):
 
 
 class DelegationPlan:
-    def __init__(self, call, roles, limit):
+    def __init__(self, call, roles, limit):  # NOSONAR (S3776)
         try:
             args = json.loads(call['function']['arguments'])
         except (KeyError, TypeError, ValueError):

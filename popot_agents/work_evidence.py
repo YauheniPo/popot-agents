@@ -1318,10 +1318,8 @@ def retain_evidence(existing, receipt):
               if r.get('runId') == receipt.get('runId')
               and r.get('kind') in {'publication', 'checks', 'ci', 'pr_readiness'}}
     keep = set(latest.values())
-    for i in reversed(range(len(retained))):
-        if len(keep) == MAX_RECEIPTS:
-            break
-        keep.add(i)
+    remaining = [i for i in reversed(range(len(retained))) if i not in keep]
+    keep.update(remaining[:max(0, MAX_RECEIPTS - len(keep))])
     return [retained[i] for i in sorted(keep)]
 
 
