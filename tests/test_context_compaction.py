@@ -3,6 +3,46 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_compaction_leaves_room_for_subsequent_exchanges(self):
+        from unittest.mock import patch
+
+        from popot_agents.worker import turn_request
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        helper = AgentReliabilityTests()
+        calls = [{'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]} for i in range(28)]
+        with patch('popot_agents.tools.execute_tool', return_value='x' * 4800), \
+                patch.object(turn_request.progress, 'trace_event') as trace:
+            _, state, requests = helper.run_sequence([*calls, helper.result()], role={'tools': ['read_file']})
+        events = [c for c in trace.call_args_list if c.args and c.args[0] == 'context_compacted']
+        self.assertGreater(len(events), 0)
+        self.assertLess(len(events), 5)
+        self.assertEqual(requests[-1]['messages'][-1]['content'], 'x' * 4800)
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_large_context_keeps_complete_pi_exchanges_until_history_fills(self):
+        from unittest.mock import patch
+
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        helper = AgentReliabilityTests()
+        outputs = [f'{i}:' + 'x' * 31000 for i in range(20)]
+        calls = [{'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]}
+                 for i in range(len(outputs))]
+        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1214'}
+        with patch('popot_agents.tools.execute_tool', side_effect=outputs), \
+                patch('popot_agents.worker.turn_request.save_tool_output',
+                      return_value='.tool-results/' + 'a' * 32 + '.txt') as save:
+            _, _, requests = helper.run_sequence([*calls, helper.result()], env=env, role={'tools': ['read_file']})
+        self.assertEqual([m['content'] for m in requests[12]['messages'] if m['role'] == 'tool'], outputs[:12])
+        self.assertEqual(save.call_count, 1)
+        archived = json.loads(save.call_args.args[0])
+        retained = requests[-1]['messages']
+        self.assertEqual([m['content'] for m in archived + retained if m['role'] == 'tool'], outputs)
+        self.assertNotIn(outputs[0], [m.get('content') for m in retained])
+
     def test_context_retains_prior_tool_results_without_a_repository(self):
         from unittest.mock import patch
         from tests.test_agent_reliability import AgentReliabilityTests
@@ -10,9 +50,9 @@ class ContextCompactionTests(unittest.TestCase):
 
         helper = AgentReliabilityTests()
         memory = 'project evidence ' * 1000
-        with patch('popot_agents.worker.http_harness.TurnMemory.context', return_value=memory), \
-             patch('popot_agents.worker.http_harness.HISTORY_BUDGET_CHARS', 32000), \
-             patch('popot_agents.worker.http_harness.execute_tool', side_effect=['x' * 9000, 'y' * 9000]):
+        with patch('popot_agents.worker.pi_session.TurnMemory.context', return_value=memory), \
+             patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', 32000), \
+             patch('popot_agents.tools.execute_tool', side_effect=['x' * 9000, 'y' * 9000]):
             _, _, requests = helper.run_sequence([
                 call('read_file', {'path': 'billing.csv'}, 'billing'),
                 call('read_file', {'path': 'shipping.csv'}, 'shipping'), helper.result()],
@@ -25,7 +65,7 @@ class ContextCompactionTests(unittest.TestCase):
     def test_request_archives_old_exchanges_with_large_assistant_arguments(self):
         import io
         from unittest.mock import patch
-        from popot_agents.worker import http_harness as harness
+        from popot_agents.worker import pi_session, turn_request
 
         scope = {'role': 'user', 'content': 'Do not publish. Verify the current SHA.'}
         policy = {'role': 'system', 'content': 'Preserve user authorization.'}
@@ -34,12 +74,12 @@ class ContextCompactionTests(unittest.TestCase):
             messages.extend([{'role': 'assistant', 'tool_calls': [{'id': str(i), 'function': {
                 'name': 'write_file', 'arguments': json.dumps({'content': str(i) * 4000})}}]},
                 {'role': 'tool', 'tool_call_id': str(i), 'content': 'saved'}])
-        with patch.dict(harness.os.environ, {'HARNESS_BASE_URL': 'http://example.test/v1', 'HARNESS_MODEL': 'test'}), \
-             patch.object(harness, 'HISTORY_BUDGET_CHARS', 10000), \
-             patch.object(harness, 'save_tool_output', return_value='.tool-results/' + 'a' * 32 + '.txt') as save, \
-             patch.object(harness.request, 'urlopen',
+        with patch.dict(pi_session.os.environ, {'HARNESS_BASE_URL': 'http://example.test/v1', 'HARNESS_MODEL': 'test'}), \
+             patch.object(turn_request, 'HISTORY_BUDGET_CHARS', 10000), \
+             patch.object(turn_request, 'save_tool_output', return_value='.tool-results/' + 'a' * 32 + '.txt') as save, \
+             patch.object(pi_session.request, 'urlopen',
                           return_value=io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')) as opened:
-            self.assertEqual(harness.run_http(messages), 'ok')
+            self.assertEqual(pi_session.run_session(messages), 'ok')
         sent = json.loads(opened.call_args.args[0].data)['messages']
         self.assertIn(policy, sent)
         self.assertIn(scope, sent)
@@ -256,6 +296,45 @@ def test_model_output_rewrites_child_path_even_without_an_exported_artifact():
         'read [child workspace output. Use read_child_artifact for exported files or verify at the source.]']
 
 
+def test_pi_replays_recorded_checks_and_assessment_after_archive():
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    helper = AgentReliabilityTests()
+    run = 'sample'
+    base = {'source': 'tool_result', 'revision': 'a' * 40, 'runId': run,
+            'status': 'failed', 'observedAt': '2025-01-01T10:00:00Z'}
+    state = {'run_id': run, 'outcome': {'status': 'partial', 'reason': 'work_budget_exhausted'},
+             'messages': [{'role': 'system', 'content': 'policy ' * 6000},
+                          {'role': 'user', 'content': 'Fix the failing check'},
+                          {'role': 'assistant', 'content': 'No tool results available'}],
+             'tool_evidence': [
+                 {**base, 'kind': 'checks', 'tool': 'run_checks', 'callId': 'suite',
+                  'summary': '2 failed, 42 passed', 'exitCode': 1, 'command': 'private invocation',
+                  'outputArtifact': '.tool-results/' + 'a' * 32 + '.txt'},
+                 {**base, 'kind': 'pr_readiness', 'tool': 'pr_readiness', 'callId': 'assessment',
+                  'summary': 'patch coverage 81%'},
+                 {**base, 'source': 'assistant', 'kind': 'checks', 'summary': 'invented success'},
+                 *[{**base, 'kind': 'revision', 'callId': str(i), 'summary': 'head observed'}
+                   for i in range(8)]]}
+    _, _, bodies = helper.run_sequence([
+        {'tool_calls': [{'id': 'new', 'function': {
+            'name': 'calculate', 'arguments': json.dumps({'expression': '1 + 1'})}}]},
+        helper.result('partial', remaining=['Repair the check'])],
+        state=state, role={'tools': ['calculate'], 'max_tool_rounds': 1},
+        run_context={'run_id': run, 'authorization': ['Fix the failing check']})
+    assert len(bodies) == 2
+    assert 'tools' not in bodies[-1]
+    for body in bodies:
+        text = json.dumps(body['messages'])
+        assert '2 failed, 42 passed' in text
+        assert 'patch coverage 81%' in text
+        assert '2025-01-01T10:00:00Z' in text
+        assert '.tool-results/' in text
+        assert 'private invocation' not in text
+        assert 'invented success' not in text
+        assert text.count('head observed') == 1
+
+
 def test_compact_history_keeps_the_budget_when_no_exchange_is_complete():
     """A conversation with fewer than two agent exchanges is left untouched."""
     from popot_agents.worker import context
@@ -279,8 +358,8 @@ def test_compact_history_keeps_the_revision_receipt_when_archiving():
         {'role': 'tool', 'content': 'u' * 1200},
     ]
     receipts = [
-        {'kind': 'checks', 'revision': 'r1', 'status': 'passed', 'summary': 'ok'},
-        {'kind': 'revision', 'revision': 'r2'},
+        {'source': 'tool_result', 'kind': 'checks', 'revision': 'r1', 'status': 'passed', 'summary': 'ok'},
+        {'source': 'tool_result', 'kind': 'revision', 'revision': 'r2'},
     ]
     saved = []
     original = list(messages)
@@ -304,12 +383,12 @@ def test_compact_history_can_keep_more_than_one_recent_exchange():
 
     messages = [
         {'role': 'system', 'content': 'policy'},
-        {'role': 'assistant', 'content': 'a' * 300},
-        {'role': 'tool', 'content': 'b' * 300},
-        {'role': 'assistant', 'content': 'c' * 300},
-        {'role': 'tool', 'content': 'd' * 300},
-        {'role': 'assistant', 'content': 'e' * 300},
-        {'role': 'tool', 'content': 'f' * 300},
+        {'role': 'assistant', 'content': 'a' * 1000},
+        {'role': 'tool', 'content': 'b' * 1000},
+        {'role': 'assistant', 'content': 'c' * 1000},
+        {'role': 'tool', 'content': 'd' * 1000},
+        {'role': 'assistant', 'content': 'e' * 1000},
+        {'role': 'tool', 'content': 'f' * 1000},
     ]
     before = sum(len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages)
     saved = []
@@ -322,4 +401,4 @@ def test_compact_history_can_keep_more_than_one_recent_exchange():
 
     assert count == 2
     assert len(json.loads(saved[0])) == 2
-    assert [message['content'] for message in messages[2:]] == ['c' * 300, 'd' * 300, 'e' * 300, 'f' * 300]
+    assert [message['content'] for message in messages[2:]] == ['c' * 1000, 'd' * 1000, 'e' * 1000, 'f' * 1000]

@@ -123,6 +123,7 @@ class CogneeMemoryTests(unittest.TestCase):
             self.assertIn(value, body)
         # AX analyzes the finished turn. Never schedule a second, dataset-wide run on upload.
         self.assertIn(b'name="self_improvement"\r\n\r\nfalse\r\n', body)
+        self.assertIn(b'name="node_set"\r\n\r\nax_memory\r\n', body)
         self.assertNotIn(b'session_id', body)
         self.assertNotIn('private-password', json.dumps(result))
 

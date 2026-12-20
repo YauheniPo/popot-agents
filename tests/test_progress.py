@@ -44,7 +44,7 @@ class ProgressTests(unittest.TestCase):
 
     def test_combo_progress_names_the_confirmed_target_and_clears_it_for_a_new_request(self):
         from urllib.request import Request
-        from popot_agents.worker.http_harness import _model_request
+        from popot_agents.worker.model_transport import _model_request
         from popot_agents.progress import ProgressModel, scoped_progress, worker_model_scope
         events = []
         combo = 'ax-free'
@@ -70,7 +70,7 @@ class ProgressTests(unittest.TestCase):
         self.assertTrue(all(e['requested_model'] == combo for e in events))
 
     def test_provider_reasoning_is_reported_before_tools_and_preserved_for_model(self):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         first = {
             'role': 'assistant', 'content': None,
             'reasoning': 'Provider explanation. test-reasoning-secret',
@@ -100,9 +100,9 @@ class ProgressTests(unittest.TestCase):
                                     'HARNESS_MODEL': 'test',
                                     'TEST_API_KEY': 'test-reasoning-secret'}, clear=True), \
              patch('urllib.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', side_effect=execute), \
+             patch('popot_agents.tools.execute_tool', side_effect=execute), \
              observe_progress(received.append), redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http('hello', {'tools': ['utc_time']}), 'done')
+            self.assertEqual(run_session('hello', {'tools': ['utc_time']}), 'done')
         self.assertEqual(calls[1]['messages'][1], first)
         events = [json.loads(message) for message in received]
         self.assertIn({'event': 'assistant_reasoning', 'round': 2, 'model': 'upstream-2',
@@ -116,7 +116,7 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('test-reasoning-secret', '\n'.join(received))
 
     def test_no_reasoning_event_is_invented_when_provider_omits_it(self):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
         received = []
         response = {'choices': [{'message': {'content': 'done', 'reasoning': None,
                                              'reasoning_details': []}}]}
@@ -124,13 +124,13 @@ class ProgressTests(unittest.TestCase):
                                     'HARNESS_MODEL': 'test'}, clear=True), \
              patch('urllib.request.urlopen', return_value=io.BytesIO(json.dumps(response).encode())), \
              observe_progress(received.append), redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http('hello'), 'done')
+            self.assertEqual(run_session('hello'), 'done')
         events = [json.loads(item) for item in received]
         self.assertNotIn('assistant_reasoning', [event['event'] for event in events])
         self.assertEqual({event['model'] for event in events}, {'test'})
 
     def test_harness_events_forward_original_fields_without_a_translation_catalog(self):
-        from popot_agents.worker.http_harness import _trace
+        from popot_agents.progress import trace_event as _trace
         received = []
         with observe_progress(received.append), redirect_stderr(io.StringIO()), \
              patch.dict(os.environ, {'TEST_API_KEY': 'test-secret-value'}):

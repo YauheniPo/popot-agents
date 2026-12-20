@@ -100,7 +100,7 @@ def test_message_continuation_validation(monkeypatch, tmp_path):
 
 def test_server_workflow_cards_startup_and_shutdown(monkeypatch):
     cards = Mock()
-    server = SimpleNamespace(workflow_cards=cards, route_notifications=None, delegation=None,
+    server = SimpleNamespace(workflow_cards=[cards], route_notifications=None, delegation=None,
                              cron=SimpleNamespace(close=Mock()), server_close=Mock())
     ax_server._close_server_components(server, None, None, None)
     cards.shutdown.assert_called_once()
@@ -121,21 +121,26 @@ def test_server_workflow_cards_startup_and_shutdown(monkeypatch):
         'atespace': 'a', 'worker_pool_name': 'pool', 'warm_workers': 0, 'max_workers': 1,
         'worker_pool_idle_seconds': 1, 'delegation': {'port': 1}})
     monkeypatch.delenv('POPOT_MODEL_ROUTE_SOCKET', raising=False)
+    monkeypatch.setenv('AX_TERMINAL_SOCKET', '/tmp/terminal.sock')
     monkeypatch.setenv('AX_SESSIONS_SOCKET', '/tmp/pr102.sock')
     phoenix_module = __import__('ax_local.api.phoenix', fromlist=['x'])
     monkeypatch.setattr(phoenix_module, 'load_config', lambda: {'enabled': False})
 
     class FakeCards:
-        def __init__(self, path, srv):
+        def __init__(self, path, srv, *, dashboard):
+            self.dashboard = dashboard
             self.path, self.server, self.start = path, srv, Mock()
     cards_module = __import__('ax_local.api.workflow_cards', fromlist=['x'])
     monkeypatch.setattr(cards_module, 'WorkflowCards', FakeCards)
 
     started, pool, proxy, a2a, tracer = ax_server._run_server('ctx', '127.0.0.1', None)
     assert started is fake_server
-    assert fake_server.workflow_cards.path == '/tmp/pr102.sock'
-    assert fake_server.workflow_cards.server is fake_server
-    fake_server.workflow_cards.start.assert_called_once()
+    terminal, dashboard = fake_server.workflow_cards
+    assert (terminal.path, terminal.dashboard) == ('/tmp/terminal.sock', False)
+    assert (dashboard.path, dashboard.dashboard) == ('/tmp/pr102.sock', True)
+    for endpoint in fake_server.workflow_cards:
+        assert endpoint.server is fake_server
+        endpoint.start.assert_called_once()
     worker_pool.start.assert_called_once()
 
 

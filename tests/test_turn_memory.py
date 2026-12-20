@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from popot_agents.worker.turn_memory import TurnMemory, project_dataset, scrub, parse_summary
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 from popot_agents.runtime_config import MEMORY, RUNTIME
 
 ROLE = {'mcpServers': {'cognee': {'command': ['python', 'memory.py'],
@@ -17,6 +17,10 @@ TASK = 'Review https://github.com/Owner/Repo/pull/68'
 
 
 class TurnMemoryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('popot_agents.worker.pi_session.model_contract',
+                                return_value={'pr_requirements': None, 'artifact_requirements': {}}))
+
     def test_resume_replaces_broken_checkpoint_memory_before_sending(self):
         from popot_agents.prompts import render_prompt
         client = Mock()
@@ -32,9 +36,9 @@ class TurnMemoryTests(unittest.TestCase):
                 'remaining_work': [], 'memories': []})}}]}).encode())
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            run_http(TASK, ROLE, state=state)
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            run_session(TASK, ROLE, state=state)
         messages = [m['content'] for m in bodies[0]['messages']]
         self.assertNotIn(old, messages)
         self.assertTrue(any('new evidence' in m for m in messages))
@@ -65,9 +69,9 @@ class TurnMemoryTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': {'content': reply}}]}).encode())
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            self.assertEqual(run_http(TASK, ROLE), 'OK')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'OK')
         info = client.memory_progress.call_args.args[1]['inspection']
         self.assertEqual(info['query'], TASK)
         self.assertEqual([r['decision'] for r in info['results']], ['selected', 'duplicate', 'record_limit'])
@@ -151,10 +155,10 @@ class TurnMemoryTests(unittest.TestCase):
         state = {}
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                    io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())):
-            self.assertEqual(run_http(TASK, ROLE, extra_tools=tools, state=state), report['answer'])
+            self.assertEqual(run_session(TASK, ROLE, extra_tools=tools, state=state), report['answer'])
         client.remember.assert_not_called()
         tools['project_inspect']['call'].assert_called_once()
         self.assertEqual(state['outcome']['status'], 'completed')
@@ -245,10 +249,10 @@ class TurnMemoryTests(unittest.TestCase):
             'source': 'user', 'quote': 'Review'}]})]
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                  io.BytesIO(json.dumps({'choices': [{'message': {'content': replies.pop(0)}}]}).encode())):
-            self.assertEqual(run_http(messages, ROLE, run_context={
+            self.assertEqual(run_session(messages, ROLE, run_context={
                 'authorization': workflow.meta['authorization'],
                 'assignments': ['Check https://github.com/Vendor/Library/pull/9 for the cause']}), 'done')
         dataset = project_dataset([{'role': 'user', 'content': TASK}])
@@ -269,10 +273,10 @@ class TurnMemoryTests(unittest.TestCase):
                 replies = ['done', '{"memories": []}']
                 with patch.dict(os.environ, ENV, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client) as constructor, \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+                     patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                          io.BytesIO(json.dumps({'choices': [{'message': {'content': replies.pop(0)}}]}).encode())):
-                    self.assertEqual(run_http('Continue; evidence https://github.com/Vendor/Library/pull/9',
+                    self.assertEqual(run_session('Continue; evidence https://github.com/Vendor/Library/pull/9',
                         ROLE, run_context={'authorization': authorization}), 'done')
                 if expected is None:
                     constructor.assert_not_called()
@@ -286,7 +290,7 @@ class TurnMemoryTests(unittest.TestCase):
         client = Mock()
         client.recall.return_value = []
         with patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}):
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}):
             _, state, _ = helper.run_sequence([helper.delegate_call(),
                 call('await_tasks', {'session_ids': ['a' * 16]}, 'join')],
                 delegate=Mock(return_value=pending()), env={**ENV, 'HARNESS_TURN_TIMEOUT_SECONDS': '900'},
@@ -356,10 +360,10 @@ class TurnMemoryTests(unittest.TestCase):
                   'errors': [], 'remaining_work': ['continue checks']}
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', return_value=io.BytesIO(
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', return_value=io.BytesIO(
                  json.dumps({'choices': [{'message': {'content': json.dumps(report)}}]}).encode())):
-            self.assertEqual(run_http(TASK, ROLE, state={}), 'checkpoint')
+            self.assertEqual(run_session(TASK, ROLE, state={}), 'checkpoint')
         event = client.session_event.call_args.args[0]
         self.assertEqual(event['status'], 'completed')
         self.assertEqual(event['outcome'], 'partial')
@@ -372,10 +376,10 @@ class TurnMemoryTests(unittest.TestCase):
             'evidence':['shell result'], 'errors':[], 'remaining_work':[]})
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', return_value=io.BytesIO(
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', return_value=io.BytesIO(
                  json.dumps({'choices':[{'message':{'content':content}}]}).encode())):
-            self.assertEqual(run_http(TASK, ROLE, state=state), 'Main work verified')
+            self.assertEqual(run_session(TASK, ROLE, state=state), 'Main work verified')
         self.assertEqual(state['outcome']['status'], 'completed')
         self.assertTrue(state['outcome']['warnings'])
         self.assertEqual(state['outcome']['errors'], [])
@@ -397,9 +401,9 @@ class TurnMemoryTests(unittest.TestCase):
              'HARNESS_MODEL_PARAMETERS_JSON': json.dumps(
                  {'reasoning_effort': 'max', 'max_tokens': 65536})}, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         self.assertEqual(bodies[0]['reasoning_effort'], 'max')
         self.assertEqual(bodies[0]['max_tokens'], 65536)
         self.assertEqual(bodies[1]['reasoning_effort'], 'low')
@@ -438,10 +442,10 @@ class TurnMemoryTests(unittest.TestCase):
                 with patch.dict(os.environ, {**ENV, 'HARNESS_TURN_TIMEOUT_SECONDS': str(turn_seconds),
                      'HARNESS_MODEL_PARAMETERS_JSON': json.dumps(parameters)}, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-                     patch('popot_agents.worker.http_harness.time.monotonic', return_value=0), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-                    self.assertEqual(run_http(TASK, ROLE), 'Review remains incomplete')
+                     patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.worker.model_transport.time.monotonic', return_value=0), \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+                    self.assertEqual(run_session(TASK, ROLE), 'Review remains incomplete')
                 self.assertEqual(bodies[1].get('reasoning'), parameters['reasoning'])
                 self.assertEqual(bodies[1].get('chat_template_kwargs'), parameters['chat_template_kwargs'])
                 self.assertEqual(bodies[1].get('tool_choice'), 'none')
@@ -466,9 +470,9 @@ class TurnMemoryTests(unittest.TestCase):
              'HARNESS_UPSTREAM_HOST': 'ollama.com',
              'HARNESS_MODEL_PARAMETERS_JSON': json.dumps(parameters)}, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         self.assertEqual(bodies[0]['reasoning'], {'effort': 'high'})
         self.assertEqual(bodies[0]['temperature'], 0.7)
         self.assertEqual(bodies[1]['reasoning_effort'], 'none')
@@ -484,10 +488,10 @@ class TurnMemoryTests(unittest.TestCase):
                    {'choices': [{'message': {'content': '{"memories":[]}'}}]}]
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                    io.BytesIO(json.dumps(replies.pop(0)).encode())) as model:
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         self.assertEqual(model.call_count, 3)
         client.remember.assert_not_called()
 
@@ -504,11 +508,11 @@ class TurnMemoryTests(unittest.TestCase):
                     for reason in ('length', 'stop' if recovered else 'length')]
                 with patch.dict(os.environ, ENV, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-                     patch('popot_agents.worker.http_harness._trace') as trace, \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+                     patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.progress.trace_event') as trace, \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                            io.BytesIO(json.dumps(replies.pop(0)).encode())) as model:
-                    self.assertEqual(run_http(TASK, ROLE), 'done')
+                    self.assertEqual(run_session(TASK, ROLE), 'done')
                 self.assertEqual(model.call_count, 3)
                 self.assertEqual(client.remember.call_count, int(recovered))
                 response_events = [c.kwargs for c in trace.call_args_list
@@ -575,17 +579,21 @@ class TurnMemoryTests(unittest.TestCase):
                         'evidence': ['4'], 'remaining_work': ['publish'], 'errors': []})},
                     {'content': json.dumps({'memories': [
                         {'kind': 'check', 'text': 'Calculation returned 4', 'source': 'proof', 'quote': '4'},
+                        {'kind': 'fact', 'text': 'Intermediate result 4', 'source': 'proof', 'quote': '4'},
+                        {'kind': 'fix', 'text': 'Corrected expression returned 4', 'source': 'proof', 'quote': '4'},
+                        {'kind': 'fix', 'text': 'Corrected expression returned 4', 'source': 'proof', 'quote': '4'},
                         {'kind': 'fact', 'text': 'Invented', 'source': 'proof', 'quote': 'not observed'}]})}]
                 with patch.dict(os.environ, ENV, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+                     patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                            io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())):
-                    run_http(TASK, {**ROLE, 'tools': ['calculate'], 'max_tool_rounds': rounds}, state=state)
+                    run_session(TASK, {**ROLE, 'tools': ['calculate'], 'max_tool_rounds': rounds}, state=state)
                 client.remember.assert_called_once()
                 record = json.loads(client.remember.call_args.args[0])
                 self.assertEqual(record['task_status'], status)
                 self.assertEqual(len(record['memories']), 1)
+                self.assertEqual(record['memories'][0]['kind'], 'fix')
                 self.assertEqual(state['outcome']['status'], status)
                 self.assertEqual(client.session_event.call_args.args[0]['memories_saved'], 1)
 
@@ -603,17 +611,17 @@ class TurnMemoryTests(unittest.TestCase):
                         'content': json.dumps(report)}}]}).encode())
                 with patch.dict(os.environ, ENV, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-                     patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: clock[0]), \
-                     patch('popot_agents.worker.http_harness._trace') as trace, \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond) as model:
+                     patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: clock[0]), \
+                     patch('popot_agents.progress.trace_event') as trace, \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond) as model:
                     # The summary endpoint fails independently of the task response.
                     def dispatch(*args, **kwargs):
                         if model.call_count > 1:
                             raise TimeoutError()
                         return respond(*args, **kwargs)
                     model.side_effect = dispatch
-                    self.assertEqual(run_http(TASK, ROLE, state=state), 'Missing permission')
+                    self.assertEqual(run_session(TASK, ROLE, state=state), 'Missing permission')
                 self.assertEqual(state['outcome']['status'], 'blocked')
                 client.remember.assert_not_called()
                 events = [call.args[0] for call in trace.call_args_list]
@@ -635,11 +643,11 @@ class TurnMemoryTests(unittest.TestCase):
                 responses = [reply('Task result'), exc, reply(json.dumps({'memories': [{
                     'kind': 'constraint', 'text': 'Review requested', 'source': 'user', 'quote': 'Review'}]}))]
                 with patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-                     patch('popot_agents.worker.http_harness._trace') as trace, \
-                     patch('popot_agents.worker.http_harness.time.sleep'), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=responses) as endpoint:
-                    self.assertEqual(run_http(TASK, ROLE), 'Task result')
+                     patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+                     patch('popot_agents.progress.trace_event') as trace, \
+                     patch('popot_agents.worker.model_transport.time.sleep'), \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=responses) as endpoint:
+                    self.assertEqual(run_session(TASK, ROLE), 'Task result')
                 self.assertEqual(endpoint.call_count, 3 if recover else 2)
                 self.assertEqual(client.remember.call_count, int(recover))
                 if not recover:
@@ -658,7 +666,7 @@ class TurnMemoryTests(unittest.TestCase):
 
     def test_summary_timeout_retry_preserves_turn_deadline(self):
         from urllib.request import Request
-        from popot_agents.worker.http_harness import _request_memory_summary
+        from popot_agents.worker.model_transport import _request_memory_summary
 
         for deadline, expected in ((550, [240, 240]), (245, [240, 4.5]), (12, [12])):
             clock = [0.0]
@@ -672,9 +680,9 @@ class TurnMemoryTests(unittest.TestCase):
             def sleep(seconds):
                 clock[0] += seconds
             with self.subTest(deadline=deadline), patch.dict(MEMORY['timeouts'], memory_summary_seconds=240), \
-                 patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: clock[0]), \
-                 patch('popot_agents.worker.http_harness.time.sleep', side_effect=sleep), \
-                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=request_summary):
+                 patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: clock[0]), \
+                 patch('popot_agents.worker.model_transport.time.sleep', side_effect=sleep), \
+                 patch('popot_agents.worker.model_transport.request.urlopen', side_effect=request_summary):
                 call = Request('http://model/v1/chat/completions')
                 if len(expected) == 1:
                     with self.assertRaises(TimeoutError):
@@ -700,10 +708,10 @@ class TurnMemoryTests(unittest.TestCase):
                 'content': json.dumps(content)}, 'finish_reason': 'stop'}]}).encode())
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness._trace') as trace:
-            self.assertEqual(run_http(TASK, ROLE, state={}), 'Review complete')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.progress.trace_event') as trace:
+            self.assertEqual(run_session(TASK, ROLE, state={}), 'Review complete')
         self.assertEqual(len(calls), 3)
         client.remember.assert_called_once()
         retries = [call.kwargs['reason'] for call in trace.call_args_list if call.args[0] == 'memory_summary_retry']
@@ -723,10 +731,10 @@ class TurnMemoryTests(unittest.TestCase):
             raise ConnectionResetError('model connection reset')
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness._trace') as trace:
-            self.assertEqual(run_http(TASK, ROLE, state={}), 'Review complete')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.progress.trace_event') as trace:
+            self.assertEqual(run_session(TASK, ROLE, state={}), 'Review complete')
         events = [call.args[0] for call in trace.call_args_list]
         self.assertEqual(len(calls), 3)
         client.remember.assert_not_called()
@@ -749,10 +757,10 @@ class TurnMemoryTests(unittest.TestCase):
         state = {}
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness._trace') as trace:
-            self.assertEqual(run_http(TASK, ROLE, state=state), 'Review complete')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.progress.trace_event') as trace:
+            self.assertEqual(run_session(TASK, ROLE, state=state), 'Review complete')
         self.assertEqual(state['outcome']['status'], 'completed')
         client.remember.assert_called_once()
         failures = [call.kwargs for call in trace.call_args_list
@@ -813,10 +821,10 @@ class TurnMemoryTests(unittest.TestCase):
                    {'choices': [{'message': {'content': '{"memories":[]}'}}]}]
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen',
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen',
                    side_effect=lambda *a, **kw: io.BytesIO(json.dumps(replies.pop(0)).encode())):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+            self.assertEqual(run_session(TASK, ROLE), 'done')
 
     def test_summary_accepts_json_arrays_objects_and_text_content_blocks(self):
         item = {'kind': 'decision', 'text': 'Use scoped memory', 'source': 'user', 'quote': 'Review'}
@@ -853,10 +861,10 @@ class TurnMemoryTests(unittest.TestCase):
         ]
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen',
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen',
                    side_effect=lambda *a, **kw: io.BytesIO(json.dumps(replies.pop(0)).encode())) as model:
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         self.assertEqual(model.call_count, 3)
         client.remember.assert_called_once()
 
@@ -957,9 +965,9 @@ class TurnMemoryTests(unittest.TestCase):
             return io.BytesIO(json.dumps(replies.pop(0)).encode())
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            self.assertEqual(run_http(TASK, ROLE), 'Confirmed the requested review scope.')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'Confirmed the requested review scope.')
         client.recall.assert_called_once()
         self.assertIn('Use unittest', json.dumps(bodies[0]['messages']))
         self.assertIn('Historical', json.dumps(bodies[0]['messages']))
@@ -972,9 +980,9 @@ class TurnMemoryTests(unittest.TestCase):
                    TimeoutError('private-password')]
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=replies):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=replies):
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         client.remember.assert_not_called()
 
     def test_roles_without_memory_do_not_connect(self):
@@ -1002,10 +1010,10 @@ class TurnMemoryTests(unittest.TestCase):
                  for name in ['recall', 'remember']}
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value=tools), \
-             patch('popot_agents.worker.http_harness.mcp_client.call_tool', return_value='[]') as tool, \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value=tools), \
+             patch('popot_agents.worker.mcp_client.call_tool', return_value='[]') as tool, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         tool.assert_not_called()
         self.assertNotIn('mcp__cognee__remember', json.dumps(calls[0]['tools']))
         self.assertIn('isError', calls[1]['messages'][-1]['content'])
@@ -1028,9 +1036,9 @@ class TurnMemoryTests(unittest.TestCase):
                     'required': ['query', 'dataset_name']}}}}}
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value=tools), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value=tools), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'done')
         schema = next(t for t in calls[0]['tools'] if t['function']['name'] == 'mcp__cognee__recall')
         self.assertEqual(schema['function']['parameters']['properties']['dataset_name']['enum'],
                          [project_dataset([{'role': 'user', 'content': TASK}])])
@@ -1042,10 +1050,10 @@ class TurnMemoryTests(unittest.TestCase):
         client.recall.return_value = []
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', return_value=io.BytesIO(b'{}')):
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.model_transport.request.urlopen', return_value=io.BytesIO(b'{}')):
             with self.assertRaisesRegex(RuntimeError, 'no answer'):
-                run_http(TASK, ROLE)
+                run_session(TASK, ROLE)
         client.remember.assert_not_called()
         self.assertEqual(client.session_event.call_args.args[0]['status'], 'failed')
 
@@ -1073,12 +1081,12 @@ class TurnMemoryTests(unittest.TestCase):
                 'schema': {'type': 'function', 'function': {'name': 'mcp__cognee__recall'}}}
         with patch.dict(os.environ, ENV, clear=True), \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+             patch('popot_agents.worker.mcp_client.discover_tools',
                    return_value={'mcp__cognee__recall': tool}), \
-             patch('popot_agents.worker.http_harness.mcp_client.call_tool', side_effect=RuntimeError('offline')), \
-             patch('popot_agents.worker.http_harness.request.urlopen',
+             patch('popot_agents.worker.mcp_client.call_tool', side_effect=RuntimeError('offline')), \
+             patch('popot_agents.worker.model_transport.request.urlopen',
                    side_effect=lambda *a, **kw: io.BytesIO(json.dumps(replies.pop(0)).encode())):
-            self.assertEqual(run_http(TASK, ROLE), 'done')
+            self.assertEqual(run_session(TASK, ROLE), 'done')
 
     def test_disabled_optional_memory_does_not_block_the_main_task(self):
         for failure in ('recall', 'start', 'no_project', 'no_credentials'):
@@ -1109,11 +1117,11 @@ class TurnMemoryTests(unittest.TestCase):
                         'schema': {'type': 'function', 'function': {'name': 'mcp__cognee__recall'}}}
                 with patch.dict(os.environ, env, clear=True), \
                      patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
-                     patch('popot_agents.worker.http_harness.mcp_client.discover_tools',
+                     patch('popot_agents.worker.mcp_client.discover_tools',
                            return_value={'mcp__cognee__recall': tool}), \
-                     patch('popot_agents.worker.http_harness.mcp_client.call_tool') as call_tool, \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-                    self.assertEqual(run_http('Inspect the local services', role, state=state), 'done')
+                     patch('popot_agents.worker.mcp_client.call_tool') as call_tool, \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+                    self.assertEqual(run_session('Inspect the local services', role, state=state), 'done')
                 self.assertEqual(state['outcome']['status'], 'completed')
                 self.assertEqual(len(calls), RUNTIME['workflow']['max_no_progress'] + 1)
                 call_tool.assert_not_called()

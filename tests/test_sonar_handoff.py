@@ -36,7 +36,7 @@ def test_blocked_worker_exports_full_sonar_page_and_parent_reads_it_after_worksp
     from popot_agents import tools
     from popot_agents.child_results import ChildResults
     from popot_agents.worker import mcp_client
-    from popot_agents.worker.http_harness import run_http
+    from popot_agents.worker.pi_session import run_session
 
     name = 'mcp__sonarqube__search_sonar_issues_in_projects'
     schema = {'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}
@@ -61,8 +61,8 @@ def test_blocked_worker_exports_full_sonar_page_and_parent_reads_it_after_worksp
     client.__aenter__.return_value.call_tool = sonar
     with patch.object(mcp_client, 'discover_tools', return_value=discovered), \
          patch('mcp.Client', return_value=client), \
-         patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond):
-        run_http('Read the Sonar report', {'mcpServers': {'sonarqube': {'url': 'https://example.test/mcp'}}},
+         patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+        run_session('Read the Sonar report', {'mcpServers': {'sonarqube': {'url': 'https://example.test/mcp'}}},
                  state=state, timeout_seconds=120)
     sonar.assert_awaited_once()
     assert state['outcome']['status'] == 'blocked'

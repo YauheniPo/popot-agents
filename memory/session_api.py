@@ -224,7 +224,7 @@ def _local_dashboard(request):
     return request.client is not None and request.client.host in socket.gethostbyname_ex('cognee-web')[2]
 
 
-async def _workflow(session_id, request, user, **params):
+async def _workflow(session_id, request, user, *, artifact=None):
     from fastapi import HTTPException
     from starlette.responses import JSONResponse
 
@@ -238,7 +238,7 @@ async def _workflow(session_id, request, user, **params):
     if not started.tzinfo:
         started = started.replace(tzinfo=timezone.utc)
     try:
-        status, data = await asyncio.to_thread(_workflow_request, {'worker': match[1], 'at': started.timestamp(), **params})
+        status, data = await asyncio.to_thread(_workflow_request, {'worker': match[1], 'at': started.timestamp(), 'artifact': artifact})
     except (OSError, ValueError, KeyError) as exc:
         raise HTTPException(503, 'Workflow unavailable') from exc
     return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
@@ -249,15 +249,6 @@ async def workflow_card(session_id: str, request: Request, user: User = _AUTHENT
     return await _workflow(session_id, request, user)
 
 
-@app.post('/api/v1/popot/sessions/{session_id}/workflow/{run_id}/continue')
-async def continue_workflow(session_id: str, run_id: str, request: Request, user: User = _AUTHENTICATED_USER):
-    from fastapi import HTTPException
-
-    if not re.fullmatch('[a-f0-9]{32}', run_id):
-        raise HTTPException(422, 'Invalid run')
-    return await _workflow(session_id, request, user, resume=run_id)
-
-
 @app.get('/api/v1/popot/sessions/{session_id}/workflow/artifacts/{worker}/{digest}')
 async def workflow_artifact(session_id: str, worker: str, digest: str, request: Request, user: User = _AUTHENTICATED_USER):
     from fastapi import HTTPException
@@ -265,16 +256,6 @@ async def workflow_artifact(session_id: str, worker: str, digest: str, request: 
     if not re.fullmatch('[a-f0-9]{16}', worker) or not re.fullmatch('[a-f0-9]{64}', digest):
         raise HTTPException(422, 'Invalid artifact')
     return await _workflow(session_id, request, user, artifact=[worker, digest])
-
-
-@app.post('/api/v1/popot/sessions/{session_id}/workflow/{run_id}/approve/{operation}')
-async def approve_workflow_publication(session_id: str, run_id: str, operation: str, request: Request,
-                                       user: User = _AUTHENTICATED_USER):
-    from fastapi import HTTPException
-
-    if not re.fullmatch('[a-f0-9]{32}', run_id) or not re.fullmatch('[a-f0-9]{64}', operation):
-        raise HTTPException(422, 'Invalid publication')
-    return await _workflow(session_id, request, user, run=run_id, approve=operation)
 
 
 class MemoryNote(BaseModel):

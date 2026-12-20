@@ -7,6 +7,7 @@ import os
 import secrets
 import signal
 import subprocess
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,12 +16,12 @@ from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.workflow_config import POLICY as WORKFLOW_POLICY, role_policy
 from .model_routes import LiveModelRoutes, RouteNotificationServer
-from .provider_proxy import network_address_toward, resolve_provider, start_proxy
+from .provider_proxy import network_address_toward, provider_reachable, resolve_provider, start_proxy
 from .ax_runner import AxAgentRunner
 from .cron import CronScheduler
 from .delegation import DelegationService, start_a2a_server
 from .worker_queue import WorkerQueue
-from .worker_pool import KubernetesWorkerPool, WorkerPoolController
+from .worker_pool import KubernetesWorkerPool, WorkerPoolController, memory_worker_limit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +117,7 @@ def _configure_runners(configured_profiles, primary, profiles, image, queue, run
             context=AX_CONFIG['context'], proxy_token=token,
             model_parameters=profile.get('model_parameters'), worker_queue=queue,
             upstream_host=urlsplit(selected.base_url).hostname, model_provider=selected.name)
+        runners[name].network_probe = partial(provider_reachable, selected.base_url)
 
 
 def _session_store():
@@ -233,7 +235,7 @@ def _run_server(context, kind_ip, kubeconfig):
             KubernetesWorkerPool(context, AX_CONFIG['atespace'], AX_CONFIG['worker_pool_name'], kubeconfig,
                                  legacy_session=server.store.get),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
-            idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
+            idle_seconds=AX_CONFIG['worker_pool_idle_seconds'], capacity_limit=memory_worker_limit)
         for runner in server.worker_managers:
             runner.worker_pool = worker_pool
         # Let startup cleanup finish before orphan reconciliation claims leases.
@@ -243,12 +245,15 @@ def _run_server(context, kind_ip, kubeconfig):
         worker_pool.start()
         if server.delegation:
             a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
+            server.delegation.graph.thread.start()
         server.cron.start()
-        if path := os.getenv('AX_SESSIONS_SOCKET'):
-            from .workflow_cards import WorkflowCards
-            cards = WorkflowCards(path, server)
-            cards.start()
-            server.workflow_cards = cards
+        server.workflow_cards = []
+        for variable in ('AX_TERMINAL_SOCKET', 'AX_SESSIONS_SOCKET'):
+            if path := os.getenv(variable):
+                from .workflow_cards import WorkflowCards
+                cards = WorkflowCards(path, server, dashboard=variable == 'AX_SESSIONS_SOCKET')
+                cards.start()
+                server.workflow_cards.append(cards)
     except Exception:
         _close_server_components(server, worker_pool, proxy, tracer, a2a=a2a)
         raise
@@ -262,7 +267,7 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     if a2a:
         a2a.server_close()
     if server is not None:
-        if cards := getattr(server, 'workflow_cards', None):
+        for cards in getattr(server, 'workflow_cards', ()):
             cards.shutdown()
             cards.server_close()
         if notifications := getattr(server, 'route_notifications', None):

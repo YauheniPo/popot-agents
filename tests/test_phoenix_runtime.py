@@ -175,6 +175,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
                 tracer.close()
 
     def test_late_child_after_api_restart_keeps_the_root_phoenix_session(self):
+        from ax_local.api.agent_graph import AgentGraph
         from ax_local.api.phoenix import PhoenixTracer
         from ax_local.api.delegation import DelegationService
         from popot_agents.progress import emit_progress
@@ -202,7 +203,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
                     model.model_result(200, b'{"choices": [{}]}')
                     job.config['_ax_delegation']['outcome'] = {'status': 'completed'}
 
-                service = SimpleNamespace(tracer=restarted, _execute_observed=execute_child,
+                service = SimpleNamespace(tracer=restarted, graph=AgentGraph(), _execute_observed=execute_child,
                                           _record_progress=Mock())
                 DelegationService._execute(service, job)
                 wait_for(lambda: len(state['spans']) == 4)
@@ -220,6 +221,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
                 restarted.close()
 
     def test_background_children_and_cron_export_without_parent_polling(self):
+        from ax_local.api.agent_graph import AgentGraph
         from ax_local.api.phoenix import PhoenixTracer
         from ax_local.api.delegation import DelegationService
         from ax_local.api.cron import CronScheduler
@@ -235,7 +237,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
                         emit_progress('tool_call', name='calculate', call_id='child')
                         emit_progress('tool_result', name='calculate', call_id='child')
                         job.config['_ax_delegation']['outcome'] = {'status': 'completed'}
-                    service = SimpleNamespace(tracer=tracer, _execute_observed=execute_child,
+                    service = SimpleNamespace(tracer=tracer, graph=AgentGraph(), _execute_observed=execute_child,
                                               _record_progress=Mock())
                     thread = threading.Thread(target=DelegationService._execute, args=(service, job))
                     thread.start()

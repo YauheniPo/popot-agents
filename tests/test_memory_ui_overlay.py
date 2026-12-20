@@ -15,7 +15,13 @@ def pin_upstream_tree(root):
     (business / 'layers').mkdir()
     sessions = root / 'src/app/(app)/sessions'
     (sessions / 'partials').mkdir(parents=True)
-    (business / 'getBrainGraph.ts').write_text('function requestGraph(')
+    (business / 'getBrainGraph.ts').write_text(
+        'import readGraphStream from "./readGraphStream";\nfunction requestGraph(\n'
+        '  const response = await requestPreferringStream(instance, datasetId, signal);\n')
+    (business / 'useBusinessScene.ts').write_text(
+        'import governanceLayer from "./governanceLayer";\n'
+        'Object.values(layerData).filter((d): d is VisualizationPayload => d !== null)\n'
+        '}, [layerData]);\n')
     (sessions / 'partials/SelfImprovementCard.tsx').write_text(
         '{ datasetId, runs, loading }: { datasetId:\n'
         'As a session accumulates turns or goes idle, Cognee automatically runs improve():\n'
@@ -77,6 +83,8 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx', 'WorkflowCard.tsx', 'MemoryActivity.tsx', 'MemoryHealth.tsx'):
         assert (sessions / name).read_text() == (OVERLAY / name).read_text()
 
+    assert 'activeGraph<VisualizationPayload>' in (business / 'getBrainGraph.ts').read_text()
+    assert 'canvasLayers<VisualizationPayload>' in (business / 'useBusinessScene.ts').read_text()
     panel = (business / 'panels/NodePanel.tsx').read_text()
     assert 'export function requestGraph(' in (business / 'getBrainGraph.ts').read_text()
     assert 'knowledge?: React.ReactNode;' in panel

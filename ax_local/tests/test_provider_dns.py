@@ -74,15 +74,15 @@ def test_parent_and_child_share_one_dns_recovery(recovers):
 def test_worker_preserves_checkpoint_and_stops_on_terminal_dns_response(monkeypatch):
     from urllib.error import HTTPError
 
-    from popot_agents.worker.http_harness import run_http
+    from popot_agents.worker.pi_session import run_session
 
     state = {}
     monkeypatch.setenv('HARNESS_BASE_URL', 'http://proxy.test/v1')
     monkeypatch.setenv('HARNESS_MODEL', 'model')
     failure = HTTPError('http://proxy.test', 502, 'Bad Gateway',
                         {'X-Popot-DNS': 'blocked'}, io.BytesIO(b'{}'))
-    with patch('popot_agents.worker.http_harness.request.urlopen', side_effect=failure) as call:
-        run_http('answer', {}, state=state, timeout_seconds=120)
+    with patch('popot_agents.worker.model_transport.request.urlopen', side_effect=failure) as call:
+        run_session('answer', {}, state=state, timeout_seconds=120)
     assert call.call_count == 1
     assert state['outcome']['status'] == 'blocked'
     assert state['outcome']['reason'] == 'provider_dns_unavailable'
@@ -115,7 +115,7 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
     from urllib import request
 
     from popot_agents import tools
-    from popot_agents.worker.http_harness import run_http
+    from popot_agents.worker.pi_session import run_session
 
     root, run = 'a' * 16, 'b' * 32
     now = [5.]
@@ -158,8 +158,10 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
         def pause(seconds):
             now[0] += seconds
         child = 'c' * 16
+        execute_tool = tools.execute_tool
+
         def perform_write(name, arguments, allowed, **kwargs):
-            result = tools.execute_tool(name, arguments, allowed, **kwargs)
+            result = execute_tool(name, arguments, allowed, **kwargs)
             for _ in range(2):
                 call = request.Request(base + '/chat/completions', b'{"model":"model"}', {
                     'Authorization': 'Bearer test-token', 'X-Popot-Root-Session-Id': root,
@@ -169,9 +171,9 @@ def test_parent_turn_uses_last_shared_dns_attempt_and_records_its_outcome(monkey
                 failure.value.close()
             return result
         with patch.object(request, 'urlopen', side_effect=upstream_or_proxy), \
-                patch('popot_agents.worker.http_harness.time.sleep', side_effect=pause), \
-                patch('popot_agents.worker.http_harness.execute_tool', side_effect=perform_write) as writes:
-            run_http('Save the result', {'tools': ['write_file']}, state=state, timeout_seconds=120,
+                patch('popot_agents.worker.model_transport.time.sleep', side_effect=pause), \
+                patch('popot_agents.tools.execute_tool', side_effect=perform_write) as writes:
+            run_session('Save the result', {'tools': ['write_file']}, state=state, timeout_seconds=120,
                      run_context={'run_id': run, 'root_session_id': root})
         assert attempts == [root, child, child, root, root]
         assert parent_messages[1] == parent_messages[2]

@@ -5,7 +5,7 @@ import unittest
 from contextlib import redirect_stderr
 from unittest.mock import Mock, patch
 
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 
 
 PR = 'https://github.com/example/project/pull/70'
@@ -26,10 +26,10 @@ class DelegationRoutingTests(unittest.TestCase):
             {'content': json.dumps(report)}]
         state = {}
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                    io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Review ' + PR, {**self.role, 'max_tool_rounds': 1},
+            answer = run_session('Review ' + PR, {**self.role, 'max_tool_rounds': 1},
                               extra_tools=self.tools, state=state)
         self.assertIn('Parent verified existing comments', answer)
         self.assertIn('Diff inspected', answer)
@@ -67,9 +67,9 @@ class DelegationRoutingTests(unittest.TestCase):
                     bodies.append(json.loads(request.data))
                     return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
                 with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
                      redirect_stderr(io.StringIO()):
-                    answer = run_http('Review ' + PR, {**self.role, 'max_tool_rounds': len(results)},
+                    answer = run_session('Review ' + PR, {**self.role, 'max_tool_rounds': len(results)},
                                       extra_tools=self.tools, state=state)
                 self.assertIn('Publication blocked by an existing pending review', answer)
                 self.assertIn(PR, answer)
@@ -116,9 +116,9 @@ class DelegationRoutingTests(unittest.TestCase):
             requests.append(json.loads(request.data))
             return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Review this PR; do not publish ' + PR, self.role,
+            answer = run_session('Review this PR; do not publish ' + PR, self.role,
                               extra_tools=self.tools, state=state)
         self.assertEqual(answer, 'Tests and review verified')
         self.assertEqual(self.delegate.call_count, 2)
@@ -139,6 +139,8 @@ class DelegationRoutingTests(unittest.TestCase):
         self.delegate.assert_called_once()
 
     def setUp(self):
+        self.enterContext(patch('popot_agents.worker.pi_session.model_contract',
+                                return_value={'pr_requirements': None, 'artifact_requirements': {}}))
         self.delegate = Mock(return_value=json.dumps({
             'sessionId': '0123456789abcdef', 'role': 'code_reviewer',
             'state': 'TASK_STATE_COMPLETED', 'answer': 'Verified current head; no findings.',
@@ -163,10 +165,10 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': {'role': 'assistant', **replies.pop(0)}}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply) as model, \
-             patch('popot_agents.worker.http_harness.execute_tool') as local, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply) as model, \
+             patch('popot_agents.tools.execute_tool') as local, \
              redirect_stderr(io.StringIO()):
-            answer = run_http(task, role or self.role,
+            answer = run_session(task, role or self.role,
                               extra_tools=self.tools if extra_tools is None else extra_tools)
         return answer, model, local
 
@@ -247,9 +249,9 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': {'content': 'implementation'}}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
              redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http('Исправь баг в ' + PR, self.role, extra_tools=self.tools),
+            self.assertEqual(run_session('Исправь баг в ' + PR, self.role, extra_tools=self.tools),
                              'implementation')
         self.delegate.assert_not_called()
 
@@ -261,9 +263,9 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
              redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http(history, self.role, extra_tools=self.tools), 'ok')
+            self.assertEqual(run_session(history, self.role, extra_tools=self.tools), 'ok')
         self.delegate.assert_not_called()
 
     def test_parent_implements_changes_after_explicit_reviewer_delegation(self):
@@ -279,10 +281,10 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply) as model, \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='updated') as local, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply) as model, \
+             patch('popot_agents.tools.execute_tool', return_value='updated') as local, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Передай code_reviewer ревью PR ' + PR +
+            answer = run_session('Передай code_reviewer ревью PR ' + PR +
                               ', затем сам исправь найденные ошибки.', self.role, extra_tools=self.tools)
         self.assertEqual(answer, 'Review findings fixed')
         self.delegate.assert_called_once()
@@ -306,9 +308,9 @@ class DelegationRoutingTests(unittest.TestCase):
             'answer': 'checked', 'truncated': False})
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
              redirect_stderr(io.StringIO()):
-            run_http('Проверь тесты, ничего не публикуй.', self.role, extra_tools=self.tools)
+            run_session('Проверь тесты, ничего не публикуй.', self.role, extra_tools=self.tools)
         task = self.delegate.call_args.args[0]['task']
         self.assertIn('Проверь тесты, ничего не публикуй.', task)
         self.assertIn('Check the diff', task)
@@ -350,9 +352,9 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Проверь тесты.', self.role, extra_tools=self.tools)
+            answer = run_session('Проверь тесты.', self.role, extra_tools=self.tools)
             self.assertIn('Partial result', answer)
             self.assertNotIn('Everything succeeded', answer)
             self.assertNotIn('budget exhausted', answer)
@@ -390,9 +392,9 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1',
                                      'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Check API and UI tests.', self.role, extra_tools=self.tools)
+            answer = run_session('Check API and UI tests.', self.role, extra_tools=self.tools)
             self.assertIn('1111111111111111', answer)
             self.assertIn('Partial result', answer)
             self.assertNotIn('All requested checks succeeded', answer)
@@ -419,10 +421,10 @@ class DelegationRoutingTests(unittest.TestCase):
             return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake',
                                      'HARNESS_TURN_TIMEOUT_SECONDS': '180'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=reply), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=reply), \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
              redirect_stderr(io.StringIO()):
-            return run_http('Check API and UI tests.', self.role, extra_tools=self.tools)
+            return run_session('Check API and UI tests.', self.role, extra_tools=self.tools)
 
     def test_successful_retry_resolves_only_the_identical_subtask(self):
         self.assertEqual(self._delegation_sequence(['Check API', 'Check API'], [False, True]),

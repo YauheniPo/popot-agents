@@ -276,10 +276,10 @@ class HarnessWorkerTests(unittest.TestCase):
         self.assertNotIn("private-value", run.call_args.args[0])
 
 
-class HttpHarnessTests(unittest.TestCase):
-    @patch("popot_agents.worker.http_harness.request.urlopen")
+class PiSessionTests(unittest.TestCase):
+    @patch("popot_agents.worker.model_transport.request.urlopen")
     def test_turn_deadline_limits_model_rounds(self, urlopen):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         clock = [0.0]
         tool_reply = {"choices": [{"message": {"tool_calls": [{
@@ -301,11 +301,11 @@ class HttpHarnessTests(unittest.TestCase):
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://example.test/v1",
                                   "HARNESS_MODEL": "example-model",
                                   "HARNESS_TURN_TIMEOUT_SECONDS": "10"}), \
-                patch("popot_agents.worker.http_harness.time.monotonic",
+                patch("popot_agents.worker.model_transport.time.monotonic",
                       side_effect=lambda: clock[0]), \
-                patch("popot_agents.worker.http_harness.execute_tool", side_effect=execute), \
+                patch("popot_agents.tools.execute_tool", side_effect=execute), \
                 redirect_stderr(io.StringIO()):
-            answer = run_http("calculate", {"tools": ["calculate"], "max_tool_rounds": 3})
+            answer = run_session("calculate", {"tools": ["calculate"], "max_tool_rounds": 3})
         self.assertIn('Partial result', answer)
         self.assertEqual(urlopen.call_count, 2)
         self.assertEqual(len(tool_timeouts), 1)
@@ -313,9 +313,9 @@ class HttpHarnessTests(unittest.TestCase):
         self.assertEqual(final['tool_choice'], 'none')
         self.assertTrue(all(0 < value <= 4 for value in tool_timeouts))
 
-    @patch("popot_agents.worker.http_harness.request.urlopen")
+    @patch("popot_agents.worker.model_transport.request.urlopen")
     def test_logs_visible_model_steps_and_tool_calls(self, urlopen):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         tool_message = {"choices": [{"message": {
             "content": "Проверю выражение.",
@@ -328,7 +328,7 @@ class HttpHarnessTests(unittest.TestCase):
         output = io.StringIO()
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://example.test/v1",
                                   "HARNESS_MODEL": "example-model"}), redirect_stderr(output):
-            self.assertEqual(run_http("посчитай", {"tools": ["calculate"]}), "Ответ: 5")
+            self.assertEqual(run_session("посчитай", {"tools": ["calculate"]}), "Ответ: 5")
 
         events = [json.loads(line) for line in output.getvalue().splitlines()
                   if line.startswith("{")]
@@ -347,10 +347,10 @@ class HttpHarnessTests(unittest.TestCase):
         self.assertEqual(events[6]["tool_calls"], 0)
         self.assertEqual(events[7]["content"], "Ответ: 5")
 
-    @patch("popot_agents.worker.http_harness.request.urlopen")
-    @patch("popot_agents.worker.http_harness.execute_tool", return_value="private-output")
+    @patch("popot_agents.worker.model_transport.request.urlopen")
+    @patch("popot_agents.tools.execute_tool", return_value="private-output")
     def test_tool_trace_captures_shell_command_and_output(self, execute, urlopen):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         first = {"choices": [{"message": {"content": None, "tool_calls": [{
             "id": "call-1", "type": "function", "function": {
@@ -361,7 +361,7 @@ class HttpHarnessTests(unittest.TestCase):
         output = io.StringIO()
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://example.test/v1",
                                   "HARNESS_MODEL": "example-model"}), redirect_stderr(output):
-            self.assertEqual(run_http("work", {"tools": ["bash"]}), "done")
+            self.assertEqual(run_session("work", {"tools": ["bash"]}), "done")
         events = [json.loads(line) for line in output.getvalue().splitlines()
                   if line.startswith("{")]
         call = next(event for event in events if event["event"] == "tool_call")
@@ -374,10 +374,10 @@ class HttpHarnessTests(unittest.TestCase):
         self.assertFalse(call['input_truncated'])
         self.assertFalse(result['output_truncated'])
 
-    @patch("popot_agents.worker.http_harness.request.urlopen")
+    @patch("popot_agents.worker.model_transport.request.urlopen")
     def test_tool_trace_omits_unexpected_secret_argument(self, urlopen):
         from popot_agents.runtime_config import RUNTIME
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         message = {"choices": [{"message": {"content": None, "tool_calls": [{
             "id": "call-1", "type": "function", "function": {
@@ -388,12 +388,12 @@ class HttpHarnessTests(unittest.TestCase):
         rounds = RUNTIME['workflow']['max_no_progress']
         with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://example.test/v1",
                                   "HARNESS_MODEL": "example-model"}), redirect_stderr(output):
-            answer = run_http("calculate", {"tools": ["calculate"], "max_tool_rounds": rounds})
+            answer = run_session("calculate", {"tools": ["calculate"], "max_tool_rounds": rounds})
             self.assertIn('Tool input requires reconciliation', answer)
         self.assertNotIn("private-token", output.getvalue())
 
     def test_compaction_emits_the_observed_context_size_change(self):
-        from popot_agents.worker import http_harness as harness
+        from popot_agents.worker import pi_session, turn_request
         from popot_agents.progress import observe_progress
         events = []
         def compact(messages, *args, **kwargs):
@@ -401,17 +401,17 @@ class HttpHarnessTests(unittest.TestCase):
             return 1
         body = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://example.test/v1', 'HARNESS_MODEL': 'test'}), \
-                patch.object(harness, 'compact_tool_results', side_effect=compact), \
-                patch.object(harness.request, 'urlopen', return_value=body), \
+                patch.object(turn_request, 'compact_tool_results', side_effect=compact), \
+                patch.object(pi_session.request, 'urlopen', return_value=body), \
                 observe_progress(lambda message: events.append(json.loads(message))):
-            self.assertEqual(harness.run_http('large prior output ' * 100), 'ok')
+            self.assertEqual(pi_session.run_session('large prior output ' * 100), 'ok')
         event = next(item for item in events if item['event'] == 'context_compacted')
         self.assertEqual(event['tool_results'], 1)
         self.assertLess(event['after_chars'], event['before_chars'])
 
-    @patch("popot_agents.worker.http_harness.request.urlopen")
+    @patch("popot_agents.worker.model_transport.request.urlopen")
     def test_logs_provider_progress_without_prompt_or_key(self, urlopen):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         urlopen.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
         output = io.StringIO()
@@ -420,7 +420,7 @@ class HttpHarnessTests(unittest.TestCase):
             "HARNESS_MODEL": "openrouter/free", "HARNESS_API_KEY_ENV": "EXAMPLE_KEY",
             "EXAMPLE_KEY": "private-value",
         }), redirect_stderr(output):
-            self.assertEqual(run_http("private prompt"), "ok")
+            self.assertEqual(run_session("private prompt"), "ok")
         logs = output.getvalue()
         self.assertIn("LLM request started", logs)
         self.assertIn("round=1", logs)
@@ -431,7 +431,7 @@ class HttpHarnessTests(unittest.TestCase):
         self.assertNotIn("private prompt", logs)
 
     def test_openai_compatible_request_and_answer(self):
-        from popot_agents.worker.http_harness import run_http
+        from popot_agents.worker.pi_session import run_session
 
         received = {}
 
@@ -458,8 +458,8 @@ class HttpHarnessTests(unittest.TestCase):
                 "HARNESS_MODEL": "example-model", "HARNESS_API_KEY_ENV": "EXAMPLE_KEY",
                 "EXAMPLE_KEY": "private-value",
             }):
-                answer = run_http("explain this")
-                followup = run_http([
+                answer = run_session("explain this")
+                followup = run_session([
                     {"role": "user", "content": "first"},
                     {"role": "assistant", "content": "reply"},
                     {"role": "user", "content": "second"},

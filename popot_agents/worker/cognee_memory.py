@@ -10,6 +10,7 @@ import json
 import hashlib
 import os
 import re
+import ssl
 import sys
 import time
 import math
@@ -31,6 +32,10 @@ from popot_agents.runtime_config import MEMORY, RECALL_MODES
 
 class MemoryServiceError(RuntimeError):
     pass
+
+
+class MemoryConnectionError(MemoryServiceError):
+    """The API connection failed before a usable response arrived."""
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -109,7 +114,7 @@ class CogneeMemory:
             raise ValueError('memory text must contain 1–100000 UTF-8 bytes')
         return value
 
-    def _request(self, path: str, body: bytes | None = None,
+    def _request(self, path: str, body: bytes | None = None,  # NOSONAR (S3776)
                  content_type: str = 'application/json', *, login: bool = False,
                  deadline: float | None = None):
         if not login and not self.token:
@@ -138,10 +143,12 @@ class CogneeMemory:
             # Never echo upstream bodies, URLs, or authentication values.
             exc.close()
             raise MemoryServiceError(f'Cognee request failed (HTTP {exc.code})') from None
-        except (error.URLError, TimeoutError):
+        except (error.URLError, TimeoutError, ConnectionError) as exc:
+            if isinstance(getattr(exc, 'reason', exc), ssl.SSLError):
+                raise MemoryServiceError('Cognee TLS failure') from None
             phase = {'/api/v1/auth/login': 'login', '/api/v1/datasets': 'dataset lookup',
                      '/api/v1/popot/recall': 'recall'}.get(path, 'request')
-            raise MemoryServiceError(f'Cognee {phase} is unreachable or timed out; check memory services') from None
+            raise MemoryConnectionError(f'Cognee {phase} is unreachable or timed out; check memory services') from None
         except ValueError:
             raise MemoryServiceError('Cognee returned an invalid JSON response') from None
 
@@ -166,6 +173,7 @@ class CogneeMemory:
         for name, value in {'datasetName': dataset_name,
                             'run_in_background': str(run_in_background).lower(),
                             'self_improvement': 'false',
+                            'node_set': 'ax_memory',
                             'labels': json.dumps([title], ensure_ascii=False),
                             'external_metadata': json.dumps([metadata], ensure_ascii=False)}.items():
             parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())

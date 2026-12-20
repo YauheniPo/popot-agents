@@ -24,7 +24,14 @@ a model or change the dataset.
 The UI, `/api/v1/` gateway and agent tools use the same Cognee instance and
 user. The dashboard checks the backend through the same origin at
 `http://localhost:3001/health`. Open [Graph](http://localhost:3001/knowledge-graph)
-and select a project dataset.
+and select a project dataset. A focused canvas uses only the selected content graph.
+The operators panel still uses the workspace permissions graph. New AX documents
+carry the native `ax_memory` source. Existing AX notes are labeled from their
+metadata. Untagged graph nodes display their type when available. These fallback
+labels do not modify stored provenance or affect retrieval. The canvas hides
+archived documents and their exclusive fragments, summaries and entities.
+It also hides sets that lose their last connection through archival.
+Use Undo decision in Memory Health to restore them and refresh the graph.
 The graph is initially empty; it appears after the first memory has finished
 indexing. Dataset processing status distinguishes queued work from a finished
 graph.
@@ -79,6 +86,10 @@ authentication, process settings and healthcheck, plus the gateway port and UI
 backend address. [compose.yaml](compose.yaml) reads these with native Compose
 `extends`; it retains image pins, secrets, mounts and service dependencies.
 Apply service changes with `bash "$(git rev-parse --show-toplevel)/memory/up.sh"`. Passwords stay in the root `.env`.
+
+The embedded graph backend uses a 512 MiB buffer pool per database
+(`KUZU_BUFFER_POOL_SIZE`) and two query threads (`KUZU_NUM_THREADS`).
+Total Cognee memory also includes other open databases, models and caches.
 
 The same file's `x-agent` section configures agent recall/capture, summary token
 budgets, memory text limits, the Cognee tool journal and `memory_*` timeouts.
@@ -170,11 +181,20 @@ mode for one query. All modes keep the same project and review scope.
   whose reconstructed text matches the stored content hash. Other documents
   can still appear in passage search.
 - **HYBRID** (default) runs passage, graph and lexical BM25 searches concurrently.
-  BM25 can find exact tool names, error codes and symbols. Memory Health checks
+  BM25 can find exact tool names, error codes and symbols. The lexical channel
+  also checks full GitHub pull request URLs against attributable AX references
+  in the selected dataset. An exact owner, repository and PR number match
+  doubles the final score of the eligible passage. Memory Health checks
   every result before identical trimmed text is merged. Each channel contributes
   `1 / (1 + rank)` once per text with ranks starting at 1. Passage order breaks
   ties unless the multilingual pass runs. The inspector retains the original
   passage score separately from the combined rank.
+
+Cognee applies its limit to raw passages or graph edges. AX requests 12 extra
+candidates plus one per held document, then filters and deduplicates before
+ranking. If too few remain and the channel can have more results, AX doubles
+the window up to 256 within the original deadline. A failed expansion keeps
+the previous eligible results. The requested final result limit is unchanged.
 
 Hybrid recall also consults the dataset's Global Context Index and Truth
 Subspace for up to two seconds inside the deadline. A matching document gets
@@ -230,7 +250,10 @@ The [memory dashboard](http://127.0.0.1:3002/d/popot-memory/agent-memory-quality
 shows the retrieval channels for manual and automatic searches. Comparisons by mode
 use finished AX turns with automatic recall in the last hour. Tokens and
 repeated error messages refer to the whole turn. A mode with no observations
-has no average. A hit or successful turn alone cannot establish causal benefit.
+has no average. The exclusion ratio counts each candidate review, including
+repeated candidates during expansion. Request counts distinguish selected
+context actually sent to the model from requests without it. Neither metric
+establishes that a particular fact influenced the answer.
 For a controlled comparison see [synthetic evaluation](../evals/README.md#качество-поиска-в-памяти).
 
 The adapter sends statement text as the document and stores the original record
@@ -274,7 +297,10 @@ empty model response gets one bounded correction attempt; task tools and memory
 writes are never retried by that correction.
 
 Recall and capture share the existing turn deadline and have short request
-timeouts. An unavailable memory service, invalid summary or exhausted budget
+timeouts. During a persistent AX run, an unreachable Cognee API during session
+setup, recall or a status read triggers the shared [network wait](../ax_local/README.md#ax-network-wait).
+Connectivity probes carry no credentials or user text. AX does not replay
+memory capture or telemetry writes. An invalid summary or exhausted budget
 does not turn a completed task into a failure. Model-driven memory calls also
 degrade to recoverable tool errors when memory is disabled or no project is
 known; repeating these calls does not create a structural task blocker.
@@ -285,8 +311,10 @@ Requests for a different project remain rejected. Worker events report
 Warming-up notices are not injected as project knowledge. Capture skipped for lack
 of remaining time emits `memory_skipped` with `insufficient_time`.
 A successful task answer alone does not prove indexing
-completed. Capture also runs for `partial` and `blocked` results, preserving verified intermediate
-findings with the task status in their provenance. Evidence checks still apply;
+completed. For `partial` and `blocked` results, AX keeps only evidence-backed
+fixes, failure diagnoses and explicit user decisions or constraints. The session
+journal retains intermediate observations. AX drops repeated text within a write.
+Evidence checks still apply;
 unfinished work must not be described as completed. Explicit `failed` results and
 unhandled exceptions do not trigger capture. There is no automatic backfill of
 past tasks. Start new sessions after rebuilding workers.
@@ -388,8 +416,9 @@ requests and enables AX turn analysis. Set it to `"false"` in
 AX turn analysis also requires `AUTO_FEEDBACK=true`. AX sends
 `self_improvement=false` on individual note uploads to avoid a second,
 dataset-wide run. Instead, AX schedules one `improve` run after a terminal
-event with task tools, scoped to this dataset and turn ID. It skips partial
-turns, cancellations and memory-only turns. No old AX turns are replayed.
+event with task tools, scoped to this dataset and turn ID. Only completed
+turns without an AX memory write qualify. It skips cancellations and
+memory-only turns. No old AX turns are replayed.
 Other clients that enable improvement on upload can incur additional calls.
 
 A provider can receive trace metadata including tool names, status, counts,
@@ -431,7 +460,7 @@ record for the reason, original preview, proposed replacement and last 20 change
 
 - AX hides documents with conflicting literal `KEY=value` assignments within
   one dataset, unresolved Cognee conflicts with document evidence, rejected
-  alternatives and checks at least 30 days old. One disputed statement can
+  alternatives and check-only records at least 30 days old. One disputed statement can
   quarantine a whole document. Native records without AX metadata have limited
   text checks. **Active** means no matching rule, not proof of correctness.
 - For datasets listed in `x-local-source-datasets` in [config.json](config.json), a single fact explicitly
@@ -448,13 +477,25 @@ record for the reason, original preview, proposed replacement and last 20 change
   endpoint. Existing session context and direct Cognee searches are unchanged.
 
 Checks run on startup, every six hours, when opening this view and before AX
-recall. The scheduled job alone requests native graph review for changed
-datasets or initial disputes. It requires a key, `IMPROVE_AUTO_ENABLED=true`
-and `IMPROVE_REVIEW_CONFLICTS=true`. No clean historical dataset is submitted
-on installation. A graph review can send source facts to Ollama. The pinned
-reviewer allows one prompt per rolling 24 hours across projects, including
-failed attempts. Batches can remain incomplete. Failed versions wait for
-new evidence. The limit excludes normal turn feedback and other model calls.
+recall. Only the scheduled job performs automatic archiving. With
+`IMPROVE_AUTO_ENABLED=true`, it archives exact duplicate AX turn documents
+with matching references and check-only turn documents after seven days.
+Decisions, user constraints, manual reviews and mixed documents with useful
+findings are protected from age-based archival. Undo restores an archived
+version and prevents automated archival of that unchanged version.
+
+With an API key and `IMPROVE_REVIEW_CONFLICTS=true`, the scheduler can send
+AX turn notes to the configured model for semantic comparison. Each batch
+contains up to 24 documents of at most 2,500 characters from one dataset.
+It requires unreviewed content. A replacement must have matching references,
+be at least as recent and preserve every rule, fix and failure verbatim.
+The store checks both revisions before archiving. Native Cognee session
+lessons and manual imports remain outside this comparison.
+
+Semantic review shares one prompt per rolling 24 hours across projects with
+native graph review of changed datasets or initial disputes, including
+failed attempts. Graph disputes take priority. Batches can remain incomplete.
+The limit excludes normal turn feedback and other model calls.
 The local service sets `COGNEE_SKIP_CONNECTION_TEST=true` to avoid a separate
 paid probe. First use tests the actual model and embedding requests.
 The review history and daily limit live in `popot-health.sqlite` on the
@@ -547,19 +588,18 @@ two scrapes and ratios remain undefined without observations. Completion
 measures turn status, not independent task verification. Context size is in
 characters because provider token usage covers the complete request.
 
-**Publication journal** lists the proposed action, repository, target and SHA.
-**Approve this revision** grants one attempt and keeps the workflow paused.
-Choose **Continue** separately to resume. Verify unknown effects on the remote.
-See [AX publication scope](../ax_local/README.md#журнал-публикаций).
+The AX workflow card is read-only. It refreshes every five seconds while
+the task runs or waits for the network. **Publication journal** lists the
+action, repository, target and SHA. Verify unknown effects on the remote.
+Use the [AX terminal](../ax_local/README.md#подтверждение-в-терминале) for
+questions, publication approvals and [manual recovery](../ax_local/README.md#продолжение-остановленного-запуска).
 
-**Continue** requests a new budget for the same authorized task and can incur
-provider charges. AX checks the selected run again under the session lock.
 The dashboard requires the local service account and a matching Cognee turn.
-Only the local web gateway can use the card routes. Continuation also checks the
-browser origin. The API and Cognee share a Unix socket on the dedicated
-`popot-workflow-cards` volume. Both Compose projects treat it as external.
-The memory and AX launchers create it if missing and reuse it in either
-startup order. AX writes the socket and Cognee mounts the volume read-only.
+Only the local web gateway can use the card routes. The shared socket accepts
+timestamped card and artifact reads. AX keeps its terminal socket private
+inside the API container. Both Compose projects treat the shared
+`popot-workflow-cards` volume as external. The launchers create it if missing
+and reuse it in either startup order. Cognee mounts the volume read-only.
 For a first start that bypasses the launchers, run
 `docker volume create popot-workflow-cards` before Compose.
 

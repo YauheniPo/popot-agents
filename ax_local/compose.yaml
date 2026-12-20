@@ -1,7 +1,14 @@
 name: popot-ax-local
 
+x-logging: &bounded-logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   omniroute-tls-init:
+    logging: *bounded-logs
     image: ${PYTHON_IMAGE:?Use bash compose.sh to load pyproject.toml versions}
     profiles: [omniroute]
     command: ["python", "/bootstrap/omniroute_tls.py", "init"]
@@ -11,6 +18,7 @@ services:
     restart: "no"
 
   omniroute:
+    logging: *bounded-logs
     image: diegosouzapw/omniroute:${OMNIROUTE_VERSION:?Use bash compose.sh to load pyproject.toml versions}
     profiles: [omniroute]
     depends_on:
@@ -57,6 +65,7 @@ services:
     restart: unless-stopped
 
   omniroute-init:
+    logging: *bounded-logs
     image: ${PYTHON_IMAGE:?Use bash compose.sh to load pyproject.toml versions}
     profiles: [omniroute]
     depends_on:
@@ -95,6 +104,7 @@ services:
     restart: "no"
 
   db:
+    logging: *bounded-logs
     image: postgres:${POSTGRES_VERSION:?Use bash compose.sh to load pyproject.toml versions}
     restart: unless-stopped
     environment:
@@ -112,6 +122,7 @@ services:
       retries: 10
 
   sonarqube-mcp:
+    logging: *bounded-logs
     image: ${SONARQUBE_MCP_IMAGE:?Use bash compose.sh to load pyproject.toml versions}
     environment:
       SONARQUBE_TRANSPORT: http
@@ -129,6 +140,7 @@ services:
     restart: unless-stopped
 
   api:
+    logging: *bounded-logs
     image: popot-ax-api:local
     build:
       context: ..
@@ -150,6 +162,7 @@ services:
       - kind
     environment:
       AX_SESSIONS_SOCKET: /run/popot-sessions/workflow.sock
+      AX_TERMINAL_SOCKET: /run/ax-terminal.sock
       AX_LOCAL_API_PORT: 8002
       AX_WORKER_LEASE_DIR: /var/lib/popot-worker-leases
       COGNEE_API_URL: http://cognee:8000
@@ -184,6 +197,7 @@ services:
     restart: unless-stopped
 
   mcp-server:
+    logging: *bounded-logs
     image: popot-ax-mcp:local
     build:
       context: ..

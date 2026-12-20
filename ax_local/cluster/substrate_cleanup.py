@@ -148,6 +148,9 @@ def daemonset_patch(ds: dict, image: str) -> list:
         if capability not in added:
             added.append(capability)
     path = f'/spec/template/spec/containers/{index}'
+    # Docker Desktop's guest disk watermarks cannot see free space on the host.
+    args = [arg for arg in container.get('args', []) if not arg.startswith('--image-cache-max-bytes=')]
+    args.append(f'--image-cache-max-bytes={8 * 1024**3}')
     probes = []
     for name in ('livenessProbe', 'readinessProbe'):
         if name not in container:
@@ -162,6 +165,7 @@ def daemonset_patch(ds: dict, image: str) -> list:
     return [
         {'op': 'test', 'path': '/metadata/resourceVersion', 'value': ds['metadata']['resourceVersion']},
         {'op': 'replace', 'path': path + '/image', 'value': image},
+        {'op': 'add', 'path': path + '/args', 'value': args},
         *probes,
         {'op': 'add', 'path': path + '/securityContext', 'value': security},
     ]
@@ -287,11 +291,10 @@ def main():
                      if c['name'] == 'atelet')
     name = items[0]['metadata']['name']
     desired = daemonset_patch(items[0], container['image'])
-    desired_security = desired[-1]['value']
-    probes_current = all(container.get(item['path'].rsplit('/', 1)[-1]) == item['value']
-                         for item in desired[2:-1])
+    settings_current = all(container.get(item['path'].rsplit('/', 1)[-1]) == item['value']
+                           for item in desired[2:])
     if (installed.get('version') == version and installed.get('image') == container['image']
-            and container.get('securityContext') == desired_security and probes_current):
+            and settings_current):
         # Inspect the live DaemonSet rather than trusting a local stamp alone.
         run([*ds_base, 'rollout', 'status', 'daemonset/' + name, '--timeout=300s'])
         print('Local atelet cleanup fix is current; build skipped.', flush=True)

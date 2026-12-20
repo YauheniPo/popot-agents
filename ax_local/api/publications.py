@@ -5,9 +5,70 @@ import re
 from datetime import datetime, timezone
 
 from popot_agents.progress import redact_text
+from popot_agents.worker.verification import (
+    published_pr_state,
+    readiness_observation,
+    verification_failed,
+)
 
 REVIEW = {'pull_request_review_write', 'add_comment_to_pending_review'}
 BRANCH = {'push', 'create_pull_request', 'create_branch', 'create_or_update_file', 'merge'}
+
+
+def _confirmed_chain(records, actor, run_id, repo, base, head):
+    """Follow confirmed pushes backwards. Ledger order is not chronological."""
+    pushes = [item for item in records.values() if item.get('action') == 'push'
+              and item.get('actor') == actor and item.get('claimedRun') == run_id
+              and item.get('repo') == repo]
+    if not pushes:
+        return False
+    pushes.sort(key=lambda item: item['updated'], reverse=True)
+    branch = pushes[0]['target']
+    for item in pushes:
+        if item['state'] != 'confirmed' or item['target'] != branch or item['sha'] != head:
+            return False
+        head = item.get('base')
+        if head == base:
+            return True
+    return False
+
+
+def _verified_repair(receipt, target, head):
+    observations = receipt['observations']
+    _, current, checks = published_pr_state(observations, target) or (None, None, None)
+    if not current or current['revision'] != head or not checks:
+        return False
+    scope = target['coverage_scope']
+    coverage = (scope, target['minimum_coverage']) if scope != 'none' else None
+    assessment = readiness_observation(observations, target, head, coverage, issues=target.get('issues'))
+    return assessment and assessment['status'] == 'passed' and not verification_failed(receipt['outcome'])
+
+
+def reconcile_repair(store, run, checkpoint, receipt, assignment):
+    """Advance only an inferred pre-approval head, never an explicit revision."""
+    sid = receipt['sessionId']
+    target = run.metadata.get('pr_requirements') or {}
+    if (sid != run.metadata.get('publication_owner') or not target.get('repair')
+            or receipt['role'] not in {'backend_engineer', 'frontend_engineer'}
+            or assignment.get('revision') or assignment.get('pr_assessment')
+            or not assignment.get('run_id') or assignment['run_id'] != run.metadata.get('run_id')
+            or receipt['outcome'].get('status') != 'completed'):
+        return
+    head = receipt['outcome'].get('revision')
+    for _, pending in checkpoint.get('failed_delegations', []):
+        previous = pending.get('previous_failure') or {}
+        outcome = previous.get('outcome') or {}
+        base = pending.get('target_revision')
+        if (pending.get('session_id') != sid or previous.get('session_id') != sid
+                or outcome.get('reason') != 'publication_approval_required'
+                or not base or base != outcome.get('revision') or base == head):
+            continue
+        if not _verified_repair(receipt, target, head):
+            return
+        scope = run.metadata.get('publication_scope', run.metadata['run_id'])
+        records = store.run_details(run.root_id, scope).get('publications', {})
+        if _confirmed_chain(records, sid, assignment['run_id'], target['repository'], base, head):
+            pending['target_revision'] = head
 
 
 def _validate(grant, op):
@@ -32,6 +93,14 @@ def _validate(grant, op):
         permitted = action in grant.config.get('mcpServers', {}).get('github', {}).get('tools', [])
     if not permitted or (action in BRANCH and grant.run.metadata.get('publication_owner') != grant.session_id):
         raise ValueError('publication outside worker scope')
+
+
+def _continues_approved_push(records, op, base):
+    """A push onto a revision this workflow already published to the same branch needs no second approval."""
+    return op['action'] == 'push' and bool(base) and any(
+        item['state'] == 'confirmed' and item['sha'] == base
+        and all(item[field] == op[field] for field in ('action', 'repo', 'target'))
+        for item in records.values())
 
 
 def publication_request(store, grant, body):  # NOSONAR (S3776)
@@ -77,7 +146,8 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
         elif not item:
             if len(records) >= 256:
                 raise ValueError('publication limit reached')
-            approved = op['action'] in REVIEW or meta.get('authorization', [])[-1:] == [approval]
+            approved = (op['action'] in REVIEW or meta.get('authorization', [])[-1:] == [approval]
+                        or _continues_approved_push(records, op, base))
             item = records[key] = {**op, 'id': key, 'updated': now,
                                    'state': 'approved' if approved else 'pending_approval'}
         elif item['state'] == 'approved' and op['action'] == 'push' and item.get('base') != base:

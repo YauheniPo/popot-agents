@@ -327,6 +327,58 @@ class AsyncServiceTests(unittest.TestCase):
         wait_for(lambda:pool.status()['active']==1)
         self.assertEqual(pool.reservations,{})
 
+    def test_planner_submits_graph_through_a2a_and_records_real_waits(self):
+        import io
+        import os
+        from unittest.mock import patch
+        from ax_local.api.delegation import start_a2a_server
+        from ax_local.worker.delegation import make_tools
+        from popot_agents.worker.pi_session import run_session
+
+        server = start_a2a_server(self.service, '127.0.0.1', 0)
+        self.addCleanup(server.server_close)
+        tools = make_tools({'AX_DELEGATION_URL': f'http://127.0.0.1:{server.server_port}',
+                            'AX_DELEGATION_TOKEN': self.token, 'AX_DELEGATION_ROLES': '["backend_engineer"]'})
+        ready = threading.Barrier(3)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        reports = []
+
+        def callback(chat, task):
+            inputs = self.service.turn_context(chat.session_id)['dependency_results']
+            if inputs:
+                reports.extend(inputs)
+            else:
+                ready.wait(timeout=5)
+                release.wait(timeout=5)
+            return {'answer': 'Done', 'outcome': {'status': 'completed', 'evidence': ['verified']}}
+
+        self.runner.callback = callback
+        steps = [dict(role='backend_engineer', work_key=key, task='Work on ' + key)
+                 for key in ('billing', 'shipping', 'totals')]
+        steps[-1]['after'] = ['billing', 'shipping']
+        message = call('delegate_plan', {'steps': steps})
+        state = {}
+        with self.service.workflow(self.parent, time.monotonic()+15, max_turns=4, metadata={'run_id':'a'*32}), \
+                self.service.turn(self.parent, 15), \
+                patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'test',
+                                        'PATH': os.environ['PATH']}, clear=True), \
+                patch('popot_agents.worker.model_transport.request.urlopen', return_value=io.BytesIO(
+                    json.dumps({'choices': [{'message':message}]}).encode())):
+            run_session('Compare billing and shipping', {'_ax_role': 'planner', 'tools': []}, state=state,
+                     extra_tools=tools, run_context=self.service.turn_context(self.parent))
+            ready.wait(timeout=5)
+            self.assertEqual(len(self.runner.chats), 2)
+            ids = state['await_tasks']['session_ids']
+            self.assertEqual(len(ids), 3)
+            release.set()
+            self.wait_task(ids[-1])
+            self.assertEqual({r['sessionId'] for r in reports}, set(ids[:2]))
+        metrics = self.service.graph.snapshot()['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
+        groups = {m['name']: m['gauge']['dataPoints'] for m in metrics}
+        self.assertEqual(len(groups['popot_agent_edge']), 5)
+        self.assertIn('dependencies', str(groups['popot_agent_wait_seconds']))
+
     def test_native_a2a_sdk_passes_dependencies_and_delivers_their_reports(self):
         from ax_local.worker.delegation import make_tools
         from ax_local.api.delegation import start_a2a_server
@@ -410,3 +462,66 @@ class PublicationCommandParsingTests(unittest.TestCase):
         for command in ('git', 'git -C', 'git --no-pager', 'echo hi && git log'):
             with self.subTest(command=command):
                 self.assertIsNone(check_publication_owner('bash', {'command':command}, context))
+
+
+class PlannerPlanTests(unittest.TestCase):
+    def run_plan(self, steps, delegate, *more, role='planner'):
+        return reliability.AgentReliabilityTests().run_sequence(
+            [call('delegate_plan', {'steps': steps}, 'plan'), *more], delegate=delegate,
+            role={'tools': ['calculate'], '_ax_role': role},
+            run_context={'run_id': 'example', 'authorization': ['Compare the reports']})
+
+    def test_graph_dispatches_ready_work_and_binds_real_children_before_waiting(self):
+        delegate = Mock(side_effect=[pending(c * 16) for c in 'abc'])
+        steps = [{'work_key': 'summary', 'task': 'Compare', 'after': ['north', 'south']},
+                 {'work_key': 'south', 'task': 'Verify last year'},
+                 {'work_key': 'north', 'task': 'Check this year'}]
+        _, state, bodies = self.run_plan([dict(step, role='qa_engineer') for step in steps], delegate)
+        self.assertIn('delegate_plan', [t['function']['name'] for t in bodies[0]['tools']])
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(delegate.call_count, 3)
+        first, second, last = [c.args[0] for c in delegate.call_args_list]
+        self.assertNotIn('depends_on', first)
+        self.assertNotIn('depends_on', second)
+        self.assertIn('Compare', last['task'])
+        self.assertEqual(set(last['depends_on']), {'a' * 16, 'b' * 16})
+        self.assertEqual(set(state['await_tasks']['session_ids']), {c * 16 for c in 'abc'})
+
+    def test_bad_graph_never_submits_a_partial_plan(self):
+        helper = reliability.AgentReliabilityTests()
+        step = {'role': 'qa_engineer', 'task': 'Check', 'work_key': 'one'}
+        for second in (step, dict(step, work_key='two', role='forbidden'),
+                       dict(step, work_key='two', after=['missing']),
+                       dict(step, work_key='two', after=['two'])):
+            with self.subTest(second=second):
+                delegate = Mock()
+                _, _, bodies = self.run_plan([step, second], delegate,
+                    helper.result('blocked', remaining=['Correct the plan']))
+                delegate.assert_not_called()
+                self.assertIn('delegate_plan', [t['function']['name'] for t in bodies[0]['tools']])
+
+    def test_missing_session_skips_only_its_dependents(self):
+        delegate = Mock(side_effect=[json.dumps({'isError': True, 'error': 'unavailable'}), pending()])
+        steps = [{'role': 'qa_engineer', 'task': k, 'work_key': k} for k in ['a', 'b', 'c']]
+        steps[2]['after'] = ['a']
+        _, state, _ = self.run_plan(steps, delegate)
+        self.assertEqual(delegate.call_count, 2)
+        self.assertEqual(state['await_tasks']['session_ids'], ['a' * 16])
+        self.assertTrue(any('prerequisite' in m.get('content', '') for m in state['messages'] if m['role']=='tool'))
+
+    def test_only_durable_planners_with_budget_get_a_plan(self):
+        helper = reliability.AgentReliabilityTests()
+        for role, context in [('analyst', {'run_id': 'example'}), ('planner', {}),
+                              ('planner', {'run_id': 'example', 'delegations_remaining': 1}),
+                              ('planner', {'run_id': 'example', 'can_delegate': False})]:
+            with self.subTest(role=role, context=context):
+                _, _, bodies = helper.run_sequence([helper.result()], delegate=Mock(),
+                    role={'tools': ['calculate'], '_ax_role': role}, run_context=context)
+                self.assertNotIn('delegate_plan', [t['function']['name'] for t in bodies[0]['tools']])
+
+    def test_running_child_is_selectable_as_dependency(self):
+        helper = reliability.AgentReliabilityTests()
+        _, _, bodies = helper.run_sequence([helper.delegate_call(),
+            call('await_tasks', {'session_ids': ['a' * 16]})], delegate=Mock(return_value=pending()))
+        schema = next(t['function'] for t in bodies[1]['tools'] if t['function']['name'] == 'delegate_task')
+        self.assertEqual(schema['parameters']['properties']['depends_on']['items']['enum'], ['a' * 16])

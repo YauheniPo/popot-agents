@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { knowledgeLabels } from '../memory/ui/knowledgeLabels.ts';
+import { activeGraph, canvasLayers, knowledgeLabels } from '../memory/ui/knowledgeLabels.ts';
 import { linkedKnowledge, safeSourceUrl } from '../memory/ui/linkedKnowledge.ts';
 
 const record = { recorded_at: '2026-10-10', agent_model: 'example',
@@ -26,3 +26,45 @@ assert.equal(safeSourceUrl('https://github.com/a/b/pull/70,'), 'https://github.c
 const legacy = { nodes: [{ id: 'd', stage: 'document', name: 'README.md' }], links: [] };
 assert.equal(knowledgeLabels(legacy).nodes[0].name, 'README.md');
 console.log('Knowledge labels and provenance checks passed');
+
+const all = { governance: { nodes: [{ id: 'foreign' }] }, content: graph };
+assert.deepEqual(canvasLayers(all, 'selected'), [graph]);
+assert.deepEqual(canvasLayers({ governance: all.governance, content: null }, 'selected'), []);
+assert.deepEqual(canvasLayers({ governance: all.governance, content: null }, null), [all.governance]);
+assert.equal(graph.nodes[1].source_node_set, 'ax_memory');
+assert.equal(graph.nodes[2].source_node_set, 'ax_memory');
+assert.equal(graph.nodes[3].source_node_set, 'ax_memory');
+const tagged = knowledgeLabels({ nodes: [
+  { id: '1', stage: 'entity', entity_type: 'software' },
+  { id: '2', stage: 'entity', source_node_set: 'native' },
+  { id: '3', stage: 'chunk', belongs_to_set: ['existing'] },
+  { id: '4', stage: 'context', type: 'GlobalContextSummary' },
+  { id: '5' },
+] });
+assert.equal(tagged.nodes[0].source_node_set, 'type:software');
+assert.equal(tagged.nodes[1].source_node_set, 'native');
+assert.equal(tagged.nodes[2].source_node_set, undefined);
+assert.equal(tagged.nodes[3].source_node_set, 'type:GlobalContextSummary');
+assert.equal(tagged.nodes[4].source_node_set, undefined);
+
+const sample = { nodes: ['old', 'new', 'shared', 'exclusive', 'frag', 'active', 'sum', 'ctx'].map(id => ({ id })),
+  links: [
+    ['sum', 'frag', 'made_from'], ['frag', 'exclusive', 'contains'], ['ctx', 'old', 'summarizes'],
+    ['frag', 'shared', 'contains'], ['active', 'shared', 'contains'],
+    ['frag', 'old', 'is_part_of'], ['active', 'new', 'is_part_of'],
+  ].map(([source, target, relation]) => ({ source, target, relation })) };
+const visible = activeGraph(sample, ['old']);
+assert.deepEqual(visible.nodes.map(n => n.id), ['new', 'shared', 'active']);
+assert.equal(visible.links.length, 2);
+assert.equal(sample.nodes.length, 8);
+assert.equal(activeGraph(sample, []), sample);
+
+const sets = {
+  nodes: [...sample.nodes, ...['unused', 'common', 'independent'].map(id => ({ id, type: 'NodeSet' }))],
+  links: [...sample.links,
+    {source: 'exclusive', target: 'unused', relation: 'belongs_to_set'},
+    {source: 'frag', target: 'common', relation: 'belongs_to_set'},
+    {source: 'active', target: 'common', relation: 'belongs_to_set'}],
+};
+assert.deepEqual(activeGraph(sets, ['old']).nodes.map(n => n.id),
+  ['new', 'shared', 'active', 'common', 'independent']);

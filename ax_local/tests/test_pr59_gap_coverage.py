@@ -87,7 +87,7 @@ def test_delegate_task_rejects_a_workflow_without_delegation(capfd):
     import os
     from unittest.mock import patch
 
-    from popot_agents.worker import http_harness
+    from popot_agents.worker import pi_session
 
     tools = {'delegate_task': {
         'schema': {'type': 'function', 'function': {
@@ -107,9 +107,9 @@ def test_delegate_task_rejects_a_workflow_without_delegation(capfd):
     state = {}
     with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'},
                     clear=False), \
-            patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-            patch('popot_agents.worker.http_harness.execute_tool', return_value='{}'):
-        answer = http_harness.run_http(
+            patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+            patch('popot_agents.tools.execute_tool', return_value='{}'):
+        answer = pi_session.run_session(
             'delegate and verify', {'tools': [], 'max_tool_rounds': 1},
             extra_tools=tools, state=state, run_context={'can_delegate': False})
     trace = capfd.readouterr().err

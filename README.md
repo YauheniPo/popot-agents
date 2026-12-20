@@ -307,7 +307,7 @@ transcript is restored in a new worker. See
 AX limits each API process to 10 created workers, including suspended sessions.
 New worker starts wait in FIFO order for up to 5400 seconds. Continuation of an
 existing worker does not acquire another slot. The shared MCP upstream budget
-is 28800 seconds to cover queueing, startup and the workflow. See
+is 115200 seconds to cover queueing, startup, the workflow and up to 24 hours of provider downtime. See
 [AX worker queue](ax_local/README.md#лимит-worker-и-очередь-запуска).
 Model requests have a socket timeout of up to 1800 seconds, bounded by the
 remaining turn time. OmniRoute applies the fallback budgets from
@@ -353,14 +353,20 @@ The gateway exposes `run_task`, `send_message`, `answer_questions`, `list_chats`
 The script prints the complete `curl` command, streams progress, then reports the
 task outcome. For multiline requests in Bash or Zsh, the quoted heredoc below
 fills `TASK` with the pasted text. Quotes, Markdown and `$()` in the request are
-passed literally:
+passed literally.
+
+The first example starts a new session with only `backend_engineer`.
+`PROGRESS_TOKEN=''` turns off progress notifications. The terminal still
+shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/91 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем
+https://github.com/YauheniPo/popot-agents/pull/102 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
 TASK_TEXT
-)" ROLE='' SESSION_ID='' bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
+)" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
+  bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
+
 ```bash
 TASK="$(cat <<'TASK_TEXT'
 https://github.com/YauheniPo/popot-bot-2.0/pull/101 sonarqube test coverage 100% должен быть для нового кода в PR и порезолвь комменты
@@ -430,7 +436,7 @@ For example:
 TASK='Проверь PR #92 самостоятельно' ROLE='backend_engineer' SESSION_ID='' DISABLE_DELEGATION=true bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
-The script generates `CALL_ID` and `PROGRESS_TOKEN` for each new request. After
+The script generates `CALL_ID` and uses it as the default `PROGRESS_TOKEN`. After
 an uncertain response, reuse the printed `curl` command with the same IDs and
 payload; generating a new `CALL_ID` would start another request. You may also
 set `CALL_ID` and `PROGRESS_TOKEN` in the command's environment. A `blocked` or
@@ -502,18 +508,20 @@ receipts with verification specialists. Review focuses on source and findings;
 QA runs missing regression checks and verifies existing results against the
 exact revision, scope and working-tree state.
 
-Before a model request, AX archives large tool results and older whole exchanges
-under `.tool-results/`. `model.context_tool_budget_chars` (96000) and
-`model.context_recent_tool_results` (6) control tool output compaction. The
-history budget is 300000 characters. User and system messages
-and the newest complete exchange can exceed the history budget. Use
-`read_tool_output` to recover archived details.
+For direct Ollama Cloud requests to DeepSeek V4.1 Flash, Pi keeps full tool
+results in a 512000-character history. Other routes use 160000 characters and
+compact older tool results using `model.context_tool_budget_chars` (96000)
+and `model.context_recent_tool_results` (6). The current memory allowance
+is added to both history budgets. When the history fills, AX archives whole
+exchanges under `.tool-results/` and aims to keep 75% of the budget. User and
+system messages and the newest exchange can exceed it. Use `read_tool_output`
+to recover archived details.
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
 
 [config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults of sixteen turns,
-1800 seconds per turn, 14400 seconds including startup, two unchanged partial
+3300 seconds per turn, 14400 seconds including startup, two unchanged partial
 outcomes without new tool receipts before stopping, and four concurrent workflows.
 Roles may override `max_turns`, `total_seconds`, `turn_seconds`, `max_no_progress`,
 `verification_reserve_seconds` and `max_child_recoveries`. The default verification
@@ -533,8 +541,10 @@ reuse with different input is rejected. This is not an unlimited request history
 Set the client's tool timeout above the workflow budget (4500 seconds in Codex)
 and reconnect after changing MCP settings or tool descriptions.
 
-A nonempty `progressToken` enables MCP progress notifications carrying harness
-and delegated-agent events. An empty or omitted token disables those notifications;
+For a direct MCP request, set `params._meta.progressToken` to `""` or omit
+the field to disable progress notifications and keep the final response.
+In `run-mcp-task.sh`, set `PROGRESS_TOKEN=''` to disable notifications.
+Leave it unset or supply a nonempty token to receive progress updates.
 SSE keepalive `ping` comments may still appear. The final result includes the
 answer, `sessionId` and activity. Continue with `send_message` and that `sessionId`.
 Upstream HTTP failures return `isError=true` with the HTTP status and redacted
@@ -620,9 +630,11 @@ Each role's `skills` list selects directories relative to the repository's
 }
 ```
 
-An omitted field or `[]` disables skills for that role. At worker startup, the
-harness loads the selected `SKILL.md` files and their Markdown references into
-the role instructions. AX uses these instructions in its HTTP harness.
+An omitted field or `[]` disables skills for that role. With or without delegation,
+roles with Bash receive skill descriptions and file paths. They read the selected
+instructions and references on demand. Skills without descriptions are included
+in full. Roles without Bash receive the selected Markdown documents in their
+initial instructions.
 The worker emits a `skills_loaded` event containing names and prompt size.
 Scripts are bundled but never executed by the loader; skills do not grant tools
 or change permissions. Unknown paths, duplicates, symlinks and oversized content
@@ -894,11 +906,22 @@ These checks validate client behavior, not a real token's validity or permission
 
 ### Harness execution loops
 
-AX workers use Pi's agent loop for all roles. The Python worker owns provider
-requests, role tools, deadlines, receipts and the AX checkpoint format. Pi
-requests completions and schedules the resulting tool calls in order through a
-private subprocess connection. A failed tool does not discard successful
-results from other calls in the same round.
+All HTTP roles use [Pi’s agent loop](popot_agents/worker/pi/bridge.mjs) and require Node.js.
+The [AX session](popot_agents/worker/pi_session.py) connects Pi to the provider,
+tool permissions and checkpoints. Pi restores the
+conversation from the AX checkpoint and handles user steering and follow-ups
+between turns. Batches of independent local `read_file` calls can run concurrently
+(up to four reads at a time). Mixed batches, writes and remote calls run in
+order. Results always retain their call order. After three repeated results, AX sends a reminder to
+reuse evidence. Bash comparisons use the visible output, ignoring the archive
+path, and distinguish silent commands by their arguments. The reminder never
+skips a tool or ends the turn.
+The worker refreshes history after compaction. Python handles provider transport,
+permissions, deadlines, evidence and durable storage. It checks each call ID
+and name against the original response and uses the original arguments.
+A failed tool does not discard successful results from the same round.
+If the private connection breaks, the checkpoint retains completed results
+and marks undispatched calls as unexecuted.
 
 Invalid JSON/object arguments, local input validation errors, completed file or
 clone failures and MCP `isError` results are fed back to the model. The model can
@@ -932,12 +955,12 @@ any failure leaves the destination unverified and requires inspection before reu
 Clone timeouts return a failed tool result so the agent can inspect partial effects;
 the runtime never retries the clone automatically.
 
-Limits use existing settings: role `max_tool_rounds` (otherwise
-`config/runtime.json → model.default_max_tool_rounds`) and role
-`timeout_seconds` (otherwise the shared turn timeout). Recovery consumes the same budget as ordinary steps; each new
-turn starts a fresh budget. These limits bound attempts, not guarantee completion.
+Pi uses the role's `timeout_seconds` or the shared turn timeout. A role can
+also set `max_tool_rounds` to cap tool rounds within each turn. The CLI
+placeholder `{max_turns}` still defaults to `model.default_max_tool_rounds`.
+Recovery consumes the same budget as ordinary steps.
 
-After the configured number of tool rounds, every HTTP role gets one final
+When a role reaches its explicit round limit, Pi makes one final
 model request with no tool schemas and `tool_choice=none`, within the remaining
 turn deadline. It receives the conversation as quoted evidence without provider
 reasoning blocks. A structured `completed` result is accepted only with nonempty
@@ -981,7 +1004,7 @@ recursively appended to the user-facing result.
 Requests to resume an already completed child return its previous verified result
 with `continuation_skipped=true` and an explicit notice that no new work ran.
 Fresh verification requires a new task, not continuation of a completed session.
-The HTTP harness exposes `delegate_task.scope`: `subtask` (default) keeps parent
+The AX worker exposes `delegate_task.scope`: `subtask` (default) keeps parent
 tools available; `whole_task` means the child owns every requested deliverable.
 After a valid completed child outcome with evidence and no unresolved delegated
 failures, `whole_task` blocks later calls in the same batch and switches the parent

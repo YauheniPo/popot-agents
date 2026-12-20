@@ -38,10 +38,10 @@ class ContinuationRunner(AxAgentRunner):
         manifest = super().task_manifest(chat_id, role_config)
         script = '''
 import io, json
-from popot_agents.worker import http_harness
+from popot_agents.worker import model_transport
 from ax_local.worker.entrypoint import main
-http_harness.RUNTIME['model']['request_retries'] = 0
-real_urlopen = http_harness.request.urlopen
+model_transport.RUNTIME['model']['request_retries'] = 0
+real_urlopen = model_transport.request.urlopen
 def respond(request, **kwargs):
     if not request.full_url.endswith('/chat/completions'):
         return real_urlopen(request, **kwargs)
@@ -98,7 +98,7 @@ def respond(request, **kwargs):
         message = {'tool_calls': [{'id': 'write-proof', 'type': 'function', 'function': {
             'name': 'write_file', 'arguments': json.dumps({'path': 'continuation.txt', 'content': 'preserved'})}}]}
     return io.BytesIO(json.dumps({'choices': [{'message': {'role': 'assistant', **message}}]}).encode())
-http_harness.request.urlopen = respond
+model_transport.request.urlopen = respond
 main()
 '''
         script = script.replace('__SCREENSHOT_SCRIPT__', repr(SCREENSHOT_SCRIPT))

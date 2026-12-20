@@ -2,6 +2,10 @@
 import re
 
 
+SONAR_CRITERIA = frozenset({'sonar_open_issues', 'sonar_quality_gate', 'sonar_security_hotspots',
+                            'sonar_new_vulnerabilities', 'sonar_new_coverage'})
+
+
 def guardian_check(run):
     app = run.get('app')
     return (isinstance(app, dict) and app.get('slug') == 'gitguardian'

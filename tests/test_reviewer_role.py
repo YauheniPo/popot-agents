@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from popot_agents.orchestrator.main import load_agents, load_roles
 from popot_agents.prompts import render_prompt
-from popot_agents.worker.http_harness import run_http
+from popot_agents.worker.pi_session import run_session
 from popot_agents.worker.mcp_client import MCPToolError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,12 +94,12 @@ class ReviewerRuntimeTests(unittest.TestCase):
                                                             'resolve_thread', 'unresolve_thread']},
                         'event': {'type': 'string', 'enum': ['APPROVE', 'REQUEST_CHANGES', 'COMMENT']}}}}}}
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fake'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value=discovered), \
-             patch('popot_agents.worker.http_harness.mcp_client.call_tool', return_value='{"ok":true}',
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value=discovered), \
+             patch('popot_agents.worker.mcp_client.call_tool', return_value='{"ok":true}',
                    side_effect=remote_effect) as remote, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Review PR', {'_ax_role': 'code_reviewer', 'tools': [],
+            answer = run_session('Review PR', {'_ax_role': 'code_reviewer', 'tools': [],
                                           'mcpServers': {'github': {}}, 'max_tool_rounds': len(messages) + 2}, state=state)
         self.assertEqual(answer, 'Review status verified.')
         return requests, remote

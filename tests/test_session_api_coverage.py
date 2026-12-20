@@ -275,12 +275,7 @@ def test_workflow_request_and_routes(session_env, monkeypatch):
 
     module._workflow = AsyncMock(return_value={'ok': True})
     request = SimpleNamespace()
-    call = module.continue_workflow('s', 'bad', request, user)
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(call)
-    assert exc.value.status_code == 422
-    assert asyncio.run(module.continue_workflow('s', 'b' * 32, request, user)) == {'ok': True}
-    module._workflow.assert_awaited_with('s', request, user, resume='b' * 32)
+    assert not any(method == 'post' and '/workflow' in path for method, path in module.app.routes)
 
     call = module.workflow_artifact('s', 'bad', 'bad', request, user)
     with pytest.raises(HTTPException) as exc:
@@ -288,13 +283,6 @@ def test_workflow_request_and_routes(session_env, monkeypatch):
     assert exc.value.status_code == 422
     assert asyncio.run(module.workflow_artifact('s', 'a' * 16, 'c' * 64, request, user)) == {'ok': True}
     module._workflow.assert_awaited_with('s', request, user, artifact=['a' * 16, 'c' * 64])
-
-    call = module.approve_workflow_publication('s', 'bad', 'bad', request, user)
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(call)
-    assert exc.value.status_code == 422
-    assert asyncio.run(module.approve_workflow_publication('s', 'b' * 32, 'c' * 64, request, user)) == {'ok': True}
-    module._workflow.assert_awaited_with('s', request, user, run='b' * 32, approve='c' * 64)
 
     call = module._memory_owner('bad', user)
     with pytest.raises(HTTPException) as exc:

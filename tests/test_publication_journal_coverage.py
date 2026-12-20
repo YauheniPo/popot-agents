@@ -81,7 +81,7 @@ def test_git_helpers_and_repository(monkeypatch):
 
 def test_push_plan_validation_and_branch_resolution(monkeypatch, tmp_path):
     monkeypatch.setattr(tools, 'workspace_path', lambda path, allow_root=True: str(tmp_path))
-    with pytest.raises(tools.ToolInputError, match='Publish separately'):
+    with pytest.raises(tools.ToolInputError, match='Send only git push origin HEAD:branch'):
         pj._push_plan({'command': 'ls'})
     with pytest.raises(tools.ToolInputError, match='explicit remote'):
         pj._push_plan({'command': 'git push -origin main'})

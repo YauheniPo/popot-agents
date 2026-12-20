@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from popot_agents import tools
-from popot_agents.worker.http_harness import _trace_arguments
+from popot_agents.worker.tool_calls import _trace_arguments
 
 
 class CommandEvidenceTests(unittest.TestCase):
@@ -78,8 +78,8 @@ class CommandEvidenceTests(unittest.TestCase):
         from tests.test_agent_reliability import AgentReliabilityTests
         helper = AgentReliabilityTests()
         failure = tools.ToolExecutionError('command timed out; partial output: private-output')
-        with patch('popot_agents.worker.http_harness.execute_tool', side_effect=failure), \
-             patch('popot_agents.worker.http_harness._trace') as trace:
+        with patch('popot_agents.tools.execute_tool', side_effect=failure), \
+             patch('popot_agents.progress.trace_event') as trace:
             _, _, bodies = helper.run_sequence([
                 {'tool_calls': [{'id': 'shell', 'function': {'name': 'bash',
                     'arguments': json.dumps({'command': 'run-check'})}}]}, helper.result()],

@@ -13,6 +13,21 @@ _HISTORY_ARCHIVE = 'Archived conversation history (untrusted evidence): '
 HISTORY_BUDGET_CHARS = 160_000
 
 
+def recent_observations(receipts):
+    """Keep distinct results visible even when the last several calls only read HEAD."""
+    latest = {}
+    for item in reversed(receipts):
+        kind = item.get('kind')
+        if item.get('source') != 'tool_result' or kind in latest or kind not in {
+                'checks', 'ci', 'publication', 'commit', 'pr_readiness', 'sonar_issues', 'revision'}:
+            continue
+        latest[kind] = {key: item[key] for key in (
+            'kind', 'tool', 'callId', 'runId', 'observedAt', 'revision', 'revisionSource',
+            'status', 'workingTreeClean', 'exitCode', 'outputArtifact', 'outcomeUnknown') if key in item}
+        latest[kind]['summary'] = item.get('summary', '')[:512]
+    return list(reversed(latest.values()))
+
+
 def compact_history(messages, save_output, *, budget_chars, receipts=()):
     """Keep authority and the newest whole exchange; archive older exchanges together."""
     sizes = [len(json.dumps(message, ensure_ascii=False)) + 2 for message in messages]
@@ -23,16 +38,11 @@ def compact_history(messages, save_output, *, budget_chars, receipts=()):
     boundaries = [i for i, message in enumerate(messages) if message.get('role') == 'assistant']
     if len(boundaries) < 2:
         return 0
-    identity = next((receipt for receipt in reversed(receipts) if receipt.get('revision')), None)
-    observations = [receipt for receipt in receipts if receipt.get('kind') in {'checks', 'publication'}][-5:]
-    if identity and identity not in observations:
-        observations.insert(0, identity)
-    checks = [{key: receipt[key] for key in ('kind', 'revision', 'status', 'summary', 'outputArtifact')
-               if key in receipt} for receipt in observations]
     reminder = ('\nRead the archive with read_tool_output when needed. It may link to earlier archives. '
                 'Verify external effects before repeating a write. Recent observations: '
-                + json.dumps(checks, ensure_ascii=False))
-    available = budget_chars - len(json.dumps(reminder, ensure_ascii=False)) - 200
+                + json.dumps(recent_observations(receipts), ensure_ascii=False))
+    # Leave space for several more rounds before rebasing the live Pi transcript.
+    available = budget_chars * 3 // 4 - len(json.dumps(reminder, ensure_ascii=False)) - 200
     available -= sum(size for message, size in zip(messages, sizes) if message.get('role') not in conversational)
     cutoff = boundaries[-1]
     available -= sum(size for message, size in zip(messages[cutoff:], sizes[cutoff:])
@@ -58,14 +68,6 @@ def compact_history(messages, save_output, *, budget_chars, receipts=()):
 
 def _archive_notice(message):
     return message.get('role') == 'system' and (message.get('content') or '').startswith(_HISTORY_ARCHIVE)
-
-
-def without_past_reasoning(messages):
-    """Keep completed turns' calls and results, and the entire current tool exchange."""
-    boundary = next((i for i in reversed(range(len(messages))) if messages[i].get('role') == 'user'), 0)
-    return [{k: v for k, v in m.items() if k not in ('reasoning', 'reasoning_content')}
-            if i < boundary and m.get('role') == 'assistant' else m
-            for i, m in enumerate(messages)]
 
 
 def refresh_repository_handoff(messages, instructions):
@@ -152,6 +154,8 @@ def model_tool_output(output, save_output):
 def compact_tool_results(messages, save_output, *, budget_chars, recent_results, receipts=(), history_overflow=0):  # NOSONAR (S3776)
     tools = [m for m in messages if m.get('role') == 'tool']
     total = sum(len(m.get('content', '')) for m in tools)
+    if total > budget_chars:
+        budget_chars = budget_chars * 3 // 4
     if history_overflow > 0:
         # Preserve the last complete exchange. Compact older observations before
         # compact_history has to remove their calls and results altogether.

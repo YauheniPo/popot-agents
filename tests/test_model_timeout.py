@@ -10,7 +10,8 @@ from http.client import IncompleteRead
 from urllib.request import Request
 from unittest.mock import Mock, patch
 
-from popot_agents.worker.http_harness import _model_request, run_http
+from popot_agents.worker.model_transport import _model_request
+from popot_agents.worker.pi_session import run_session
 from popot_agents.runtime_config import RUNTIME
 
 
@@ -24,11 +25,11 @@ class ModelTimeoutTests(unittest.TestCase):
 
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                 'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=consume_budget), \
-             patch('popot_agents.worker.http_harness.export_artifacts', return_value=[]) as export, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=consume_budget), \
+             patch('popot_agents.worker.turn_result.export_artifacts', return_value=[]) as export, \
              redirect_stderr(io.StringIO()):
-            run_http('Implement and hand off the changes', {'_ax_role': 'backend_engineer',
+            run_session('Implement and hand off the changes', {'_ax_role': 'backend_engineer',
                 'tools': ['bash'], 'permissions': {'shell': True}, 'max_tool_rounds': 0}, state=state)
 
         self.assertEqual(state['outcome']['status'], 'partial')
@@ -45,7 +46,7 @@ class ModelTimeoutTests(unittest.TestCase):
             return {}
 
         harness = AgentReliabilityTests()
-        with patch('popot_agents.worker.http_harness.mcp_client.discover_tools', side_effect=discover):
+        with patch('popot_agents.worker.mcp_client.discover_tools', side_effect=discover):
             _, state, bodies = harness.run_sequence([
                 harness.result('partial', remaining=['Check the unavailable service'])],
                 clock=clock, timeout=60, role={'tools': ['calculate'],
@@ -61,12 +62,12 @@ class ModelTimeoutTests(unittest.TestCase):
              'arguments': '{"path":"proof.txt","content":"saved"}'}}]}}]}
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example'}, clear=True), \
              patch.dict(RUNTIME['model'], {'request_retries': 0}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=[
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=[
                  io.BytesIO(json.dumps(first).encode()),
                  HTTPError('http://model', 429, 'limited', {'Retry-After': '3600'}, io.BytesIO())]) as model, \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='saved') as tool, \
+             patch('popot_agents.tools.execute_tool', return_value='saved') as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Write then verify', {'tools': ['write_file']}, state=state)
+            answer = run_session('Write then verify', {'tools': ['write_file']}, state=state)
         self.assertIn('429', answer)
         self.assertEqual(state['outcome']['status'], 'blocked')
         self.assertEqual(state['outcome']['reason'], 'model_rate_limited')
@@ -84,11 +85,11 @@ class ModelTimeoutTests(unittest.TestCase):
                      'arguments': '{"path":"proof.txt","content":"saved"}'}}]}}]}
                 with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example'}, clear=True), \
                      patch.dict(RUNTIME['model'], {'request_retries': 0}), \
-                     patch('popot_agents.worker.http_harness.request.urlopen', side_effect=[
+                     patch('popot_agents.worker.model_transport.request.urlopen', side_effect=[
                          io.BytesIO(json.dumps(first).encode()), failure, failure]) as model, \
-                     patch('popot_agents.worker.http_harness.execute_tool', return_value='saved') as tool, \
-                     patch('popot_agents.worker.http_harness._trace') as trace, redirect_stderr(io.StringIO()):
-                    answer = run_http('Write then verify', {'tools': ['write_file']}, state=state)
+                     patch('popot_agents.tools.execute_tool', return_value='saved') as tool, \
+                     patch('popot_agents.progress.trace_event') as trace, redirect_stderr(io.StringIO()):
+                    answer = run_session('Write then verify', {'tools': ['write_file']}, state=state)
                 partial = next(c.kwargs for c in trace.call_args_list if c.args == ('turn_partial',))
                 if isinstance(failure, HTTPError):
                     self.assertEqual(partial['reason'], 'final_model_error')
@@ -125,11 +126,11 @@ class ModelTimeoutTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example',
                                      'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
              patch.dict(RUNTIME['model'], {'request_retries': 0}), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='saved') as tool, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', return_value='saved') as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('Write then verify', {'tools': ['write_file']}, state=state)
+            answer = run_session('Write then verify', {'tools': ['write_file']}, state=state)
         self.assertIn('File saved', answer)
         self.assertEqual(state['outcome']['status'], 'partial')
         self.assertEqual(state['outcome']['evidence'], ['write-proof saved proof.txt'])
@@ -152,11 +153,11 @@ class ModelTimeoutTests(unittest.TestCase):
 
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example',
                                      'HARNESS_TURN_TIMEOUT_SECONDS': '900'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool') as tool, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool') as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('review', {'tools': ['utc_time']}, timeout_seconds=30)
+            answer = run_session('review', {'tools': ['utc_time']}, timeout_seconds=30)
         self.assertIn('Verified partial result', answer)
         self.assertEqual(timeouts[0], 20)
         self.assertAlmostEqual(timeouts[-1], 9)
@@ -166,17 +167,17 @@ class ModelTimeoutTests(unittest.TestCase):
     def test_per_message_budget_cannot_extend_configured_timeout(self):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example',
                                      'HARNESS_TURN_TIMEOUT_SECONDS': '3'}, clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen',
+             patch('popot_agents.worker.model_transport.request.urlopen',
                    return_value=io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')) as call, \
              redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http('review', timeout_seconds=900), 'ok')
+            self.assertEqual(run_session('review', timeout_seconds=900), 'ok')
         self.assertLessEqual(call.call_args.kwargs['timeout'], 3)
 
     def test_invalid_per_message_budget_is_rejected_before_model_request(self):
-        with patch('popot_agents.worker.http_harness.request.urlopen') as call:
+        with patch('popot_agents.worker.model_transport.request.urlopen') as call:
             for timeout in (0, -1, float('nan'), float('inf'), True, '3'):
                 with self.subTest(timeout=timeout), self.assertRaisesRegex(ValueError, 'timeout_seconds'):
-                    run_http('review', timeout_seconds=timeout)
+                    run_session('review', timeout_seconds=timeout)
         call.assert_not_called()
 
     def setUp(self):
@@ -200,11 +201,11 @@ class ModelTimeoutTests(unittest.TestCase):
             return io.BytesIO(b'{"choices":[{"message":{"content":"Verified partial result"}}]}')
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', return_value='ok') as tool, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', return_value='ok') as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', {'tools': ['utc_time']})
+            answer = run_session('task', {'tools': ['utc_time']})
         tool.assert_not_called()
         self.assertNotIn('tools', bodies[-1])
         self.assertIn('Verified partial result', answer)
@@ -221,11 +222,11 @@ class ModelTimeoutTests(unittest.TestCase):
             return 'ok'
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', side_effect=spend_budget) as tool, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', side_effect=spend_budget) as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', {'tools': ['utc_time']}, state=state)
+            answer = run_session('task', {'tools': ['utc_time']}, state=state)
         self.assertEqual(tool.call_count, 1)
         self.assertTrue(answer.startswith('Partial result:'))
         self.assertEqual(state['outcome']['status'], 'partial')
@@ -245,10 +246,10 @@ class ModelTimeoutTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '4'}, clear=True), \
              patch.dict(RUNTIME['model'], {'final_answer_reserve_seconds': 0.5}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', side_effect=spend_the_rest_of_the_turn) as tool, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', side_effect=spend_the_rest_of_the_turn) as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', {'tools': ['utc_time']}, state=state)
+            answer = run_session('task', {'tools': ['utc_time']}, state=state)
         self.assertGreaterEqual(time.monotonic() - started, 4.1)
         self.assertEqual(tool.call_count, 1)
         self.assertTrue(answer.startswith('Partial result:'))
@@ -260,12 +261,14 @@ class ModelTimeoutTests(unittest.TestCase):
         clock, state = itertools.count(0, 100), {}
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '3'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: next(clock)), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools') as discover, \
-             patch('popot_agents.worker.http_harness.request.urlopen') as model, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: next(clock)), \
+             patch('popot_agents.worker.mcp_client.discover_tools') as discover, \
+             patch('popot_agents.worker.pi_session.run_pi') as engine, \
+             patch('popot_agents.worker.model_transport.request.urlopen') as model, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', {'tools': ['utc_time'], 'mcpServers': {'example': {}}}, state=state)
+            answer = run_session('task', {'tools': ['utc_time'], 'mcpServers': {'example': {}}}, state=state)
         self.assertFalse(discover.called)
+        engine.assert_not_called()
         self.assertFalse(model.called)
         self.assertTrue(answer.startswith('Partial result:'))
         self.assertEqual(state['outcome']['status'], 'partial')
@@ -280,13 +283,13 @@ class ModelTimeoutTests(unittest.TestCase):
             now[0] = 60.0
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.check_publication_owner',
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.worker.tool_calls.check_publication_owner',
                    side_effect=hold_deadline), \
-             patch('popot_agents.worker.http_harness.execute_tool') as tool, \
+             patch('popot_agents.tools.execute_tool') as tool, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', {'tools': ['utc_time']}, state=state)
+            answer = run_session('task', {'tools': ['utc_time']}, state=state)
         self.assertFalse(tool.called)
         self.assertTrue(answer.startswith('Partial result:'))
         self.assertEqual(state['outcome']['status'], 'partial')
@@ -303,11 +306,11 @@ class ModelTimeoutTests(unittest.TestCase):
                 now[0] = 60.0
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness._trace', side_effect=trace), \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.progress.trace_event', side_effect=trace), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', {}, state=state)
+            answer = run_session('task', {}, state=state)
         self.assertTrue(answer.startswith('Partial result:'))
         self.assertIn('Late but complete', answer)
         self.assertEqual(state['outcome']['status'], 'partial')
@@ -333,13 +336,13 @@ class ModelTimeoutTests(unittest.TestCase):
              'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60',
              'COGNEE_PASSWORD': 'private-password',
              'HARNESS_TOOL_ENV_NAMES_JSON': '["COGNEE_PASSWORD"]'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
-             patch('popot_agents.worker.http_harness.execute_tool', side_effect=write) as tool, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
+             patch('popot_agents.tools.execute_tool', side_effect=write) as tool, \
              patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=memory_client), \
-             patch('popot_agents.worker.http_harness.mcp_client.discover_tools', return_value={}), \
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}), \
              redirect_stderr(io.StringIO()):
-            answer = run_http('[project: popot-agents] task', {'tools': ['write_file'],
+            answer = run_session('[project: popot-agents] task', {'tools': ['write_file'],
                 'mcpServers': {'cognee': {'command': ['python', 'memory.py'], 'tools': ['recall']}}})
         tool.assert_called_once()
         self.assertEqual(len(calls), 2)
@@ -354,11 +357,11 @@ class ModelTimeoutTests(unittest.TestCase):
                  patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                                          'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '300'},
                             clear=True), \
-                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=failure) as call, \
+                 patch('popot_agents.worker.model_transport.request.urlopen', side_effect=failure) as call, \
                  patch.dict(RUNTIME['model'], {'request_retries': 0}), \
                  redirect_stderr(io.StringIO()) as logs:
                 with self.assertRaisesRegex(RuntimeError, r'model request timed out.*round=1') as caught:
-                    run_http('task')
+                    run_session('task')
                 self.assertNotIn('private-detail', str(caught.exception))
                 self.assertNotIn('private-detail', logs.getvalue())
                 self.assertIn('model_timeout', logs.getvalue())
@@ -375,11 +378,11 @@ class ModelTimeoutTests(unittest.TestCase):
                  patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                                          'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '300'}, clear=True), \
                  patch.dict(RUNTIME['model'], {'request_retries': 1}), \
-                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=[
+                 patch('popot_agents.worker.model_transport.request.urlopen', side_effect=[
                      io.BytesIO(json.dumps(first).encode()), failure, io.BytesIO(final)]) as call, \
-                 patch('popot_agents.worker.http_harness.execute_tool', return_value='saved') as tool, \
+                 patch('popot_agents.tools.execute_tool', return_value='saved') as tool, \
                  redirect_stderr(io.StringIO()) as logs:
-                self.assertEqual(run_http('task', {'tools': ['write_file'], 'max_tool_rounds': 2}), 'done')
+                self.assertEqual(run_session('task', {'tools': ['write_file'], 'max_tool_rounds': 2}), 'done')
                 tool.assert_called_once()
                 self.assertEqual(call.call_count, 3)
                 self.assertEqual(call.call_args_list[1].args[0].data, call.call_args_list[2].args[0].data)
@@ -387,7 +390,7 @@ class ModelTimeoutTests(unittest.TestCase):
 
     def test_connection_reset_gets_one_retry_when_general_retries_are_disabled(self):
         with patch.dict(RUNTIME['model'], {'request_retries': 0}), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=[
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=[
                  ConnectionResetError(), io.BytesIO(b'{"choices": []}')]) as call, \
              redirect_stderr(io.StringIO()):
             self.assertEqual(_model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
@@ -399,8 +402,8 @@ class ModelTimeoutTests(unittest.TestCase):
             raise HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())
 
         with patch.dict(RUNTIME['model'], request_retries=8), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
-             patch('popot_agents.worker.http_harness.time.sleep') as sleep, redirect_stderr(io.StringIO()):
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=unavailable) as model, \
+             patch('popot_agents.worker.model_transport.time.sleep') as sleep, redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, 'HTTP 503'):
                 _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
                                remaining_seconds=lambda: 3.749, final=True)
@@ -410,9 +413,9 @@ class ModelTimeoutTests(unittest.TestCase):
     def test_retry_budget_lost_after_backoff_preserves_http_error(self):
         remaining = iter([8.0, 7.0, 1.999])
         with patch.dict(RUNTIME['model'], request_retries=1), \
-             patch('popot_agents.worker.http_harness.request.urlopen',
+             patch('popot_agents.worker.model_transport.request.urlopen',
                    side_effect=HTTPError('http://model', 503, 'unavailable', {}, io.BytesIO())) as model, \
-             patch('popot_agents.worker.http_harness.time.sleep'), redirect_stderr(io.StringIO()):
+             patch('popot_agents.worker.model_transport.time.sleep'), redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, 'HTTP 503'):
                 _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
                                remaining_seconds=remaining.__next__, final=True)
@@ -421,9 +424,9 @@ class ModelTimeoutTests(unittest.TestCase):
     def test_short_budget_respects_provider_retry_after(self):
         for code in (429, 503):
             with self.subTest(code=code), patch.dict(RUNTIME['model'], request_retries=2), \
-                 patch('popot_agents.worker.http_harness.request.urlopen',
+                 patch('popot_agents.worker.model_transport.request.urlopen',
                        side_effect=HTTPError('http://model', code, '', {'Retry-After': '2'}, io.BytesIO())) as model, \
-                 patch('popot_agents.worker.http_harness.time.sleep') as sleep, redirect_stderr(io.StringIO()):
+                 patch('popot_agents.worker.model_transport.time.sleep') as sleep, redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, f'HTTP {code}'):
                     _model_request(Request('http://model'), round_number=1, messages=[], schemas=[],
                                    remaining_seconds=lambda: 3.749, final=True)
@@ -440,10 +443,10 @@ class ModelTimeoutTests(unittest.TestCase):
 
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example',
                                      'HARNESS_TURN_TIMEOUT_SECONDS': '6'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
-             patch('popot_agents.worker.http_harness._trace') as trace, redirect_stderr(io.StringIO()):
-            run_http('task', {'max_tool_rounds': 0}, state=state)
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=unavailable) as model, \
+             patch('popot_agents.progress.trace_event') as trace, redirect_stderr(io.StringIO()):
+            run_session('task', {'max_tool_rounds': 0}, state=state)
         model.assert_called_once()
         self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
         partial = next(c.kwargs for c in trace.call_args_list if c.args == ('turn_partial',))
@@ -458,10 +461,10 @@ class ModelTimeoutTests(unittest.TestCase):
 
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                 'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=unavailable) as model, \
              redirect_stderr(io.StringIO()):
-            run_http('task', {'tools': ['calculate']}, state=state)
+            run_session('task', {'tools': ['calculate']}, state=state)
         model.assert_called_once()
         self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
 
@@ -475,10 +478,10 @@ class ModelTimeoutTests(unittest.TestCase):
 
             with self.subTest(elapsed=elapsed), patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                     'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
-                 patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=unavailable) as model, \
+                 patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+                 patch('popot_agents.worker.model_transport.request.urlopen', side_effect=unavailable) as model, \
                  redirect_stderr(io.StringIO()):
-                run_http('task', {'tools': ['calculate']}, state=state)
+                run_session('task', {'tools': ['calculate']}, state=state)
                 model.assert_called_once()
                 self.assertIn('model endpoint returned HTTP 503', state['outcome']['errors'])
 
@@ -488,11 +491,11 @@ class ModelTimeoutTests(unittest.TestCase):
                  patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                                          'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '300'}, clear=True), \
                  patch.dict(RUNTIME['model'], {'request_retries': 1}), \
-                 patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw:
+                 patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw:
                        (_ for _ in ()).throw(HTTPError('http://model', code, 'private', {}, io.BytesIO()))) as call, \
                  redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, f'HTTP {code}'):
-                    run_http('task')
+                    run_session('task')
                 self.assertEqual(call.call_count, expected)
 
     def test_no_retry_after_turn_deadline_keeps_a_partial_answer(self):
@@ -504,10 +507,10 @@ class ModelTimeoutTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                                      'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '300'}, clear=True), \
              patch.dict(RUNTIME['model'], {'request_retries': 1}), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=timeout) as call, \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=timeout) as call, \
              redirect_stderr(io.StringIO()):
-            answer = run_http('task', state=state)
+            answer = run_session('task', state=state)
             # The retry is not attempted, and the spent coordination turn becomes a saved partial answer.
             call.assert_called_once()
         self.assertTrue(answer.startswith('Partial result:'), answer)
@@ -519,10 +522,10 @@ class ModelTimeoutTests(unittest.TestCase):
     def test_timeout_reading_response_is_also_identified(self):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1', 'HARNESS_MODEL': 'example'},
                         clear=True), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=lambda *a, **kw: io.BytesIO()), \
-             patch('popot_agents.worker.http_harness.json.load', side_effect=TimeoutError('timed out')):
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=lambda *a, **kw: io.BytesIO()), \
+             patch('popot_agents.worker.model_transport.json.load', side_effect=TimeoutError('timed out')):
             with self.assertRaisesRegex(RuntimeError, 'model request timed out'):
-                run_http('task')
+                run_session('task')
 
     def test_retry_timeout_is_capped_by_remaining_turn_budget(self):
         now = [0.0]
@@ -536,15 +539,15 @@ class ModelTimeoutTests(unittest.TestCase):
         with patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://model/v1',
                                      'HARNESS_MODEL': 'example', 'HARNESS_TURN_TIMEOUT_SECONDS': '60'}, clear=True), \
              patch.dict(RUNTIME['model'], {'request_retries': 1}), \
-             patch('popot_agents.worker.http_harness.time.monotonic', side_effect=lambda: now[0]), \
-             patch('popot_agents.worker.http_harness.request.urlopen', side_effect=respond), \
+             patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: now[0]), \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond), \
              redirect_stderr(io.StringIO()):
-            self.assertEqual(run_http('task'), 'ok')
+            self.assertEqual(run_session('task'), 'ok')
         self.assertEqual(timeouts, [45, 15])
 
 
 def test_expiring_before_the_next_request_preserves_only_a_known_http_failure():
-    from popot_agents.worker.http_harness import _ModelRequestError, _TurnDeadlineExceeded, _attempt_timeout
+    from popot_agents.worker.model_transport import _ModelRequestError, _TurnDeadlineExceeded, _attempt_timeout
     import pytest
 
     def exhausted():
@@ -560,7 +563,7 @@ def test_expiring_before_the_next_request_preserves_only_a_known_http_failure():
 
 
 def test_retryable_response_with_other_headers_has_no_retry_hint():
-    from popot_agents.worker.http_harness import _retry_after_seconds
+    from popot_agents.worker.model_transport import _retry_after_seconds
 
     failure = HTTPError('http://model', 503, 'unavailable', {'Content-Type': 'application/json'}, io.BytesIO())
     assert _retry_after_seconds(failure) is None

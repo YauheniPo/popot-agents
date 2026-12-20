@@ -73,6 +73,12 @@ def load_skill_instructions(selected: list[str], *, include_references: bool = T
                 raise ValueError(f"skills document cannot be read as UTF-8: {name}/{path.name}") from exc
             if path == directory / "SKILL.md" and not content.strip():
                 raise ValueError(f"skills entry has an empty SKILL.md: {name}")
+            if not include_references and content.startswith('---\n'):
+                metadata, end, _ = content[4:].partition('\n---\n')
+                if end and '\ndescription:' in '\n' + metadata:
+                    append(metadata + '\n')
+                    references.append(str(path))
+                    continue
             append(f"\n### {name}/{path.relative_to(directory).as_posix()}\n{content}\n")
         if references:
             append('\nOn-demand read-only references (not loaded):\n'
@@ -87,8 +93,7 @@ def prepare_role_config(role_config: dict | None) -> dict:
     selected = prepared.pop("skills", [])
     if selected:
         prepared['_loaded_skills'] = list(selected)
-    instructions = load_skill_instructions(selected,
-        include_references='bash' not in prepared.get('tools', []))
+    instructions = load_skill_instructions(selected, include_references='bash' not in prepared.get('tools', []))
     if instructions:
         prepared['_skills_prompt_sha256'] = hashlib.sha256(instructions.encode()).hexdigest()
         prepared["instructions"] = prepared.get("instructions", "") + instructions

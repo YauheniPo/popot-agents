@@ -10,13 +10,14 @@ import socketserver
 import subprocess
 import sys
 import time
+import traceback
 
 from .agent_worker import run_harness
 from .context import REPOSITORY_HANDOFF_PREFIX
-from .http_harness import run_http
+from .pi_session import NetworkSetupUnavailable, run_session
 from .mcp_client import DiscoveryCache, probe_github
 from popot_agents.runtime_config import RUNTIME
-from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, worker_model_scope
+from popot_agents.progress import emit_progress, trace_event, observe_progress, is_progress_message, redact_text, worker_model_scope
 from popot_agents.skills import prepare_role_config
 
 
@@ -147,7 +148,6 @@ class _WorkerSession:
         self.role_config = role_config
         self.base_instructions = role_config.get('instructions', '')
         self.extra_tools = extra_tools
-        self.use_pi = use_pi
         self.harness_state = {}
         self.discovery_cache = DiscoveryCache()
         self.http_mode = use_pi or os.getenv("HARNESS_SESSION_MODE") == "http"
@@ -156,9 +156,7 @@ class _WorkerSession:
 
     def _answer(self, messages, **options):
         if self.http_mode:
-            if self.use_pi:
-                options['use_pi'] = True
-            return run_http(messages, self.role_config, extra_tools=self.extra_tools,
+            return run_session(messages, self.role_config, extra_tools=self.extra_tools,
                             state=self.harness_state, discovery_cache=self.discovery_cache, **options)
         return answer_with_cli(messages, self.role_config.get("instructions", ""), **options)
 
@@ -173,6 +171,8 @@ class _SessionHandler(socketserver.StreamRequestHandler):
             result = self._dispatch(payload, cache)
             if result is None:
                 return
+        except NetworkSetupUnavailable as exc:
+            result = {'network_setup_pause': exc.args[0] if exc.args else True}
         except subprocess.TimeoutExpired:
             _trace("worker_error", error_type="TimeoutExpired")
             # The subprocess may already have changed external state. Return
@@ -183,6 +183,11 @@ class _SessionHandler(socketserver.StreamRequestHandler):
         except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
             _trace("worker_error", error_type=type(exc).__name__)
             result = {"error": str(exc)}
+            if isinstance(exc, (TypeError, KeyError)):
+                frame = traceback.extract_tb(exc.__traceback__)[-1]
+                result["error_type"] = type(exc).__name__
+                result["error"] = (f"{type(exc).__name__}: {redact_text(str(exc))[:160]} "
+                                   f"({os.path.basename(frame.filename)}:{frame.lineno} in {frame.name})")
         reply = (json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8")
         if cache:
             # Save immutable bytes before delivery: a lost observer cannot
@@ -236,6 +241,8 @@ class _SessionHandler(socketserver.StreamRequestHandler):
                       timeout_seconds=turn_timeout,
                       run_context=payload.get('run_context') if session.http_mode else None)}
             _add_result_details(result, payload, session.harness_state)
+            if result.get('outcome', {}).get('reason') == 'waiting_for_network':
+                session.conversation.messages = session.conversation.messages[:-2]
         return result
 
     def _recover(self, payload):
@@ -266,10 +273,7 @@ def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
     session = _WorkerSession(role_config, extra_tools, use_pi)
     handler = type('Handler', (_SessionHandler,), {'session': session})
     with socketserver.UnixStreamServer(SOCKET_PATH, handler) as server:
-        session_mode = "http" if session.http_mode else "cli"
-        if use_pi:
-            session_mode = "pi"
-        _trace("worker_ready", session_mode=session_mode)
+        _trace("worker_ready", session_mode="pi" if session.http_mode else "cli")
         server.serve_forever()
 
 

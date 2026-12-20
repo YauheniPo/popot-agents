@@ -120,6 +120,14 @@ def dashboard():
           'round(sum by(stage,status) (increase(popot_memory_index_build_total[24h])))',
           legend='{{stage}} · {{status}}',
           description='Background refreshes across projects. Skipped can mean no lessons yet.')
+    panel('Candidates excluded by Memory Health · last hour',
+          'sum(increase(popot_memory_candidates_total{decision="excluded"}[1h])) / '
+          '(sum(increase(popot_memory_candidates_total{decision!=""}[1h])) > 0)', 'percentunit', 'Excluded',
+          'Counts candidates on every review pass, including expanded searches and MCP reads.')
+    panel('Model requests by automatic context · last hour',
+          'round(sum by(context) (increase(popot_memory_requests_total[1h])))', legend='{{context}}',
+          description='Included means the selected memory block was present in the request. '
+                      'This does not prove that the model relied on it.')
     for item in panels[inventory_start:]:
         item['options'] = {'legend': {'displayMode': 'table', 'placement': 'bottom', 'calcs': ['lastNotNull']},
                            'tooltip': {'mode': 'multi', 'sort': 'desc'}}

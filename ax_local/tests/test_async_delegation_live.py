@@ -21,10 +21,10 @@ from popot_agents.workflow_config import POLICY
 
 SCRIPT = r'''
 import io,json,os
-from popot_agents.worker import http_harness
+from popot_agents.worker import model_transport
 from ax_local.worker.entrypoint import main
 role=json.loads(os.environ['HARNESS_ROLE_JSON'])['_ax_role']
-real_urlopen=http_harness.request.urlopen
+real_urlopen=model_transport.request.urlopen
 def tool(name,args,identifier):
  return {'id':identifier,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}
 def respond(request,**kwargs):
@@ -60,7 +60,7 @@ def respond(request,**kwargs):
   message={'content':json.dumps({'status':'completed','answer':'result from '+role,
       'evidence':['local fixture command succeeded'], 'remaining_work':[],'errors':[]})}
  return io.BytesIO(json.dumps({'choices':[{'message':message}]}).encode())
-http_harness.request.urlopen=respond
+model_transport.request.urlopen=respond
 main()
 '''
 

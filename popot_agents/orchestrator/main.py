@@ -953,7 +953,11 @@ def create_server(
                 if record is not None and hasattr(record.worker, "resume"):
                     try:
                         # Resume must finish before any new model/tool execution.
-                        record.worker.resume()
+                        delegation = getattr(self.server, 'delegation', None)
+                        if 'resumeRunId' in payload and delegation:
+                            delegation.resume_parent(session_id, record.worker, self._workflow.deadline)
+                        else:
+                            record.worker.resume()
                     except AgentResumeError:
                         raise
                     except AgentRunError:
@@ -1001,8 +1005,8 @@ def create_server(
                 "answer": result["answer"], "role": record.role, "agent": record.agent,
                 "workspace": getattr(record.worker, "workspace_path", None),
                 **({'inputRunId': self._workflow.meta['run_id']}
-                   if getattr(self, '_workflow', None) and (result.get('outcome') or {}).get('reason')
-                   in INPUT_REASONS else {}),
+                   if getattr(self, '_workflow', None) and ((result.get('outcome') or {}).get('reason')
+                   in INPUT_REASONS or can_continue(self._workflow.meta)) else {}),
                 **({'outcome': result['outcome']} if 'outcome' in result else {}),
             })
 

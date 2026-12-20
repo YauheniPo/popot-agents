@@ -135,3 +135,17 @@ def test_weekly_comparison_reserves_budget_before_first_call_and_keeps_failures(
     assert weekly(tmp_path, '2026-W51', recall, answer) is None
     assert len(calls) == 4
     assert json.loads((tmp_path / '2026-W51.json').read_text())['status'] == 'failed'
+
+
+def test_dashboard_compares_review_loss_with_delivery_to_model():
+    from ax_local.cluster.memory_dashboard import dashboard
+    from memory.quality_metrics import MemoryMetrics
+
+    metrics = MemoryMetrics()
+    metrics.candidates(20, 2)
+    assert 'popot_memory_candidates_total{decision="kept"} 2\n' in metrics.render()
+    assert 'popot_memory_candidates_total{decision="excluded"} 18\n' in metrics.render()
+    queries = [target['expr'] for panel in dashboard()['panels'] for target in panel['targets']]
+    assert any('decision="excluded"' in query and query.count('popot_memory_candidates_total') == 2
+               for query in queries)
+    assert any('by(context)' in query and 'popot_memory_requests_total[1h]' in query for query in queries)

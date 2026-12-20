@@ -4,6 +4,7 @@ import fcntl
 import json
 import logging
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -13,6 +14,19 @@ from .worker_ownership import WorkerOwnership
 
 
 log = logging.getLogger(__name__)
+
+
+def memory_worker_limit():
+    """Docker Desktop exposes the Linux VM's available memory to the API."""
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemAvailable:'):
+            available_kib = int(line.split(':')[1].split('kB')[0])
+            if available_kib > 6 * 1024**2:
+                return 4
+            if available_kib >= 3 * 1024**2:
+                return 2
+            return int(available_kib >= 1536 * 1024)
+    raise ValueError('Missing MemAvailable in /proc/meminfo')
 
 
 class KubernetesWorkerPool:
@@ -106,8 +120,9 @@ class KubernetesWorkerPool:
 
 class WorkerPoolController:
     def __init__(self, backend, *, warm_workers, max_workers, idle_seconds,
-                 poll_seconds=1, clock=time.monotonic):
+                 poll_seconds=1, clock=time.monotonic, capacity_limit=None):
         self.backend = backend
+        self.capacity_limit = capacity_limit
         self.warm_workers, self.max_workers = warm_workers, max_workers
         self.idle_seconds, self.poll_seconds, self.clock = idle_seconds, poll_seconds, clock
         self.condition = threading.Condition()
@@ -151,8 +166,11 @@ class WorkerPoolController:
         if snapshot['busy'] or self.pending or self.admitted:
             self.last_demand = self.clock()
         external = snapshot['busy'] - self.admitted
-        self.ready = max(0, snapshot['ready'] - len(external))
-        target = min(self.max_workers, max(self.warm_workers,
+        limit = self.max_workers
+        if self.capacity_limit is not None:
+            limit = min(limit, self.capacity_limit())
+        self.ready = max(0, min(snapshot['ready'], limit) - len(external))
+        target = min(limit, max(self.warm_workers,
                      len(self.pending) + len(self.admitted) + len(external)))
         if target > snapshot['desired']:
             self.backend.scale(target, snapshot)

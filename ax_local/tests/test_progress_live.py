@@ -20,14 +20,14 @@ class ProgressLiveRunner(AxAgentRunner):
         script = '''
 import time
 import popot_agents.worker.session_worker as worker
-from popot_agents.worker.http_harness import _trace
+from popot_agents.progress import trace_event as _trace
 def answer(*args, **kwargs):
     _trace('model_request', round=1)
     _trace('tool_call', name='read_file', arguments={'path': 'app.py', 'token': 'PRIVATE'})
     time.sleep(.5)
     _trace('tool_call', name='bash', arguments={'command': 'git status', 'token': 'SECRET'})
     return 'progress-live-result'
-worker.run_http = answer
+worker.run_session = answer
 worker.serve()
 '''
         encoded = base64.b64encode(script.encode()).decode()
@@ -41,7 +41,7 @@ class DelegatedProgressLiveRunner(AxAgentRunner):
         script = '''
 import json, os, time
 import popot_agents.worker.session_worker as worker
-from popot_agents.worker.http_harness import _trace
+from popot_agents.progress import trace_event as _trace
 from ax_local.worker.delegation import make_tools
 role = json.loads(os.environ['HARNESS_ROLE_JSON'])['_ax_role']
 tools = make_tools()
@@ -61,7 +61,7 @@ def answer(*args, **kwargs):
     time.sleep(1)
     _trace('tool_call', name='read_file')
     return 'delegated-progress-live-result'
-worker.run_http = answer
+worker.run_session = answer
 worker.serve(extra_tools=tools)
 '''
         encoded = base64.b64encode(script.encode()).decode()
@@ -75,7 +75,7 @@ class ReasoningLiveRunner(AxAgentRunner):
         script = '''
 import io, json
 import popot_agents.worker.session_worker as worker
-import popot_agents.worker.http_harness as harness
+import popot_agents.worker.model_transport as harness
 def respond(call, timeout):
     body = json.loads(call.data)
     assert body['reasoning'] == {'effort': 'high', 'exclude': False}, 'reasoning was not forwarded'

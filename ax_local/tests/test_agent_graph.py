@@ -1,0 +1,60 @@
+"""AX delegation telemetry contains topology and elapsed time, never task text."""
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from ax_local.cluster.resource_dashboard import dashboard
+
+
+def test_graph_records_parallel_branches_and_waits_until_final_flush():
+    from ax_local.api.agent_graph import AgentGraph
+
+    graph = AgentGraph()
+    root, one, two, last = (c * 16 for c in 'abcd')
+    run = SimpleNamespace(root_id=root, metadata={'run_id': 'f' * 32, 'request_id': 'check',
+                                                 'original_task': 'private assignment'})
+    with patch('ax_local.api.agent_graph.time.monotonic', return_value=10) as clock:
+        graph.start(run, root, 'planner')
+        graph.start(run, one, 'analyst', root)
+        graph.start(run, two, 'analyst', root)
+        graph.start(run, last, 'qa_engineer', root, [one, two])
+        graph.wait(last, 'dependencies')
+        graph.wait(root, 'children')
+        clock.return_value = 13
+        graph.wait(last, 'capacity')
+        clock.return_value = 14
+        graph.wait(last, None)
+        clock.return_value = 18
+        graph.wait(root, None)
+        graph.finish(run)
+        body = graph.snapshot()
+    assert 'private assignment' not in json.dumps(body)
+    assert graph.snapshot() is None
+    metrics = body['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
+    def points(name):
+        data = next(m for m in metrics if m['name'] == name)['gauge']['dataPoints']
+        return [{**{a['key']: a['value']['stringValue'] for a in p['attributes']}, 'value': p['asDouble']}
+                for p in data]
+    edges = points('popot_agent_edge')
+    assert len(edges) == 5
+    assert len({p['id'] for p in edges}) == 5
+    nodes = points('popot_agent_node')
+    assert len(nodes) == 4
+    ids = {n['session_id']: n['id'] for n in nodes}
+    assert {p['source'] for p in edges if p['target'] == ids[last]} == {ids[root], ids[one], ids[two]}
+    waits = {(p['session_id'], p['reason']): p['value'] for p in points('popot_agent_wait_seconds')}
+    assert waits[last, 'dependencies'] == 3
+    assert waits[last, 'capacity'] == 1
+    assert waits[root, 'children'] == 8
+
+
+def test_graph_panels_use_same_root_and_call_filters():
+    panels = dashboard()['panels']
+    graph = next(p for p in panels if p['type'] == 'nodeGraph')
+    assert {t['refId'] for t in graph['targets']} == {'nodes', 'edges'}
+    assert all(t['format'] == 'table' and t['instant'] for t in graph['targets'])
+    waits = next(p for p in panels if 'popot_agent_wait_seconds' in p['targets'][0]['expr'])
+    for target in graph['targets'] + waits['targets']:
+        assert 'root_session_id=~"$root_session_id"' in target['expr']
+        assert 'call_id=~"$call_id"' in target['expr']
+        assert '[$__range]' in target['expr']

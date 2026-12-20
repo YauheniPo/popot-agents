@@ -80,7 +80,7 @@ def _route_fields(event):
 
 @contextmanager
 def worker_model_scope():
-    # A socket turn encloses run_http; standalone harness calls own their scope.
+    # A socket turn encloses run_session; standalone harness calls own their scope.
     token = _worker_model.set(_worker_model.get() or ProgressModel(os.getenv('HARNESS_MODEL'),
         provider=os.getenv('HARNESS_MODEL_PROVIDER')))
     try:

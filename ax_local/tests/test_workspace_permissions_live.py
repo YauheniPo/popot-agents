@@ -86,7 +86,7 @@ for operation in (lambda: Path('/workspace/permission-marker').read_text(),
     return json.dumps({'previous': previous, 'tool_uid': 10001, 'capabilities': 0,
                        'workspace_mode': '0700', 'other_uid_denied': True,
                        'control_socket_protected': True, 'mcp': 'ok'})
-worker.run_http = answer
+worker.run_session = answer
 main()
 '''
         encoded = base64.b64encode(script.encode()).decode()

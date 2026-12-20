@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError
 from popot_agents.role_env import selected_role_env
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
+from popot_agents.worker.task_contract import ContractError, model_contract
 from popot_agents.tools import expand_local_tools
 from popot_agents.workflow_config import worker_turn_seconds
 from popot_agents.progress import is_progress_message, emit_progress, progress_observer, redact_text, format_progress
@@ -66,6 +67,7 @@ class AxAgentRunner:
         self.model_routes = None
         self.model_provider = model_provider
         self.upstream_host = upstream_host
+        self.network_probe = None
         self.context = context
         self.snapshot_mode = AX_CONFIG['snapshot_mode']
         self.tool_mode = AX_CONFIG['tool_mode'] if tool_mode is None else tool_mode
@@ -951,7 +953,26 @@ class AxChat:
             raise AgentRunError(result.get("error", "AX chat worker could not restore history"))
         self._messages = messages
 
-    def send(self, message: str, *, timeout_seconds: float | None = None) -> dict[str, str]:
+    def _resolve_contract(self, metadata, session_id, timeout):
+        headers = {'Content-Type': 'application/json', 'X-Popot-Session-Id': session_id,
+                   'X-Popot-Root-Session-Id': session_id, 'X-Popot-Run-Id': metadata['run_id']}
+        if getattr(self.runner, 'network_probe', None):
+            headers['X-Popot-Network-Wait'] = '1'
+        if self.runner.proxy_token:
+            headers['Authorization'] = f'Bearer {self.runner.proxy_token}'
+        try:
+            texts = metadata.get('authorization', [metadata.get('original_task', '')])
+            criteria = model_contract(texts, base_url=self.runner.base_url,
+                                      model=self.runner.model, parameters=self.runner.model_parameters,
+                                      headers=headers, timeout=timeout, answers=metadata.get('user_answers', []))
+        except ContractError as exc:
+            if exc.offline and 'X-Popot-Network-Wait' in headers:
+                return False
+            raise AgentRunError(str(exc)) from None
+        metadata.update(criteria)
+        return True
+
+    def send(self, message: str, *, timeout_seconds: float | None = None) -> dict[str, str]:  # NOSONAR (S3776)
         timeout = self.timeout_seconds if timeout_seconds is None else min(
             self.timeout_seconds, timeout_seconds)
         started = time.monotonic()
@@ -962,8 +983,15 @@ class AxChat:
         if timeout <= 0:
             raise AgentRunError('AX continuation deadline exceeded during resume')
         service = self.runner.delegation
-        with (service.turn(self.container_name.removeprefix("popot-chat-"), timeout, message=message)
-              if service else nullcontext()):
+        session_id = self.container_name.removeprefix('popot-chat-')
+        with (service.turn(session_id, timeout, message=message) if service else nullcontext()) as run:
+            if run and run.persistent and session_id == run.root_id and 'artifact_requirements' not in run.metadata:
+                before = time.monotonic()
+                if self._resolve_contract(run.metadata, session_id, timeout) is False:
+                    return {'network_pause': True}
+                timeout -= time.monotonic() - before
+                if timeout <= 0:
+                    raise AgentRunError('AX deadline exceeded during task interpretation')
             callback = progress_observer()
             payload = {"action": "message", "message": message, 'result_details': True,
                        "timeout_seconds": worker_turn_seconds(timeout)}
@@ -972,6 +1000,8 @@ class AxChat:
             if service:
                 context = service.turn_context(self.container_name.removeprefix('popot-chat-'))
                 if context:
+                    if not getattr(self.runner, 'network_probe', None):
+                        context.pop('network_recovery', None)
                     payload['run_context'] = context
             if callback:
                 payload['progress'] = True
@@ -981,18 +1011,23 @@ class AxChat:
                                         **({'on_progress': callback} if callback else {}))
         if isinstance(result.get("error"), str):
             failure = AgentRunError(result["error"])
-            if result.get('error_type') in {'TimeoutExpired', 'RecoveryUnavailable'}:
+            if result.get('error_type') in {'TimeoutExpired', 'RecoveryUnavailable', 'KeyError', 'TypeError'}:
                 failure.diagnostic = {'task': self.container_name,
                                       'operation': 'worker_message', 'reason': result['error_type']}
             raise failure
+        if run and run.persistent and result.get('network_setup_pause'):
+            return {'network_pause': result['network_setup_pause']}
         if not isinstance(result.get("answer"), str):
             raise AgentRunError("AX chat worker returned no answer")
+        self._checkpoint = result.get('checkpoint', {})
+        if (run and run.persistent and self._checkpoint.get('network_pause')
+                and result.get('outcome', {}).get('reason') == 'waiting_for_network'):
+            return {'network_pause': self._checkpoint['network_pause'].get('service', True)}
         if self.runner.snapshot_mode == 'data':
             self._messages = self._messages + [
                 {'role': 'user', 'content': message.strip()},
                 {'role': 'assistant', 'content': result['answer']},
             ]
-        self._checkpoint = result.get('checkpoint', {})
         return {key: result[key] for key in ('answer', 'outcome', 'interventionIds') if key in result}
 
     def close(self) -> None:

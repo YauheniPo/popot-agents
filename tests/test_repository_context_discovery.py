@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from popot_agents import tools
 from popot_agents.tools import MAX_TOOL_OUTPUT
-from popot_agents.worker import file_worker, http_harness
+from popot_agents.worker import file_worker, pi_session
 
 
 class RepositoryContextTests(unittest.TestCase):
@@ -172,7 +172,7 @@ class RepositoryContextToolTests(unittest.TestCase):
 class RunContextValidationTests(unittest.TestCase):
     def test_run_context_with_a_bare_string_scope_is_rejected(self):
         with self.assertRaises(ValueError):
-            http_harness.run_http('task', run_context={'authorization': 'user text'})
+            pi_session.run_session('task', run_context={'authorization': 'user text'})
 
 
 def test_revision_graph_maps_python_calls_and_js_imports_without_reading_worktree(tmp_path, monkeypatch):

@@ -12,9 +12,6 @@ const flush = async () => {
   return undefined;
 };
 
-let confirmResult = true;
-globalThis.window = { confirm: () => confirmResult };
-
 const originalCreateObjectURL = URL.createObjectURL;
 const originalRevokeObjectURL = URL.revokeObjectURL;
 const createdLinks = [];
@@ -43,7 +40,6 @@ test.after(() => {
   URL.createObjectURL = originalCreateObjectURL;
   URL.revokeObjectURL = originalRevokeObjectURL;
   delete globalThis.document;
-  delete globalThis.window;
 });
 
 function baseCard(overrides = {}) {
@@ -109,7 +105,7 @@ test('WorkflowCard renders cards, trace health, export backlog, rows and publica
   assert.match(text(view.tree), /Publication journal \(3\)/);
   assert.match(text(view.tree), /Change digest · d1/);
   assert.match(text(view.tree), /Verify remote state before retrying/);
-  assert.match(text(view.tree), /Approve this revision/);
+  assert.doesNotMatch(text(view.tree), /Approve this revision/);
   assert.match(text(view.tree), /LOOP DETECTED · Unchanged reads/);
   assert.match(text(view.tree), /gpt, claude/);
   assert.match(text(view.tree), /review \(profile\)/);
@@ -118,7 +114,7 @@ test('WorkflowCard renders cards, trace health, export backlog, rows and publica
   assert.match(text(view.tree), /Errors \(1\)/);
   assert.match(text(view.tree), /loop error/);
   assert.match(text(view.tree), /report\.txt · row-1/);
-  assert.match(text(view.tree), /Continue/);
+  assert.doesNotMatch(text(view.tree), /Continue/);
   assert.match(text(view.tree), /Grafana/);
   view.cleanup();
 
@@ -134,7 +130,7 @@ test('WorkflowCard renders cards, trace health, export backlog, rows and publica
   assert.match(text(previous.tree), /AX and Phoenix counts differ/);
   assert.match(text(previous.tree), /None since API start/);
   assert.match(text(previous.tree), /Sandbox unavailable/);
-  assert.match(text(previous.tree), /Starting continuation…/);
+  assert.doesNotMatch(text(previous.tree), /Starting continuation…/);
   previous.cleanup();
 
   const noTraces = await load(baseCard({
@@ -148,7 +144,7 @@ test('WorkflowCard renders cards, trace health, export backlog, rows and publica
       status: 'done', errors: [], artifacts: [] }],
   }), { trace: 'trace-x' });
   assert.match(text(noTraces.tree), /AX has records for this run\. Matching Phoenix trace unavailable\./);
-  assert.match(text(noTraces.tree), /Continuation failed\. Check AX before retrying\./);
+  assert.doesNotMatch(text(noTraces.tree), /Continuation failed\. Check AX before retrying\./);
   noTraces.cleanup();
 
   const continued = await load(baseCard({
@@ -229,9 +225,9 @@ test('WorkflowCard effect covers polling, 404, error and abort branches', async 
     pending.runEffects();
     resolvePending({ status: 200, ok: true, json: async () => baseCard({ pending: true }) });
     await flush();
-    assert.equal(scheduled.at(-1).ms, 5000);
+    assert.equal(scheduled.length, 0);
     pending.render();
-    assert.match(text(pending.tree), /Starting continuation/);
+    assert.doesNotMatch(text(pending.tree), /Starting continuation/);
     pending.cleanup();
 
     tenantRuntime.cogniInstance = {
@@ -243,6 +239,7 @@ test('WorkflowCard effect covers polling, 404, error and abort branches', async 
     const running = mount(WorkflowCard, { sessionId: 's1', refreshNonce: 0 });
     running.runEffects();
     await flush();
+    assert.equal(scheduled.at(-1).ms, 5000);
     running.cleanup();
 
     tenantRuntime.cogniInstance = {
@@ -301,53 +298,7 @@ test('WorkflowCard effect covers polling, 404, error and abort branches', async 
   }
 });
 
-test('WorkflowCard resume, approve and download cover guards and outcomes', async () => {
-  tenantRuntime.cogniInstance = {
-    fetch: async () => ({ status: 200, ok: true, json: async () => baseCard() }),
-  };
-  const view = mount(WorkflowCard, { sessionId: 's 1', refreshNonce: 0 });
-  view.runEffects();
-  await flush();
-  view.render();
-
-  let handler = async () => ({ status: 202, ok: true });
-  const cogni = { fetch: (...args) => handler(...args) };
-  tenantRuntime.cogniInstance = cogni;
-  view.render();
-
-  confirmResult = false;
-  await view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  confirmResult = true;
-  await view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  view.render();
-  assert.match(text(view.tree), /Continuation requested\./);
-
-  handler = async () => ({ status: 409, ok: false });
-  await view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  view.render();
-  assert.match(text(view.tree), /Request rejected\. Check the current run\./);
-
-  handler = async () => { throw new Error('offline'); };
-  await view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  view.render();
-  assert.match(text(view.tree), /Request status unknown\. Check the current run before retrying\./);
-
-  let resolveContinue;
-  handler = () => new Promise((resolve) => { resolveContinue = resolve; });
-  const pendingClick = view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  view.render();
-  assert.equal(view.findAll('button').find((button) => text(button) === 'Continue').props.disabled, true);
-  await view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  resolveContinue({ status: 202, ok: true });
-  await pendingClick;
-  view.render();
-
-  tenantRuntime.cogniInstance = null;
-  view.render();
-  await view.findAll('button').find((button) => text(button) === 'Continue').props.onClick();
-  tenantRuntime.cogniInstance = cogni;
-  view.render();
-
+test('WorkflowCard only offers artifact downloads when a publication needs approval', async () => {
   const rich = baseCard({
     publications: [
       { id: 'pub-1', repo: 'org/repo', action: 'push', target: 'main', sha: 'abc', digest: 'digest-1',
@@ -357,49 +308,18 @@ test('WorkflowCard resume, approve and download cover guards and outcomes', asyn
     rows: [{ id: 'row-1', role: 'worker', profile: 'default', started: '2026-01-01T00:00:00Z',
       status: 'done', errors: [], artifacts: [{ name: 'file.txt', sha256: 'sha-1' }] }],
   });
-  handler = async (url, init) => {
-    if (url.endsWith('/workflow')) return { status: 200, ok: true, json: async () => rich };
-    return { status: 202, ok: true };
+  let handler = async (url, init) => {
+    assert.equal(url, '/v1/popot/sessions/s%201/workflow');
+    assert.equal(init.method, undefined);
+    return { status: 200, ok: true, json: async () => rich };
   };
+  tenantRuntime.cogniInstance = { fetch: (...args) => handler(...args) };
   const actions = mount(WorkflowCard, { sessionId: 's 1', refreshNonce: 0 });
   actions.runEffects();
   await flush();
   actions.render();
-  confirmResult = false;
-  await actions.findAll('button').find((button) => text(button) === 'Approve this revision').props.onClick();
-  const approveButtons = actions.findAll('button').filter((button) => text(button) === 'Approve this revision');
-  await approveButtons.at(-1).props.onClick();
-  confirmResult = true;
-  handler = async () => ({ status: 200, ok: true });
-  await actions.findAll('button').find((button) => text(button) === 'Approve this revision').props.onClick();
-  actions.render();
-  assert.match(text(actions.tree), /Publication approved\. Continue when ready\./);
-
-  handler = async () => ({ status: 409, ok: false });
-  await actions.findAll('button').find((button) => text(button) === 'Approve this revision').props.onClick();
-  actions.render();
-  assert.match(text(actions.tree), /Approval rejected\. Check the current run\./);
-
-  handler = async () => { throw new Error('offline'); };
-  await actions.findAll('button').find((button) => text(button) === 'Approve this revision').props.onClick();
-  actions.render();
-  assert.match(text(actions.tree), /Approval status unknown\. Refresh before continuing\./);
-
-  let resolveApprove;
-  handler = () => new Promise((resolve) => { resolveApprove = resolve; });
-  const firstApprove = actions.findAll('button').find((button) => text(button) === 'Approve this revision');
-  const pendingApprove = firstApprove.props.onClick();
-  actions.render();
-  await actions.findAll('button').find((button) => text(button) === 'Approve this revision').props.onClick();
-  resolveApprove({ status: 200, ok: true });
-  await pendingApprove;
-  actions.render();
-
-  tenantRuntime.cogniInstance = null;
-  actions.render();
-  await actions.findAll('button').find((button) => text(button) === 'Approve this revision').props.onClick();
-  tenantRuntime.cogniInstance = cogni;
-  actions.render();
+  assert.deepEqual(actions.findAll('button').map(button => text(button)), ['file.txt · row-1']);
+  assert.match(text(actions.tree), /push · pending_approval/);
 
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;

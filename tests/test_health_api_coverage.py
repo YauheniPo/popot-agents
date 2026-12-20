@@ -137,7 +137,7 @@ def health_api(tmp_path, monkeypatch):
                       Request=object, BackgroundTasks=object)
     encoders = _module('fastapi.encoders', jsonable_encoder=lambda value: value)
     responses = _module('fastapi.responses', JSONResponse=JSONResponse)
-    metrics = SimpleNamespace(add=Mock(), channel=Mock(), turn=Mock())
+    metrics = SimpleNamespace(add=Mock(), channel=Mock(), candidates=Mock(), turn=Mock())
     session = _module('session_api', _local_dashboard=Mock(return_value=True), metrics=metrics)
     index_weights = _module('index_weights', index_factors=AsyncMock(return_value=['adjusted']))
     stubs.update({
@@ -589,6 +589,7 @@ def test_health_api_recall_route_hybrid(health_api, monkeypatch):
         if sources is not None:
             sources['doc-1'] = {'text': 'Привет', 'raw': {'external_metadata': {
                 'popot_memory': {'record': {'trust': 'ok'}}}}}
+        return {'counts': {'archived': 2}}
     module.scan_dataset = fake_scan
     hits = [{'dataset_id': 'ds-id', 'text': 'keep'},
             {'dataset_id': 'other', 'status': 'memory_warming_up'},
@@ -601,9 +602,10 @@ def test_health_api_recall_route_hybrid(health_api, monkeypatch):
 
     async def fake_retrieve(mode, limit, chunks, graph, allowed, **kwargs):
         seen.update(mode=mode, limit=limit, kwargs=kwargs)
-        chunk_hits = await chunks()
-        lex_hits = await kwargs['lexical']()
-        await graph()
+        assert kwargs['held'] == 2
+        chunk_hits = await chunks(limit)
+        lex_hits = await kwargs['lexical'](limit)
+        await graph(limit)
         allowed(chunk_hits + lex_hits)
         seen['rerank'] = await kwargs['rerank'](['a']) if kwargs.get('rerank') else None
         seen['adjust'] = await kwargs['adjust'](['a']) if kwargs.get('adjust') else None
@@ -617,6 +619,7 @@ def test_health_api_recall_route_hybrid(health_api, monkeypatch):
     assert seen['adjust'] == ['adjusted']
     assert module.context_factor.call_count == 1
     assert deps.metrics.channel.called
+    deps.metrics.candidates.assert_called_once_with(4, 2)
     assert module.graph_sources.called
     assert module.store.weights.call_args.args == ('owner', 'ds-id')
 
