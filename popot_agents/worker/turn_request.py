@@ -4,6 +4,7 @@ import json
 import shutil
 import time
 from copy import deepcopy
+from datetime import datetime, timezone
 from urllib import request
 
 from popot_agents import progress
@@ -115,6 +116,9 @@ def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     selected_schemas = []
     for schema in session.schemas:
         name = schema['function']['name']
+        if name == 'utc_time' and session.run_context is not None and 'bash' in session.allowed:
+            # The request-local scope supplies a fresh clock on every tool round.
+            continue
         if name in child_artifact_tools:
             catalog = session.child_results.artifact_catalog(include_dependencies=name == 'read_child_artifact')
             if not catalog:
@@ -189,10 +193,11 @@ def recall(session):
 
 def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
-    # Keep Pi exchanges intact on the verified 1M-token route. Bound the
-    # serialized transcript too, since every request crosses the AX bridge.
+    # Managed workflows can recover older exchanges from the workspace. Keep
+    # the larger DeepSeek window for standalone chats and roles without archive access.
     direct_ollama = session.upstream_host == 'ollama.com'
-    wide_context = direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
+    wide_context = (direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
+                    and (session.run_context is None or 'read_tool_output' not in session.allowed))
     history_budget = 512_000 if wide_context else HISTORY_BUDGET_CHARS
     changed = 0
     if not wide_context:
@@ -252,6 +257,9 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
     if session.run_context is not None:
         scope = {key: session.run_context.get(key, []) for key in ('authorization', 'assignments')}
         scope['user_updates'] = list(session.user_updates.values())
+        if not final and 'bash' in session.allowed and 'utc_time' in session.allowed:
+            scope['utc_now'] = datetime.now(timezone.utc).isoformat()
+            scope['tool_seconds_remaining'] = int(session.tool_seconds())
         if session.run_context.get('user_answers'):
             scope['user_answers'] = session.run_context['user_answers']
         if round_number == 1 and session.run_context.get('approved_publications'):

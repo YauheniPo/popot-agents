@@ -1101,6 +1101,54 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertTrue(all(body.get('tool_choice') != 'none' for body in bodies))
         self.assertEqual(state['outcome']['status'], 'completed')
 
+    def test_managed_shell_rounds_supply_a_fresh_clock_without_a_separate_time_call(self):
+        from datetime import datetime
+        from tests.test_harness_loops import tool_call
+
+        clock = [0]
+        def inspect():
+            clock[0] += 15
+            return {'tool_calls': [tool_call('status', 'bash', {'command': 'git status'})]}
+
+        with patch('popot_agents.tools.execute_tool', return_value='exit_code=0\nclean'):
+            _, state, bodies = self.run_sequence([inspect, self.result()], clock=clock,
+                role={'tools': ['bash', 'utc_time']}, run_context={'run_id': 'managed'})
+        remaining = []
+        for body in bodies:
+            names = [tool['function']['name'] for tool in body['tools']]
+            self.assertIn('bash', names)
+            self.assertNotIn('utc_time', names)
+            scopes = [m['content'] for m in body['messages'] if '"utc_now"' in (m.get('content') or '')]
+            self.assertEqual(len(scopes), 1)
+            scope = json.loads(scopes[0].splitlines()[1])
+            self.assertIsNotNone(datetime.fromisoformat(scope['utc_now']).tzinfo)
+            remaining.append(scope['tool_seconds_remaining'])
+        self.assertEqual(remaining[0] - remaining[1], 15)
+        self.assertNotIn('utc_now', json.dumps(state['messages']))
+
+    def test_unchanged_ci_polls_across_clock_reads_warn_but_still_fetch_the_new_status(self):
+        from tests.test_harness_loops import tool_call
+
+        name = 'mcp__github__pull_request_read'
+        schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
+            'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
+        args = {'owner': 'team', 'repo': 'project', 'pullNumber': 74, 'method': 'get_check_runs'}
+        replies = []
+        for i in range(5):
+            replies.append({'tool_calls': [tool_call(f'ci-{i}', name, args)]})
+            if i < 3:
+                replies.append({'tool_calls': [tool_call(f'clock-{i}', 'utc_time', {})]})
+        pending = '{"status":"in_progress"}'
+        done = '{"status":"completed","conclusion":"success"}'
+        with patch.object(mcp_client, 'discover_tools', return_value={name: schema}), \
+                patch.object(mcp_client, 'call_tool', side_effect=[pending] * 4 + [done]):
+            _, _, bodies = self.run_sequence([*replies, self.result()],
+                role={'tools': ['utc_time'], 'mcpServers': {'github': {}}})
+        warnings = [i for i, body in enumerate(bodies) if 'Recent inspections' in str(body['messages'])]
+        self.assertEqual(warnings, [7])
+        self.assertIn('backoff', bodies[7]['messages'][-1]['content'])
+        self.assertEqual(bodies[-1]['messages'][-1]['content'], done)
+
     def test_alternating_pr_and_git_head_reads_warn_on_the_same_revision(self):
         name = 'mcp__github__pull_request_read'
         schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {

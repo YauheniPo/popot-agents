@@ -44,19 +44,21 @@ from .sonar_report import capture_page
 from .verification import github_read_repository_correction
 
 _INSPECTION_TOOLS = {
-    'read_file', 'read_tool_output', 'read_child_artifact',
+    'read_file', 'read_tool_output', 'read_child_artifact', 'pr_readiness',
     'mcp__git__git_status', 'mcp__git__git_diff_unstaged',
     'mcp__github__get_commit', 'mcp__github__get_file_contents',
     'mcp__github__get_code_scanning_alert', 'mcp__github__list_code_scanning_alerts',
     'mcp__github__list_dependabot_alerts', 'mcp__github__list_secret_scanning_alerts',
     'mcp__sonarqube__search_security_hotspots', 'mcp__sonarqube__search_sonar_issues_in_projects',
+    'mcp__sonarqube__get_project_quality_gate_status',
 }
 
 
 def _observation_digest(name, arguments, output):
     """Compare visible output for guidance only. Never infer shell effects or skip calls."""
     if name not in _INSPECTION_TOOLS and name != 'bash' and not (
-            name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get'):
+            name == 'mcp__github__pull_request_read' and arguments.get('method') in (
+                'get', 'get_check_runs', 'get_comments', 'get_review_comments', 'get_reviews')):
         return None
     content = comparable_tool_output(name, output)
     if name != 'bash' or content.strip() in {'', 'exit_code=0'}:
@@ -335,6 +337,9 @@ class ToolBatch:
                 session.git_checks.bind_receipt(receipt, call.arguments)
             session.record_receipt(receipt)
         session.memory.observe(call.call_id, call.name, call.arguments, model_output)
+        if call.name == 'utc_time':
+            # Reading the clock neither advances nor repeats an inspection.
+            return model_output
         digest = _observation_digest(call.name, call.arguments, output)
         if digest is None:
             session.read_results.clear()

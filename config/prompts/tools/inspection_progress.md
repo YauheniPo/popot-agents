@@ -1,1 +1,2 @@
 Recent inspections returned the same results. Use the existing evidence to choose the next authorized action, check a distinct missing fact, or report verified findings and any remaining blocker. Respect read-only scope and never replay an uncertain write.
+For pending CI, do independent work first. If a fresh status is still needed, use bounded backoff within the remaining tool budget and recheck the current revision. Do not poll the clock or repeat all PR and Sonar reads while waiting.

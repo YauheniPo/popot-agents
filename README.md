@@ -508,14 +508,21 @@ receipts with verification specialists. Review focuses on source and findings;
 QA runs missing regression checks and verifies existing results against the
 exact revision, scope and working-tree state.
 
-For direct Ollama Cloud requests to DeepSeek V4.1 Flash, Pi keeps full tool
-results in a 512000-character history. Other routes use 160000 characters and
-compact older tool results using `model.context_tool_budget_chars` (96000)
-and `model.context_recent_tool_results` (6). The current memory allowance
-is added to both history budgets. When the history fills, AX archives whole
+Pi normally budgets 160000 characters for history, including managed DeepSeek
+workflows with access to `read_tool_output`. It compacts older tool results using
+`model.context_tool_budget_chars` (96000) and `model.context_recent_tool_results`
+(6). Direct DeepSeek V4.1 Flash on Ollama Cloud retains the 512000-character
+window for standalone chats and roles without archive access. AX adds the
+current memory block separately. When the history fills, AX archives whole
 exchanges under `.tool-results/` and aims to keep 75% of the budget. User and
 system messages and the newest exchange can exceed it. Use `read_tool_output`
 to recover archived details.
+
+For managed roles with both Bash and `utc_time`, each tool round supplies
+`utc_now` and `tool_seconds_remaining` in the task scope instead of advertising
+a clock call. Repeated unchanged PR and CI reads trigger guidance to back off.
+Each status request still reads the service.
+
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
