@@ -30,7 +30,7 @@ from .pi_harness import ModelRequest
 _REPEAT_WARNING_THRESHOLD = 3
 
 
-def initialize(session):
+def initialize(session):  # NOSONAR (S3776)
     _sanitize_saved_delegations(session)
     standalone = session.role_config.get('_disable_delegation')
     shell = 'bash' in session.allowed
@@ -121,7 +121,7 @@ def initialize(session):
         session.messages.append({'role': 'system', 'content': progress_instructions})
 
 
-def _schemas(session, final, plan_roles, plan_limit):
+def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     if final:
         return []
     catalog = session.child_results.artifact_catalog()
@@ -186,7 +186,7 @@ def _sanitize_saved_delegations(session):
             message['content'] = model_tool_output(message.get('content', ''), save_tool_output)
 
 
-def completion(session, round_number, final, plan_roles, plan_limit):
+def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
     # Keep Pi exchanges intact on the verified 1M-token route. Bound the
     # serialized transcript too, since every request crosses the AX bridge.

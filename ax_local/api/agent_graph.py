@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import chain
 
 from evals.metrics import _post
 
@@ -33,7 +34,7 @@ class Node:
                                   'subtitle': labels['session_id']}, sum(times.values())
         for reason, seconds in times.items():
             yield 'popot_agent_wait_seconds', {**labels, 'reason': reason}, seconds
-        for source in ([self.parent] if self.parent else []) + list(self.dependencies):
+        for source in chain(([self.parent] if self.parent else []), self.dependencies):
             relation = 'delegates' if source == self.parent else 'prerequisite'
             yield 'popot_agent_edge', {**labels, 'source': key + source, 'target': identifier,
                                       'id': identifier + '/' + source, 'mainstat': relation,
@@ -68,11 +69,13 @@ class AgentGraph:
     def finish(self, run):
         with self.lock:
             now = time.monotonic()
-            for sid, node in list(self.nodes.items()):
-                if node.labels['root_session_id'] == run.root_id:
-                    node.waits = node.times(now)
-                    node.reason = None
-                    self.finished.append(self.nodes.pop(sid))
+            stale = [sid for sid, node in self.nodes.items()
+                     if node.labels['root_session_id'] == run.root_id]
+            for sid in stale:
+                node = self.nodes.pop(sid)
+                node.waits = node.times(now)
+                node.reason = None
+                self.finished.append(node)
 
     def snapshot(self):
         with self.lock:

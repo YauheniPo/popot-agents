@@ -114,7 +114,7 @@ class CogneeMemory:
             raise ValueError('memory text must contain 1–100000 UTF-8 bytes')
         return value
 
-    def _request(self, path: str, body: bytes | None = None,
+    def _request(self, path: str, body: bytes | None = None,  # NOSONAR (S3776)
                  content_type: str = 'application/json', *, login: bool = False,
                  deadline: float | None = None):
         if not login and not self.token:

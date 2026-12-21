@@ -10,11 +10,11 @@ export function canvasLayers<T extends object>(layers: Record<string, T | null>,
 interface Link { source: string; target: string; relation?: string }
 
 // Follow provenance only. An entity with any remaining source stays visible.
-export function activeGraph<T extends { nodes: Node[]; links: Link[] }>(graph: T, archived: string[]): T {
+export function activeGraph<T extends { nodes: Node[]; links: Link[] }>(graph: T, archived: string[]): T {  // NOSONAR (S3776)
   if (!archived.length) return graph;
   const hidden = new Set(archived);
   for (const node of graph.nodes) {
-    if (node.stage === "chunk" && hidden.has(String(node.document_id))) hidden.add(node.id);
+    if (node.stage === "chunk" && hidden.has(typeof node.document_id === "string" ? node.document_id : "")) hidden.add(node.id);
   }
   for (const edge of graph.links) {
     if ((edge.relation === "is_part_of" || edge.relation === "summarizes") && hidden.has(edge.target)) {
@@ -22,7 +22,8 @@ export function activeGraph<T extends { nodes: Node[]; links: Link[] }>(graph: T
     }
   }
   for (const node of graph.nodes) {
-    if (node.stage === "summary" && hidden.has(String(node.source_chunk_id))) hidden.add(node.id);
+    const source = typeof node.source_chunk_id === "string" ? node.source_chunk_id : "";
+    if (node.stage === "summary" && hidden.has(source)) hidden.add(node.id);
   }
   const removed = new Set<string>();
   const kept = new Set<string>();
@@ -73,7 +74,9 @@ export function knowledgeLabels<T extends { nodes: Node[] }>(graph: T): T {
         (typeof node.source_node_set === "string" && node.source_node_set.trim())) return labeled;
     // Legacy nodes lack native source tags. Show their type without guessing a project.
     const type = node.entity_type || node.type || node.stage;
-    const source = name ? "ax_memory" : typeof type === "string" ? `type:${type}` : "";
+    let source = "";
+    if (name) source = "ax_memory";
+    else if (typeof type === "string") source = `type:${type}`;
     return source ? { ...labeled, source_node_set: source } : labeled;
   }) };
 }

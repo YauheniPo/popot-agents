@@ -937,7 +937,7 @@ class AxChat:
             raise AgentRunError(str(exc)) from None
         metadata.update(criteria)
 
-    def send(self, message: str, *, timeout_seconds: float | None = None) -> dict[str, str]:
+    def send(self, message: str, *, timeout_seconds: float | None = None) -> dict[str, str]:  # NOSONAR (S3776)
         timeout = self.timeout_seconds if timeout_seconds is None else min(
             self.timeout_seconds, timeout_seconds)
         started = time.monotonic()

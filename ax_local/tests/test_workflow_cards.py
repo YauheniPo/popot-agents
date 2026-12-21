@@ -94,7 +94,8 @@ def test_socket_cannot_send_arbitrary_messages_or_replay_pending_run(api, tmp_pa
                     break
                 time.sleep(.01)
             card = call()[1]
-            assert card['requestFailed'] and card['requestStatus'] == 409
+            assert card['requestFailed']
+            assert card['requestStatus'] == 409
             args = connect.return_value.request.call_args.args
             assert args[:2] == ('POST', '/messages')
             assert json.loads(args[2]) == {'sessionId': ROOT, 'resumeRunId': RUN}
@@ -114,7 +115,8 @@ def test_lost_continuation_response_is_unknown_and_never_replayed(api, tmp_path,
         connection.getresponse.return_value.read.side_effect = ConnectionResetError('private detail')
         cards._continue(ROOT, RUN)
         card = cards.dispatch(ROOT)[1]
-        assert card['requestFailed'] and card['requestStatus'] is None
+        assert card['requestFailed']
+        assert card['requestStatus'] is None
         assert 'private detail' not in str(card)
         connection.request.assert_called_once()
 
@@ -288,7 +290,8 @@ def test_dashboard_socket_is_read_only_even_without_timestamp(api, tmp_path, mon
     api.delegation.retained_children.return_value = set()
     with WorkflowCards('dashboard.sock', api, dashboard=True) as cards:
         status, card = cards.dispatch(CHILD, AT)
-        assert status == 200 and not {'pending', 'canContinue', 'requestFailed', 'questions'} & card.keys()
+        assert status == 200
+        assert not {'pending', 'canContinue', 'requestFailed', 'questions'} & card.keys()
         assert cards.dispatch(CHILD, AT, artifact=[CHILD, DIGEST])[1]['content'] == 'patch'
         assert cards.dispatch(ROOT)[0] == 403
         assert cards.dispatch('pending')[0] == 403

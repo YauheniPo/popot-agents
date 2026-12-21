@@ -193,7 +193,8 @@ def test_repeated_failed_suite_with_different_timings_cannot_renew_repair_budget
             'pr_repair': True, 'tool_evidence': [receipt], 'pr_observations': sorted(keys)})
         if i < 3:
             assert terminal is None
-    assert terminal and terminal['outcome']['reason'] == 'workflow_no_progress'
+    assert terminal
+    assert terminal['outcome']['reason'] == 'workflow_no_progress'
 
 
 def test_repeated_passing_suite_on_same_tree_does_not_renew_repair_budget():
@@ -224,7 +225,8 @@ def test_repeated_passing_suite_on_same_tree_does_not_renew_repair_budget():
             assert 'Avoid repeating the baseline' in prompt
             assert 'Add tests' in prompt
     assert len(commands) == 3
-    assert terminal and terminal['outcome']['reason'] == 'workflow_no_progress'
+    assert terminal
+    assert terminal['outcome']['reason'] == 'workflow_no_progress'
 
 
 def test_pr_progress_distinguishes_changed_results_and_unsummarized_commands():
