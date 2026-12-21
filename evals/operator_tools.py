@@ -18,8 +18,24 @@ if not __package__:
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
 from evals import exclusive, save
-from evals.runtime import (API, VERSION, annotate, build_report, evaluator_fingerprint,
-                          fetch_spans, project_id, render, timestamp)
+from evals.runtime import (API, VERSION, PhoenixConnectionError, RuntimeEvalError, annotate, build_report, evaluator_fingerprint,
+                          fetch_spans, metrics, project_id, render, sanitize_span, timestamp)
+
+
+def _operator_span(row):
+    # The evaluator hashes agent/tool inputs but never reads model prompt bodies.
+    span = sanitize_span(row)
+    attrs = span['attributes']
+    attrs.pop('popot.eval.input_sha256', None)
+    if span['span_kind'] == 'LLM':
+        for name in list(attrs):
+            if name.startswith('llm.input_messages'):
+                del attrs[name]
+        if 'input.value' in attrs:
+            value = attrs.pop('input.value')
+            body = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+            attrs['popot.eval.input_sha256'] = hashlib.sha256(body.encode()).hexdigest()
+    return span
 
 
 class BoundedAPI(API):
@@ -29,19 +45,29 @@ class BoundedAPI(API):
         self.max_spans, self.seen = max_spans, 0
         self.max_bytes, self.bytes_seen = max_bytes, 0
 
-    def call(self, path, *, params=None, payload=None):
+    def _request(self, path, params, payload, timeout):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('Runtime eval deadline exceeded; narrow the time window')
-        self.timeout_seconds = min(30, remaining)
-        page = super().call(path, params=params, payload=payload)
-        if payload is None:
-            self.seen += len(page['data']) if isinstance(page['data'], list) else 0
-            self.bytes_seen += len(json.dumps(page).encode())
-            if self.seen > self.max_spans:
-                raise ValueError('Runtime eval span limit exceeded; narrow the time window')
-            if self.bytes_seen > self.max_bytes:
-                raise ValueError('Runtime eval payload limit exceeded; narrow the time window')
+        self.timeout_seconds = min(timeout, remaining)
+        return super().call(path, params=params, payload=payload)
+
+    def call(self, path, *, params=None, payload=None):
+        if payload is not None:
+            return self._request(path, params, payload, 30)
+        try:
+            page = self._request(path, params, None, 15)
+        except (PhoenixConnectionError, TimeoutError):
+            # Resume the same GET without restarting pagination or replaying writes.
+            page = self._request(path, params, None, 30)
+        if path.endswith('/spans'):
+            page = {**page, 'data': [_operator_span(row) for row in page['data']]}
+            self.seen += len(page['data'])
+        self.bytes_seen += len(json.dumps(page, ensure_ascii=False).encode())
+        if self.seen > self.max_spans:
+            raise RuntimeEvalError('Runtime eval span limit exceeded; narrow the time window')
+        if self.bytes_seen > self.max_bytes:
+            raise RuntimeEvalError('Runtime eval payload limit exceeded; narrow the time window')
         return page
 
 
@@ -51,34 +77,37 @@ class RuntimeEvals:
 
     def directory(self, run_id):
         if not isinstance(run_id, str) or not re.fullmatch(r'[a-f0-9]{32}', run_id):
-            raise ValueError('run_id must be the ID returned by run_runtime_evals')
+            raise RuntimeEvalError('run_id must be the ID returned by run_runtime_evals')
         directory = (self.workspace / '.runtime-evals' / run_id).resolve()
         if not directory.is_relative_to(self.workspace):
-            raise ValueError('Eval directory must be inside the workspace')
+            raise RuntimeEvalError('Eval directory must be inside the workspace')
         return directory
 
     def run(self, hours=12, end=None, publish=True, project=None, baseline_run_id=None):
         if type(hours) not in (int, float) or not math.isfinite(hours) or not 0 < hours <= 168:
-            raise ValueError('hours must be between 0 and 168')
+            raise RuntimeEvalError('hours must be between 0 and 168')
         if type(publish) is not bool:
-            raise ValueError('publish must be boolean')
-        stop = timestamp(end) if end else datetime.now(timezone.utc)
+            raise RuntimeEvalError('publish must be boolean')
+        try:
+            stop = timestamp(end) if end else datetime.now(timezone.utc)
+        except ValueError as exc:
+            raise RuntimeEvalError('end must be an ISO timestamp with timezone') from exc
         start = stop - timedelta(hours=hours)
         key = os.environ.get('PHOENIX_API_KEY')
         if not key:
-            raise ValueError('PHOENIX_API_KEY is required in the role environment')
+            raise RuntimeEvalError('PHOENIX_API_KEY is required in the role environment')
         config = json.loads(Path(__file__).with_name('config.json').read_text())['x-tracing']
         if project is not None and (not isinstance(project, str) or not project or len(project) > 256):
-            raise ValueError('project must be a Phoenix project name or ID')
+            raise RuntimeEvalError('project must be a Phoenix project name or ID')
         baseline = None
         if baseline_run_id:
             baseline_path = self.directory(baseline_run_id) / 'report.json'
             if baseline_path.is_symlink():
-                raise ValueError('Baseline report symlinks are not supported')
+                raise RuntimeEvalError('Baseline report symlinks are not supported')
             baseline = json.loads(baseline_path.read_text())
         provenance = {'project': project or config['project'], 'endpoint': config['endpoint'],
                       'start_time': start.isoformat(), 'end_time': stop.isoformat(),
-                      'evaluator_sha256': evaluator_fingerprint(),
+                      'snapshot_mode': 'llm_input_sha256', 'evaluator_sha256': evaluator_fingerprint(),
                       'baseline_sha256': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest() if baseline else None}
         run_id = (hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()[:32]
                   if end else uuid.uuid4().hex)
@@ -102,6 +131,9 @@ class RuntimeEvals:
             (directory / 'snapshot.json').chmod(0o600)
         provenance['snapshot_sha256'] = hashlib.sha256((directory / 'snapshot.json').read_bytes()).hexdigest()
         report = build_report(spans, provenance, baseline=baseline)
+        # Match Phoenix's half-open start-time filter, including on snapshot reuse.
+        start, end = timestamp(provenance['start_time']), timestamp(provenance['end_time'])
+        report['summary']['window'] = metrics([s for s in spans if start <= timestamp(s['start_time']) < end])
         save(directory / 'report.json', report)
         summary = render(report)
         (directory / 'summary.md').write_text(summary)
@@ -113,14 +145,14 @@ class RuntimeEvals:
         # preserves the full report within the existing binary artifact budget.
         artifacts = (self.workspace / 'artifacts').resolve()
         if not artifacts.is_relative_to(self.workspace):
-            raise ValueError('Artifact directory must be inside the workspace')
+            raise RuntimeEvalError('Artifact directory must be inside the workspace')
         artifacts.mkdir(exist_ok=True)
         for name, data in {'runtime-evals-summary.md': summary.encode(),
                            'runtime-evals-report.json.gz': gzip.compress(
                                (directory / 'report.json').read_bytes(), mtime=0)}.items():
             target = artifacts / name
             if target.is_symlink():
-                raise ValueError('Artifact symlinks are not supported')
+                raise RuntimeEvalError('Artifact symlinks are not supported')
             target.write_bytes(data)
         if publish and not receipt['published']:
             # The role's own MEMBER key writes annotations. No admin fallback.
@@ -142,17 +174,32 @@ class RuntimeEvals:
                    'sessions', 'limitations', 'provenance', 'publication',
                    'workflows', 'cohorts', 'comparisons', 'trace_analysis'}
         if section not in allowed:
-            raise ValueError('Unknown report section')
+            raise RuntimeEvalError('Unknown report section')
         directory = self.directory(run_id)
         path = directory / ('publication.json' if section == 'publication' else 'report.json')
         if path.is_symlink():
-            raise ValueError('Report symlinks are not supported')
+            raise RuntimeEvalError('Report symlinks are not supported')
         report = json.loads(path.read_text())
         return report if section == 'publication' else report[section]
 
 
 def create_server():
     from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    def response(fn, *args):
+        try:
+            return json.dumps(fn(*args), ensure_ascii=False)
+        except RuntimeEvalError as exc:
+            raise ToolError(str(exc)) from exc
+        except TimeoutError as exc:
+            raise ToolError('Phoenix capture timed out. Narrow the window or continue other diagnostics.') from exc
+        except FileNotFoundError as exc:
+            raise ToolError('Eval report unavailable. Use an existing run_id in this workspace.') from exc
+        except RuntimeError as exc:
+            if re.fullmatch(r'Phoenix (HTTP [0-9]{3}|connection failed)', str(exc)):
+                raise ToolError(str(exc)) from exc
+            raise
 
     server = MCPServer('Popot Runtime Evals')
     runner = RuntimeEvals()
@@ -163,13 +210,14 @@ def create_server():
         """Run the versioned CODE evaluator on existing Phoenix spans using the role key.
 
         Captures a fixed window up to 7 days, at most 20000 spans, within 90 seconds.
-        Saves full private evidence and a report with workflows/cohorts/comparisons.
+        Saves a private snapshot with hashed LLM inputs and a report with workflows/cohorts/comparisons.
+        Use summary.window for the requested interval. Session totals include related spans outside it.
         project selects a Phoenix project; baseline_run_id compares a saved report.
         publish=true upserts harness.* and workflow.* annotations with the role key.
-        publish=false supports VIEWER analysis. This runs no agents/model judge.
+        Use publish=false for read-only diagnostics. This runs no agents/model judge.
         Reuse the returned run_id with read_eval_report for detailed analysis.
         """
-        return json.dumps(runner.run(hours, end, publish, project, baseline_run_id), ensure_ascii=False)
+        return response(runner.run, hours, end, publish, project, baseline_run_id)
 
     @server.tool()
     def read_eval_report(run_id: str, section: Literal[
@@ -181,7 +229,7 @@ def create_server():
         Start with audit and limitations; use by_role/by_model/by_tool/sessions
         for breakdowns and publication to inspect the confirmed write receipt.
         """
-        return json.dumps(runner.read(run_id, section), ensure_ascii=False)
+        return response(runner.read, run_id, section)
 
     return server
 

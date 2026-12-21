@@ -48,6 +48,7 @@
       ]
     },
     "evals": {
+      "optional": true,
       "command": [
         "python",
         "/app/evals/operator_tools.py"

@@ -24,6 +24,7 @@
 !evals/
 !evals/__init__.py
 !evals/runtime.py
+!evals/metrics.py
 !evals/trace_analysis.py
 !evals/rating_policy.py
 !evals/rating-policy.json

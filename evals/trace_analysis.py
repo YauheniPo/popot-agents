@@ -248,6 +248,16 @@ def _metrics(spans, observation):
     return result
 
 
+def _complete_payloads(span, provenance):
+    attrs = attributes(span)
+    if attrs.get('popot.input.truncated') or attrs.get('popot.output.truncated') or 'output.value' not in attrs:
+        return False
+    if 'input.value' in attrs:
+        return True
+    return (span['span_kind'] == 'LLM' and provenance.get('snapshot_mode') == 'llm_input_sha256'
+            and bool(re.fullmatch(r'[0-9a-f]{64}', str(attrs.get('popot.eval.input_sha256')))))
+
+
 def _workflow(key, spans, provenance, rules):
     observation = _observations(spans)
     measured = _metrics(spans, observation)
@@ -293,9 +303,8 @@ def _workflow(key, spans, provenance, rules):
         task = next(iter(stable['baseline.task_sha256']))
         config = {'controlled_environment_sha256': [next(iter(stable['baseline.environment_sha256']))]}
         parameters = [next(iter(stable['baseline.parameters_sha256']))]
-    complete_payloads = all(not attributes(s).get('popot.' + side + '.truncated') and side + '.value' in attributes(s)
-                            for s in spans if s['span_kind'] in {'LLM', 'TOOL'}
-                            and attributes(s).get('popot.phase') != 'mcp_discovery' for side in ('input', 'output'))
+    complete_payloads = all(_complete_payloads(s, provenance) for s in spans
+                            if s['span_kind'] in {'LLM', 'TOOL'} and attributes(s).get('popot.phase') != 'mcp_discovery')
     row = {'id': digest(key)[:16], 'root_session_id': next((attributes(s).get('popot.root_session_id') for s in spans
                  if attributes(s).get('popot.root_session_id')), None),
            'run_id': key[1] if key[0] != 'trace' else None,

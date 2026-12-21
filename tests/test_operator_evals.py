@@ -1,4 +1,5 @@
 """The operator runs the versioned evaluator using its own read-only credential."""
+import asyncio
 import gzip
 import json
 from pathlib import Path
@@ -20,6 +21,15 @@ def observation():
                            'popot.agent_session_id': 'root', 'popot.role': 'planner',
                            'llm.model_name': 'actual', 'llm.token_count.total': 10,
                            'input.value': 'private task'}, 'events': []}
+
+
+def phoenix_pages(rows):
+    def page(path, **kwargs):
+        if path.endswith('/traces'):
+            return {'data': [{'trace_id': s['context']['trace_id'], 'spans': [s['context']]}
+                             for s in rows], 'next_cursor': None}
+        return {'data': rows, 'next_cursor': None}
+    return page
 
 
 class OperatorEvalTests(unittest.TestCase):
@@ -44,7 +54,7 @@ class OperatorEvalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict('os.environ', {'PHOENIX_API_KEY': 'fixture-key'}), \
                 patch('evals.operator_tools.BoundedAPI') as api:
-            api.return_value.call.return_value = {'data': execution(), 'next_cursor': None}
+            api.return_value.call.side_effect = phoenix_pages(execution())
             runner = RuntimeEvals(tmp)
             result = runner.run(end='2026-11-12T11:00:00Z', publish=False)
             rows = runner.read(result['run_id'], 'workflows')
@@ -59,7 +69,7 @@ class OperatorEvalTests(unittest.TestCase):
                 patch.dict('os.environ', {'PHOENIX_API_KEY': 'viewer-value',
                                           'PHOENIX_ADMIN_SECRET': 'admin-value'}), \
                 patch('evals.operator_tools.BoundedAPI') as api_type:
-            api_type.return_value.call.return_value = {'data': [observation()], 'next_cursor': None}
+            api_type.return_value.call.side_effect = phoenix_pages([observation()])
             runner = RuntimeEvals(tmp)
             result = runner.run(hours=12, end='2026-11-12T11:00:00Z', publish=False)
             self.assertEqual(result['summary']['spans'], 1)
@@ -81,13 +91,35 @@ class OperatorEvalTests(unittest.TestCase):
             self.assertNotIn('viewer-value', json.dumps(exported))
             self.assertNotIn('admin-value', json.dumps(exported))
 
+    def test_operator_separates_requested_usage_from_session_history(self):
+        from evals.operator_tools import RuntimeEvals
+        inside, before, after = observation(), observation(), observation()
+        before['context']['span_id'] = '3' * 16
+        before['start_time'] = '2026-11-12T09:59:59Z'
+        after['context']['span_id'] = '4' * 16
+        after['start_time'] = '2026-11-12T11:00:00Z'
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict('os.environ', {'PHOENIX_API_KEY': 'fixture-key'}), \
+                patch('evals.operator_tools.BoundedAPI') as api:
+            api.return_value.call.side_effect = [
+                {'data': {'id': 'project'}}, {'data': [inside], 'next_cursor': None},
+                {'data': [{'trace_id': inside['context']['trace_id'],
+                           'spans': [s['context'] for s in (inside, before, after)]}], 'next_cursor': None},
+                {'data': [before, after], 'next_cursor': None}]
+            runner = RuntimeEvals(tmp)
+            result = runner.run(hours=1, end='2026-11-12T11:00:00Z', publish=False)
+            self.assertEqual(result['summary']['tokens'], 30)
+            self.assertEqual(result['summary']['window']['tokens'], 10)
+            self.assertEqual(result['summary']['window']['spans'], 1)
+            self.assertEqual(runner.read(result['run_id']), result['summary'])
+
     def test_publish_uses_the_same_role_key_and_returns_a_write_receipt(self):
         from evals.operator_tools import RuntimeEvals
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict('os.environ', {'PHOENIX_API_KEY': 'member-value'}), \
                 patch('evals.operator_tools.BoundedAPI') as api, \
                 patch('evals.operator_tools.annotate', return_value=9) as annotate:
-            api.return_value.call.return_value = {'data': [observation()], 'next_cursor': None}
+            api.return_value.call.side_effect = phoenix_pages([observation()])
             result = RuntimeEvals(tmp).run()
             self.assertTrue(result['published'])
             self.assertEqual(result['annotations'], 9)
@@ -110,7 +142,7 @@ class OperatorEvalTests(unittest.TestCase):
                 patch.dict('os.environ', {'PHOENIX_API_KEY': 'member-value'}), \
                 patch('evals.operator_tools.BoundedAPI') as api, \
                 patch('evals.operator_tools.annotate', side_effect=RuntimeError('Phoenix HTTP 503')):
-            api.return_value.call.return_value = {'data': [observation()], 'next_cursor': None}
+            api.return_value.call.side_effect = phoenix_pages([observation()])
             runner = RuntimeEvals(tmp)
             result = runner.run()
             self.assertFalse(result['published'])
@@ -124,7 +156,7 @@ class OperatorEvalTests(unittest.TestCase):
                 patch.dict('os.environ', {'PHOENIX_API_KEY': 'member-value'}), \
                 patch('evals.operator_tools.BoundedAPI') as api, \
                 patch('evals.operator_tools.annotate', return_value=9) as annotate:
-            api.return_value.call.return_value = {'data': [observation()], 'next_cursor': None}
+            api.return_value.call.side_effect = phoenix_pages([observation()])
             runner = RuntimeEvals(tmp)
             first = runner.run(end='2026-11-12T11:00:00Z')
             read_count = api.return_value.call.call_count
@@ -167,11 +199,72 @@ class OperatorEvalTests(unittest.TestCase):
                 api.call('/spans')
             underlying.assert_not_called()
 
+    def test_operator_retries_only_the_failed_get_once_within_its_deadline(self):
+        import io
+        from urllib.error import URLError
+        from evals.operator_tools import BoundedAPI
+        api = BoundedAPI('http://localhost:6006', 'viewer')
+        fault = URLError('connection interrupted')
+        good = io.BytesIO(b'{"data":[],"next_cursor":null}')
+        with patch.object(api.opener, 'open', side_effect=[fault, good]) as request:
+            page = api.call('/spans', params={'cursor': 'continue'})
+            self.assertEqual(page['data'], [])
+            first, retry = request.call_args_list
+            self.assertEqual(first.args[0].full_url, retry.args[0].full_url)
+        with patch.object(api.opener, 'open', side_effect=fault) as request:
+            with self.assertRaisesRegex(RuntimeError, 'Phoenix connection failed'):
+                api.call('/spans')
+            self.assertEqual(request.call_count, 2)
+            request.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, 'Phoenix connection failed'):
+                api.call('/span_annotations', payload={'data': []})
+            request.assert_called_once()
+        with patch.object(api.opener, 'open', side_effect=fault) as request, \
+                patch('evals.operator_tools.time.monotonic', side_effect=[api.deadline - 1, api.deadline]):
+            with self.assertRaisesRegex(TimeoutError, 'deadline'):
+                api.call('/spans')
+            request.assert_called_once()
+
+    def test_operator_retains_evidence_without_counting_llm_prompts_twice(self):
+        from evals.operator_tools import BoundedAPI
+        from evals.runtime import build_report
+        from tests.test_trace_analysis import execution
+        spans = execution()
+        llm = next(s for s in spans if s['span_kind'] == 'LLM')
+        llm['attributes']['input.value'] = 'private' * 30000
+        llm['attributes']['llm.input_messages.0.message.content'] = llm['attributes']['input.value']
+        api = BoundedAPI('http://localhost:6006', 'viewer', max_bytes=16000)
+        with patch('evals.runtime.API.call', return_value={'data': spans, 'next_cursor': None}):
+            captured = api.call('/v1/projects/test/spans')['data']
+        self.assertNotIn('private', json.dumps(captured))
+        provenance = {'snapshot_mode': 'llm_input_sha256'}
+        self.assertEqual(build_report(captured, provenance)['workflows'], build_report(spans, {})['workflows'])
+        self.assertFalse(build_report(captured, {})['workflows'][0]['telemetry_complete'])
+        captured[-1]['attributes']['popot.input.truncated'] = True
+        self.assertFalse(build_report(captured, provenance)['workflows'][0]['telemetry_complete'])
+        self.assertEqual(api.seen, len(spans))
+        self.assertLess(api.bytes_seen, api.max_bytes)
+
+    def test_mcp_explains_capture_limit_and_hides_unexpected_exception_details(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+        from evals.operator_tools import create_server, BoundedAPI
+        server = create_server()
+        api = BoundedAPI('http://localhost:6006', 'viewer', max_bytes=1)
+        with patch('evals.runtime.API.call', return_value={'data': [observation()]}), \
+                patch('evals.operator_tools.RuntimeEvals.run', side_effect=lambda *a: api.call('/spans')):
+            with self.assertRaisesRegex(ToolError, 'payload limit.*narrow'):
+                asyncio.run(server.call_tool('run_runtime_evals', {'hours': 24, 'publish': False}))
+        with patch('evals.operator_tools.RuntimeEvals.run', side_effect=RuntimeError('sensitive')):
+            with self.assertRaises(ToolError) as caught:
+                asyncio.run(server.call_tool('run_runtime_evals', {'publish': False}))
+            self.assertNotIn('sensitive', str(caught.exception))
+
     def test_only_operator_loads_eval_tools_and_runbook_is_in_effective_prompt(self):
         from popot_agents.skills import prepare_role_config
         roles = {p.stem: json.loads(p.read_text()) for p in (ROOT / 'config/roles').glob('*.json')}
         operator = roles['project_operator']
         self.assertEqual(operator['mcpServers']['evals'], {
+            'optional': True,
             'command': ['python', '/app/evals/operator_tools.py'],
             'tools': ['run_runtime_evals', 'read_eval_report']})
         self.assertEqual({name for name, role in roles.items() if 'evals' in role.get('mcpServers', {})},
@@ -180,7 +273,8 @@ class OperatorEvalTests(unittest.TestCase):
         self.assertNotIn('bash', operator['tools'])
         prepared = prepare_role_config(operator)
         for text in ('run_runtime_evals', 'read_eval_report', 'functional_success',
-                     'cases.json', 'VIEWER', '64', 'PHOENIX_API_KEY'):
+                     'cases.json', 'VIEWER', '64', 'PHOENIX_API_KEY', 'publish=false',
+                     'uncovered period', 'continue independent diagnostics'):
             self.assertIn(text, prepared['instructions'])
 
     def test_operator_can_locate_dashboards_and_query_comparable_metric_evidence(self):
@@ -212,7 +306,7 @@ class OperatorEvalTests(unittest.TestCase):
     def test_worker_packages_evaluator_and_local_mcp_entrypoint(self):
         dockerfile = (ROOT / 'ax_local/docker/worker.Dockerfile').read_text()
         ignored = (ROOT / 'ax_local/docker/worker.Dockerfile.dockerignore').read_text()
-        for path in ('evals/__init__.py', 'evals/runtime.py', 'evals/operator_tools.py', 'evals/config.json'):
+        for path in ('evals/__init__.py', 'evals/runtime.py', 'evals/metrics.py', 'evals/operator_tools.py', 'evals/config.json'):
             self.assertIn(path, dockerfile)
             self.assertIn('!' + path, ignored)
 

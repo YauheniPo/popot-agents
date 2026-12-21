@@ -173,14 +173,53 @@ class RuntimeEvalTests(unittest.TestCase):
         api = Mock()
         child, root = span('TOOL', 'child'), span('AGENT', 'root')
         child['parent_id'] = 'root'
-        api.call.side_effect = [{'data': [child], 'next_cursor': None},
-                                {'data': [root, child], 'next_cursor': None}]
+        api.call.side_effect = [
+            {'data': [child], 'next_cursor': None},
+            {'data': [{'trace_id': 'trace', 'spans': [{'span_id': 'child'}]}], 'next_cursor': 'more'},
+            {'data': [{'trace_id': 'earlier', 'spans': [{'span_id': 'root'}]}], 'next_cursor': None},
+            {'data': [root], 'next_cursor': None}]
         rows = fetch_spans(api, 'project', 'start', 'end', complete=True)
         self.assertEqual({s['context']['span_id'] for s in rows}, {'child', 'root'})
-        expanded = api.call.call_args.kwargs['params']
-        self.assertNotIn('start_time', expanded)
-        self.assertNotIn('end_time', expanded)
-        self.assertEqual(expanded['attribute'], 'popot.root_session_id:"root"')
+        _, index, continuation, expanded = api.call.call_args_list
+        self.assertTrue(index.args[0].endswith('/traces'))
+        self.assertEqual(index.kwargs['params']['session_identifier'], ['root'])
+        self.assertEqual(continuation.kwargs['params']['cursor'], 'more')
+        self.assertEqual(expanded.kwargs['params']['span_id'], ['root'])
+
+    def test_large_page_retries_at_the_same_cursor_without_losing_spans(self):
+        from evals.runtime import fetch_spans, PhoenixPageTooLarge
+        api = Mock()
+        api.call.side_effect = [
+            {'data': [span()], 'next_cursor': 'next'}, PhoenixPageTooLarge(),
+            {'data': [span(sid='2')], 'next_cursor': None}]
+        self.assertEqual(len(fetch_spans(api, 'project', 'start', 'end')), 2)
+        _, failed, retry = [c.kwargs['params'] for c in api.call.call_args_list]
+        self.assertEqual(failed['cursor'], retry['cursor'])
+        self.assertLess(retry['limit'], failed['limit'])
+
+    def test_incomplete_indexed_session_is_not_reported_as_success(self):
+        from evals.runtime import fetch_spans
+        api = Mock()
+        api.call.side_effect = [
+            {'data': [span()], 'next_cursor': None},
+            {'data': [{'trace_id': 'trace', 'spans': [{'span_id': 'missing'}]}], 'next_cursor': None},
+            {'data': [], 'next_cursor': None}]
+        with self.assertRaisesRegex(ValueError, 'session changed'):
+            fetch_spans(api, 'project', 'start', 'end', complete=True)
+
+    def test_legacy_trace_expands_before_and_after_without_reloading_the_window(self):
+        from evals.runtime import fetch_spans
+        api = Mock()
+        legacy = span()
+        legacy['attributes'] = {}
+        api.call.side_effect = [{'data': [row], 'next_cursor': None}
+                                for row in (legacy, span(sid='before'), span(sid='after'))]
+        rows = fetch_spans(api, 'project', 'start', 'end', complete=True)
+        self.assertEqual({row['context']['span_id'] for row in rows}, {'1', 'before', 'after'})
+        _, before, after = [call.kwargs['params'] for call in api.call.call_args_list]
+        self.assertEqual(before['trace_id'], ['trace'])
+        self.assertEqual(before['end_time'], 'start')
+        self.assertEqual(after['start_time'], 'end')
 
     def test_report_and_annotations_include_verifiable_workflow_evidence(self):
         from evals.runtime import annotate, build_report
