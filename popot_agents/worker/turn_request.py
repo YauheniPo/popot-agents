@@ -13,7 +13,7 @@ from popot_agents.prompts import PROMPTS_ROOT, render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import command_env, read_repository_context, save_tool_output
 
-from . import child_tasks, model_transport
+from . import child_tasks, model_transport, operator_progress
 from .context import (
     HISTORY_BUDGET_CHARS,
     compact_history,
@@ -247,9 +247,9 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
                                     observations=recent_observations(session.tool_evidence),
                                     budget_chars=RUNTIME['model']['context_tool_budget_chars'] // 3),
                 ensure_ascii=False)}]
-    if session.eval_summary:
+    if session.eval_summary or session.operator_progress:
         request_messages.append({'role': 'user', 'content':
-            render_prompt('reporting/runtime_evals', observations='\n'.join(session.eval_summary))})
+            render_prompt('reporting/runtime_evals', observations=operator_progress.brief(session))})
     if {'read_file', 'bash'} & set(session.allowed):
         if not session.repository_context and (guidance_timeout := session.guidance_seconds()) > 0:
             session.repository_context = read_repository_context(timeout_seconds=guidance_timeout,

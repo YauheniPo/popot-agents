@@ -55,6 +55,7 @@ class WorkflowCheckpoint(TypedDict, total=False):
     auto_pr_checkout: bool
     sonar_report: dict
     eval_summary: list[str]
+    operator_progress: dict
     pending_git_checks: list[str]
     last_passed_suite: str
     await_tasks: dict

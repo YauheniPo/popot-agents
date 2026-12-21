@@ -221,11 +221,12 @@ def _metrics(spans, observation):
 
     llm = [s for s in spans if s['span_kind'] == 'LLM']
     tools = [s for s in spans if s['span_kind'] == 'TOOL' and attributes(s).get('popot.phase') != 'mcp_discovery']
+    failed_tools = Counter(attributes(s).get('tool.name') or s['name'] for s in tools if s.get('status_code') == 'ERROR')
     timed = [s for s in spans if duration(s) is not None]
     result = {'latency_seconds': (max(timestamp(s['end_time']) for s in timed) -
                                  min(timestamp(s['start_time']) for s in timed)).total_seconds() if timed else None,
               'llm_requests': len(llm), 'tool_calls': len(tools),
-              'tool_errors': sum(s.get('status_code') == 'ERROR' for s in tools),
+              'tool_errors': sum(failed_tools.values()), 'tool_errors_by_name': dict(failed_tools),
               'request_errors': sum(s.get('status_code') == 'ERROR' for s in llm),
               'format_errors': observation['format_errors']}
     for source, target in [('total', 'total_tokens'), ('prompt', 'prompt_tokens'), ('completion', 'completion_tokens')]:

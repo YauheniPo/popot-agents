@@ -246,7 +246,7 @@ def test_turn_result_checkpoint_history_limit():
         role_config={}, messages=[], child_results=SimpleNamespace(snapshot=Mock(return_value={})),
         child_recoveries={}, handoff_recoveries=set(), tool_evidence=[],
         included_intervention_ids=set(), delivered_intervention_ids=set(), user_updates={},
-        requirements=None, published_pr=None, auto_checkout=False, sonar_report={}, eval_summary=[],
+        requirements=None, published_pr=None, auto_checkout=False, sonar_report={}, eval_summary=[], operator_progress={},
         run_id=None, requested_wait=None, review_progress=None, state={},
         memory=SimpleNamespace(scope_changed=False))
     with patch.dict(turn_result.RUNTIME['limits'], {'history_bytes': 10}):

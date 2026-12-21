@@ -33,6 +33,124 @@ def phoenix_pages(rows):
 
 
 class OperatorEvalTests(unittest.TestCase):
+    def test_operator_retries_failed_reads_and_fetches_live_phoenix_data_each_time(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        from popot_agents.worker.mcp_client import MCPToolError
+        data = {'run_id': 'a' * 32, 'summary': build_report(execution(), {})['summary']}
+        args = {'run_id': data['run_id'], 'section': 'by_kind'}
+        query = {'query': 'query { __typename }'}
+        calls = [{'tool_calls': [tool_call(str(i), 'mcp__evals__read_eval_report', args)]} for i in range(3)]
+        calls += [{'tool_calls': [tool_call(str(i), 'mcp__phoenix__executeGraphqlQuery', query)]} for i in (3, 4)]
+        actual = []
+        self.operator_turn(data, calls, [MCPToolError('read failed'), '{"LLM":{}}', 'old', 'fresh'], actual=actual)
+        self.assertEqual(actual, [{'publish': False}, args, args, query, query])
+
+    def test_operator_selects_the_right_rankings_when_switching_back_to_a_large_summary(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        first = build_report(execution(tokens=15411903), {})['summary']
+        first['extra'] = 'x' * 48000
+        second = build_report(execution(tokens=17915693), {})['summary']
+        data = {'run_id': 'a' * 32, 'summary': first}
+        calls = [{'tool_calls': [tool_call(key, 'mcp__evals__read_eval_report', {'run_id': key * 32})]}
+                 for key in ('b', 'a')]
+        actual = []
+        answer, _, _ = self.operator_turn(data, calls, [json.dumps(second)], actual=actual)
+        self.assertIn('15411903', answer)
+        self.assertNotIn('17915693', answer)
+        self.assertEqual(len(actual), 2)
+
+    def test_operator_sees_the_failing_tools_without_rereading_the_workflow(self):
+        from evals.runtime import build_report
+        from tests.test_trace_analysis import execution
+        from tests.test_runtime_evals import span
+        spans = execution()
+        for i, name in enumerate(['bash'] * 5 + ['mcp__evals__run_runtime_evals'] * 4):
+            tool = span('TOOL', f'failure-{i}', **{'tool.name': name, 'input.value': 'private command'})
+            tool['context']['trace_id'] = 'trace-a'
+            tool.update(parent_id=spans[1]['context']['span_id'], status_code='ERROR')
+            spans.append(tool)
+        summary = build_report(spans, {})['summary']
+        answer, _, _ = self.operator_turn({'run_id': 'a' * 32, 'summary': summary})
+        self.assertIn('`bash` × 5', answer)
+        self.assertIn('`mcp__evals__run_runtime_evals` × 4', answer)
+        self.assertNotIn('private command', answer)
+
+    def test_operator_retains_prior_analysis_and_pending_work_after_compaction_only_in_same_workflow(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        data = {'run_id': 'a' * 32, 'summary': build_report(execution(), {})['summary']}
+        args = {'run_id': data['run_id'], 'section': 'limitations'}
+        read = {'tool_calls': [tool_call('read', 'mcp__evals__read_eval_report', args)]}
+        _, state, _ = self.operator_turn(data, [read], ['["Scope checked"]'], status='partial',
+            answer='Reviewed the historic incidents', remaining=['Check only the missing exit code'])
+        calls = [{'tool_calls': [tool_call(str(i), 'mcp__phoenix__executeGraphqlQuery',
+                                           {'query': str(i) + 'q' * 18000})]} for i in range(10)]
+        for run in ('other', 'diagnostics'):
+            _, _, requests = self.operator_turn(None, calls, ['x' * 32000] * len(calls),
+                                                state=dict(state), run_id=run)
+            for request in requests[-2:]:
+                sent = json.dumps(request['messages'])
+                for detail in ('Reviewed the historic incidents', 'Check only the missing exit code',
+                               'saved_sections', data['run_id']):
+                    self.assertEqual(detail in sent, run == 'diagnostics', detail)
+                if run == 'diagnostics':
+                    self.assertIn('limitations', sent.split('saved_sections')[-1])
+
+    def test_operator_reuses_the_original_large_section_after_resume_and_refreshes_missing_files(self):
+        from popot_agents import tools
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        data = {'run_id': 'a' * 32, 'summary': build_report(execution(), {})['summary']}
+        args = {'run_id': data['run_id'], 'section': 'workflows'}
+        read = {'tool_calls': [tool_call('read', 'mcp__evals__read_eval_report', args)]}
+        payload = json.dumps([{'details': 'x' * 56000, 'last': 'tail'}])
+        _, state, _ = self.operator_turn(data, [read], [payload], status='blocked')
+        archive, = (tools.WORKSPACE_ROOT / '.tool-results').glob('*.txt')
+        self.assertEqual(archive.read_text(), payload)
+        actual = []
+        _, _, requests = self.operator_turn(None, [read], [payload], state=dict(state), actual=actual)
+        self.assertEqual(actual, [])
+        self.assertIn(archive.name, json.dumps(requests[-1]['messages']))
+        archive.unlink()
+        self.operator_turn(None, [read], [payload], state=dict(state), actual=actual)
+        self.assertEqual(actual, [args])
+
+    def test_operator_reuses_included_sections_but_refreshes_publication_and_other_reports(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        data = build_report(execution(), {})
+        data['run_id'] = 'a' * 32
+        data['provenance']['project'] = 'original'
+        args = [{'run_id': data['run_id']}, *[{'run_id': data['run_id'], 'section': name}
+                for name in ('summary', 'audit', 'provenance', 'publication', 'publication')],
+                {'run_id': 'b' * 32, 'section': 'audit'}]
+        calls = [{'tool_calls': [tool_call(str(i), 'mcp__evals__read_eval_report', p)]} for i, p in enumerate(args)]
+        actual = []
+        _, _, requests = self.operator_turn(data, calls, ['{"published":false}', '{"published":true}',
+            '{"invalid_duration":7}'] + ['{}'] * 4, actual=actual)
+        self.assertEqual(actual, [{'publish': False}, *args[-3:]])
+        outputs = [m['content'] for req in requests[2:-1] for m in req['messages'] if m.get('tool_call_id') == '5']
+        self.assertTrue(any('true' in output for output in outputs))
+
+    def test_operator_reads_a_saved_section_only_once_per_report(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        data = {'run_id': 'a' * 32, 'summary': build_report(execution(), {})['summary']}
+        args = {'run_id': data['run_id'], 'section': 'audit'}
+        calls = [{'tool_calls': [tool_call(str(i), 'mcp__evals__read_eval_report', args)]} for i in range(2)]
+        _, _, requests = self.operator_turn(data, calls, ['{"invalid_duration":3}', '{"unexpected_refetch":true}'])
+        sent = json.dumps(requests[-1]['messages'])
+        self.assertIn('invalid_duration', sent)
+        self.assertNotIn('unexpected_refetch', sent)
+
     def test_operator_retains_latest_summary_only_for_the_resumed_workflow(self):
         from tests.test_agent_reliability import AgentReliabilityTests
         from tests.test_harness_loops import tool_call
@@ -98,7 +216,9 @@ class OperatorEvalTests(unittest.TestCase):
             self.assertIn('15411903', sent)
             self.assertIn(data['run_id'], sent)
 
-    def operator_turn(self, data, calls=(), pages=(), *, answer='Analysis done', status='completed'):
+    def operator_turn(self, data, calls=(), pages=(), *, answer='Analysis done', status='completed', actual=None,
+                      state=None, run_id='diagnostics', remaining=None):
+        from popot_agents.tools import preserve_tool_output
         from tests.test_agent_reliability import AgentReliabilityTests
         from tests.test_harness_loops import tool_call
         from popot_agents.worker import mcp_client
@@ -108,18 +228,23 @@ class OperatorEvalTests(unittest.TestCase):
         schemas = {key: {'server': key.split('__')[1], 'native_name': key.split('__')[2],
                    'schema': {'type': 'function', 'function': {'name': key, 'parameters': {'type': 'object'}}}}
                    for key in (name, 'mcp__evals__read_eval_report', 'mcp__phoenix__executeGraphqlQuery')}
-        results = iter([json.dumps(data), *pages])
+        replies = [start, *calls] if data is not None else list(calls)
+        results = iter([json.dumps(data), *pages] if data is not None else pages)
         def respond(config, native, params, *, timeout_seconds, on_result=None):
+            if actual is not None:
+                actual.append(params)
             output = next(results)
+            if isinstance(output, Exception):
+                raise output
             if on_result:
                 on_result(params, output)
-            return output
-        role = {'_ax_role': 'project_operator', 'tools': [], 'max_tool_rounds': 1 + len(calls),
+            return preserve_tool_output(output)
+        role = {'_ax_role': 'project_operator', 'tools': [], 'max_tool_rounds': len(replies),
                 'mcpServers': {'evals': {}, 'phoenix': {}}}
         with patch.object(mcp_client, 'discover_tools', return_value=schemas), \
                 patch.object(mcp_client, 'call_tool', side_effect=respond):
-            return helper.run_sequence([start, *calls, helper.result(status=status, answer=answer)], role=role,
-                                       run_context={'run_id': 'diagnostics'})
+            return helper.run_sequence([*replies, helper.result(status=status, answer=answer, remaining=remaining)], role=role,
+                                       run_context={'run_id': run_id}, state=state)
 
     def test_operator_reports_all_affected_counts_and_ranks_only_complete_prices(self):
         from evals.operator_tools import RuntimeEvals

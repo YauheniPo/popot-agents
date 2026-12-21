@@ -334,14 +334,19 @@ def workflow_rankings(workflows):
         for key, count in signals.items():
             if count:
                 values[key].append((row['id'], count))
-    return {name: {'count': len(entries),
-                   'top': [{'id': key, 'value': value} for key, value in
-                           sorted(entries, key=lambda pair: (-pair[1], pair[0]))[:3]]}
-            for name, entries in values.items()}
+    rankings = {name: {'count': len(entries),
+                       'top': [{'id': key, 'value': value} for key, value in
+                               sorted(entries, key=lambda pair: (-pair[1], pair[0]))[:3]]}
+                for name, entries in values.items()}
+    failures = {row['id']: row['metrics'].get('tool_errors_by_name', {}) for row in workflows}
+    for item in rankings.get('tool_errors', {}).get('top', []):
+        counts = failures[item['id']]
+        item['by_tool'] = dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:5])
+    return rankings
 
 
 def ranking_lines(summary):
-    """Render bounded, numeric evidence only. Never copy free text from traces."""
+    """Render bounded numbers and identifiers only. Never copy tool arguments or output."""
     rankings = summary['workflow_rankings']
     total, verified = int(summary['workflows']), int(summary['verified_workflows'])
     lines = [f'- С учётом истории сессий объективные проверки есть у {verified} из {total} workflow.']
@@ -363,6 +368,11 @@ def ranking_lines(summary):
             entry = f"`{item['id']}`"
             if key not in _WORKFLOW_FLAGS:
                 entry += f" — {item['value']}"
+            if key == 'tool_errors':
+                tools = [f'`{name}` × {count}' for name, count in item.get('by_tool', {}).items()
+                         if re.fullmatch('[a-zA-Z0-9_.-]{1,100}', name) and type(count) is int and count > 0]
+                if tools:
+                    entry += ' (' + ', '.join(tools[:5]) + ')'
             entries.append(entry)
         lines.append(f"- {label} ({int(group['count'])}/{total}) " + ', '.join(entries))
     return lines

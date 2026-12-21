@@ -58,7 +58,7 @@ You are {{role}}.
 | `workflow/scope` | `scope` — JSON исходных пользовательских требований, назначения роли и новых сообщений пользователя |
 | `reporting/result_contract`, `reporting/standalone` | `artifact_count_limit`, `artifact_byte_limit` (UTF-8-текст), `artifact_total_byte_limit` (все исходные байты) |
 | `reporting/final` | `result_contract` |
-| [reporting/runtime_evals](reporting/runtime_evals.md) | `observations` — ID отчёта, охват и лидеры по показателям последней сводки оператора |
+| [reporting/runtime_evals](reporting/runtime_evals.md) | `observations` — показатели, индекс разделов, задачи Holmes и непроверенные выводы прошлого хода оператора |
 | `reporting/repair` | `reason`, `result_contract` |
 | `memory/extract` | `max_memories` |
 | `harness2/improver` | `comparison` |

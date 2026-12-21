@@ -271,6 +271,8 @@ def _checkpoint(session, answer: str, outcome: AgentOutcome, *, network_pause=No
         checkpoint['sonar_report'] = session.sonar_report
     if session.eval_summary and status != 'completed':
         checkpoint['eval_summary'] = session.eval_summary
+    if session.operator_progress and status != 'completed':
+        checkpoint['operator_progress'] = session.operator_progress
     if session.run_id:
         checkpoint['run_id'] = session.run_id
         if status != 'completed':
@@ -537,6 +539,9 @@ def save_result(session, answer, status, reason, report=None):
     if claimed_completed and status != 'completed':
         answer = ('Completion is not verified (' + outcome['reason'] + ').\n' +
                   '\n'.join(outcome['remaining_work']))
+    if (status != 'completed' and session.role_config.get('_ax_role') == 'project_operator'
+            and report and report.get('answer')):
+        session.operator_progress['draft'] = report['answer'][:3200]
     if session.eval_summary and reason not in {'child_pending', 'user_input_required'}:
         answer = _check_eval_summary(session.eval_summary, answer)
     if session.state is not None:

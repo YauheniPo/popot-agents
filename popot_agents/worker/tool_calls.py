@@ -27,7 +27,7 @@ from popot_agents.work_evidence import (
     observe_tool_result,
 )
 
-from . import child_tasks, mcp_client, turn_result
+from . import child_tasks, mcp_client, operator_progress, turn_result
 from .child_tasks import _LOOP_REASONS, _ChildRecoveryDenied
 from .context import model_tool_output
 from .delegation_policy import check_publication_owner
@@ -65,23 +65,6 @@ def _observation_digest(name, arguments, output):
         # Keep distinct paths and silent commands separate even when their output matches.
         content = json.dumps([arguments, content], sort_keys=True)
     return hashlib.sha256((name + '\0' + content).encode()).digest()
-
-
-def _capture_eval_summary(session, arguments, raw):
-    from evals.runtime import ranking_lines
-
-    try:
-        data = json.loads(raw)
-        run_id = arguments.get('run_id') or data['run_id']
-        if not re.fullmatch('[a-f0-9]{32}', run_id):
-            raise ValueError('Invalid eval run ID')
-        lines = ranking_lines(data.get('summary', data))
-    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-        session.eval_summary = []
-        session.memory_warnings.append('Runtime eval ranking unavailable for the latest report.')
-        progress.trace_event('eval_summary_unavailable')
-        return
-    session.eval_summary = [f'Runtime evals `{run_id}`', *lines]
 
 
 def _local_read_batch(calls):
@@ -263,6 +246,8 @@ class ToolBatch:
                 raise ToolInputError("tool arguments must be an object")
             if rejected:
                 raise ToolInputError('Pi rejected the tool call before execution.')
+            if call.name == 'project_inspect' and session.role_config.get('_ax_role') == 'project_operator':
+                call.arguments = operator_progress.holmes_request(session, call.arguments)
             if self.plan:
                 self.plan.resolve(call.arguments)
                 function['arguments'] = json.dumps(call.arguments, ensure_ascii=False)
@@ -289,6 +274,8 @@ class ToolBatch:
                 session.check_cache.clear()
             if call.name in session.extra_tools:
                 output = child_tasks.invoke(session, call)
+                if call.name == 'project_inspect' and session.role_config.get('_ax_role') == 'project_operator':
+                    operator_progress.record_holmes(session, call.arguments, output)
             elif call.name in session.mcp_tools:
                 output = self.call_mcp(call)
             else:
@@ -412,12 +399,9 @@ class ToolBatch:
                     + self.round_mcp_errors[mcp_request])
             try:
                 def call_native(native, params):
-                    if (session.role_config.get('_ax_role') == 'project_operator' and
-                            (call.name == 'mcp__evals__run_runtime_evals' or
-                             call.name == 'mcp__evals__read_eval_report' and params.get('section', 'summary') == 'summary')):
-                        return mcp_client.call_tool(session.mcp_servers['evals'], native, params,
-                            timeout_seconds=session.tool_seconds(),
-                            on_result=lambda args, raw: _capture_eval_summary(session, args, raw))
+                    if (session.role_config.get('_ax_role') == 'project_operator'
+                            and call.name in {'mcp__evals__run_runtime_evals', 'mcp__evals__read_eval_report'}):
+                        return operator_progress.call(session, native, params)
                     if call.name == 'mcp__sonarqube__search_sonar_issues_in_projects':
                         return mcp_client.call_tool(session.mcp_servers[selected['server']], native, params,
                             timeout_seconds=session.tool_seconds(),
