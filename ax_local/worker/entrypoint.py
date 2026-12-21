@@ -68,7 +68,7 @@ def main() -> None:
         # their POSIX semaphores need no access from other unprivileged users.
         # Pin each directory rather than following a replacement or symlink.
         tool_user = os.getenv("POPOT_TOOLS_UID") == "10001"
-        for path in (WORKSPACE_PATH, "/dev/shm"):
+        for path in ("/workspace", "/dev/shm"):
             prepare_directory(path, tool_user=tool_user)
     prepare_socket(SOCKET_PATH)
     tools = make_tools()
