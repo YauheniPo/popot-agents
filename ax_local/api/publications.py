@@ -2,7 +2,9 @@
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from datetime import datetime, timezone
+from threading import Lock
 
 from popot_agents.progress import redact_text
 from popot_agents.worker.verification import (
@@ -13,6 +15,30 @@ from popot_agents.worker.verification import (
 
 REVIEW = {'pull_request_review_write', 'add_comment_to_pending_review'}
 BRANCH = {'push', 'create_pull_request', 'create_branch', 'create_or_update_file', 'merge'}
+
+
+# Keep source out of the durable ledger, model context and dashboard.
+_PATCHES: OrderedDict = OrderedDict()
+_PATCH_LOCK = Lock()
+
+
+def _patch_key(root, item):
+    return root, item.get('requestedRun'), item['id'], item.get('base'), item.get('requester')
+
+
+def pending_patch(root, item):
+    with _PATCH_LOCK:
+        return _PATCHES.get(_patch_key(root, item))
+
+
+def _cache_patch(root, item, patch):
+    key = _patch_key(root, item)
+    with _PATCH_LOCK:
+        _PATCHES.pop(key, None)
+        if patch:
+            _PATCHES[key] = patch
+            if len(_PATCHES) > 8:
+                _PATCHES.popitem(last=False)
 
 
 def _confirmed_chain(records, actor, run_id, repo, base, head, approval_revision):
@@ -127,6 +153,8 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
     if op.get('digest'):
         approval += ' ' + op['digest']
     result = {'id': key}
+    patch = body.get('patch')
+    patch = redact_text(patch) if isinstance(patch, str) and len(patch.encode()) <= 513 * 1024 else None
 
     def change(details):
         records = details.setdefault('publications', {})
@@ -163,6 +191,8 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
             item['base'] = base
         if item['state'] == 'pending_approval':
             item.update(requestedRun=meta['run_id'], requester=grant.session_id)
+            if op['action'] == 'push':
+                _cache_patch(grant.root_id, item, patch)
             preview = body.get('preview')
             if isinstance(preview, str) and preview:
                 item['preview'] = redact_text(preview[:3000])
@@ -176,7 +206,7 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
     return result
 
 
-def approve_publication(store, root, run_id, key):
+def approve_publication(store, root, run_id, key, *, base=None):
     """Approval uses the private local socket. Workers cannot call this path."""
     config = (store.get(root) or {}).get('roleConfig') or {}
     meta = config.get('_workflow') or {}
@@ -187,7 +217,10 @@ def approve_publication(store, root, run_id, key):
         item = details.get('publications', {}).get(key)
         if not item or item['state'] != 'pending_approval':
             raise ValueError('operation no longer pending')
+        if base is not None and item.get('base') != base:
+            raise ValueError('remote revision changed since preview')
         item.update(state='approved', updated=datetime.now(timezone.utc).isoformat())
+        _cache_patch(root, item, None)
 
     try:
         store.run_details(root, meta.get('publication_scope', run_id), change)

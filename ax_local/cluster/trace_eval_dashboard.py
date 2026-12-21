@@ -2,7 +2,7 @@
 from evals.metrics import DIAGNOSTIC_METRICS
 
 
-def dashboard():
+def dashboard(usage_warnings=None):
     datasource = {'type': 'prometheus', 'uid': 'popot-prometheus'}
     scope = 'analysis=~"${analysis}",model=~"${model}"'
     selected = scope + ',workflow=~"${workflow}"'
@@ -160,6 +160,28 @@ def dashboard():
          'policy_hash': 'Политика', 'evidence': 'Span IDs проверок', 'phoenix_url': 'Phoenix'},
         0, 53, h=9, overrides=[phoenix])
     technical['panels'] = [panels.pop()]
+
+    for i, (name, title, unit, key) in enumerate([
+            ('tokens_known', 'Известные токены', 'short', 'tokens'),
+            ('cost_usd_known', 'Известные расходы · USD', 'currencyUSD', 'usd'),
+            ('unknown_token_requests', 'Запросы без токенов', 'short', None),
+            ('unpriced_requests', 'Запросы без цены', 'short', None)]):
+        panel = stat(title, metric(name, selected), i * 6, 53, unit=unit,
+                     description='Снимок Phoenix по задаче и дочерним агентам. При пропусках сумма неполная.')
+        limit = (usage_warnings or {}).get(key) if key else 1
+        defaults = panel['fieldConfig']['defaults']
+        if key == 'usd':
+            defaults['decimals'] = 6
+        if limit is not None:
+            if type(limit) not in (int, float) or not 0 < limit < float('inf'):
+                raise ValueError(f'Invalid usage warning threshold for {key}')
+            defaults['color'] = {'mode': 'thresholds'}
+            defaults['thresholds'] = {'mode': 'absolute', 'steps': [
+                {'color': 'blue', 'value': None}, {'color': 'orange', 'value': limit}]}
+    table('Расход по ролям и моделям · известные значения', unique(
+        'last_over_time(popot_eval_trace_usage{' + selected + '}[$__range])'),
+        {'role': 'Роль', 'agent_model': 'Модель', 'metric': 'Показатель', 'Value': 'Значение'}, 0, 58,
+        overrides=[override('Значение', decimals=6)])
 
     variables = []
     for name, label, query, regex, multi in [

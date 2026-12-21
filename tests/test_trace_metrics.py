@@ -200,3 +200,33 @@ class TraceMetricsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_usage_dashboard_uses_reported_cost_and_flags_incomplete_usage():
+    from evals.trace_analysis import analyze
+    from evals.trace_metrics import publish
+    from ax_local.cluster.trace_eval_dashboard import dashboard
+
+    traces = execution()
+    traces[-1]['attributes'].update({'popot.role': 'backend_engineer', 'llm.cost.total': 0.125,
+                                     'baseline.gateway_attempts': 2})
+    for priced in (True, False):
+        if not priced:
+            del traces[-1]['attributes']['llm.cost.total']
+        result = analyze(traces, {'project': 'project'}, rules=RULES)
+        with patch('evals.trace_metrics._post') as post:
+            publish({**result, 'provenance': {'project': 'project'}, 'trace_analysis': result})
+        metrics = post.call_args.args[0]['resourceMetrics'][0]['scopeMetrics'][0]['metrics']
+        def values(name):
+            series = next(m for m in metrics if m['name'] == name)
+            return {next(a['value']['stringValue'] for a in p['attributes'] if a['key'] == 'metric'): p['asDouble']
+                    for p in series['gauge']['dataPoints']}
+        totals = values('popot.eval.trace_workflow')
+        assert totals.get('cost_usd_known') == (0.125 if priced else None)
+        assert totals['unpriced_requests'] == (1 if priced else 2)
+        assert totals['unknown_token_requests'] == 1
+        assert values('popot.eval.trace_usage')['tokens_known'] == 10
+        assert 'backend_engineer' in json.dumps(metrics)
+    panels = dashboard({'tokens': 25000, 'usd': 0.1})['panels']
+    assert 'popot_eval_trace_usage' in json.dumps(panels)
+    assert '"value": 0.1' in json.dumps(panels)

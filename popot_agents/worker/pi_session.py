@@ -808,8 +808,7 @@ class PiSession:
             try:
                 self.checkout = prepare_pr_checkout(self.requirements['repository'], self.requirements['pullRequest'],
                                                (self.run_context or {}).get('target_revision'), self.tool_seconds())
-                if checks := self.git_checks.describe(self.checkout['directory']):
-                    self.checkout['git_checks'] = checks
+                self.checkout.update(self.git_checks.inspect_checkout(self, self.checkout['directory']))
                 progress.trace_event('pr_checkout_ready', **self.checkout)
                 self.record_receipt(observe_tool_result('prepare_pr_checkout', {}, json.dumps(self.checkout), self.turn_id))
             except (ToolInputError, ToolExecutionError, OSError) as exc:

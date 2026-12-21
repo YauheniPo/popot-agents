@@ -1,5 +1,8 @@
 """Perform file operations as the workspace user, without model credentials."""
 
+import base64
+import gzip
+import io
 import json
 import os
 import re
@@ -196,6 +199,27 @@ def _finish_checkout(action, arguments):
     staged.rename(target)
 
 
+def _test_index(directory, content=None):
+    """Transfer bounded data as the workspace user, outside model-visible tool output."""
+    path = workspace_path(directory) / '.testmondata.ax'
+    limit = 32 * 1024 * 1024
+    if path.is_symlink():
+        raise ValueError('unsafe test index')
+    if content is None:
+        if path.is_file() and path.stat().st_size <= limit:
+            with path.open('rb') as source:
+                data = source.read(limit + 1)
+            if data.startswith(b'SQLite format 3\0') and len(data) <= limit:
+                sys.stdout.write(base64.b64encode(gzip.compress(data, compresslevel=1)).decode())
+        return
+    with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(content, validate=True))) as archive:
+        data = archive.read(limit + 1)
+    if len(data) > limit or not data.startswith(b'SQLite format 3\0'):
+        raise ValueError('invalid test index')
+    with path.open('xb') as target:
+        target.write(data)
+
+
 def main() -> None:
     action = sys.argv[1]
     if action == 'save_output':
@@ -207,6 +231,9 @@ def main() -> None:
         sys.stdout.write(str(path.relative_to(WORKSPACE_ROOT.resolve())))
         return
     arguments = json.load(sys.stdin)
+    if action == 'test_index':
+        _test_index(**arguments)
+        return
     if action in {'install_checkout', 'discard_checkout'}:
         _finish_checkout(action, arguments)
         return

@@ -68,7 +68,16 @@ def ask(card, terminal):  # NOSONAR (S3776)
     return answers
 
 
-def choose(card, terminal):  # NOSONAR (S3776)
+def _show_patch(card, item, send):
+    patch = send(card['root'], run=card['run'], diff=item['id']).get('patch')
+    if patch:
+        show('Git diff от агента\n' + '\n'.join('  │ ' + line.expandtabs(4) for line in patch.splitlines()))
+    else:
+        show('Полный diff недоступен. Проверьте коммиты перед подтверждением.')
+    show('Публикация на паузе. Введите номер для подтверждения или 0 для выхода.')
+
+
+def choose(card, terminal, send=request):  # NOSONAR (S3776)
     options = [item for item in card['publications'] if item['state'] in ('pending_approval', 'approved')
                and item.get('requestedRun', card['run']) == card['run']]
     if not options or not card['canContinue']:
@@ -88,6 +97,8 @@ def choose(card, terminal):  # NOSONAR (S3776)
             show('   SHA-256 параметров ' + item['digest'])
         if item['state'] == 'approved':
             show('   Уже одобрено. Выбор только продолжит задачу.')
+        elif item['action'] == 'push':
+            show(f'   d{number} — посмотреть diff без подтверждения')
     identify(card)
     show('Введите номер, чтобы разрешить одну попытку и продолжить задачу. Возможны платные запросы.\n'
          '0 или Enter — оставить на паузе.')
@@ -98,7 +109,11 @@ def choose(card, terminal):  # NOSONAR (S3776)
         for i, op in enumerate(options, 1):
             if str(i) == choice:
                 return op
-        show('Нет такого номера. Введите номер операции или 0.')
+            if choice == f'd{i}' and op['action'] == 'push' and op['state'] == 'pending_approval':
+                _show_patch(card, op, send)
+                break
+        else:
+            show('Нет такого номера. Введите номер операции или 0.')
 
 
 def show_blockers(rows):
@@ -190,12 +205,13 @@ def follow(root, run, terminal, send=request):  # NOSONAR (S3776)
                 show(PAUSED_MESSAGE)
                 return 2
         else:
-            item = choose(card, terminal)
+            item = choose(card, terminal, send)
             if not item:
                 show(PAUSED_MESSAGE)
                 return 2
             if item['state'] == 'pending_approval':
-                if send(root, run=run, approve=item['id']).get('status') != 'approved':
+                expected = {'base': item['base']} if 'base' in item else {}
+                if send(root, run=run, approve=item['id'], **expected).get('status') != 'approved':
                     return 1
                 show('Разрешение записано. Публикацию ещё нужно проверить.')
         if send(root, resume=run).get('status') != 'accepted':

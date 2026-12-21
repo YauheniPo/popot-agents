@@ -1,10 +1,15 @@
 """Role-selected checks at the authorized Pi shell execution boundary."""
 import hashlib
+from http.client import HTTPConnection, HTTPException
 import json
+import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
+import subprocess
+from urllib.parse import urlsplit
 
 from popot_agents import progress, tools
 from popot_agents.runtime_config import load_git_checks
@@ -91,10 +96,57 @@ def _verified(receipts, key, sha):
     return False
 
 
+def _probe(session, checkout, command):
+    seconds = min(5, session.tool_seconds())
+    if seconds <= 0 or 'run_checks' not in session.allowed:
+        return {'status': 'skipped'}
+    try:
+        report = json.loads(tools.execute_tool('run_checks', {'directory': checkout, 'command': command},
+                                               session.allowed, timeout_seconds=seconds))
+    except (tools.ToolExecutionError, tools.ToolInputError, OSError):
+        return {'status': 'unavailable'}
+    if report.get('error') or report.get('timed_out'):
+        return {'status': 'unavailable'}
+    return {'status': 'passed' if report['exit_code'] == 0 else 'failed', 'log': report.get('output_path')}
+
+
+def _share_index(session, directory, *, upload):
+    url = urlsplit(os.getenv('AX_DELEGATION_URL', ''))
+    token = os.getenv('AX_DELEGATION_TOKEN')
+    repo = (getattr(session, 'requirements', None) or {}).get('repository')
+    if not repo or not token or url.scheme != 'http' or not url.hostname:
+        return
+    if not upload and (directory / '.testmondata.ax').exists():
+        return
+    connection = HTTPConnection(url.hostname, url.port, timeout=3)
+    try:
+        origin = _git(directory, 'config', '--local', '--get', 'remote.origin.url')
+        if not tools.same_clone_origin(origin, f'https://github.com/{repo}'):
+            return
+        if _git(directory, 'check-ignore', '--', '.testmondata.ax') != '.testmondata.ax':
+            return
+        args = {'directory': str(directory)}
+        body = tools._file_action('test_index', args, 5) if upload else ''
+        if upload and (not body or len(body) > tools.RUNTIME['limits']['request_bytes']):
+            return
+        connection.request('POST', '/test-index', body, {
+            'Authorization': 'Bearer ' + token, 'X-Repository': repo.lower()})
+        response = connection.getresponse()
+        if response.status == 200 and not upload:
+            content = response.read(tools.RUNTIME['limits']['request_bytes'] + 1)
+            if content and len(content) <= tools.RUNTIME['limits']['request_bytes']:
+                tools._file_action('test_index', {**args, 'content': content.decode('ascii')}, 5)
+    except (OSError, ValueError, HTTPException, subprocess.TimeoutExpired, tools.ToolExecutionError) as exc:
+        progress.trace_event('test_index_unavailable', reason=type(exc).__name__)
+    finally:
+        connection.close()
+
+
 class GitChecks:
     def __init__(self, role):
         self.profiles = load_git_checks(role.get('git_checks', []))
         self.pending: set[str] = set()
+        self.diagnostics = role.get('project_diagnostics', True)
 
     def bind_receipt(self, receipt, arguments):
         if self.profiles and receipt.get('kind') == 'checks':
@@ -126,6 +178,33 @@ class GitChecks:
             if stage in profile and _matches(directory, profile, stage):
                 return name, profile
         return None
+
+    def inspect_checkout(self, session, checkout):
+        """Read bounded metadata and check installed packages without running project scripts."""
+        if not self.profiles:
+            return {}
+        info: dict = {}
+        if checks := self.describe(checkout):
+            info['git_checks'] = checks
+        if not self.diagnostics:
+            return info
+        directory = tools.workspace_path(checkout, allow_root=True)
+        markers = ('pyproject.toml', 'requirements.txt', 'uv.lock', 'poetry.lock', 'pytest.ini',
+                   'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'go.mod',
+                   'pom.xml', 'gradlew', 'Dockerfile', 'compose.yaml', 'docker-compose.yml',
+                   '.devcontainer.json', '.devcontainer/devcontainer.json', '.github/workflows')
+        found = [name for name in markers if (directory / name).exists()]
+        env: dict = {'files': found, 'python': platform.python_version(),
+                     'tools': {name: bool(shutil.which(name)) for name in ('node', 'npm', 'go', 'java')}}
+        if {'pyproject.toml', 'requirements.txt', 'pytest.ini'} & set(found):
+            env['pip_check'] = _probe(session, checkout, ['python3', '-I', '-m', 'pip', 'check'])
+        if 'package.json' in found:
+            env['node_modules'] = (directory / 'node_modules').is_dir()
+            if env['node_modules'] and 'package-lock.json' in found:
+                env['npm_ls'] = _probe(session, checkout, [
+                    'npm', 'ls', '--depth=0', '--offline', '--ignore-scripts'])
+        info['environment'] = env
+        return info
 
     def describe(self, checkout):
         """Show applicable checks before the first PR repair turn without executing repository code."""
@@ -163,7 +242,11 @@ class GitChecks:
         else:
             for index, setup in enumerate(_npm_setup(directory, profile)):
                 self._run(session, call_id, name, f'npm_ci_{index}', setup)
+            if name == 'popot_adaptive' and stage == 'before_commit':
+                _share_index(session, directory, upload=False)
             self._run(session, call_id, name, stage, arguments, sha)
+            if name == 'popot_adaptive' and sha:
+                _share_index(session, directory, upload=True)
         self.pending.discard(operation)
 
     def _run(self, session, call_id, name, stage, arguments, sha=None):

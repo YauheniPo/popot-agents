@@ -28,6 +28,7 @@ from popot_agents.repository_handoff import (
     REVIEW_REPOSITORY_BUNDLE, REVIEW_REPOSITORY_JSON, validate_bundle, bundle_from_artifacts,
 )
 from popot_agents.child_results import ChildResults
+from popot_agents.worker.verification import readiness_observation, recent_assessment
 from popot_agents.work_evidence import evidence_event, MAX_RECEIPTS, pr_progress_keys
 from ax_local.config import AX_CONFIG
 from .agent_graph import AgentGraph
@@ -264,6 +265,25 @@ class Run:
     resuming_network_turn: bool = False
     suites: dict = field(default_factory=dict, repr=False)
 
+    pr_observations: deque = field(default_factory=lambda: deque(maxlen=MAX_RECEIPTS), repr=False)
+
+    def shared_ci(self, job):
+        target = self.metadata.get('pr_requirements')
+        if not job or not target or 'pr_readiness' not in job.config.get('tools', []):
+            return []
+        meta = job.config['_ax_delegation']
+        head = meta.get('revision')
+        if (not head or meta.get('pr_assessment') or not meta.get('run_id')
+                or meta['run_id'] != self.metadata.get('run_id')):
+            return []
+        receipts = [item for parent, item in self.pr_observations if parent == meta.get('parent_session_id')]
+        item = readiness_observation(receipts, target, head, None, issues=target.get('issues'))
+        if (not recent_assessment(item, meta['run_id'], target) or item['sourceSessionId'] == job.session_id
+                or item.get('tool') != 'pr_readiness'):
+            return []
+        # Context only. Never count another worker's result as a new independent verification.
+        return [item]
+
     def remember_suites(self, job):
         meta = job.config['_ax_delegation']
         outcome = meta.get('outcome', {})
@@ -271,6 +291,12 @@ class Run:
             return
         saved = {'sessionId': job.session_id, 'roleConfig': job.config}
         for item in _revision_observations(saved):
+            if item.get('kind') != 'checks':
+                if item.get('kind') == 'pr_readiness' and (outcome.get('status') != 'completed'
+                        or outcome.get('revision') != item['revision']):
+                    item['status'] = 'failed'
+                self.pr_observations.append((meta['parent_session_id'], item))
+                continue
             if not isinstance(item.get('suiteKey'), str) or not item['suiteKey'] or item.get('tool') != 'run_checks':
                 continue
             key = meta['parent_session_id'], item['revision'], item['suiteKey']
@@ -352,6 +378,7 @@ class DelegationService:
         self.closed = False
         self.graph = AgentGraph()
         self.discovery_samples = {}
+        self.test_indexes: dict[str, bytes] = {}
         self._reset_state_maps()
 
     def _reset_state_maps(self):
@@ -469,7 +496,7 @@ class DelegationService:
                     'verification_started':verification_started},
                 **({'dependency_artifacts': job.dependency_artifacts} if job and job.dependency_artifacts else {}),
                 **({'dependency_checks': shared} if (shared := run.checks_for(job)) else {}),
-                'dependency_results':meta.get('dependency_results',[])}
+                'dependency_results': [*meta.get('dependency_results', []), *run.shared_ci(job)]}
 
     def verification_completed(self, run):
         run_id = run.metadata.get('run_id')

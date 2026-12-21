@@ -16,7 +16,7 @@ def test_engineers_opt_in_and_roles_cannot_grant_tools_by_selecting_checks(tmp_p
     agents = load_agents(str(ROOT / 'config/agents.json'))
     roles = load_roles(ROOT / 'config/roles', agents)
     for name in ('backend_engineer', 'frontend_engineer'):
-        assert roles[name]['git_checks'][0] == 'popot'
+        assert roles[name]['git_checks'][:2] == ['popot_adaptive', 'popot']
     assert not roles['planner'].get('git_checks')
     path = tmp_path / 'roles.json'
     role = {'agent': 'ollama_cloud', 'instructions': 'Check', 'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'},
@@ -25,6 +25,9 @@ def test_engineers_opt_in_and_roles_cannot_grant_tools_by_selecting_checks(tmp_p
     with pytest.raises(ValueError, match='run_checks'):
         load_roles(path, agents)
     role['tools'].append('run_checks')
+    path.write_text(json.dumps({'tester': {**role, 'project_diagnostics': 'yes'}}))
+    with pytest.raises(ValueError, match='project_diagnostics'):
+        load_roles(path, agents)
     for invalid in ('popot', ['unknown'], ['popot', 'popot'], [False]):
         path.write_text(json.dumps({'tester': {**role, 'git_checks': invalid}}))
         with pytest.raises(ValueError, match='git_checks'):
@@ -166,6 +169,13 @@ def test_repair_sees_configured_checks_before_first_model_request(repo, monkeypa
     from popot_agents.worker import pi_session
     from tests.test_agent_reliability import AgentReliabilityTests
 
+    (repo / 'pyproject.toml').touch()
+    (repo / 'pip.py').write_text('open("executed", "w").close()')
+    (repo / 'package.json').write_text('{"scripts":{"postinstall":"touch executed"}}')
+    (repo / 'package-lock.json').write_text('{}')
+    (repo / 'node_modules').mkdir(exist_ok=True)
+    (repo / '.devcontainer.json').write_text('{"postCreateCommand":"touch executed"}')
+
     sha = git(repo, 'rev-parse', 'HEAD')
     checkout = {'directory': 'repo', 'repository': 'example/project', 'pull_request': 9,
                 'pr_head_at_setup': sha, 'local_head_at_setup': sha}
@@ -179,6 +189,30 @@ def test_repair_sees_configured_checks_before_first_model_request(repo, monkeypa
     _, _, bodies = helper.run_sequence([helper.result()], role=role, run_context=context)
     messages = str(bodies[0]['messages'])
     assert 'before_commit' in messages and 'before_push' in messages
+    assert 'pip_check' in messages and 'package-lock.json' in messages
+    assert '.devcontainer.json' in messages and 'node_modules' in messages and 'npm_ls' in messages
+    role['project_diagnostics'] = False
+    _, _, disabled = helper.run_sequence([helper.result()], role=role, run_context=context)
+    assert 'pip_check' not in str(disabled[0]['messages'])
+    assert 'before_push' in str(disabled[0]['messages'])
+    assert 'postCreateCommand' not in messages and not (repo / 'executed').exists()
+    assert not (repo.parent / 'checks.log').exists()
+
+
+def test_pi_clone_reports_environment_without_running_project_commands(repo):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    url = 'https://github.com/example/project.git'
+    git(repo, 'remote', 'add', 'origin', url)
+    (repo / 'go.mod').touch()
+    role = {'tools': ['git_clone', 'bash', 'run_checks'], 'git_checks': ['popot'],
+            'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+    clone = {'tool_calls': [{'id': 'clone', 'type': 'function', 'function': {
+        'name': 'git_clone', 'arguments': json.dumps({'directory': 'repo', 'url': url})}}]}
+    helper = AgentReliabilityTests()
+    _, _, bodies = helper.run_sequence([clone, helper.result()], role=role)
+    output, = [m['content'] for m in bodies[-1]['messages'] if m['role'] == 'tool']
+    assert 'reused checkout' in output and 'go.mod' in output and 'before_commit' in output
     assert not (repo.parent / 'checks.log').exists()
 
 
@@ -306,3 +340,145 @@ def test_bad_directory_or_exhausted_budget_never_starts_git_checks(repo):
         with pytest.raises(tools.ToolInputError, match=error):
             checks.before_shell(session, call)
     assert not (repo.parent / 'checks.log').exists()
+
+
+def test_opt_in_testmon_only_reruns_affected_python_tests(repo):
+    pytest.importorskip('testmon')
+    (repo / 'pytest.ini').write_text('[pytest]\n')
+    (repo / '.gitignore').write_text('.testmondata*\n')
+    for module in ('alpha', 'beta'):
+        (repo / f'{module}.py').write_text('def value(): return 1\n')
+        (repo / f'test_{module}.py').write_text(
+            f'from {module} import value\n'
+            'def test_value():\n'
+            '    with open("../ran", "a") as out:\n'
+            f'        out.write("{module}\\n")\n'
+            '    assert value() > 0\n')
+    git(repo, 'add', '.')
+    run_pi('git commit -m initial', profiles=('pytest_affected',))
+    log = repo.parent / 'ran'
+    assert sorted(log.read_text().splitlines()) == ['alpha', 'beta']
+    log.write_text('')
+    (repo / 'alpha.py').write_text('def value(): return -42\n')
+    state, _ = run_pi('git commit -am broken', profiles=('pytest_affected',))
+    assert state['outcome']['reason'] == 'git_check_failed'
+    assert log.read_text().splitlines() == ['alpha']
+    assert git(repo, 'log', '-1', '--format=%s') == 'initial'
+
+
+def test_adaptive_checks_use_one_full_run_to_select_tests_and_fall_back_on_incompatible_cache(repo):
+    pytest.importorskip('testmon')
+    import shutil
+
+    shutil.copy(ROOT / 'scripts/testmon_cache.py', repo / 'scripts/testmon_cache.py')
+    (repo / 'scripts/__init__.py').touch()
+    (repo / 'scripts/check.sh').write_text(
+        'set -eu\n'
+        'mode=$1\n'
+        'if [[ $mode == --adaptive ]]; then mode=$(python3 -m scripts.testmon_cache); fi\n'
+        'echo "$mode" >> ../checks.log\n'
+        'if [[ $mode == --affected ]]; then TESTMON_DATAFILE=.testmondata.ax python3 -m pytest -q --testmon; fi\n')
+    (repo / '.gitignore').write_text('.testmondata*\n.coverage\n__pycache__/\n')
+    for name in ('alpha', 'beta'):
+        (repo / f'{name}.py').write_text('def value(x):\n    if x:\n        return 2\n    return 0\n')
+        (repo / f'test_{name}.py').write_text(
+            f'import {name}\n'
+            'def test_value():\n'
+            f'    with open("../ran", "a") as out: out.write("{name}\\n")\n'
+            f'    assert {name}.value(True) > 0\n')
+    git(repo, 'add', '.')
+    run_pi('git commit -m initial', profiles=('popot_adaptive',))
+    checks = repo.parent / 'checks.log'
+    assert checks.read_text().splitlines() == ['--fast']
+    subprocess.run(['python3', '-m', 'coverage', 'run', '--branch', '-m', 'pytest', '-q',
+                    '-p', 'scripts.testmon_cache'], cwd=repo, check=True)
+    import coverage
+    data = coverage.CoverageData(basename=str(repo / '.coverage'))
+    data.read()
+    assert data.has_arcs() and (2, 3) in data.arcs(str(repo / 'alpha.py'))
+    log = repo.parent / 'ran'
+    assert sorted(log.read_text().splitlines()) == ['alpha', 'beta']
+    log.write_text('')
+    (repo / 'alpha.py').write_text('def value(x): return -1\n')
+    state, _ = run_pi('git commit -am broken', profiles=('popot_adaptive',))
+    assert checks.read_text().splitlines() == ['--fast', '--affected']
+    assert state['outcome']['reason'] == 'git_check_failed'
+    assert log.read_text().splitlines() == ['alpha']
+    (repo / 'pyproject.toml').write_text('[tool.pytest.ini_options]\n')
+    run_pi('git commit --allow-empty -m changed', profiles=('popot_adaptive',))
+    assert checks.read_text().splitlines()[-1] == '--fast'
+    (repo / '.testmondata.ax').write_bytes(b'bad cache')
+    run_pi('git commit --allow-empty -m corrupt', profiles=('popot_adaptive',))
+    assert checks.read_text().splitlines()[-1] == '--fast'
+
+
+def test_optional_index_creation_failure_does_not_fail_the_suite(monkeypatch, capsys):
+    from unittest.mock import Mock
+    from scripts import testmon_cache
+
+    monkeypatch.delenv('TESTMON_DATAFILE', raising=False)
+    monkeypatch.setitem(testmon_cache._reports, 'test_example', {})
+    monkeypatch.setattr(testmon_cache.tempfile, 'TemporaryDirectory', Mock(side_effect=OSError('no space')))
+    testmon_cache.pytest_sessionfinish(None, 0)
+    assert 'testmon cache unavailable: OSError: no space' in capsys.readouterr().err
+    assert 'TESTMON_DATAFILE' not in os.environ
+
+
+def test_ax_restores_a_successful_full_index_only_for_the_same_repository(repo, monkeypatch, tmp_path, request):
+    from contextlib import closing
+    import shutil
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from ax_local.api.delegation import DelegationService, start_a2a_server
+    from popot_agents.worker.git_checks import GitChecks
+
+    pytest.importorskip('testmon')
+    profiles = json.loads(runtime_config.GIT_CHECKS_PATH.read_text())
+    del profiles['popot_adaptive']['before_push']['postgres']
+    settings = tmp_path / 'profiles.json'
+    settings.write_text(json.dumps(profiles))
+    monkeypatch.setattr(runtime_config, 'GIT_CHECKS_PATH', settings)
+    role = {'_ax_role': 'backend_engineer', 'agent': 'test', 'instructions': 'Check',
+            'tools': ['bash', 'run_checks'], 'git_checks': ['popot_adaptive']}
+    service = DelegationService({'backend_engineer': role}, {'max_depth': 1, 'max_calls_per_turn': 2},
+                                {'test': object()}, None, 'http://127.0.0.1')
+    shutil.copy(ROOT / 'scripts/testmon_cache.py', repo / 'scripts/testmon_cache.py')
+    (repo / 'scripts/__init__.py').touch()
+    (repo / '.gitignore').write_text('.testmondata*\n.coverage\n__pycache__/\n')
+    (repo / 'test_example.py').write_text('def test_example(): assert True\n')
+    (repo / 'scripts/check.sh').write_text(
+        'set -eu\nif [[ $1 == --full ]]; then\n'
+        '  python3 -m coverage run --branch -m pytest -p scripts.testmon_cache -q\n'
+        'else python3 -m scripts.testmon_cache >> ../checks.log; fi\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'sample')
+    git(repo, 'remote', 'add', 'origin', 'https://github.com/example/project.git')
+
+    def check(sid, repository, directory, push=False):
+        env = service.worker_environment(sid, role)
+        session = SimpleNamespace(allowed=role['tools'], tool_seconds=lambda: 30, check_cache={},
+                                  tool_evidence=[], requirements={'repository': repository})
+        session.record_receipt = session.tool_evidence.append
+        meta = {'run_id': sid * 2, 'pr_requirements': session.requirements}
+        with service.workflow(sid, time.monotonic()+30, max_turns=2, metadata=meta), \
+                service.turn(sid, 30), patch.dict(os.environ, env):
+            if push:
+                GitChecks(role).before_push(session, 'push', directory, git(directory, 'rev-parse', 'HEAD'))
+            else:
+                GitChecks(role).before_shell(session, SimpleNamespace(call_id='commit',
+                    arguments={'directory': directory.name, 'command': 'git commit -m check'}))
+
+    with closing(service):
+        server = start_a2a_server(service, '127.0.0.1', 0)
+        request.addfinalizer(server.server_close)
+        check('a' * 16, 'example/project', repo, push=True)
+        other = repo.parent / 'other'
+        git(repo, 'clone', '-q', str(repo), str(other))
+        git(other, 'remote', 'set-url', 'origin', 'https://github.com/example/other.git')
+        check('b' * 16, 'example/other', other)
+        git(other, 'remote', 'set-url', 'origin', 'https://github.com/example/project.git')
+        check('c' * 16, 'example/project', other)
+        assert (repo.parent / 'checks.log').read_text().splitlines() == ['--fast', '--affected']
+        assert git(other, 'status', '--porcelain') == ''

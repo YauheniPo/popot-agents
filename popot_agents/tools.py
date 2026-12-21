@@ -229,7 +229,9 @@ def _public_url(value: str, https_only: bool = False) -> str:
 
 def _run_command(command: list[str],
                  timeout: float = RUNTIME["timeouts"]["tool_command_seconds"],
-                 *, save_output: bool = False, cwd: Path | None = None) -> str:
+                 *, save_output: bool = False, cwd: Path | None = None,
+                 output_limit: int | None = None) -> str:
+    limit = output_limit or MAX_TOOL_OUTPUT
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace", newline="") as output:
         timed_out = False
         options = {"cwd": WORKSPACE_ROOT if cwd is None else cwd, "env": command_env(),
@@ -251,16 +253,16 @@ def _run_command(command: list[str],
                 if not timed_out:
                     raise
         output.seek(0)
-        snippet = output.read(MAX_TOOL_OUTPUT + 1)
-        truncated = len(snippet) > MAX_TOOL_OUTPUT
-        snippet = snippet[:MAX_TOOL_OUTPUT]
+        snippet = output.read(limit + 1)
+        truncated = len(snippet) > limit
+        snippet = snippet[:limit]
         if truncated:
             snippet += "\n[output truncated]"
         if save_output:
             output.seek(0)
             path = _file_action('save_output', {}, input_file=output).strip()
             snippet += (f"\nFull output: {path}\nRead with read_tool_output path={path} "
-                        f"offset={MAX_TOOL_OUTPUT if truncated else 0} limit={MAX_TOOL_OUTPUT}.")
+                        f"offset={limit if truncated else 0} limit={MAX_TOOL_OUTPUT}.")
     if timed_out:
         raise ToolExecutionError(f"command timed out; partial output:\n{snippet}")
     return f"exit_code={process.returncode}\n{snippet}"

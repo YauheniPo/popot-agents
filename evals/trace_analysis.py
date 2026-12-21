@@ -169,6 +169,7 @@ def workflow_usage(spans):
 
     total = counters()
     roles = defaultdict(counters)
+    models = defaultdict(counters)
     session_roles = {}
     for span in spans:
         attrs = attributes(span)
@@ -195,10 +196,14 @@ def workflow_usage(spans):
             role = 'unknown'
         attempts = attrs.get('baseline.gateway_attempts')
         attempts = attempts if type(attempts) is int and attempts > 0 else 1
-        for count in (total, roles[role]):
+        model = attrs.get('llm.model_name')
+        if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,160}', model):
+            model = 'unknown'
+        for count in (total, roles[role], models[role, model]):
             count['requests'] += attempts
             if type(tokens) is int and tokens >= 0:
                 count['tokens_known'] += tokens
+                count['unknown_token_requests'] += attempts - 1
             else:
                 count['unknown_token_requests'] += attempts
             if number(cost):
@@ -206,7 +211,8 @@ def workflow_usage(spans):
                 count['unpriced_requests'] += attempts - 1
             else:
                 count['unpriced_requests'] += attempts
-    return {**total, 'by_role': dict(roles)}
+    return {**total, 'by_role': dict(roles), 'by_role_model': [
+        {'role': role, 'model': model, **counts} for (role, model), counts in sorted(models.items())]}
 
 
 def _metrics(spans, observation):

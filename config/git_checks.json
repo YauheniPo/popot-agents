@@ -1,9 +1,26 @@
 {
+  "popot_adaptive": {
+    "npm_ci": ["scripts", "popot_agents/worker/pi"],
+    "files": ["scripts/check.sh", "scripts/testmon_cache.py", "popot_agents/__init__.py"],
+    "before_commit": {"command": ["bash", "scripts/check.sh", "--adaptive"]},
+    "before_push": {"command": ["bash", "scripts/check.sh", "--full"], "postgres": true}
+  },
   "popot": {
     "npm_ci": ["scripts", "popot_agents/worker/pi"],
     "files": ["scripts/check.sh", "popot_agents/__init__.py"],
     "before_commit": {"command": ["bash", "scripts/check.sh", "--fast"]},
     "before_push": {"command": ["bash", "scripts/check.sh", "--full"], "postgres": true}
+  },
+  "popot_affected": {
+    "npm_ci": ["scripts", "popot_agents/worker/pi"],
+    "files": ["scripts/check.sh", "popot_agents/__init__.py"],
+    "before_commit": {"command": ["bash", "scripts/check.sh", "--affected"]},
+    "before_push": {"command": ["bash", "scripts/check.sh", "--full"], "postgres": true}
+  },
+  "pytest_affected": {
+    "files": ["pytest.ini"],
+    "before_commit": {"command": ["python3", "-m", "pytest", "-q", "--testmon"]},
+    "before_push": {"command": ["python3", "-m", "pytest", "-q"]}
   },
   "pre_commit": {
     "files": [".pre-commit-config.yaml"],

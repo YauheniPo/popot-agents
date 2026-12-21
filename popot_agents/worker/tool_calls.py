@@ -493,6 +493,9 @@ class ToolBatch:
                 session.memory.corrections += 1
         else:
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds())
+            if call.name == 'git_clone' and session.git_checks.profiles:
+                if info := session.git_checks.inspect_checkout(session, call.arguments['directory']):
+                    output += '\n' + json.dumps(info)
             if call.name in {'git_clone', 'write_file'}:
                 session.repository_context = ''
             if session.checkout and call.name == 'write_file':

@@ -1155,6 +1155,13 @@ Run [the check script](scripts/check.sh) from the repository root with the virtu
 - Before committing, use `bash scripts/check.sh --fast`. It runs Ruff, mypy on the modules
   listed in `pyproject.toml`, ShellCheck, ESLint, role and JSON Schema validation, and focused
   agent regression tests. CI runs this step before the full suite.
+- For automatic selection, run `bash scripts/check.sh --adaptive`. It chooses `--fast`
+  until a successful full Python run with the optional `selective` group has populated
+  a compatible `.testmondata.ax` index. Then it runs static checks and affected Python tests.
+- For incremental Python tests, install `python -m pip install --group selective` once
+  and run `bash scripts/check.sh --affected`. The first run collects dependencies across
+  the Python suite. Later runs use pytest-testmon's local database to select tests.
+  Static checks still run every time. Keep the full pre-push check.
 - Before publishing, use `bash scripts/check.sh --full` on a clean revision. It runs the
   static checks, all pytest tests with coverage, AX incident evaluations and Node tests.
   Reports go to `reports/`. Supply an isolated PostgreSQL test database via `PGHOST`,
@@ -1165,8 +1172,9 @@ Run [the check script](scripts/check.sh) from the repository root with the virtu
   See [AX operations](ax_local/README.md) for the scope of the probes.
 
 In Pi, the backend and frontend roles run these checks automatically through the
-[Git check profiles](config/README.md#git-checks-в-pi). The `popot` profile installs missing
-npm dependencies from both lockfiles, runs `--fast` before commit and `--full` before push.
+[Git check profiles](config/README.md#git-checks-в-pi). The default `popot_adaptive` profile
+installs missing npm dependencies from both lockfiles, runs `--adaptive` before commit
+and `--full` before push. Older checkouts without the adaptive helper use `popot`.
 When AX announces these checks, let the worker run them and retry the Git operation after
 fixing any failures.
 

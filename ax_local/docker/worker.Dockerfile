@@ -23,7 +23,7 @@ WORKDIR /app
 COPY --from=build-versions /dependencies.toml pyproject.toml
 RUN python -m pip install --no-cache-dir --only-binary=:all: --upgrade pip==26.3 \
     && python -m pip install --no-cache-dir --only-binary=:all: \
-        --group ci --group browser
+        --group ci --group browser --group selective
 COPY --from=node-worker /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-worker /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \

@@ -486,7 +486,7 @@ def test_push_preview_and_rejection_without_tracking_ref(tmp_path, monkeypatch):
     git('push', str(remote), 'HEAD:feature')
     git('remote', 'add', 'origin', str(remote))
     for filename in ('early.txt', 'late.txt'):
-        (root / filename).write_text('private content')
+        (root / filename).write_text('private content\ntoken=sensitive-fixture\n')
         git('add', filename)
         git('commit', '-m', filename)
     head = git('rev-parse', 'HEAD')
@@ -501,7 +501,21 @@ def test_push_preview_and_rejection_without_tracking_ref(tmp_path, monkeypatch):
         assert base in item['preview']
         assert 'early.txt' in item['preview']
         assert 'late.txt' in item['preview']
-        assert 'private content' not in item['preview']
+        from ax_local.terminal_input import choose
+
+        assert 'private content' not in str(item)
+        run_id = first['inputRunId']
+        assert cards.dispatch(sid, diff=item['id'], run='stale')[0] == 409
+        assert cards.dispatch(sid, approve=item['id'], run=run_id, base='f' * 40)[0] == 409
+        assert cards.dispatch(sid, diff=item['id'], run=run_id, approve=item['id'])[0] == 409
+        assert cards.dispatch(sid, diff=item['id'], run=run_id, at=time.time())[0] == 403
+        with patch('ax_local.terminal_input.show') as display:
+            assert choose(cards.dispatch(sid)[1], io.StringIO('d1\n0\n'),
+                          lambda root, **kw: cards.dispatch(root, **kw)[1]) is None
+            output = ' '.join(call.args[0] for call in display.call_args_list)
+            assert output.count('+private content') == 2
+            assert 'sensitive-fixture' not in output
+        assert cards.dispatch(sid)[1]['publications'][0]['state'] == 'pending_approval'
         assert not (remote / 'attempts').exists()
 
         def approve_and_continue(run):

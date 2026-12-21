@@ -90,8 +90,10 @@ def test_dispatch_validation_artifact_answers_and_approval_branches(monkeypatch)
         'root': ROOT, 'run': RUN, 'canContinue': True, 'rows': [{'reason': 'publication_approval_required'}],
         'publications': [{'id': 'op', 'state': 'pending_approval', 'requestedRun': RUN}]})
     assert cards.dispatch(ROOT, approve='wrong') == (409, {})
-    monkeypatch.setattr(wc, 'approve_publication', lambda store, root, run, approve: False)
-    assert cards.dispatch(ROOT, approve='op', run=RUN) == (409, {})
+    approval = Mock(spec=wc.approve_publication, return_value=False)
+    monkeypatch.setattr(wc, 'approve_publication', approval)
+    assert cards.dispatch(ROOT, approve='op', run=RUN, base='b' * 40) == (409, {})
+    approval.assert_called_once_with(cards.api.store, ROOT, RUN, 'op', base='b' * 40)
 
 
 def test_continue_records_transport_failure(monkeypatch):

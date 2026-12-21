@@ -126,7 +126,7 @@ def load_roles(path: str | Path, agents: Mapping[str, AgentProfile]) -> dict[str
             raise ValueError(f"invalid role name: {name}")
         required = {"agent", "instructions", "tools"}
         optional = {"permissions", "mcpServers", "timeout_seconds", "max_tool_rounds",
-                    "ttl_seconds", "allowed_roles", "cron", "env_names", "skills", "description", "name", "harness2", "memory_project", "coordination", "git_checks"}
+                    "ttl_seconds", "allowed_roles", "cron", "env_names", "skills", "description", "name", "harness2", "memory_project", "coordination", "git_checks", "project_diagnostics"}
         if not isinstance(config, dict) or not required.issubset(config) \
                 or set(config) - required - optional:
             raise ValueError(f"role {name} must define agent, instructions and tools")
@@ -216,6 +216,8 @@ def load_roles(path: str | Path, agents: Mapping[str, AgentProfile]) -> dict[str
         if {"bash", "run_checks", "read_file", "write_file", "git_clone", "download_file"} & set(tools) \
                 and permissions.get("workspace") != "persistent":
             raise ValueError(f"role {name} needs a persistent workspace")
+        if type(config.get('project_diagnostics', True)) is not bool:
+            raise ValueError(f'role {name} needs a boolean project_diagnostics')
         if load_git_checks(config.get('git_checks', [])) and not {'bash', 'run_checks'}.issubset(tools):
             raise ValueError(f'role {name} needs bash and run_checks for git_checks')
         timeout = config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"])

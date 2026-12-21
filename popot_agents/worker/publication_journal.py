@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from pydantic import TypeAdapter
 
 from popot_agents import tools
+from popot_agents.progress import redact_text
 from popot_agents.work_evidence import executed_commands
 
 from .contracts import PublicationReceipt
@@ -26,7 +27,7 @@ class PublicationBlocked(tools.ToolInputError):
         super().__init__(message)
 
 
-def journal(operation, method='claim', *, preview=None, base=None):
+def journal(operation, method='claim', *, preview=None, base=None, patch=None):
     url = urlsplit(os.getenv('AX_DELEGATION_URL', ''))
     token = os.getenv('AX_DELEGATION_TOKEN')
     if not url.hostname or url.scheme != 'http' or not token:
@@ -36,6 +37,8 @@ def journal(operation, method='claim', *, preview=None, base=None):
         body = {'operation': operation, 'method': method}
         if base is not None:
             body['base'] = base
+        if patch:
+            body['patch'] = patch
         if preview:
             body['preview'] = preview
         conn.request('POST', '/publications', json.dumps(body),
@@ -156,6 +159,28 @@ def _push_preview(cwd, base, op):
     return f'{heading}\n{diff}'[:3000]
 
 
+def _push_patch(cwd, base, sha):
+    """Send only a complete text diff to the private approval socket."""
+    if base == sha:
+        return None
+    limit = 512 * 1024
+    flags = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames']
+    try:
+        if not base:
+            try:
+                base = _git(cwd, 'rev-parse', '--verify', tools.CLONE_BASE_REF + '^{commit}')
+            except PublicationBlocked:
+                base = _git(cwd, 'merge-base', 'refs/remotes/origin/HEAD', sha)
+        result = tools._run_command(['git', 'diff', *flags, base, sha, '--'], cwd=cwd,
+                                    timeout=10, output_limit=limit)
+    except (OSError, tools.ToolExecutionError, PublicationBlocked):
+        return None
+    status, _, text = result.partition('\n')
+    if status != 'exit_code=0' or len(text.encode()) > limit:
+        return None
+    return redact_text(f'{base}..{sha}\n{text}')
+
+
 def _git_line_failure(line, ref, status):
     if line.startswith(('fatal: Authentication failed for ', 'fatal: could not read Username for ',
                         'fatal: could not read Password for ')):
@@ -193,7 +218,8 @@ def shell_publication(arguments, execute, *, before_push=None):
     if before_push and base != op['sha']:
         before_push(cwd, op['sha'])
     preview = _push_preview(cwd, base, op)
-    state = journal(op, preview=preview, base=base)
+    patch = _push_patch(cwd, base, op['sha'])
+    state = journal(op, preview=preview, base=base, patch=patch)
     if base == op['sha']:
         if state != 'confirmed':
             journal(op, 'confirm')
@@ -208,7 +234,7 @@ def shell_publication(arguments, execute, *, before_push=None):
     if current != op['sha']:
         failure = _git_failure(result, ref)
         if failure and current == base:
-            journal(op, 'reject', base=base, preview=f'{failure}. Remote unchanged.\n{preview}')
+            journal(op, 'reject', base=base, patch=patch, preview=f'{failure}. Remote unchanged.\n{preview}')
         raise PublicationBlocked(f"Expected {op['sha']}, observed {current or 'no branch'}. Do not replay the push.")
     journal(op, 'confirm')
     return result

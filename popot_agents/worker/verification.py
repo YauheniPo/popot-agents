@@ -394,10 +394,14 @@ def reusable_assessment(session, revision):
         return None
     receipts = [*session.tool_evidence, *session.child_results.observations()]
     item = session.scoped_assessment(receipts, revision)
-    if (not item or item.get('runId') != session.run_id or item.get('status') != 'passed'
+    return recent_assessment(item, session.run_id, session.requirements)
+
+
+def recent_assessment(item, run_id, requirements):
+    if (not item or item.get('runId') != run_id or item.get('status') != 'passed'
             or item.get('revisionSource') != 'pr_assessment' or not item.get('baseRevision')
-            or item.get('coverageScope') != session.requirements['coverage_scope']
-            or item.get('minimumCoverage') != session.requirements['minimum_coverage']):
+            or item.get('coverageScope') != requirements['coverage_scope']
+            or item.get('minimumCoverage') != requirements['minimum_coverage']):
         return None
     age = (datetime.now(timezone.utc) - _moment(item['observedAt'])).total_seconds()
     if 0 <= age <= 60:

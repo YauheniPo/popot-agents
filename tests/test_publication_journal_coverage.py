@@ -352,3 +352,16 @@ def test_malformed_publication_state_blocks_without_exposing_response(monkeypatc
     with pytest.raises(pj.PublicationBlocked, match='Reconcile remote state') as error:
         pj.journal({'action': 'push'})
     assert 'private-value' not in str(error.value)
+
+
+def test_new_branch_diff_uses_clone_base_and_never_returns_a_truncated_patch(monkeypatch):
+    base = 'b' * 40
+    monkeypatch.setattr(pj, '_git', lambda *args: base)
+    command = Mock(return_value='exit_code=0\n+new line\n')
+    monkeypatch.setattr(pj.tools, '_run_command', command)
+    assert pj._push_patch('/tmp', '', SHA) == f'{base}..{SHA}\n+new line\n'
+    assert command.call_args.args[0][-3:] == [base, SHA, '--']
+    command.return_value = 'exit_code=0\n' + 'э' * (300 * 1024)
+    assert pj._push_patch('/tmp', base, SHA) is None
+    command.return_value = 'exit_code=1\nprivate diagnostic'
+    assert pj._push_patch('/tmp', base, SHA) is None

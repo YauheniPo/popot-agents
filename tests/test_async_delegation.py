@@ -119,6 +119,45 @@ class AsyncServiceTests(unittest.TestCase):
     send=delegation.DelegationTests.send
     wait_task=delegation.DelegationTests.wait_task
 
+    def test_sibling_receives_only_recent_matching_pr_results(self):
+        from datetime import datetime, timezone
+
+        revision = 'a' * 40
+        target = {'repository': 'owner/project', 'pullRequest': 12, 'coverage_scope': 'patch',
+                  'minimum_coverage': 100, 'issues': True, 'repair': True}
+        contexts = {}
+        self.roles['backend_engineer']['tools'] = ['pr_readiness']
+
+        def callback(chat, task):
+            contexts[task] = self.service.turn_context(chat.session_id)
+            if task in ('first', 'invalidate'):
+                chat.config['_work_evidence'] = [{
+                    'kind': 'pr_readiness', 'tool': 'pr_readiness', 'source': 'tool_result',
+                    'status': 'passed' if task == 'first' else 'failed', 'revision': revision,
+                    'runId': 'run', 'observedAt': datetime.now(timezone.utc).isoformat(),
+                    'revisionSource': 'pr_assessment', 'baseRevision': 'b' * 40,
+                    'repository': 'owner/project', 'pullRequest': 12, 'issuesChecked': True,
+                    'coverageScope': 'patch', 'minimumCoverage': 100, 'summary': 'ci=passed',
+                    'command': 'private', 'outputArtifact': 'private'}]
+            return {'answer': 'done', 'outcome': {'status': 'completed', 'revision': revision, 'evidence': ['tested']}}
+
+        self.runner.callback = callback
+        with self.service.workflow(self.parent, time.monotonic()+10, max_turns=6,
+                                   metadata={'run_id': 'run', 'pr_requirements': target}), self.service.turn(self.parent, 8):
+            source = self.send(task='first')['id']
+            self.wait_task(source)
+            for name, sha in [('different', 'c'*40), ('invalidate', revision), ('after', revision)]:
+                task = self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': {
+                    'messageId': name, 'role': 'ROLE_USER', 'parts': [{'text': name}],
+                    'metadata': {'revision': sha}}})['task']
+                self.wait_task(task['id'])
+        self.assertEqual(contexts['different']['dependency_results'], [])
+        shared = contexts['invalidate']['dependency_results']
+        self.assertEqual([r['sourceSessionId'] for r in shared], [source])
+        self.assertEqual(shared[0]['baseRevision'], 'b' * 40)
+        self.assertNotIn('private', str(shared))
+        self.assertEqual(contexts['after']['dependency_results'], [])
+
     def test_sibling_receives_only_matching_run_suite_without_private_output(self):
         revision = 'a' * 40
         contexts = {}
