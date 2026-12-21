@@ -65,6 +65,15 @@ def pin_upstream_tree(root):
         '  const dur = durationSeconds(detail);\n'
         '          {detail.last_model &&\n'
         '<SelfImprovementCard datasetId=\n'
+        '    case "completed":\n'
+        '  const [refreshNonce, setRefreshNonce] = useState(0);\n'
+        '${Math.round(stats.success_rate * 100)}% success\n'
+        'const active = s.session_id === selectedId;\n'
+        'statusColor(s.effective_status || s.status)\n'
+        '<StatusBadge status={statusLabel(s)} />\n'
+        '{shortId(s.session_id)}</span>\n'
+        'function SessionDetailPanel({ detail, refreshNonce }: {\n'
+        '<SessionDetailPanel detail={detail}\n'
         '  const [range, setRange]\n'
         '      {/* Header + range filter */}\n'
         'rgba(188,155,255,0.60) rgba(237,236,234,0.25)\n'
@@ -99,6 +108,9 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     assert 'import { useMemo } from "react";' in layer
     assert 'const labeled = useMemo(' in layer
     page = (sessions / 'page.tsx').read_text()
+    assert 'summary?.turns[s.session_id]' in page
+    assert 'stats.success_rate' not in page
+    assert 'Task · {turn.task}' in page
     assert 'import ProviderDiagnostics from "./ProviderDiagnostics";' in page
     assert 'const diagnostics = sessionDiagnostics(detail.traces ?? []);' in page
     assert 'detail.session_id.startsWith("popot-")' in page

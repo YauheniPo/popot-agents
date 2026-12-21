@@ -181,6 +181,7 @@ class PostgresSessionStore:
                         'state', w->'state', 'phase', w->'phase', 'turns', w->'turns', 'github', w->'github',
                         'run_id', w->'run_id', 'started_at', w->'started_at', 'finished_at', w->'finished_at',
                         'waiting_for', w->'waiting_for', 'deadlineAt', w->'deadlineAt',
+                        'publication_scope', w->'publication_scope',
                         'outcome', jsonb_build_object('reason', w #> '{outcome,reason}')) END,
                     '_ax_delegation', jsonb_build_object(
                         'state', d->'state', 'parent_session_id', d->'parent_session_id',

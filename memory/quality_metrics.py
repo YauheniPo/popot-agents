@@ -2,6 +2,16 @@
 from collections import Counter
 
 
+if __package__:
+    from .turn_status import WAITING
+else:
+    from turn_status import WAITING
+
+
+def _waiting(payload):
+    return payload.outcome in ('blocked', 'partial') and getattr(payload, 'reason', '') in WAITING
+
+
 MODES = ('CHUNKS', 'GRAPH_COMPLETION', 'HYBRID')
 
 
@@ -25,7 +35,7 @@ class MemoryMetrics:
             for value in values:
                 self.counts[f'{metric}_total{{{label}="{value}"}}'] = 0
         for mode in MODES:
-            for name in ('turns', 'included', 'completed', 'failed', 'tokens', 'repeats', 'seconds', 'timed'):
+            for name in ('turns', 'eligible', 'included', 'completed', 'failed', 'tokens', 'repeats', 'seconds', 'timed'):
                 self.counts[f'mode_{name}_total{{mode="{mode}"}}'] = 0
         for stage in ('global_context_index', 'build_truth_subspace'):
             for status in ('completed', 'already_completed', 'skipped', 'errored'):
@@ -64,7 +74,7 @@ class MemoryMetrics:
         mode = info.get('mode')
         if mode not in MODES:
             return
-        values = {'turns': 1, 'included': int(info['with_memory'] > 0),
+        values = {'turns': 1, 'eligible': int(not _waiting(payload)), 'included': int(info['with_memory'] > 0),
                   'completed': int(payload.outcome == 'completed'), 'failed': int(read == 'failed'),
                   'tokens': payload.tokens_in + payload.tokens_out,
                   'repeats': len(payload.errors) - len(set(payload.errors))}
@@ -81,7 +91,7 @@ class MemoryMetrics:
         self.add('reused_checks_total', payload.reused_checks)
         self.add('correction_attempts_total', payload.correction_attempts)
         self.add('corrections_total', payload.corrections)
-        if payload.resumed:
+        if payload.resumed and not _waiting(payload):
             self.add('resumes_total')
             self.add('resumes_completed_total', int(payload.outcome == 'completed'))
             if payload.first_action_ms is not None:
@@ -115,7 +125,8 @@ class MemoryMetrics:
         if included:
             self.add('context_chars_total', info['context_chars'] * included)
             status = 'completed' if payload.outcome == 'completed' else 'other'
-            self.add(f'turns_total{{status="{status}"}}')
+            if not _waiting(payload):
+                self.add(f'turns_total{{status="{status}"}}')
         self.add('repeated_errors_total', len(payload.errors) - len(set(payload.errors)))
         if info.get('elapsed_ms') is not None:
             seconds = info['elapsed_ms'] / 1000

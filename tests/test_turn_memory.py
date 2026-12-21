@@ -380,6 +380,19 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(event['errors'], [])
         client.remember.assert_not_called()
 
+    def test_waiting_for_operator_is_not_a_failed_turn(self):
+        for reason in ('publication_approval_required', 'user_input_required'):
+            client = Mock()
+            with self.subTest(reason=reason), patch.dict(os.environ, ENV, clear=True):
+                memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+                memory.start_session()
+                memory.outcome = {'status': 'blocked', 'reason': reason, 'errors': ['Waiting']}
+                memory.finish_session(False)
+                event = client.session_event.call_args.args[0]
+                self.assertEqual(event['status'], 'completed')
+                self.assertEqual(event['outcome'], 'blocked')
+                self.assertEqual(event['reason'], reason)
+
     def test_checkpoint_is_not_failure_and_outcome_has_no_raw_context(self):
         for reason in ('child_pending', 'work_budget_exhausted'):
             client = Mock()

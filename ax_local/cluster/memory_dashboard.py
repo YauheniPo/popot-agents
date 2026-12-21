@@ -110,8 +110,8 @@ def dashboard():
           description='Reported input and output tokens for the entire turn, including work outside recall.')
     panel('Repeated errors per turn', per_turn('repeats'), legend=MODE_LEGEND,
           description='Repeated error messages in the same recorded turn. Task mix varies by mode.')
-    panel('Completed turns by recall mode', per_turn('completed'), 'percentunit', MODE_LEGEND,
-          'Observed completion rate by requested mode over one hour. Workloads are not randomized.')
+    panel('Completed turns by recall mode', by_mode('completed') + ' / (' + by_mode('eligible') + POSITIVE_SUFFIX, 'percentunit', MODE_LEGEND,
+          'Hourly completion rate excludes waits for user input or publication approval.')
     panel('Inventory failures · last hour', 'round(sum(increase(popot_health_inventory_errors_total[1h])))',
           legend='Failures')
     panel('Passage ratings in Sessions', 'sum by(vote) (popot_memory_ratings)', legend='{{vote}}',

@@ -2,6 +2,7 @@
 import json
 import re
 from datetime import datetime
+from functools import lru_cache
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
@@ -42,6 +43,54 @@ def _task_title(task):
 
 def _eligible(config, meta):
     return not config.get('_ax_cron') and not config.get('_ax_delegation') and can_continue(meta)
+
+
+def _scope(run):
+    return run.get('publication_scope') or run.get('run_id')
+
+
+def _turn_summary(configs, ledger, worker, at, approval):
+    # A resumed child moves to another run. Its original approval still belongs
+    # to the initial run in the same publication ledger.
+    delegation = configs.get(worker, {}).get('_ax_delegation') or {}
+    root = delegation.get('root_session_id', worker)
+    config = configs.get(root, {})
+    runs = [config.get('_workflow') or {}, *reversed(config.get('_workflow_runs', []))]
+    run = next((r for r in runs if r.get('started_at') and r.get('run_id')
+                and datetime.fromisoformat(r['started_at']).timestamp() <= at
+                and (not r.get('finished_at') or datetime.fromisoformat(r['finished_at']).timestamp() >= at)), None)
+    if not run:
+        return None
+    scope = _scope(run)
+    chain = [r for r in runs if _scope(r) == scope]
+    if worker != root and not any(r['run_id'] == delegation.get('run_id') for r in chain):
+        return None
+    latest = chain[0]
+    reason = (latest.get('outcome') or {}).get('reason') or latest.get('reason')
+    task = latest.get('state')
+    if task == 'blocked':
+        task = {'publication_approval_required': 'waiting approval', 'user_input_required': 'waiting user'}.get(reason, task)
+    confirmed = approval and _confirmed(ledger(root, scope), worker, run['run_id'])
+    return {'scope': scope, 'task': task, 'confirmed': confirmed}
+
+
+def _confirmed(details, worker, run):
+    operations = [op for op in details.get('publications', {}).values()
+                  if op.get('requestedRun') == run and op.get('requester') == worker]
+    return bool(operations) and all(op.get('state') == 'confirmed' for op in operations)
+
+
+def _turn_summaries(store, turns):
+    if not isinstance(turns, list) or not 1 <= len(turns) <= 500:
+        return 400, {}
+    for item in turns:
+        if not (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)
+                and re.fullmatch('[a-f0-9]{16}', item[0]) and type(item[1]) in (float, int)
+                and 0 < item[1] < 4102444800 and isinstance(item[2], bool)):
+            return 400, {}
+    configs = {item['sessionId']: _config(item) for item in store.chat_summaries()}
+    ledger = lru_cache(maxsize=32)(store.run_details)
+    return 200, [_turn_summary(configs, ledger, *item) for item in turns]
 
 
 def lookup(api, worker, at, artifact=None):  # NOSONAR (S3776)
@@ -166,6 +215,8 @@ class WorkflowCards(ThreadingUnixStreamServer):
             return 403, {}
         if at is not None and any(v is not None for v in (resume, approve, run, answers)):
             return 403, {}
+        if self.dashboard and worker == 'turns' and artifact is None:
+            return _turn_summaries(self.api.store, at)
         if worker == 'pending' and all(v is None for v in (at, resume, artifact, approve, run, answers)):
             rows = []
             for item in self.api.store.list_chats():

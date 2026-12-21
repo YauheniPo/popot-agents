@@ -9,6 +9,7 @@ import os
 import re
 import time
 
+from popot_agents.workflow_config import INPUT_REASONS
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import safe_tool_env, source_blobs, source_symbols
@@ -391,8 +392,10 @@ class TurnMemory:
             errors = [] if self.scope_changed else [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
             checkpoint = (outcome.get('status') == 'partial'
                           and outcome.get('reason') in {'work_budget_exhausted', 'child_pending'})
-            failed = (outcome.get('status') in {'failed', 'blocked'} or (bool(errors) and not checkpoint)
-                      or not success and not outcome)
+            waiting = outcome.get('status') in ('blocked', 'partial') and outcome.get('reason') in INPUT_REASONS
+            failed = not waiting and (
+                outcome.get('status') in {'failed', 'blocked'} or (bool(errors) and not checkpoint)
+                or not success and not outcome)
             self.client.timeout = min(MEMORY["timeouts"]["memory_session_finish_seconds"], self.session_request_limit)
             self.client.session_event({'session_id': self.session_id,
                 'dataset_name': self.dataset, 'role': self.role,

@@ -263,3 +263,10 @@ export function healthTotals(projects: {counts: Record<string, number>}[]) {
   }
   return sums;
 }
+
+export function turnRate(summary: {completed: number; failed: number} | null) {
+  if (!summary) return "AX success —";
+  const total = summary.completed + summary.failed;
+  if (!total) return "No terminal AX outcomes";
+  return Math.round(100 * summary.completed / total) + "% AX success (" + summary.completed + "/" + total + ")";
+}
