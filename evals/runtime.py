@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from urllib import error, parse, request
 
 from evals import save
@@ -291,6 +292,82 @@ def grouped(spans, key):
     return {name: metrics(rows) for name, rows in sorted(groups.items())}
 
 
+_WORKFLOW_METRICS = {
+    'tool_errors': 'Ошибки инструментов', 'request_errors': 'Ошибки запросов модели',
+    'failed_commands': 'Команды с ненулевым кодом', 'format_errors': 'Ошибки формата',
+    'repeated_tool_inputs': 'Повторные вызовы с теми же аргументами', 'model_retries': 'Повторы запросов модели',
+    'model_timeouts': 'Таймауты модели', 'model_http_errors': 'HTTP-ошибки модели',
+    'model_transport_errors': 'Сетевые ошибки модели', 'truncated_responses': 'Обрезанные ответы',
+    'worker_capacity_waits': 'Ожидания свободного worker',
+}
+_RANKED_USAGE = {'tokens': 'Токены', 'cost_usd': 'Стоимость, USD', 'latency_seconds': 'Длительность, с'}
+_WORKFLOW_FLAGS = {
+    'false_completion': 'Ложное завершение', 'failed_checks': 'Проверка результата не пройдена',
+    'failed': 'Сбой', 'blocked': 'Заблокированы', 'partial': 'Частичный результат',
+    'incomplete': 'Неполная телеметрия',
+}
+
+
+def workflow_rankings(workflows):
+    """Rank observed workflows across the full snapshot, including session history."""
+    values = defaultdict(list)
+    for row in workflows:
+        usage = row['usage']
+        if usage['requests']:
+            if not usage['unknown_token_requests']:
+                values['tokens'].append((row['id'], usage['tokens_known']))
+            if not usage['unpriced_requests']:
+                values['cost_usd'].append((row['id'], usage['cost_usd_known']))
+        seconds = row['metrics']['latency_seconds']
+        if seconds is not None:
+            values['latency_seconds'].append((row['id'], seconds))
+        signals = {key: row['metrics'].get(key) for key in _WORKFLOW_METRICS}
+        signals.update(
+            tool_result_error=sum(f['kind'] == 'tool_result_error' for f in row['findings']),
+            failed_receipts=sum(f.get('status') == 'failed' for f in row['findings']),
+            false_completion=int(row['false_completion'] is True),
+            failed_checks=int(row['quality'] == 0),
+            incomplete=int(not row['telemetry_complete']),
+        )
+        if row['outcome'] in ('blocked', 'failed', 'partial'):
+            signals[row['outcome']] = 1
+        for key, count in signals.items():
+            if count:
+                values[key].append((row['id'], count))
+    return {name: {'count': len(entries),
+                   'top': [{'id': key, 'value': value} for key, value in
+                           sorted(entries, key=lambda pair: (-pair[1], pair[0]))[:3]]}
+            for name, entries in values.items()}
+
+
+def ranking_lines(summary):
+    """Render bounded, numeric evidence only. Never copy free text from traces."""
+    rankings = summary['workflow_rankings']
+    total, verified = int(summary['workflows']), int(summary['verified_workflows'])
+    lines = [f'- С учётом истории сессий объективные проверки есть у {verified} из {total} workflow.']
+    if window := summary.get('window'):
+        lines.append(f"- В выбранном окне {int(window['llm_calls'])} вызовов модели, "
+                     f"учтено {int(window['tokens_known'])} токенов.")
+    labels = {**_RANKED_USAGE, **_WORKFLOW_FLAGS, **_WORKFLOW_METRICS,
+              'tool_result_error': 'Ответы с isError', 'failed_receipts': 'Действия со статусом failed'}
+    for key, label in labels.items():
+        if key not in rankings:
+            if key in _RANKED_USAGE:
+                lines.append(f'- {label} — нет полных данных.')
+            continue
+        group = rankings[key]
+        entries = []
+        for item in group['top'][:3]:
+            if not re.fullmatch('[a-f0-9]{16}', item['id']) or type(item['value']) not in (int, float):
+                raise ValueError('Invalid workflow ranking entry')
+            entry = f"`{item['id']}`"
+            if key not in _WORKFLOW_FLAGS:
+                entry += f" — {item['value']}"
+            entries.append(entry)
+        lines.append(f"- {label} ({int(group['count'])}/{total}) " + ', '.join(entries))
+    return lines
+
+
 def build_report(spans, provenance, *, baseline=None):
     from evals.trace_analysis import analyze
 
@@ -328,6 +405,7 @@ def build_report(spans, provenance, *, baseline=None):
     known_false = [r['false_completion'] for r in analysis['workflows'] if r['false_completion'] is not None]
     return {'evaluator_version': VERSION, 'provenance': provenance,
             'summary': {**metrics(spans), 'root_sessions': len(sessions),
+                        'workflow_rankings': workflow_rankings(analysis['workflows']),
                         'declared_outcomes': dict(Counter(s['attributes'].get('popot.outcome', 'unknown') for s in agents)),
                         'retained_event_counts': dict(Counter(e['name'] for s in spans
                             if s['span_kind'] == 'AGENT' or s['attributes'].get('popot.harness.events_chunk') is True
@@ -392,6 +470,8 @@ def render(report):
         latency = row['latency_seconds']
         lines.append(f"| {name} | {row['spans']} | {row['statuses'].get('ERROR', 0)} | "
                      f"{latency['p50']} | {latency['p95']} | {latency['p99']} |")
+    if 'workflow_rankings' in summary:
+        lines += ['', '## Лидеры по каждому показателю (до трёх workflow)', '', *ranking_lines(summary)]
     lines += ['', '## Разбор workflow по traces Phoenix', '',
               'Балл, доказательства и риски разделены. Неизвестные вклады сохраняют диапазон; это не статистический CI.', '',
               '| Workflow | Модели | Качество | Балл | Вывод | Evidence |',

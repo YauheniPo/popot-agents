@@ -8,6 +8,12 @@
       "guide": "/app/config/prompts/tools/inspection.md"
     }
   },
+  "reporting/runtime_evals": {
+    "sha256": "fb197e267b078e793e66b6d5b06d8064c34482d93a3d6906aeee491ae23c98ab",
+    "values": {
+      "observations": "[measurements]"
+    }
+  },
   "reporting/standalone": {
     "sha256": "6a2b84bccc9a28b9523a1b67fee69cc2fd6cbb38dc2717f40bfbc770d77c11b9",
     "values": {

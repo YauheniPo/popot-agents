@@ -247,6 +247,9 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
                                     observations=recent_observations(session.tool_evidence),
                                     budget_chars=RUNTIME['model']['context_tool_budget_chars'] // 3),
                 ensure_ascii=False)}]
+    if session.eval_summary:
+        request_messages.append({'role': 'user', 'content':
+            render_prompt('reporting/runtime_evals', observations='\n'.join(session.eval_summary))})
     if {'read_file', 'bash'} & set(session.allowed):
         if not session.repository_context and (guidance_timeout := session.guidance_seconds()) > 0:
             session.repository_context = read_repository_context(timeout_seconds=guidance_timeout,

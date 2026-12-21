@@ -33,6 +33,138 @@ def phoenix_pages(rows):
 
 
 class OperatorEvalTests(unittest.TestCase):
+    def test_operator_retains_latest_summary_only_for_the_resumed_workflow(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        from popot_agents.worker import mcp_client
+        data = {'run_id': 'a' * 32, 'summary': build_report(execution(tokens=15411903), {})['summary']}
+        second = build_report(execution(tokens=17915693), {})['summary']
+        read = {'tool_calls': [tool_call('read', 'mcp__evals__read_eval_report', {'run_id': 'b' * 32})]}
+        _, state, _ = self.operator_turn(data, [read], [json.dumps(second)], status='blocked')
+        helper = AgentReliabilityTests()
+        with patch.object(mcp_client, 'discover_tools', return_value={}):
+            for run in ('other', 'diagnostics'):
+                answer, _, _ = helper.run_sequence([helper.result()], role={'_ax_role': 'project_operator'},
+                                                   state=dict(state), run_context={'run_id': run})
+                self.assertEqual('17915693' in answer, run == 'diagnostics')
+                self.assertNotIn('15411903', answer)
+
+    def test_operator_does_not_replay_stale_or_malformed_rankings(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        data = {'run_id': 'a' * 32, 'summary': build_report(execution(tokens=15411903), {})['summary']}
+        again = {'tool_calls': [tool_call('again', 'mcp__evals__run_runtime_evals', {'publish': False})]}
+        invalid = build_report(execution(tokens=17915693), {})['summary']
+        invalid['workflow_rankings']['tokens']['top'][0]['id'] = 'untrusted text'
+        answer, _, _ = self.operator_turn(data, [again], [json.dumps({'run_id': 'b' * 32, 'summary': invalid})])
+        self.assertNotIn('15411903', answer)
+        self.assertNotIn('untrusted text', answer)
+
+    def test_operator_corrects_missing_rankings_without_retry_or_duplicate(self):
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        spans = execution(tokens=15411903) + execution('trace-b', 'run-b', tokens=17915693, passed=False)
+        report = build_report(spans, {})
+        data = {'run_id': 'a' * 32, 'summary': report['summary']}
+        leader = report['workflows'][-1]['id']
+        draft = 'Largest workflow consumed 15411903 tokens.'
+        answer, state, requests = self.operator_turn(data, answer=draft)
+        self.assertIn(leader, answer)
+        self.assertIn('17915693', answer)
+        self.assertIn('Ложное завершение', answer)
+        self.assertIn('Стоимость, USD — нет полных данных', answer)
+        self.assertIn(draft, answer)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertEqual(self.operator_turn(data, answer=answer)[0], answer)
+
+    def test_operator_keeps_rankings_in_work_and_final_requests_after_archiving(self):
+        from tests.test_harness_loops import tool_call
+        from tests.test_trace_analysis import execution
+        from evals.runtime import build_report
+        report = build_report(execution(tokens=15411903) + execution('trace-b', 'run-b', tokens=17915693), {})
+        data = {'run_id': 'a' * 32, 'summary': report['summary'], 'private': 'temporary observation'}
+        name = 'mcp__phoenix__executeGraphqlQuery'
+        calls = [{'tool_calls': [tool_call(str(i), name, {'query': str(i) + 'q' * 18000})]} for i in range(10)]
+        _, _, requests = self.operator_turn(data, calls, ['x' * 32000] * len(calls))
+        self.assertEqual(requests[-1]['tool_choice'], 'none')
+        for request in requests[-2:]:
+            sent = json.dumps(request['messages'])
+            self.assertNotIn('temporary observation', sent)
+            self.assertIn('17915693', sent)
+            self.assertIn('15411903', sent)
+            self.assertIn(data['run_id'], sent)
+
+    def operator_turn(self, data, calls=(), pages=(), *, answer='Analysis done', status='completed'):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+        from popot_agents.worker import mcp_client
+        helper = AgentReliabilityTests()
+        name = 'mcp__evals__run_runtime_evals'
+        start = {'tool_calls': [tool_call('start', name, {'publish': False})]}
+        schemas = {key: {'server': key.split('__')[1], 'native_name': key.split('__')[2],
+                   'schema': {'type': 'function', 'function': {'name': key, 'parameters': {'type': 'object'}}}}
+                   for key in (name, 'mcp__evals__read_eval_report', 'mcp__phoenix__executeGraphqlQuery')}
+        results = iter([json.dumps(data), *pages])
+        def respond(config, native, params, *, timeout_seconds, on_result=None):
+            output = next(results)
+            if on_result:
+                on_result(params, output)
+            return output
+        role = {'_ax_role': 'project_operator', 'tools': [], 'max_tool_rounds': 1 + len(calls),
+                'mcpServers': {'evals': {}, 'phoenix': {}}}
+        with patch.object(mcp_client, 'discover_tools', return_value=schemas), \
+                patch.object(mcp_client, 'call_tool', side_effect=respond):
+            return helper.run_sequence([start, *calls, helper.result(status=status, answer=answer)], role=role,
+                                       run_context={'run_id': 'diagnostics'})
+
+    def test_operator_reports_all_affected_counts_and_ranks_only_complete_prices(self):
+        from evals.operator_tools import RuntimeEvals
+        from tests.test_trace_analysis import execution
+        spans = []
+        for i in range(5):
+            root, agent, model = execution(f'trace-{i}', f'run-{i}', passed=False)
+            if i < 4:
+                model['attributes']['llm.cost.total'] = i / 10
+            if i == 3:
+                model['attributes']['baseline.gateway_attempts'] = 2
+            root['end_time'] = f'2026-11-12T10:00:0{i+3}+00:00'
+            model['status_code'] = 'ERROR'
+            spans.extend([root, agent, model])
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict('os.environ', {'PHOENIX_API_KEY': 'fixture-key'}), \
+                patch('evals.operator_tools.BoundedAPI') as api:
+            api.return_value.call.side_effect = phoenix_pages(spans)
+            runner = RuntimeEvals(tmp)
+            result = runner.run(end='2026-11-12T11:00:00Z', publish=False)
+            rankings = runner.read(result['run_id'])['workflow_rankings']
+            self.assertEqual([x['value'] for x in rankings['cost_usd']['top']], [.2, .1, 0.])
+            self.assertEqual(rankings['latency_seconds']['top'][0]['value'], 7)
+            self.assertEqual(rankings['request_errors']['count'], 5)
+            self.assertEqual(rankings['false_completion']['count'], 5)
+            self.assertEqual(len(rankings['false_completion']['top']), 3)
+            self.assertEqual(rankings['tokens']['count'], 4)
+            self.assertNotIn('tool_errors', rankings)
+
+    def test_operator_ranks_the_larger_workflow_even_when_it_is_last(self):
+        from evals.operator_tools import RuntimeEvals
+        from tests.test_trace_analysis import execution
+        spans = execution(tokens=15411903) + execution('trace-b', 'run-b', tokens=17915693)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict('os.environ', {'PHOENIX_API_KEY': 'fixture-key'}), \
+                patch('evals.operator_tools.BoundedAPI') as api:
+            api.return_value.call.side_effect = phoenix_pages(spans)
+            runner = RuntimeEvals(tmp)
+            result = runner.run(end='2026-11-12T11:00:00Z', publish=False)
+            rows = runner.read(result['run_id'], 'workflows')
+            self.assertEqual(rows[-1]['metrics']['total_tokens'], 17915693)
+            top = result['summary']['workflow_rankings']['tokens']['top']
+            self.assertEqual(top, [{'id': rows[-1]['id'], 'value': 17915693},
+                                   {'id': rows[0]['id'], 'value': 15411903}])
+
     def test_baseline_report_symlink_cannot_escape_the_workspace(self):
         from evals.operator_tools import RuntimeEvals
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside, \

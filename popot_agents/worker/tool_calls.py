@@ -67,6 +67,23 @@ def _observation_digest(name, arguments, output):
     return hashlib.sha256((name + '\0' + content).encode()).digest()
 
 
+def _capture_eval_summary(session, arguments, raw):
+    from evals.runtime import ranking_lines
+
+    try:
+        data = json.loads(raw)
+        run_id = arguments.get('run_id') or data['run_id']
+        if not re.fullmatch('[a-f0-9]{32}', run_id):
+            raise ValueError('Invalid eval run ID')
+        lines = ranking_lines(data.get('summary', data))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        session.eval_summary = []
+        session.memory_warnings.append('Runtime eval ranking unavailable for the latest report.')
+        progress.trace_event('eval_summary_unavailable')
+        return
+    session.eval_summary = [f'Runtime evals `{run_id}`', *lines]
+
+
 def _local_read_batch(calls):
     if len(calls) < 2:
         return {}
@@ -395,6 +412,12 @@ class ToolBatch:
                     + self.round_mcp_errors[mcp_request])
             try:
                 def call_native(native, params):
+                    if (session.role_config.get('_ax_role') == 'project_operator' and
+                            (call.name == 'mcp__evals__run_runtime_evals' or
+                             call.name == 'mcp__evals__read_eval_report' and params.get('section', 'summary') == 'summary')):
+                        return mcp_client.call_tool(session.mcp_servers['evals'], native, params,
+                            timeout_seconds=session.tool_seconds(),
+                            on_result=lambda args, raw: _capture_eval_summary(session, args, raw))
                     if call.name == 'mcp__sonarqube__search_sonar_issues_in_projects':
                         return mcp_client.call_tool(session.mcp_servers[selected['server']], native, params,
                             timeout_seconds=session.tool_seconds(),

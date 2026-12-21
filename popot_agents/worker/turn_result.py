@@ -269,6 +269,8 @@ def _checkpoint(session, answer: str, outcome: AgentOutcome, *, network_pause=No
         checkpoint['auto_pr_checkout'] = True
     if session.sonar_report and status != 'completed':
         checkpoint['sonar_report'] = session.sonar_report
+    if session.eval_summary and status != 'completed':
+        checkpoint['eval_summary'] = session.eval_summary
     if session.run_id:
         checkpoint['run_id'] = session.run_id
         if status != 'completed':
@@ -513,6 +515,19 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
     return outcome
 
 
+def _check_eval_summary(lines, answer):
+    source, *measurements = lines
+    reported = set(answer.splitlines())
+    missing = [line for line in measurements if line not in reported]
+    progress.trace_event('eval_summary_checked', measurements=len(measurements), supplied=len(missing))
+    if not missing:
+        return answer
+    return '\n'.join([f'### Сверка AX · {source}', '',
+                      'При расхождениях с анализом ниже используйте эти значения. '
+                      'Показано до трёх workflow на показатель.', '', *missing, '',
+                      '### Анализ оператора', '', answer])
+
+
 def save_result(session, answer, status, reason, report=None):
     claimed_completed = status == 'completed'
     outcome = _outcome(session, status, reason, report)
@@ -522,6 +537,8 @@ def save_result(session, answer, status, reason, report=None):
     if claimed_completed and status != 'completed':
         answer = ('Completion is not verified (' + outcome['reason'] + ').\n' +
                   '\n'.join(outcome['remaining_work']))
+    if session.eval_summary and reason not in {'child_pending', 'user_input_required'}:
+        answer = _check_eval_summary(session.eval_summary, answer)
     if session.state is not None:
         _checkpoint(session, answer, outcome)
     if not session.assessment_stage and reason not in {'child_pending', 'user_input_required', 'pr_readiness_verified'}:

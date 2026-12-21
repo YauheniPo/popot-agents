@@ -461,6 +461,8 @@ class PiSession:
         self.published_pr = self.state.get('published_pr') if self.resuming else None
         self.pr_observations = set(self.state.get('pr_observations', [])) if self.resuming else set()
         self.sonar_report = dict(self.state.get('sonar_report', {})) if self.resuming else {}
+        self.eval_summary = (self.state.get('eval_summary', [])
+                             if self.resuming and self.role_config.get('_ax_role') == 'project_operator' else [])
         self.saved_artifacts = {a['name']: a for a in self.state.get('outcome', {}).get('artifacts', [])} if self.resuming else {}
         self.delegated_work_finished = False
         self.schemas.extend(item["schema"] for item in self.extra_tools.values())
