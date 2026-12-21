@@ -683,3 +683,53 @@ class WorkflowRecoveryBudgetTests(unittest.TestCase):
                 self.assertEqual(saved['roleConfig']['_workflow']['state'], 'blocked')
             finally:
                 server.server_close()
+
+    def test_recovery_skips_sessions_without_a_role_policy(self):
+        from unittest.mock import Mock, patch
+        from threading import Lock
+        from popot_agents.orchestrator.workflow import recover_workflows
+        server = Mock(_workflow_closing=False, _workflow_recover_at=0, live_lock=Lock(),
+                      _workflow_recovering=set(), _workflow_threads=set())
+        sid = 'd' * 16
+        meta = dict(state='running', phase='checkpoint', checkpoint={}, turns=1, run_id='run',
+                    original_task='task', deadlineAt=time.time() + 300)
+        server.store.running_workflows.return_value = [(sid, 'run')]
+        server.store.get.return_value = {'sessionId': sid, 'agent': 'test', 'messages': [],
+            'role': 'planner', 'roleConfig': {'coordination': {}, '_workflow': meta}}
+        server.session_lock.return_value.acquire.return_value = True
+        with patch('popot_agents.orchestrator.workflow.role_policy', return_value=None):
+            recover_workflows(server, POLICY, 'token')
+        server.store.save.assert_not_called()
+        server.session_lock.return_value.release.assert_called_once()
+
+    def test_recovery_thread_reports_loopback_failure(self):
+        from unittest.mock import Mock, patch
+        from threading import Lock
+        from popot_agents.orchestrator.workflow import recover_workflows
+        server = Mock(_workflow_closing=False, _workflow_recover_at=0, live_lock=Lock(),
+                      _workflow_recovering=set(), _workflow_threads=set())
+        sid = 'e' * 16
+        meta = dict(state='running', phase='checkpoint', turns=1, run_id='run',
+                    checkpoint={'messages': [{'role': 'user', 'content': 'task'}]},
+                    outcome={'status': 'partial', 'remaining_work': ['verify'], 'errors': [], 'evidence': []},
+                    original_task='task', deadlineAt=time.time() + 300)
+        server.store.running_workflows.return_value = [(sid, 'run')]
+        server.store.get.return_value = {'sessionId': sid, 'agent': 'test', 'messages': [],
+            'role': 'planner', 'roleConfig': {'coordination': {}, '_workflow': meta}}
+        server.session_lock.return_value.acquire.return_value = True
+        server.server_address = ('127.0.0.1', 0)
+        started = []
+        class RecordingThread(threading.Thread):
+            def start(self):
+                started.append(self)
+                super().start()
+        with patch('http.client.HTTPConnection', side_effect=OSError('loopback failed')), \
+             patch('threading.Thread', RecordingThread), patch('sys.stderr') as err:
+            recover_workflows(server, POLICY, 'token')
+            for thread in started:
+                thread.join(3)
+        self.assertFalse(any(thread.is_alive() for thread in started))
+        output = str(err.write.call_args_list)
+        self.assertIn('workflow_recovery_error', output)
+        self.assertIn('OSError', output)
+        self.assertIn(sid, output)

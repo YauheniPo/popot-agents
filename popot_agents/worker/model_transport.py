@@ -141,6 +141,20 @@ def _model_transport_failure(exc, timeout, started_at, configured_attempts, even
     return _ModelRequestError('model endpoint is unreachable', retryable=True)
 
 
+def _model_http_failure(call, exc, event):
+    worker_model_response(exc.headers, **event)
+    status = exc.code
+    retry_after = _retry_after_seconds(exc)
+    exc.close()
+    progress.trace_event('model_http_error', status=status, **event)
+    if call.get_header('X-popot-network-wait') == '1' and (exc.headers or {}).get('X-Popot-Network') == 'offline':
+        return None, _NetworkOffline(), False
+    if (exc.headers or {}).get('X-Popot-DNS') == 'blocked':
+        return None, _ProviderDnsBlocked(), False
+    return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
+        retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
+
+
 def _model_attempt(call, timeout, configured_attempts, messages, schemas, model, event):
     started_at = time.monotonic()
     request_id = uuid.uuid4().hex
@@ -158,17 +172,7 @@ def _model_attempt(call, timeout, configured_attempts, messages, schemas, model,
             result = json.load(response)
             response_headers = getattr(response, 'headers', None)
     except error.HTTPError as exc:
-        worker_model_response(exc.headers, **event)
-        status = exc.code
-        retry_after = _retry_after_seconds(exc)
-        exc.close()
-        progress.trace_event('model_http_error', status=status, **event)
-        if call.get_header('X-popot-network-wait') == '1' and (exc.headers or {}).get('X-Popot-Network') == 'offline':
-            return None, _NetworkOffline(), False
-        if (exc.headers or {}).get('X-Popot-DNS') == 'blocked':
-            return None, _ProviderDnsBlocked(), False
-        return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
-            retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
+        return _model_http_failure(call, exc, event)
     except ConnectionResetError:
         progress.trace_event('model_transport_error', error_type='ConnectionResetError', **event)
         return None, _ModelRequestError('model connection reset before a complete response', retryable=True), True
