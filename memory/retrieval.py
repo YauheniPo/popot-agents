@@ -28,12 +28,16 @@ def _reference_hits(query, sources):
     return matches
 
 
-def graph_sources(results, dataset, documents):  # NOSONAR (S3776)
-    sources = {}
+def graph_sources(results, dataset, documents, *, distinct=True):  # NOSONAR (S3776)
+    # Retrieval needs the number of evidence links before document deduplication.
+    sources = []
+    raw_count = 0
     for hit in results:
         if hit.get('dataset_id') != dataset:
             continue
-        for ref in (hit.get('metadata') or {}).get('evidence', []):
+        evidence = (hit.get('metadata') or {}).get('evidence', [])
+        raw_count += len(evidence)
+        for ref in evidence:
             if ref.get('dataset_id') != dataset:
                 continue
             if ref.get('kind') == 'graph_node':
@@ -43,8 +47,10 @@ def graph_sources(results, dataset, documents):  # NOSONAR (S3776)
             else:
                 continue
             if key in documents:
-                sources[key] = documents[key]
-    return list(sources.values())
+                sources.append(key)
+    if not distinct:
+        return [documents[key] for key in sources], raw_count
+    return [documents[key] for key in dict.fromkeys(sources)]
 
 
 async def _search(channel, fetch, timeout):  # NOSONAR (S7483)
@@ -138,9 +144,12 @@ async def _channel_search(name, fetch, filter_hits, limit, held, budget):
         hits, error, _ = await _search(name, lambda size=window: fetch(size), remaining)
         if error:
             break
+        raw_count = len(hits)
+        if name == 'graph' and isinstance(hits, tuple):
+            hits, raw_count = hits
         eligible = _distinct(filter_hits(hits))
         # Many edges can resolve to the same document, even on a full page.
-        more = len(eligible) < len(hits) if name == 'graph' else len(hits) >= window
+        more = raw_count >= window or (name == 'graph' and len(eligible) < len(hits))
         if len(eligible) >= limit or not more or window == _MAX_WINDOW:
             break
         window = min(_MAX_WINDOW, window * 2)
@@ -164,7 +173,7 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, seconds=10, obser
     for (name, _), (hits, error, elapsed) in zip(channels, results):
         if name == 'lexical':
             query, sources = reference or ('', ())
-            matches = _distinct(filter_hits(_reference_hits(query, sources)))[:limit]
+            matches = _distinct(filter_hits(_reference_hits(query, sources)))
             referenced = {hit['text'].strip() for hit in matches}
             hits = matches + hits
         seen = set()

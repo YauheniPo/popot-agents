@@ -131,6 +131,7 @@ def test_turn_memory_record_request_and_rejected_document():
     obj.tools = []
     obj.progress = {}
     obj.session_started = False
+    obj.scope_changed = False
     obj.saved_count = 0
     obj.client = SimpleNamespace(remember=Mock(return_value={'status': 'failed'}))
     result = {'memories': [{'kind': 'fact', 'source': 'call-1', 'text': 'A durable fact',

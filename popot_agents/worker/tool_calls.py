@@ -186,6 +186,7 @@ class ToolBatch:
             if session.remaining_or_none() is None:
                 progress.trace_event('turn_partial', reason='turn_deadline_exhausted',
                        round=self.round_number)
+                session.complete_tool_exchange()
                 return turn_result.partial_answer(session)
             if isinstance(tool_call, dict) and isinstance(tool_call.get('id'), str):
                 skip_reason = skip_detail = None
@@ -235,7 +236,7 @@ class ToolBatch:
                 call.names = sorted(set(session.extra_tools) | set(session.mcp_tools) | set(session.allowed))
                 raise ToolInputError(f"tool is not allowed: {call.name}. Available tools: {', '.join(call.names)}")
             try:
-                call.arguments = json.loads(function["arguments"])
+                call.arguments = json.loads(function.get("arguments"))
             except (json.JSONDecodeError, TypeError) as exc:
                 raise ToolInputError("tool arguments must be valid JSON encoding an object") from exc
             if not isinstance(call.arguments, dict):

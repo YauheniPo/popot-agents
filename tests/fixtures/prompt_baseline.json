@@ -173,5 +173,66 @@
     "values": {
       "budget": "{}"
     }
+  },
+  "workflow/continuation": {
+    "sha256": "a64692f38ee3457dfc3a6cdea3d93ae080599ade8c50754b9c662099b3e37bfe"
+  },
+  "workflow/repair_turn": {
+    "sha256": "b98352dead50273bbb1b3cd486c00375f75b622c32fffac9fb4114ff88df7844"
+  },
+  "workflow/saved_results": {
+    "sha256": "bba1dd04572b12196bd47f1dcc9505d1a05e1db5ea0dbd485d880e9fd20d9519"
+  },
+  "memory/curation": {
+    "sha256": "c260f935b2c4d0580622e228e1da83c27fdf0341a626723d8fd0cd9097d2702a"
+  },
+  "workflow/standalone": {
+    "sha256": "1994f92d2c411557782c3c3ea20523b4b4b5dcd039715de499d73f2a8f28f113"
+  },
+  "workflow/publication_owner": {
+    "sha256": "89bcad47ba3f4ce349c8e92c69a819ee33f2cc5f65d22b28e8e09187e41f56ac",
+    "values": {
+      "owner": "owner",
+      "session_id": "session"
+    }
+  },
+  "workflow/verification_owner": {
+    "sha256": "50c187e0c4669f1d3766eae220a70dd2ba5836ac925de2160b20d6d12708aadb",
+    "values": {
+      "owner": "owner"
+    }
+  },
+  "workflow/verification_contributor": {
+    "sha256": "e57fb2f95d18d27f47d0d6be6a7e0f7fac2f83abddfc7557b47cd8d4be228ba2",
+    "values": {
+      "owner": "owner"
+    }
+  },
+  "workflow/approved_publication": {
+    "sha256": "e15763098943d267f784551a73f6e917daa79f3ba6c16957160d507dd90de5a7"
+  },
+  "workflow/dependency_results": {
+    "sha256": "edfff2a69211580c67e99be4cab6ed047f49c6292177c355b0244ed41c884239",
+    "values": {
+      "results": "[]"
+    }
+  },
+  "reporting/short_result": {
+    "sha256": "7460208f989974251de65a62145ab55b288b1bb836944fb12834af00f31e4b5c"
+  },
+  "memory/limitations": {
+    "sha256": "24f371e97810885c8597c9f279aa922ea97dea8451ae763b7570b7f227e11497"
+  },
+  "delegation/selection": {
+    "sha256": "a365487d851433b53420260b63adb1f6d08a50def03fe9b5214d6efdb53901cb"
+  },
+  "harness2/probe": {
+    "sha256": "52d255773304437c63493b155f824032eeb81b58fe794fc0ed481ede3a29aa9e"
+  },
+  "delegation/disabled": {
+    "sha256": "297b7e4e728d262a8dcb6bae5988c1435101577f5166100b845d1ec417257875"
+  },
+  "delegation/reconcile": {
+    "sha256": "d74637be16d3456de58b75631220a3e3d27689add54c300c4e5a1bbf48f338ea"
   }
 }

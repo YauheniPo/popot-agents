@@ -141,6 +141,10 @@ def publication_policy(role_config):
     return marker + ' ' + policy.split('Runtime manages Cognee memory;', 1)[0].strip()
 
 
+def verification_allows_role(role, owns_verification):
+    return owns_verification or role not in {'code_reviewer', 'qa_engineer'}
+
+
 def available_roles(extra_tools: dict) -> list[str]:
     tool = extra_tools.get('delegate_task', {})
     return tool.get('schema', {}).get('function', {}).get('parameters', {}).get(

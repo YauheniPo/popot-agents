@@ -141,6 +141,20 @@ def _model_transport_failure(exc, timeout, started_at, configured_attempts, even
     return _ModelRequestError('model endpoint is unreachable', retryable=True)
 
 
+def _model_http_failure(call, exc, event):
+    worker_model_response(exc.headers, **event)
+    status = exc.code
+    retry_after = _retry_after_seconds(exc)
+    exc.close()
+    progress.trace_event('model_http_error', status=status, **event)
+    if call.get_header('X-popot-network-wait') == '1' and (exc.headers or {}).get('X-Popot-Network') == 'offline':
+        return None, _NetworkOffline(), False
+    if (exc.headers or {}).get('X-Popot-DNS') == 'blocked':
+        return None, _ProviderDnsBlocked(), False
+    return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
+        retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
+
+
 def _model_attempt(call, timeout, configured_attempts, messages, schemas, model, event):
     started_at = time.monotonic()
     request_id = uuid.uuid4().hex
@@ -158,27 +172,22 @@ def _model_attempt(call, timeout, configured_attempts, messages, schemas, model,
             result = json.load(response)
             response_headers = getattr(response, 'headers', None)
     except error.HTTPError as exc:
-        worker_model_response(exc.headers, **event)
-        status = exc.code
-        retry_after = _retry_after_seconds(exc)
-        exc.close()
-        progress.trace_event('model_http_error', status=status, **event)
-        if call.get_header('X-popot-network-wait') == '1' and (exc.headers or {}).get('X-Popot-Network') == 'offline':
-            return None, _NetworkOffline(), False
-        if (exc.headers or {}).get('X-Popot-DNS') == 'blocked':
-            return None, _ProviderDnsBlocked(), False
-        return None, _ModelRequestError(f'model endpoint returned HTTP {status}',
-            retryable=status in {429, 502, 503, 504}, retry_after=retry_after, http_status=status), False
+        return _model_http_failure(call, exc, event)
     except ConnectionResetError:
         progress.trace_event('model_transport_error', error_type='ConnectionResetError', **event)
         return None, _ModelRequestError('model connection reset before a complete response', retryable=True), True
     except (OSError, IncompleteRead) as exc:
         return None, _model_transport_failure(exc, timeout, started_at, configured_attempts, event), False
-    worker_model_response(response_headers, result.get('model'), **event)
+    try:
+        reported_model = result.get('model')
+        choices = result.get('choices') or []
+        message = (choices[0].get('message') or {}) if choices else {}
+        tool_count = len(message.get('tool_calls') or [])
+    except (AttributeError, TypeError, KeyError):
+        return None, _ModelRequestError('Invalid model response envelope', retryable=False), False
+    worker_model_response(response_headers, reported_model, **event)
     trace_output(f'LLM response received after {time.monotonic() - started_at:.1f}s')
-    choices = result.get('choices') or []
-    message = (choices[0].get('message') or {}) if choices else {}
-    progress.trace_event('model_response', tool_calls=len(message.get('tool_calls') or []), **event)
+    progress.trace_event('model_response', tool_calls=tool_count, **event)
     return result, None, False
 
 
@@ -188,7 +197,7 @@ def _remaining_retry_budget(remaining_seconds, failure):
     try:
         return remaining_seconds() or 0
     except (_TurnDeadlineExceeded, _FinalAnswerRequired) as exc:
-        if failure.retry_after or (isinstance(exc, _TurnDeadlineExceeded) and failure.http_status is not None):
+        if failure.http_status == 429 or failure.retry_after or (isinstance(exc, _TurnDeadlineExceeded) and failure.http_status is not None):
             raise failure from None
         raise
 

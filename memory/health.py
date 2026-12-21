@@ -27,13 +27,18 @@ def _digest(text):
 ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})')
 
 
-def _dated_check(record, days=30):
+def _recorded_at(record):
     try:
         date = datetime.fromisoformat(str(record.get('recorded_at', '')).replace('Z', '+00:00'))
-    except ValueError:
-        return False
+        return date.astimezone(timezone.utc) if date.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _dated_check(record, days=30):
+    date = _recorded_at(record)
     items = record.get('memories')
-    return (date.tzinfo and (datetime.now(timezone.utc) - date).days >= days and items
+    return (date is not None and (datetime.now(timezone.utc) - date).days >= days and items
             and all(isinstance(m, dict) and m.get('kind') == 'check' for m in items))
 
 
@@ -53,12 +58,12 @@ def _candidate(doc, row):
         and isinstance(m.get('text'), str) and m['text'].strip() for m in items)
 
 
-def _review_item(doc, row, scope):
+def _review_item(doc, row, scope, date):
     record = doc['record']
     protected = {_digest(m['kind'] + ':' + m['text']) for m in record['memories']
                  if m['kind'] not in ('fact', 'check')}
     return {'revision': row['revision'], 'text': doc['text'], 'scope': scope,
-            'protected': protected, 'date': str(record.get('recorded_at', ''))[:40]}
+            'protected': protected, 'date': date.isoformat()}
 
 
 def _verified(doc, sources):
@@ -170,7 +175,11 @@ class HealthStore:
             if status == 'active' and (old['status'] in {'corrected', 'verified'}
                                        or old['reason'] == 'Source requires confirmation'):
                 status, reason = 'disputed', 'Source requires confirmation'
-        signature = digest + '.' + hashlib.sha256(json.dumps([status, reason, replacement]).encode()).hexdigest()
+        # Keep the text prefix for manual holds, but invalidate reviews when provenance changes.
+        record = classified['record']
+        version = [status, reason, replacement, record.get('project'), record.get('references', []),
+                   record.get('recorded_at'), record.get('task_status'), record.get('memories')]
+        signature = digest + '.' + _digest(json.dumps(version, sort_keys=True))
         if old and old['signature'] == signature:
             return
         self._append(db, owner, dataset, key, signature, status, reason, replacement, 'scan')
@@ -209,9 +218,20 @@ class HealthStore:
             reviewed = {r[0] for r in db.execute(
                 'SELECT revision FROM current JOIN curated USING(revision) WHERE owner=? AND dataset=?',
                 (owner, dataset))}
-            candidates = [d for d in documents if _candidate(d, rows.get(d['id']))]
-            for doc in sorted(candidates, key=lambda d: (str(d['record'].get('recorded_at')), d['id']), reverse=True):
-                key, record = doc['id'], doc['record']
+            # A rescan can change the classification suffix without changing the content digest.
+            reviewed_manually = {r[0] for r in db.execute("""
+                SELECT c.document FROM current c JOIN events e USING(revision)
+                WHERE c.owner=? AND c.dataset=? AND EXISTS (
+                    SELECT 1 FROM events u
+                    WHERE u.owner=c.owner AND u.dataset=c.dataset AND u.document=c.document
+                      AND u.action IN ('undo', 'verify') AND substr(u.signature,1,64)=substr(e.signature,1,64)
+                )""", (owner, dataset))}
+            candidates = {d['id']: d for d in documents
+                          if d['id'] not in reviewed_manually and _candidate(d, rows.get(d['id']))}
+            dates = ((_recorded_at(doc['record']), key) for key, doc in candidates.items())
+            for date, key in sorted((item for item in dates if item[0] is not None), reverse=True):
+                doc = candidates[key]
+                record = doc['record']
                 row = rows[key]
                 scope = _digest(json.dumps(record.get('references', []), sort_keys=True))
                 identity = (doc['text'], scope)
@@ -222,7 +242,7 @@ class HealthStore:
                 else:
                     seen.add(identity)
                     if len(doc['text']) <= 2500 and not record.get('curated_from'):
-                        batch[key] = _review_item(doc, row, scope)
+                        batch[key] = _review_item(doc, row, scope, date)
                     continue
                 self._append(db, owner, dataset, key, row['signature'], 'archived', reason, '', 'archive')
         fresh = [k for k in batch if batch[k]['revision'] not in reviewed]

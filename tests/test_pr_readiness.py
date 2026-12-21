@@ -740,3 +740,63 @@ def test_missing_security_evidence_cannot_be_substituted_by_a_green_gate(remote)
     assert report['criteria']['sonar_quality_gate']['state'] == 'passed'
     assert report['criteria']['sonar_new_vulnerabilities']['state'] == 'unknown'
     assert not report['ready']
+
+
+def test_codecov_commit_status_requires_its_own_measurement(remote, monkeypatch):
+    remote['combined'] = {'total_count': 1, 'state': 'success', 'statuses': [
+        {'context': 'codecov/patch', 'state': 'success', 'description': '98%'}]}
+    original = pr.api
+
+    def read(host, path):
+        if host == 'api.codecov.io':
+            raise RuntimeError('HTTP 429')
+        return original(host, path)
+
+    monkeypatch.setattr(pr, 'api', read)
+    report = check()
+    assert report['criteria']['sonar_new_coverage']['state'] == 'passed'
+    assert report['criteria']['coverage_patch']['state'] == 'unknown'
+    assert not report['ready']
+
+
+def test_codecov_status_on_later_page_also_requires_patch_coverage(remote, monkeypatch):
+    first = {'state': 'success', 'total_count': 101, 'statuses': [{'context': 'build'}] * 100}
+    remote['combined'] = first
+    github = pr.github
+
+    def read(endpoint, body=None):
+        if 'status?' in endpoint and endpoint.endswith('&page=2'):
+            return {**first, 'statuses': [{'context': 'Codecov/patch'}]}
+        return github(endpoint, body)
+
+    monkeypatch.setattr(pr, 'github', read)
+    report = check('none')
+    assert report['criteria']['coverage_patch']['value']['source'] == 'codecov'
+
+
+def test_planner_receipt_identifies_sonar_fallback(remote, monkeypatch):
+    api = pr.api
+
+    def read(host, path):
+        if host == 'api.codecov.io':
+            raise RuntimeError('unavailable')
+        return api(host, path)
+
+    monkeypatch.setattr(pr, 'api', read)
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(check()), 'read')
+    assert 'Sonar fallback' in receipt['summary']
+
+
+@pytest.mark.parametrize('conclusion', ['failure', None])
+def test_newer_ci_invalidates_passed_assessment(remote, conclusion):
+    target = {'repository': 'team/repo', 'pullRequest': 74}
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    assessment = observe_tool_result('pr_readiness', args, json.dumps(check()), 'ready')
+    ci = observe_tool_result('mcp__github__pull_request_read',
+        {'method': 'get_check_runs', 'owner': 'team', 'repo': 'repo', 'pullNumber': 74},
+        json.dumps({'check_runs': [{'head_sha': SHA, 'conclusion': conclusion}]}), 'ci')
+    assessment['observedAt'] = '2025-01-01T00:00:00Z'
+    assert readiness_observation([assessment, ci], target, SHA, None) is None
+    other = dict(ci, pullRequest=75)
+    assert readiness_observation([assessment, other], target, SHA, None) == assessment

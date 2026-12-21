@@ -91,6 +91,21 @@ class SessionStore:
                 children.append(saved)
         return sorted(children, key=lambda saved: (saved.get('createdAt', ''), saved['sessionId']))
 
+    def running_workflows(self):
+        return [(item['sessionId'], meta.get('run_id')) for item in self.list_chats()
+                if (meta := (item.get('roleConfig') or {}).get('_workflow')) and meta.get('state') == 'running']
+
+    def chat_summaries(self):
+        return [dict(item, turns=len(item['messages']) // 2) for item in self.list_chats()]
+
+    def related_chats(self, root_id):
+        return [item for item in self.list_chats() if item['sessionId'] == root_id or
+                ((item.get('roleConfig') or {}).get('_ax_delegation') or {}).get('root_session_id') == root_id]
+
+    def request_chats(self, request_id):
+        return [item for item in self.list_chats()
+                if ((item.get('roleConfig') or {}).get('_workflow') or {}).get('request_id') == request_id]
+
     def list_chats(self) -> list[dict]:
         if not self.directory.exists():
             return []

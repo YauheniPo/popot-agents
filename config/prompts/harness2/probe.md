@@ -1,0 +1,1 @@
+Isolated Harness2 probe: perform the task using actual tools and report evidence. Local edits and checks are allowed. External publication, delegation and memory writes are unavailable. Other workers' files are unavailable; use supplied source or accessible repository refs. Return the diff and exact check results when you change code.

@@ -149,10 +149,15 @@ class SessionLifecycleTests(unittest.TestCase):
         _, first = self.post({'agent': 'test_agent', 'message': 'first task'})
         sid = first['sessionId']
         original = self.chats[0]
+        # A long approval wait exceeds the shorter idle timeout for failed resumes.
+        self.server.live[sid].last_used -= 3600
         with patch.object(original, 'resume', side_effect=orchestrator.AgentResumeError('retry later')), \
              patch.object(original, 'send', wraps=original.send) as send:
             status, result = self.post({'sessionId': sid, 'message': 'continue'})
         self.assertEqual(status, 503, result)
+        original.idle_timeout_seconds = 900
+        ChatServer.service_actions(self.server)
+        self.assertIn(sid, self.server.live)
         self.assertIs(self.server.live[sid].worker, original)
         self.assertFalse(original.closed)
         send.assert_not_called()
@@ -248,6 +253,12 @@ class AxLifecycleTests(unittest.TestCase):
         )
         self.chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 12)
         self.runner.snapshot_mode = 'full'
+
+    def test_multibyte_checkpoint_uses_same_limit_as_worker(self):
+        checkpoint = {'messages': [{'content': chr(1103) * 40000}] * 35}
+        with patch.object(self.runner, 'remote', return_value={'status': 'ok'}):
+            self.chat.restore([], checkpoint=checkpoint)
+        self.assertEqual(self.chat.get_checkpoint(), checkpoint)
 
     def test_publication_hold_outlives_a_day_without_extending_live_worker_timeout(self):
         self.chat.awaiting_user_input = True
@@ -614,6 +625,24 @@ class AxLifecycleTests(unittest.TestCase):
         self.assertEqual(self.chat.status, 'resume_failed')
         self.assertTrue(self.chat.is_alive())  # Listing cannot erase the saved actor.
         remote.assert_not_called()
+
+    def test_resume_retries_capacity_when_workspace_is_already_ready(self):
+        ready = '  Ready False ActorResumeFailed rpc error: code = ResourceExhausted desc = no free workers available'
+        workspace = '  WorkspaceReady True SetupComplete workspace initialized'
+        for conditions in ((ready, workspace), (workspace, ready)):
+            with self.subTest(first=conditions[0]):
+                self.chat.suspended = True
+                self.chat._checkpoint = {'run_id': 'saved'}
+                failed = subprocess.CompletedProcess([], 0, 'Phase: Failed\nConditions:\n' + '\n'.join(conditions))
+                with patch.object(self.runner, '_run', return_value=failed) as command, \
+                     patch.object(self.chat, 'is_alive', side_effect=[False, True]), \
+                     patch.object(self.runner, 'remote') as remote, patch('ax_local.api.ax_runner.time.sleep'):
+                    self.chat.resume()
+                self.assertEqual([call.args for call in command.call_args_list],
+                                 [(verb, 'task', self.chat.container_name)
+                                  for verb in ('resume', 'describe', 'describe', 'resume')])
+                self.assertEqual(self.chat.get_checkpoint(), {'run_id': 'saved'})
+                remote.assert_not_called()
 
     def test_resume_readiness_timeout_preserves_phase_and_transport_diagnostic(self):
         self.chat.suspended = True

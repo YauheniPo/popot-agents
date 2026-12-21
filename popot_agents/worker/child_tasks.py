@@ -15,6 +15,7 @@ from .delegation_policy import (
     pending_assignment,
     publication_policy,
     take_work_identity,
+    verification_allows_role,
 )
 from .review_progress import NAME as REVIEW_CHECKPOINT
 from .verification import COMMIT_SHA, requested_pull_request
@@ -73,7 +74,7 @@ def can_delegate_child(session, child):
     role = child.get('role')
     return ('delegate_task' in session.extra_tools and (session.run_context or {}).get('can_delegate') is not False
             and role in available_roles(session.extra_tools)
-            and (session.owns_verification or role not in {'code_reviewer', 'qa_engineer'}))
+            and verification_allows_role(role, session.owns_verification))
 
 
 def request_child_reconciliation(session):
@@ -199,7 +200,7 @@ def _await_tasks(session, call):
 
 
 def _select_child(session, call, assessment_key):  # NOSONAR (S3776)
-    if not session.owns_verification and call.arguments.get('role') in {'code_reviewer', 'qa_engineer'}:
+    if not verification_allows_role(call.arguments.get('role'), session.owns_verification):
         raise ToolInputError('Review and QA belong to verification owner ' + session.verification_owner)
     if (session.run_context or {}).get('can_delegate') is False:
         raise ToolInputError('Delegation is unavailable in this workflow context; no child started')

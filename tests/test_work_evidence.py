@@ -116,7 +116,7 @@ class WorkEvidenceTests(unittest.TestCase):
             with self.subTest(name=name, arguments=arguments, text=text):
                 self.assertNotIn('revision', observe_tool_result(name, arguments, text, 'unverified') or {})
 
-    def test_labeled_head_from_the_same_check_command_is_reusable(self):
+    def test_labeled_head_is_recorded_but_does_not_confirm_a_clean_checkout(self):
         from popot_agents.work_evidence import observe_tool_result, reusable_checks
         sha = 'a' * 40
         command = ('git rev-parse HEAD > /tmp/rev.txt && python3 -m pytest -q > /tmp/run.log; '
@@ -124,7 +124,8 @@ class WorkEvidenceTests(unittest.TestCase):
         receipt = observe_tool_result('bash', {'command': command},
             f'exit_code=0\nPYTEST_EXIT=0\nREV={sha}\n921 passed, 32 skipped\n', 'suite')
         self.assertEqual(receipt.get('revision'), sha)
-        self.assertEqual(reusable_checks([receipt], sha), [receipt])
+        self.assertEqual(receipt['status'], 'passed')
+        self.assertEqual(reusable_checks([receipt], sha), [])
 
     def test_reading_pytest_summary_does_not_create_another_check_execution(self):
         from popot_agents.work_evidence import observe_tool_result
@@ -239,8 +240,9 @@ class WorkEvidenceTests(unittest.TestCase):
 
     def test_checks_for_other_or_unknown_revision_cannot_be_reused(self):
         from popot_agents.work_evidence import observe_tool_result, reusable_checks
-        good = observe_tool_result('bash', {'command':'git rev-parse HEAD; python3 -m unittest'},
-            'exit_code=0\n'+'a'*40+'\nRan 7 tests in 1s\nOK', 'check')
+        good = observe_tool_result('run_checks', {'command': ['python3', '-m', 'unittest']},
+            json.dumps({'exit_code': 0, 'summary': 'Ran 7 tests in 1s\nOK', 'dirty': 0, 'dirty_after': 0,
+                        'revision': 'a'*40, 'revision_after': 'a'*40}), 'check')
         self.assertEqual(reusable_checks([good], 'a'*40), [good])
         self.assertEqual(reusable_checks([good], 'b'*40), [])
         self.assertEqual(reusable_checks([good], None), [])

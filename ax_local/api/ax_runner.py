@@ -22,7 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunError, AgentResumeError
 from popot_agents.role_env import selected_role_env
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
-from popot_agents.worker.task_contract import ContractError, model_contract
+from popot_agents.worker.task_contract import ContractError, model_contract, rate_limit_result
 from popot_agents.tools import expand_local_tools
 from popot_agents.workflow_config import worker_turn_seconds
 from popot_agents.progress import is_progress_message, emit_progress, progress_observer, redact_text, format_progress
@@ -386,7 +386,7 @@ class AxAgentRunner:
                 in_conditions = True
             elif in_conditions:
                 fields = line.split(maxsplit=3)
-                if len(fields) >= 3 and fields[1] in {"True", "False", "Unknown"} \
+                if len(fields) >= 3 and fields[0] == "Ready" and fields[1] in {"True", "False", "Unknown"} \
                         and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", fields[2]):
                     reason = fields[2]
         return phase, reason
@@ -940,7 +940,7 @@ class AxChat:
     def restore(self, messages: list[dict[str, str]], *, timeout_seconds: float | None = None,
                 checkpoint: dict | None = None) -> None:
         if checkpoint is not None:
-            if not isinstance(checkpoint, dict) or len(json.dumps(checkpoint).encode()) > RUNTIME['limits']['history_bytes']:
+            if not isinstance(checkpoint, dict) or len(json.dumps(checkpoint, ensure_ascii=False).encode()) > RUNTIME['limits']['history_bytes']:
                 raise AgentRunError('invalid workflow checkpoint')
             self._checkpoint = checkpoint
         messages = [dict(item) for item in messages]
@@ -953,7 +953,13 @@ class AxChat:
             raise AgentRunError(result.get("error", "AX chat worker could not restore history"))
         self._messages = messages
 
-    def _resolve_contract(self, metadata, session_id, timeout):
+    def _retain_setup_checkpoint(self, run):
+        # A new task can reuse a live chat with a previous run's checkpoint.
+        if self._checkpoint.get('run_id') != run.metadata['run_id']:
+            self._checkpoint = {}
+
+    def _resolve_contract(self, run, session_id, timeout):
+        metadata = run.metadata
         headers = {'Content-Type': 'application/json', 'X-Popot-Session-Id': session_id,
                    'X-Popot-Root-Session-Id': session_id, 'X-Popot-Run-Id': metadata['run_id']}
         if getattr(self.runner, 'network_probe', None):
@@ -966,11 +972,13 @@ class AxChat:
                                       model=self.runner.model, parameters=self.runner.model_parameters,
                                       headers=headers, timeout=timeout, answers=metadata.get('user_answers', []))
         except ContractError as exc:
+            self._retain_setup_checkpoint(run)
             if exc.offline and 'X-Popot-Network-Wait' in headers:
-                return False
+                return {'network_pause': True}
+            if exc.rate_limited:
+                return rate_limit_result(self._checkpoint)
             raise AgentRunError(str(exc)) from None
         metadata.update(criteria)
-        return True
 
     def send(self, message: str, *, timeout_seconds: float | None = None) -> dict[str, str]:  # NOSONAR (S3776)
         timeout = self.timeout_seconds if timeout_seconds is None else min(
@@ -987,8 +995,9 @@ class AxChat:
         with (service.turn(session_id, timeout, message=message) if service else nullcontext()) as run:
             if run and run.persistent and session_id == run.root_id and 'artifact_requirements' not in run.metadata:
                 before = time.monotonic()
-                if self._resolve_contract(run.metadata, session_id, timeout) is False:
-                    return {'network_pause': True}
+                interrupted = self._resolve_contract(run, session_id, timeout)
+                if interrupted:
+                    return interrupted
                 timeout -= time.monotonic() - before
                 if timeout <= 0:
                     raise AgentRunError('AX deadline exceeded during task interpretation')
@@ -1016,6 +1025,7 @@ class AxChat:
                                       'operation': 'worker_message', 'reason': result['error_type']}
             raise failure
         if run and run.persistent and result.get('network_setup_pause'):
+            self._retain_setup_checkpoint(run)
             return {'network_pause': result['network_setup_pause']}
         if not isinstance(result.get("answer"), str):
             raise AgentRunError("AX chat worker returned no answer")

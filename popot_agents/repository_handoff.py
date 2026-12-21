@@ -66,7 +66,7 @@ def _run_git(directory, *args, timeout=10):
     try:
         return subprocess.check_output(
             ['git', *args], cwd=directory, timeout=timeout,
-            stderr=subprocess.PIPE, env=tools.safe_tool_env()
+            stderr=subprocess.PIPE, env=tools.command_env()
         ).decode().strip()
     except subprocess.CalledProcessError:
         raise ArtifactError('repository_git_failed') from None
@@ -161,17 +161,17 @@ def capture_repository_artifacts(revision, *, published=False):
     for directory in _workspace_repositories(root):
         try:
             actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=directory,
-                timeout=5, stderr=subprocess.DEVNULL, env=tools.safe_tool_env()).decode().strip()
+                timeout=5, stderr=subprocess.DEVNULL, env=tools.command_env()).decode().strip()
         except subprocess.CalledProcessError:
             continue
         if actual != revision:
             continue
         if published or subprocess.check_output(['git', 'for-each-ref', '--format=%(refname)',
                 '--contains=' + actual, 'refs/remotes', tools.CLONE_BASE_REF], cwd=directory, timeout=5,
-                stderr=subprocess.DEVNULL, env=tools.safe_tool_env()).strip():
+                stderr=subprocess.DEVNULL, env=tools.command_env()).strip():
             if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
                     cwd=directory, timeout=5, stderr=subprocess.DEVNULL,
-                    env=tools.safe_tool_env()).strip():
+                    env=tools.command_env()).strip():
                 raise ArtifactError('repository_dirty')
             # A verifier can fetch this published revision. Export only local
             # work, rather than packing an unchanged clone's entire history.

@@ -1635,6 +1635,33 @@ class AgentReliabilityTests(unittest.TestCase):
                                 if message['role'] == 'system')
         self.assertIn('first durable backend_engineer or frontend_engineer child becomes owner', instructions)
 
+    def test_missing_batch_arguments_does_not_discard_success(self):
+        calls = [{'id': 'ok', 'function': {'name': 'calculate', 'arguments': '{"expression":"1+1"}'}},
+                 {'id': 'bad', 'function': {'name': 'calculate'}}]
+        _, state, bodies = self.run_sequence([{'tool_calls': calls}, self.result()])
+        replies = [m for m in bodies[-1]['messages'] if m['role'] == 'tool']
+        self.assertEqual([m['tool_call_id'] for m in replies], ['ok', 'bad'])
+        self.assertTrue(json.loads(replies[-1]['content'])['isError'])
+        self.assertEqual(state['outcome']['status'], 'completed')
+
+    def test_contract_outage_during_intervention_preserves_effects(self):
+        from popot_agents.worker.model_transport import _NetworkOffline, _ModelRequestError
+        from popot_agents.worker.task_contract import ContractError
+        comment = {'id': 'a' * 32, 'message': 'return artifacts/x.txt'}
+        first = {'tool_calls': [{'id': 'calc', 'function': {
+            'name': 'calculate', 'arguments': '{"expression":"1+1"}'}}]}
+        for cause, reason in [(_NetworkOffline(), 'waiting_for_network'),
+                              (_ModelRequestError('limited', retryable=True, http_status=429), 'model_rate_limited')]:
+            error = ContractError('Task criteria unavailable.')
+            error.__cause__ = cause
+            with self.subTest(reason=reason), patch('popot_agents.worker.pi_session._pending_interventions',
+                    side_effect=[[], [comment]]), patch('popot_agents.worker.pi_session.model_contract', side_effect=error):
+                _, state, _ = self.run_sequence([first], run_context={'run_id': 'r', 'network_recovery': True})
+                self.assertEqual(state['outcome']['reason'], reason)
+                self.assertTrue(any(m.get('tool_call_id') == 'calc' for m in state['messages']))
+                self.assertNotIn(comment['id'], state['included_intervention_ids'])
+                self.assertNotIn(comment['message'], str(state['messages']))
+
     def test_comment_is_included_before_next_model_request(self):
         comment = {'id': 'c' * 32, 'message': 'Check the new API contract', 'status': 'queued'}
         first = {'tool_calls': [{'id': 'calc', 'function': {
@@ -1668,8 +1695,9 @@ class AgentReliabilityTests(unittest.TestCase):
     def test_verification_handoff_shares_only_checks_for_requested_revision(self):
         from unittest.mock import Mock
         from popot_agents.work_evidence import observe_tool_result
-        check = observe_tool_result('bash', {'command':'git rev-parse HEAD; python3 -m unittest'},
-            'exit_code=0\n'+'a'*40+'\nRan 7 tests in 1s\nOK', 'good-check')
+        check = observe_tool_result('run_checks', {'command': ['python3', '-m', 'unittest']},
+            json.dumps({'exit_code': 0, 'summary': 'Ran 7 tests in 1s\nOK', 'dirty': 0, 'dirty_after': 0,
+                        'revision': 'a'*40, 'revision_after': 'a'*40}), 'good-check')
         other = {**check, 'revision':'b'*40, 'command':'WRONG_REV_CHECK'}
         state = {'messages':[{'role':'user','content':'Verify same revision'}],
             'outcome':{'status':'partial'}, 'completed_delegations':{
@@ -1691,16 +1719,17 @@ class AgentReliabilityTests(unittest.TestCase):
     def test_verification_handoff_reuses_the_current_clean_checkout_without_a_pr(self):
         from unittest.mock import Mock
         revision = 'a' * 40
-        command = 'git rev-parse HEAD; python3 -m unittest'
-        bash = {'tool_calls': [{'id': 'checked', 'function': {'name': 'bash',
+        command = ['python3', '-m', 'unittest']
+        checks = {'tool_calls': [{'id': 'checked', 'function': {'name': 'run_checks',
                 'arguments': json.dumps({'command': command})}}]}
         delegate = Mock(return_value=json.dumps({'sessionId': 'c' * 16, 'role': 'qa_engineer',
             'state': 'TASK_STATE_COMPLETED', 'answer': 'Verified', 'outcome': {
                 'status': 'completed', 'evidence': ['checked'], 'revision': revision,
                 'errors': [], 'remaining_work': []}}))
-        with patch('popot_agents.tools.execute_tool', return_value=(
-                f'exit_code=0\n{revision}\nDIRTY=0\nRan 7 tests in 1s\nOK')):
-            self.run_sequence([bash, self.delegate_call(), self.result()], delegate=delegate, role={'tools': ['bash']})
+        output = json.dumps({'exit_code': 0, 'summary': 'Ran 7 tests in 1s\nOK', 'dirty': 0, 'dirty_after': 0,
+                             'revision': revision, 'revision_after': revision})
+        with patch('popot_agents.tools.execute_tool', return_value=output):
+            self.run_sequence([checks, self.delegate_call(), self.result()], delegate=delegate, role={'tools': ['run_checks']})
         handed = delegate.call_args.args[0]
         self.assertEqual(handed['_scope_revision'], revision)
         self.assertIn('Matching tool-observed checks', handed['task'])

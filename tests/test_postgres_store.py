@@ -46,6 +46,18 @@ class PostgresSessionStoreTests(unittest.TestCase):
     def tearDown(self):
         self.store.delete(self.session_id)
 
+    def test_projection_and_scoped_lookups_omit_other_conversations(self):
+        run = uuid.uuid4().hex
+        meta = dict(run_id=run, request_id=run, state='running', checkpoint={'data': 'private'})
+        self.store.save(self.session_id, 'test', [{'content': 'private'}] * 2, 'planner',
+                        {'_workflow': meta, 'instructions': 'private'})
+        summary = next(x for x in self.store.chat_summaries() if x['sessionId'] == self.session_id)
+        self.assertNotIn('private', str(summary))
+        self.assertEqual(summary['turns'], 1)
+        self.assertIn((self.session_id, run), self.store.running_workflows())
+        self.assertEqual(self.store.request_chats(run), [self.store.get(self.session_id)])
+        self.assertNotIn('private', str(self.store.related_chats(self.session_id)))
+
     def test_workflow_card_only_reads_children_of_selected_run(self):
         root, run = uuid.uuid4().hex[:16], uuid.uuid4().hex
         self.store.save(self.session_id, 'test', [{'role': 'user', 'content': 'private'}], 'qa_engineer',

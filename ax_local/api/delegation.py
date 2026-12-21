@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass, field
 
+from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.artifacts import validate_artifacts
 from popot_agents.repository_handoff import validate_bundle, bundle_from_artifacts
@@ -1159,7 +1160,8 @@ class DelegationService:
                 config['_ax_delegation'].pop('pr_assessment', None)
             config['_ax_delegation']['depends_on'] = dependencies
             config['_ax_delegation'].pop('dependency_results',None)
-            parent_meta = grant.config.get('_ax_delegation', {})
+            parent_job = self.jobs.get(grant.session_id)
+            parent_meta = (parent_job.config if parent_job else grant.config).get('_ax_delegation', {})
             config['_ax_delegation']['scope_assignments'] = list(dict.fromkeys([
                 *parent_meta.get('scope_assignments', []),
                 *config['_ax_delegation'].get('scope_assignments', []), assignment]))
@@ -1186,7 +1188,6 @@ class DelegationService:
                 config['_ax_delegation'].pop('repository_bundle', None)
             deadline = grant.deadline
             if durable:
-                parent_job = self.jobs.get(grant.session_id)
                 deadline = min(grant.run.deadline, parent_job.deadline if parent_job else grant.run.deadline)
                 parent_remaining = max(0, deadline-time.monotonic())
                 deadline -= final_answer_reserve(parent_remaining)
@@ -1284,11 +1285,7 @@ class DelegationService:
         return {**config, '_ax_harness2_probe': True, 'harness2': {'enabled': False},
             'allowed_roles': [], 'env_names': [], 'mcpServers': servers,
             'timeout_seconds': min(300, max(1, int(probe['timeout_seconds']))), 'max_tool_rounds': 12,
-            'instructions': config['instructions'] + '\n\nIsolated Harness2 probe: perform the task '
-                'using actual tools and report evidence. Local edits and checks are allowed. '
-                'External publication, delegation and memory writes are unavailable. '
-                'Other workers\' files are unavailable; use supplied source or accessible repository refs. '
-                'Return the diff and exact check results when you change code.\n' + probe['prompt']}
+            'instructions': config['instructions'] + '\n\n' + render_prompt('harness2/probe') + '\n' + probe['prompt']}
 
     @staticmethod
     def _remaining(job: Job) -> float:
@@ -1298,6 +1295,10 @@ class DelegationService:
         return remaining
 
     def _startup_remaining(self, job):
+        # A queued job may reach its old deadline between network probes.
+        if job.run.network_waiters and job.waiting_for in {'dependencies', 'capacity'}:
+            with self.lock:
+                network_wait._credit(self, job.run)
         remaining = self._remaining(job)
         implementation = self._implementation_seconds(
             job.run, job.config['_ax_delegation'].get('implementationDeadlineAt'))
@@ -1401,22 +1402,7 @@ class DelegationService:
         try:
             if job.run.persistent and not job.config.get('_ax_harness2_probe'):
                 self._wait_dependencies(job)
-                with job.run.lane_condition:
-                    self.graph.wait(job.session_id, None)
-                    while not self._can_start(job):
-                        if job.waiting_for != 'capacity':
-                            job.waiting_for = 'capacity'
-                            self.graph.wait(job.session_id, 'capacity')
-                        try:
-                            remaining = self._startup_remaining(job)
-                        except TimeoutError:
-                            if job.canceled.is_set() or job.run.canceled.is_set():
-                                raise
-                            raise WorkerCapacityTimeout('Reserved worker capacity deadline exceeded') from None
-                        job.run.lane_condition.wait(min(.1, remaining))
-                    job.run.admitted[job.session_id] = job
-                    job.waiting_for=None
-                    self.graph.wait(job.session_id, None)
+                self._wait_for_capacity(job)
             self._startup_remaining(job)
             self._save(job, "TASK_STATE_WORKING")
             runner = self.runners[job.config['agent']]
@@ -1613,6 +1599,27 @@ class DelegationService:
             metadata['discoveryBlock'] = {'server': server, 'role': role, 'sessions': [prior['session'], session]}
         streaks[key] = {'session': session, 'server': server, 'evidence': sorted(evidence)}
 
+    def _wait_for_capacity(self, job):
+        # Never acquire the delegation lock while holding the lane condition.
+        self.graph.wait(job.session_id, None)
+        while True:
+            try:
+                remaining = self._startup_remaining(job)
+            except TimeoutError:
+                if job.waiting_for != 'capacity' or job.canceled.is_set() or job.run.canceled.is_set():
+                    raise
+                raise WorkerCapacityTimeout('Reserved worker capacity deadline exceeded') from None
+            with job.run.lane_condition:
+                if self._can_start(job):
+                    job.run.admitted[job.session_id] = job
+                    job.waiting_for = None
+                    self.graph.wait(job.session_id, None)
+                    return
+                if job.waiting_for != 'capacity':
+                    job.waiting_for = 'capacity'
+                    self.graph.wait(job.session_id, 'capacity')
+                job.run.lane_condition.wait(min(.1, remaining))
+
     def _can_start(self, job):
         if job.run.pool is None:
             return True
@@ -1674,7 +1681,9 @@ class DelegationService:
                 job.config['_ax_delegation']['dependency_results']=reports
                 job.waiting_for=None
                 return
-            with job.run.lane_condition:job.run.lane_condition.wait(min(.1,self._startup_remaining(job)))
+            remaining = self._startup_remaining(job)
+            with job.run.lane_condition:
+                job.run.lane_condition.wait(min(.1, remaining))
 
     def _task(self, saved: dict) -> dict:
         meta = saved["roleConfig"]["_ax_delegation"]

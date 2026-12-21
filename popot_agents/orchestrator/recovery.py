@@ -1,7 +1,6 @@
 """Explicit continuation of one interrupted AX run with its original authority."""
 from copy import deepcopy
 
-from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.workflow_config import INPUT_REASONS
 
 RECOVERABLE = {
@@ -17,7 +16,9 @@ def can_continue(meta):
     checkpoint = meta.get('checkpoint')
     reason = (meta.get('outcome') or {}).get('reason')
     # A connection outage during initial setup can precede the first Pi exchange.
-    setup_pause = reason == 'network_wait_expired' and checkpoint == {}
+    # An explicit continuation adds only bookkeeping until Pi records its first exchange.
+    setup_pause = (reason in {'network_wait_expired', 'model_rate_limited'}
+                   and isinstance(checkpoint, dict) and checkpoint.keys() <= {'run_id', 'outcome'})
     return bool(meta.get('state') in {'blocked', 'failed'} and meta.get('run_id')
                 and meta.get('original_task') and reason in RECOVERABLE and isinstance(checkpoint, dict)
                 and (checkpoint.get('messages') or setup_pause)
@@ -41,6 +42,7 @@ def valid_answers(questions, answers):
 
 
 def continue_run(policy, previous, available, answers=None):
+    from .workflow import WorkflowRun
     workflow = WorkflowRun(policy, previous['original_task'])
     workflow.set_authorization(previous.get('authorization') or [previous['original_task']])
     if not answers and 'artifact_requirements' in previous:

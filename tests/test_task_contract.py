@@ -78,7 +78,7 @@ def test_ax_interprets_once_per_authorization_and_reuses_current_route():
         assert runner.remote.call_args.args[1]['run_context']['pr_requirements']['repair']
         workflow.set_authorization([URL, '別の指示'])
         endpoint.side_effect = OSError('private transport error')
-        with pytest.raises(AgentRunError, match='criteria unavailable'):
+        with patch('time.sleep'), pytest.raises(AgentRunError, match='criteria unavailable'):
             chat.send('Continue')
         assert 'pr_requirements' not in workflow.meta
         assert runner.remote.call_count == 2
@@ -118,3 +118,113 @@ def test_worker_binds_a_literal_without_a_newline_to_the_assigned_name():
     assert 'final LF' not in dict(children.handoff_errors(rules, {}))['out.txt']
     current = {'out.txt': {'sha256': hashlib.sha256('🌍'.encode()).hexdigest()}}
     assert not list(children.handoff_errors(rules, current))
+
+
+def test_clarifications_bind_identifiers_and_literal_without_using_agent_questions():
+    answers = [{'question': 'Use https://github.com/x/y/pull/9?', 'answer': URL},
+               {'question': 'Which artifact?', 'answer': 'artifacts/a.txt'},
+               {'question': 'Exact content?', 'answer': '42'}]
+    complete = Mock(return_value=json.dumps({'pr': REPAIR, 'artifacts': [{'name': 'a.txt', 'literal': '42'}]}))
+    result = interpret(['Prepare my PR and save the result'], complete, answers=answers)
+    assert result['pr_requirements']['pullRequest'] == 42
+    assert result['artifact_requirements']['a.txt']['literal'] == '42'
+    assert interpret(['Review'], complete, answers=[{'question': URL, 'answer': 'Yes'}])['pr_requirements'] is None
+    complete.assert_called_once()
+
+
+def test_contract_retries_rate_limit_and_preserves_offline_signal():
+    import io
+    from urllib.error import HTTPError
+    from popot_agents.worker.task_contract import model_contract
+
+    def request():
+        return model_contract([URL], base_url='https://route.invalid/v1', model='selected',
+                              headers={'X-Popot-Network-Wait': '1'}, timeout=90, parameters={})
+
+    limited = HTTPError(URL, 429, 'limit', {'Retry-After': '4'}, io.BytesIO())
+    content = json.dumps({'pr': REPAIR, 'artifacts': []})
+    response = io.BytesIO(json.dumps({'choices': [{'message': {'content': content}}]}).encode())
+    with patch('urllib.request.urlopen', side_effect=[limited, response]), patch('time.sleep') as sleep:
+        assert request()['pr_requirements']['repair']
+        sleep.assert_called_once_with(4)
+    offline = HTTPError(URL, 502, 'offline', {'X-Popot-Network': 'offline'}, io.BytesIO())
+    with patch('urllib.request.urlopen', side_effect=offline), pytest.raises(ContractError) as caught:
+        request()
+    assert caught.value.offline
+
+
+def test_rate_limit_before_pi_can_resume_without_replaying_tools():
+    import io
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+    from ax_local.api.ax_runner import AxChat
+    from popot_agents.orchestrator.recovery import can_continue
+
+    sid = 'a' * 16
+    workflow = WorkflowRun({'total_seconds': 90}, URL)
+    run = SimpleNamespace(metadata=workflow.meta, persistent=True, root_id=sid)
+    runner = Mock(model='selected', base_url='https://route.invalid/v1', proxy_token=None, model_parameters={})
+    runner.delegation.turn.side_effect = lambda *a, **k: nullcontext(run)
+    chat = AxChat(runner, 'popot-chat-' + sid, 90)
+    limited = HTTPError(URL, 429, 'limit', {'Retry-After': '3600'}, io.BytesIO())
+    with patch.object(chat, 'resume'), patch('urllib.request.urlopen', side_effect=limited) as endpoint:
+        result = chat.send(URL)
+    assert result['outcome']['reason'] == 'model_rate_limited'
+    workflow.record(result, chat.get_checkpoint())
+    assert can_continue(workflow.meta)
+    endpoint.assert_called_once()
+    runner.remote.assert_not_called()
+
+
+def test_clarified_pr_scopes_publication_evidence_without_extending_authorization(monkeypatch):
+    from popot_agents.worker.pi_session import PiSession, run_session
+    monkeypatch.setenv('HARNESS_BASE_URL', 'https://route.invalid/v1')
+    monkeypatch.setenv('HARNESS_MODEL', 'selected')
+    context = {'authorization': ['Prepare the specified PR'], 'pr_requirements': interpret_text(URL, REPAIR)['pr_requirements'],
+               'user_answers': [{'question': 'Use https://github.com/x/y/pull/9?', 'answer': URL}]}
+    with patch.object(PiSession, 'run', autospec=True, return_value='ok') as run:
+        run_session('Continue', {'tools': []}, state={}, run_context=context)
+    session = run.call_args.args[0]
+    receipt = {'kind': 'publication', 'callId': 'push', 'observedAt': '2026-01-01T00:00:00Z', 'status': 'observed'}
+    session.record_receipt(receipt)
+    assert receipt['repository'] == 'app/engine'
+    assert receipt['pullRequest'] == 42
+    assert [m['content'] for m in session.user_context if m['role'] == 'user'] == context['authorization']
+
+
+@pytest.mark.parametrize('previous', ['old', 'current'])
+def test_worker_contract_cooldown_only_retains_artifacts_from_same_run(monkeypatch, previous):
+    import io
+    from urllib.error import HTTPError
+    from popot_agents.worker.pi_session import PiSession, run_session
+    monkeypatch.setenv('HARNESS_BASE_URL', 'https://route.invalid/v1')
+    monkeypatch.setenv('HARNESS_MODEL', 'selected')
+    context = {'run_id': 'current', 'assignments': ['Prepare artifacts/output.txt']}
+    artifacts = [{'name': 'work.txt', 'content': 'saved'}]
+    state = {'run_id': previous, 'messages': [{'role': 'user', 'content': 'Old work'}],
+             'outcome': {'status': 'partial', 'artifacts': artifacts}}
+    limited = HTTPError(URL, 429, 'limit', {'Retry-After': '3600'}, io.BytesIO())
+    with patch('urllib.request.urlopen', side_effect=limited), patch.object(PiSession, 'run') as run:
+        answer = run_session('Continue', {'tools': []}, state=state, run_context=context, timeout_seconds=90)
+    run.assert_not_called()
+    assert '429' in answer
+    assert state['outcome']['reason'] == 'model_rate_limited'
+    assert state['run_id'] == 'current'
+    if previous == 'current':
+        assert state['outcome']['artifacts'] == artifacts
+        assert state['messages']
+    else:
+        assert 'artifacts' not in state['outcome']
+        assert 'messages' not in state
+
+
+@pytest.mark.parametrize('body', [[], {'choices': [None]}, {'choices': [{'message': 'invalid'}]}])
+def test_malformed_provider_envelope_cannot_start_work(body):
+    import io
+    from popot_agents.worker.task_contract import model_contract
+    response = io.BytesIO(json.dumps(body).encode())
+    with patch('urllib.request.urlopen', return_value=response) as endpoint, pytest.raises(ContractError):
+        model_contract([URL], base_url='https://route.invalid/v1', model='selected',
+                       headers={}, timeout=90, parameters={})
+    endpoint.assert_called_once()

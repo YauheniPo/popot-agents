@@ -125,11 +125,11 @@ def test_pi_harness_rejects_invalid_command_and_missing_messages():
 def test_publications_chain_and_repair_skip_paths():
     from ax_local.api import publications
 
-    assert publications._confirmed_chain({}, 'actor', 'run', 'owner/repo', 'base', 'head') is False
+    assert publications._confirmed_chain({}, 'actor', 'run', 'owner/repo', 'base', 'head', approval_revision='head') is False
     records = {'push': {'action': 'push', 'actor': 'actor', 'claimedRun': 'run', 'repo': 'owner/repo',
                         'updated': '2026-01-01', 'target': 'topic', 'state': 'confirmed',
                         'sha': 'head', 'base': 'other'}}
-    assert publications._confirmed_chain(records, 'actor', 'run', 'owner/repo', 'base', 'head') is False
+    assert publications._confirmed_chain(records, 'actor', 'run', 'owner/repo', 'base', 'head', approval_revision='head') is False
 
     receipt = {'sessionId': 'worker', 'role': 'backend_engineer',
                'outcome': {'status': 'completed'}, 'observations': []}

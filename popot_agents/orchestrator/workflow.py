@@ -5,6 +5,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from popot_agents.prompts import render_prompt
+from .recovery import can_continue
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.progress import redact_text
 from popot_agents.work_evidence import pr_progress_keys, tool_progress_receipt
@@ -24,6 +26,12 @@ def include_interventions(authority, interventions, ids):
                                             if item['id'] in ids]]))
 
 
+def continuation_fields(meta, outcome):
+    if (outcome or {}).get('reason') in INPUT_REASONS or can_continue(meta):
+        return {'inputRunId': meta['run_id']}
+    return {}
+
+
 def public_workflow(saved, *, include_result=False):
     meta = (saved.get('roleConfig') or {}).get('_workflow')
     if not meta:
@@ -38,8 +46,7 @@ def public_workflow(saved, *, include_result=False):
         messages = saved.get('messages', [])
         answer = messages[-1]['content'] if messages and messages[-1]['role'] == 'assistant' else ''
         result['result'] = {'answer': meta.get('blocked_message', answer), 'outcome': meta.get('outcome')}
-        if result.get('reason') in INPUT_REASONS:
-            result['result']['inputRunId'] = meta['run_id']
+        result['result'].update(continuation_fields(meta, meta.get('outcome')))
     return result
 
 
@@ -211,15 +218,8 @@ class WorkflowRun:
         prefix = (_turn_prefix(self) +
                   f'{max(0, self.policy["max_turns"] - self.meta["turns"])} coordinator turns remain; '
                   f'{int(self.remaining())} seconds remain before the workflow deadline.\n' +
-                  'Continue the same authorized task from the saved checkpoint. Do not repeat completed '
-                  'actions, implementation, publications or completed child tasks. Reconcile uncertain effects '
-                  'before any write. Finish missing review/QA and read back requested publication/CI results. '
-                  'Use ask_user when available for unresolved user decisions. Do not ask again for answered '
-                  'questions. Return blocked for missing permission or unsafe recovery. Respond in the original user language.\n' +
-                  ('The previous repair turn ran out of budget. Use the saved findings to address one '
-                   'remaining item within your authorization, then run its focused check. Avoid repeating '
-                   'the baseline on unchanged code. If unable to proceed, report the specific blocker.\n'
-                   if repair else '') +
+                  render_prompt('workflow/continuation') + '\n' +
+                  (render_prompt('workflow/repair_turn') + '\n' if repair else '') +
                   ('Original authorization remains in the server-provided scope and saved checkpoint.\n'
                    if compact else 'Original task and authorization (unchanged):\n' + self.meta['original_task']) +
                   '\nSaved reported evidence and remaining work (verify before relying on it):\n')
@@ -263,9 +263,13 @@ def recover_workflows(server, policy, token):
         return
     server._workflow_recover_at = time.monotonic() + RUNTIME['sessions']['prune_interval_seconds']
     try:
-        saved_chats = server.store.list_chats()
+        candidates = server.store.running_workflows()
     except OSError:
         return
+
+    def report_error(sid, exc):
+        print(json.dumps({'event': 'workflow_recovery_error', 'session_id': sid,
+                          'error_type': type(exc).__name__}), file=sys.stderr, flush=True)
 
     def resume(saved):
         sid = saved['sessionId']
@@ -288,21 +292,13 @@ def recover_workflows(server, policy, token):
                 connection.close()
         except (OSError, ValueError, HTTPException) as exc:
             # The executing request owns its failure state. Never replay an uncertain send.
-            print(json.dumps({'event': 'workflow_recovery_error', 'session_id': sid,
-                              'error_type': type(exc).__name__}), file=sys.stderr, flush=True)
+            report_error(sid, exc)
         finally:
             with server.live_lock:
                 server._workflow_recovering.discard(sid)
                 server._workflow_threads.discard(current_thread())
 
-    for saved in saved_chats:
-        meta = (saved.get('roleConfig') or {}).get('_workflow')
-        if not meta or meta.get('state') != 'running':
-            continue
-        selected_policy = role_policy(saved.get('roleConfig'), policy, stored=True)
-        if selected_policy is None:
-            continue
-        sid = saved['sessionId']
+    for sid, run_id in candidates:
         lock = server.session_lock(sid)
         if not lock.acquire(blocking=False):
             continue
@@ -310,6 +306,14 @@ def recover_workflows(server, policy, token):
             with server.live_lock:
                 if sid in server._workflow_recovering:
                     continue
+            saved = server.store.get(sid)
+            config = (saved or {}).get('roleConfig') or {}
+            meta = config.get('_workflow') or {}
+            if meta.get('state') != 'running' or meta.get('run_id') != run_id:
+                continue
+            selected_policy = role_policy(config, policy, stored=True)
+            if selected_policy is None:
+                continue
             workflow = WorkflowRun(selected_policy, '', meta)
             if meta.get('phase') != 'checkpoint' or not isinstance(meta.get('checkpoint'), dict):
                 checkpoint = meta.get('checkpoint')
@@ -342,6 +346,8 @@ def recover_workflows(server, policy, token):
                     thread = Thread(target=resume, args=(saved,), name='workflow-recovery-' + sid, daemon=True)
                     server._workflow_threads.add(thread)
                     thread.start()
+        except OSError as exc:
+            report_error(sid, exc)
         finally:
             lock.release()
 

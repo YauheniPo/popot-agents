@@ -15,7 +15,7 @@ REVIEW = {'pull_request_review_write', 'add_comment_to_pending_review'}
 BRANCH = {'push', 'create_pull_request', 'create_branch', 'create_or_update_file', 'merge'}
 
 
-def _confirmed_chain(records, actor, run_id, repo, base, head):
+def _confirmed_chain(records, actor, run_id, repo, base, head, approval_revision):
     """Follow confirmed pushes backwards. Ledger order is not chronological."""
     pushes = [item for item in records.values() if item.get('action') == 'push'
               and item.get('actor') == actor and item.get('claimedRun') == run_id
@@ -29,14 +29,15 @@ def _confirmed_chain(records, actor, run_id, repo, base, head):
             return False
         head = item.get('base')
         if head == base:
-            return True
+            # The approval stop can report the remote base or the local commit awaiting push.
+            return approval_revision in (base, item['sha'])
     return False
 
 
 def _verified_repair(receipt, target, head):
     observations = receipt['observations']
     _, current, checks = published_pr_state(observations, target) or (None, None, None)
-    if not current or current['revision'] != head or not checks:
+    if not current or current['revision'] != head or not checks or checks.get('status') != 'passed':
         return False
     scope = target['coverage_scope']
     coverage = (scope, target['minimum_coverage']) if scope != 'none' else None
@@ -56,18 +57,20 @@ def reconcile_repair(store, run, checkpoint, receipt, assignment):
         return
     head = receipt['outcome'].get('revision')
     for _, pending in checkpoint.get('failed_delegations', []):
-        previous = pending.get('previous_failure') or {}
-        outcome = previous.get('outcome') or {}
+        # previous_failure identifies the original failure, possibly from a replaced worker.
+        # Only the current owner's approval stop can advance the inferred revision.
+        outcome = pending.get('outcome') or {}
         base = pending.get('target_revision')
-        if (pending.get('session_id') != sid or previous.get('session_id') != sid
+        if (pending.get('session_id') != sid or not pending.get('previous_failure')
                 or outcome.get('reason') != 'publication_approval_required'
-                or not base or base != outcome.get('revision') or base == head):
+                or not base or base == head):
             continue
         if not _verified_repair(receipt, target, head):
             return
         scope = run.metadata.get('publication_scope', run.metadata['run_id'])
         records = store.run_details(run.root_id, scope).get('publications', {})
-        if _confirmed_chain(records, sid, assignment['run_id'], target['repository'], base, head):
+        if _confirmed_chain(records, sid, assignment['run_id'], target['repository'], base, head,
+                            outcome.get('revision')):
             pending['target_revision'] = head
 
 
@@ -96,11 +99,13 @@ def _validate(grant, op):
 
 
 def _continues_approved_push(records, op, base):
-    """A push onto a revision this workflow already published to the same branch needs no second approval."""
-    return op['action'] == 'push' and bool(base) and any(
-        item['state'] == 'confirmed' and item['sha'] == base
-        and all(item[field] == op[field] for field in ('action', 'repo', 'target'))
-        for item in records.values())
+    """Only the last confirmed push can authorize the next push to this branch."""
+    if op['action'] != 'push' or not base:
+        return False
+    confirmed = (item for item in records.values() if item['state'] == 'confirmed'
+                 and all(item[field] == op[field] for field in ('action', 'repo', 'target')))
+    latest = max(confirmed, key=lambda item: item['updated'], default=None)
+    return latest is not None and latest['sha'] == base
 
 
 def publication_request(store, grant, body):  # NOSONAR (S3776)
@@ -142,7 +147,8 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
         elif body['method'] == 'confirm':
             if not item or item['state'] not in {'unknown', 'confirmed'}:
                 raise ValueError('publication not claimed')
-            item.update(state='confirmed', updated=now)
+            if item['state'] == 'unknown':
+                item.update(state='confirmed', updated=now)
         elif not item:
             if len(records) >= 256:
                 raise ValueError('publication limit reached')

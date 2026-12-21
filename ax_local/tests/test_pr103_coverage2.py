@@ -37,38 +37,35 @@ def test_agent_graph_export_errors_other_roots_and_close():
 
 def test_ax_chat_resolve_contract_and_network_pause_paths():
     from ax_local.api import ax_runner
+    from popot_agents.worker.model_transport import _NetworkOffline
 
     runner = SimpleNamespace(network_probe=None, proxy_token=None, base_url='http://fixture/v1',
                              model='m', model_parameters={}, delegation=None,
                              remote=Mock(), snapshot_mode='messages')
     chat = ax_runner.AxChat(runner=runner, container_name='popot-chat-session', timeout_seconds=5)
     chat.resume = Mock()
+    run = SimpleNamespace(persistent=True, root_id='session', metadata={'run_id': 'run'})
     with patch.object(ax_runner, 'model_contract', return_value={'criteria': 1}) as contract:
-        assert chat._resolve_contract({'run_id': 'run'}, 'session', 5) is True
+        assert chat._resolve_contract(run, 'session', 5) is None
+    assert run.metadata['criteria'] == 1
     headers = contract.call_args.kwargs['headers']
     assert 'X-Popot-Network-Wait' not in headers
     assert 'Authorization' not in headers
 
     runner.network_probe = object()
     runner.proxy_token = 'tok'
-    class NetworkFailure(Exception):
-        def __init__(self):
-            super().__init__('offline')
-            self.headers = {'X-Popot-Network': 'offline'}
-
     exc = ax_runner.ContractError('offline')
-    exc.__cause__ = NetworkFailure()
+    exc.__cause__ = _NetworkOffline()
     with patch.object(ax_runner, 'model_contract', side_effect=exc):
-        assert chat._resolve_contract({'run_id': 'run'}, 'session', 5) is False
+        assert chat._resolve_contract(run, 'session', 5) == {'network_pause': True}
 
-    run = SimpleNamespace(persistent=True, root_id='session', metadata={'run_id': 'run'})
     service = SimpleNamespace(turn=Mock(return_value=nullcontext(run)),
                               turn_context=Mock(return_value=None))
     runner.delegation = service
-    chat._resolve_contract = Mock(return_value=False)
+    chat._resolve_contract = Mock(return_value={'network_pause': True})
     assert chat.send('work') == {'network_pause': True}
 
-    chat._resolve_contract = Mock(return_value=True)
+    chat._resolve_contract = Mock(return_value=None)
     with patch.object(ax_runner, 'worker_turn_seconds', return_value=30), \
          patch.object(ax_runner.time, 'monotonic', side_effect=[0, 10, 20]):
         with pytest.raises(Exception, match='deadline exceeded during task interpretation'):
@@ -84,7 +81,7 @@ def test_ax_chat_resolve_contract_and_network_pause_paths():
     payload = runner.remote.call_args.args[1]
     assert payload['run_context'] == {'keep': 1}
 
-    paused_run = SimpleNamespace(persistent=True, root_id='other', metadata={})
+    paused_run = SimpleNamespace(persistent=True, root_id='other', metadata={'run_id': 'run'})
     service.turn = Mock(return_value=nullcontext(paused_run))
     service.turn_context = Mock(return_value=None)
     runner.remote = Mock(return_value={'network_setup_pause': 'github'})
@@ -198,3 +195,27 @@ def test_cache_cleanup_install_guards_and_launchctl(tmp_path, monkeypatch):
         plist.write_bytes(plistlib.dumps({'WorkingDirectory': '/elsewhere'}))
         with pytest.raises(SystemExit, match='another checkout'):
             cache_cleanup.install()
+
+
+def test_ax_chat_restore_rejects_invalid_checkpoint():
+    from ax_local.api import ax_runner
+    from popot_agents.runtime_config import RUNTIME
+    runner = SimpleNamespace(remote=Mock(), snapshot_mode='messages')
+    chat = ax_runner.AxChat(runner=runner, container_name='popot-chat-session', timeout_seconds=5)
+    oversized = {'messages': ['x' * (RUNTIME['limits']['history_bytes'] + 1)]}
+    for checkpoint in (['not-a-dict'], oversized):
+        with pytest.raises(ax_runner.AgentRunError, match='invalid workflow checkpoint'):
+            chat.restore([], checkpoint=checkpoint)
+    runner.remote.assert_not_called()
+
+
+def test_ax_chat_retains_setup_checkpoint_only_for_same_run():
+    from ax_local.api import ax_runner
+    runner = SimpleNamespace(remote=Mock(), snapshot_mode='messages')
+    chat = ax_runner.AxChat(runner=runner, container_name='popot-chat-session', timeout_seconds=5)
+    checkpoint = {'run_id': 'run-1', 'messages': [{'role': 'tool', 'content': 'receipt'}]}
+    chat._checkpoint = dict(checkpoint)
+    chat._retain_setup_checkpoint(SimpleNamespace(metadata={'run_id': 'run-1'}))
+    assert chat._checkpoint == checkpoint
+    chat._retain_setup_checkpoint(SimpleNamespace(metadata={'run_id': 'run-2'}))
+    assert chat._checkpoint == {}

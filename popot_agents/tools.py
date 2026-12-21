@@ -192,6 +192,11 @@ def safe_tool_env() -> dict[str, str]:
                    str(WORKSPACE_ROOT / '.local' / 'bin')]))})
 
 
+def command_env() -> dict[str, str]:
+    # Only the memory client needs Cognee credentials, never workspace commands.
+    return {k: v for k, v in safe_tool_env().items() if k not in {'COGNEE_PASSWORD', 'COGNEE_API_URL'}}
+
+
 def workspace_path(path: str, *, allow_root: bool = False) -> Path:
     if not isinstance(path, str) or not path or len(path) > 300:
         raise ToolInputError("path is required")
@@ -221,7 +226,7 @@ def _run_command(command: list[str],
                  *, save_output: bool = False, cwd: Path | None = None) -> str:
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace", newline="") as output:
         timed_out = False
-        options = {"cwd": WORKSPACE_ROOT if cwd is None else cwd, "env": safe_tool_env(),
+        options = {"cwd": WORKSPACE_ROOT if cwd is None else cwd, "env": command_env(),
                    "stdout": output, "stderr": subprocess.STDOUT,
                    "start_new_session": True}
         if os.geteuid() == 0:
@@ -422,7 +427,7 @@ def _file_action(action: str, arguments: dict, timeout_seconds: float | None = N
                "timeout": min(RUNTIME["timeouts"]["file_action_seconds"], timeout_seconds)
                if timeout_seconds is not None else RUNTIME["timeouts"]["file_action_seconds"],
                "check": False,
-               "env": safe_tool_env() | {"TOOL_WORKSPACE_ROOT": str(WORKSPACE_ROOT)}}
+               "env": command_env() | {"TOOL_WORKSPACE_ROOT": str(WORKSPACE_ROOT)}}
     if input_file is None:
         options['input'] = json.dumps(arguments, ensure_ascii=False).encode('utf-8')
     else:

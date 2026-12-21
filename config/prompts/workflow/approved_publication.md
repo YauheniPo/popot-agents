@@ -1,0 +1,1 @@
+One attempt is approved for the exact listed operation. Resume its original worker when available. Reconcile local and remote state once, then use the authorized publication tool for the matching revision before further edits. Verify the remote result. If state differs or the operation is unsafe, report the blocker. Never replay a write.

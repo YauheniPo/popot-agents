@@ -235,9 +235,16 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):  # NOSONAR (S3
                   'intervention_ids': sorted(session.delivered_intervention_ids),
                   'user_updates': session.user_updates,
                   'outcome': outcome}
+    if session.memory.scope_changed:
+        checkpoint['memory_scope_changed'] = True
     if network_pause:
         checkpoint['messages'] = list(session.messages)
         checkpoint['network_pause'] = network_pause
+        # A retried read can go offline again before the checkout is reattached.
+        prior = session.network_pause or {}
+        if not session.checkout and prior.get('directory'):
+            network_pause['directory'] = prior['directory']
+            checkpoint['pr_tree'] = session.state['pr_tree']
     if status == 'completed':
         checkpoint['completed_delegations'] = {}
     if session.requirements and session.requirements.get('repair'):
@@ -325,7 +332,7 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
         if checks and checks['revision'] == target:
             published_checks = checks
     if publication and not pinned_revision and reason != 'child_pending':
-        if not published_checks:
+        if not published_checks or published_checks['status'] not in {'passed', 'failed'}:
             if status == 'completed':
                 status, reason = 'partial', 'publication_readback_missing'
             report['remaining_work'].append(
@@ -462,6 +469,18 @@ def save_result(session, answer, status, reason, report=None):
     return answer
 
 
+def contract_rate_limit(session):
+    from .task_contract import rate_limit_result
+    result = rate_limit_result(session.state)
+    outcome = result['outcome']
+    outcome['evidence'] = report_receipts(session)
+    if session.saved_artifacts:
+        outcome['artifacts'] = list(session.saved_artifacts.values())
+    session.memory.outcome = outcome
+    _checkpoint(session, result['answer'], outcome)
+    return result['answer']
+
+
 def wait_for_network(session, round_number, service=None, retry_read=None):
     """Keep the last completed tool exchange, without generating a fallback answer."""
     session.memory.run_complete = False
@@ -528,7 +547,7 @@ def partial_answer(session, answer='', report=None):  # NOSONAR (S3776)
         answer = 'Retained evidence (not a completion claim):\n' + '\n'.join(
             item[:400] for item in report['evidence'][:4])
     recoverable = child_tasks.recoverable_children(session)
-    rate_limited = session.model_failure == 'model endpoint returned HTTP 429'
+    rate_limited = session.model_http_status == 429
     if rate_limited:
         report['remaining_work'] = [*report['remaining_work'],
             'Restore model access and resume the existing session from its saved checkpoint; do not repeat writes.']

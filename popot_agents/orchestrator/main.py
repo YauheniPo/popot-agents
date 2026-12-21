@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+from popot_agents.prompts import render_prompt
 from popot_agents.orchestrator.recovery import can_continue, continue_run, recovery_outcome, valid_answers
 from popot_agents.tools import TOOL_SCHEMAS
 from popot_agents.progress import is_progress_message, emit_progress, observe_progress, format_progress, scoped_progress, TurnProgress, ProgressModel
@@ -27,8 +28,8 @@ from popot_agents.skills import load_skill_instructions
 from .session_store import SessionStore
 from .work_status import build_work_status
 from popot_agents.work_evidence import evidence_event
-from popot_agents.workflow_config import INPUT_REASONS, role_policy
-from .workflow import POLICY, WorkflowRun, public_workflow, public_outcome_reason, validate_policy, recover_workflows, run_history
+from popot_agents.workflow_config import role_policy
+from .workflow import POLICY, WorkflowRun, continuation_fields, public_workflow, public_outcome_reason, validate_policy, recover_workflows, run_history
 from .errors import AgentRunError
 from .workflow_execution import run_root
 
@@ -528,7 +529,7 @@ def create_server(
                         "expiresAt": (expiry.isoformat() if (expiry := self.server.store.expires_at(saved))
                                       else None),
                         "updatedAt": saved["updatedAt"],
-                        "turns": len(saved["messages"]) // 2,
+                        "turns": saved["turns"],
                         "status": statuses.get(saved["sessionId"], 'running' if
                             ((saved.get('roleConfig') or {}).get('_ax_delegation') or {}).get('state')
                             in {'TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING'} else 'stopped'),
@@ -544,7 +545,7 @@ def create_server(
                         "waitingFor": (getattr(getattr(self.server,'delegation',None),'wait_state',lambda _:None)(saved['sessionId'])
                             or ((saved.get('roleConfig') or {}).get('_workflow') or {}).get('waiting_for')),
                     }
-                    for saved in self.server.store.list_chats()
+                    for saved in self.server.store.chat_summaries()
                 ]})
             elif self.path.startswith("/chats/"):
                 session_id = self.path.removeprefix("/chats/")
@@ -595,7 +596,8 @@ def create_server(
                             ([{k:v for k,v in (saved.get('roleConfig') or {}).get('_workflow', {}).items()
                                if k in {'run_id','started_at','finished_at','deadlineAt','state','turns'}}]
                              if (saved.get('roleConfig') or {}).get('_workflow') else []),
-                    "work": build_work_status(saved, self.server.store.list_chats()),
+                    "work": build_work_status(saved, self.server.store.related_chats(
+                        ((saved.get('roleConfig') or {}).get('_ax_delegation') or {}).get('root_session_id', session_id))),
                     "artifacts": ((saved.get('roleConfig') or {}).get('_ax_delegation', {}).get('outcome')
                                   or (saved.get('roleConfig') or {}).get('_workflow', {}).get('outcome')
                                   or {}).get('artifacts', []),
@@ -795,7 +797,7 @@ def create_server(
             if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
                 self._reply(400, {'error': 'requestId must be a nonempty string up to 256 characters'})
                 return False
-            candidates = [saved] if saved else self.server.store.list_chats()
+            candidates = [saved] if saved else self.server.store.request_chats(request_id)
             for item in candidates:
                 meta = (item.get('roleConfig') or {}).get('_workflow', {})
                 if meta.get('request_id') != request_id:
@@ -892,7 +894,7 @@ def create_server(
                     role_config = {**(role_config or {}), '_disable_delegation': True,
                                    'allowed_roles': [],
                                    'instructions': (role_config or {}).get('instructions', '') +
-                                   '\n\nDelegation is disabled for this session. Complete the task with your own tools and skills.'}
+                                   '\n\n' + render_prompt('delegation/disabled')}
                 if getattr(agents[agent], "retain_session_history", False):
                     role_config = {**(role_config or {}), "_retain_history": True}
                 if getattr(self, '_workflow', None):
@@ -959,6 +961,8 @@ def create_server(
                         else:
                             record.worker.resume()
                     except AgentResumeError:
+                        # The shorter failed-resume idle window starts now, after the approval wait.
+                        record.last_used = time.monotonic()
                         raise
                     except AgentRunError:
                         record.worker.close()
@@ -1004,9 +1008,8 @@ def create_server(
                 "sessionId": session_id, "container": record.worker.container_name,
                 "answer": result["answer"], "role": record.role, "agent": record.agent,
                 "workspace": getattr(record.worker, "workspace_path", None),
-                **({'inputRunId': self._workflow.meta['run_id']}
-                   if getattr(self, '_workflow', None) and ((result.get('outcome') or {}).get('reason')
-                   in INPUT_REASONS or can_continue(self._workflow.meta)) else {}),
+                **(continuation_fields(self._workflow.meta, result.get('outcome'))
+                   if getattr(self, '_workflow', None) else {}),
                 **({'outcome': result['outcome']} if 'outcome' in result else {}),
             })
 

@@ -1046,7 +1046,7 @@ def _readiness_detail(key, item):
     if key == 'ci' and item.get('state') in {'failed', 'unknown'} and isinstance(value, str):
         return value[:120]
     if key.startswith('coverage_') and isinstance(value, dict) and type(value.get('percent')) in (int, float):
-        source = 'Codecov ' if value.get('source') == 'codecov' else ''
+        source = {'codecov': 'Codecov ', 'sonar_new_code': 'Sonar fallback '}.get(value.get('source'), '')
         return f"{source}{key.removeprefix('coverage_')} coverage {value['percent']}%"
     if key == 'sonar_new_coverage' and isinstance(value, dict):
         percent = value.get('percent')
@@ -1188,7 +1188,13 @@ def observe_tool_result(name, arguments, output, call_id):
             revision = next(iter(observed)) if len(observed) == 1 else None
             if revision and kind is None:
                 kind, summary = 'revision', 'Git HEAD read-back observed.'
-    if 'github' in name or name == 'bash' and exit_code == 0:
+    if kind == 'checks' and revision and name == 'bash':
+        # A combined shell transcript cannot tie a check to a revision across writes.
+        if any(args and args[0] not in {'rev-parse', 'status', 'diff', 'log', 'show', 'ls-files'}
+               for words in executed_commands(command) if (args := _git_arguments(words))):
+            revision = None
+    if name.startswith(('mcp__github__', 'github_')) or (name == 'bash' and exit_code == 0
+            and re.fullmatch(r'\s*gh\s+pr\s+(?:view|checks)\b[^;&|<>$`\n]*', command)):
         head = data.get('head', {})
         sha = head.get('sha') if isinstance(head, dict) else head
         sha = sha or data.get('headRefOid')
@@ -1376,13 +1382,13 @@ def evidence_event(message):
 
 
 def reusable_checks(receipts, revision):
-    """No revision or a different revision is never a reusable test result."""
+    """Only run_checks measures HEAD and tree state on both sides of the command."""
     if not isinstance(revision, str) or not re.fullmatch(_SHA, revision):
         return []
     return [r for r in receipts if isinstance(r, dict) and r.get('source') == 'tool_result'
             and r.get('kind') == 'checks' and r.get('status') == 'passed'
             and r.get('revision') == revision.lower() and r.get('exitCode') == 0
-            and r.get('workingTreeClean') is not False]
+            and r.get('tool') == 'run_checks' and r.get('workingTreeClean') is True]
 
 _RAN_TESTS = re.compile(r'Ran \d+ tests?(?: in [\d.]+s)?')
 _TESTS_PASSED = re.compile(r'\d+ passed(?:, \d+ failed)?')

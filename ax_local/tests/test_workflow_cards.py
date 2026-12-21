@@ -275,6 +275,9 @@ def test_follow_up_push_onto_the_approved_revision_needs_no_second_approval(api)
 
     assert send('3' * 40, '1' * 40)['state'] == 'execute'
     assert send('3' * 40, '1' * 40, 'confirm')['state'] == 'confirmed'
+    # Replaying an old acknowledgement must not make a rollback look like the latest push.
+    assert send('1' * 40, '0' * 40, 'confirm')['state'] == 'confirmed'
+    assert send('7' * 40, '1' * 40)['state'] == 'pending_approval'
     assert send('4' * 40, '3' * 40)['state'] == 'execute'
     # The remote moved, the branch differs, or the action is not a push: ask again.
     assert send('5' * 40, '9' * 40)['state'] == 'pending_approval'

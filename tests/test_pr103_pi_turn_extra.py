@@ -244,7 +244,8 @@ def test_turn_result_checkpoint_history_limit():
         child_recoveries={}, handoff_recoveries=set(), tool_evidence=[],
         included_intervention_ids=set(), delivered_intervention_ids=set(), user_updates={},
         requirements=None, published_pr=None, auto_checkout=False, sonar_report={},
-        run_id=None, requested_wait=None, review_progress=None, state={})
+        run_id=None, requested_wait=None, review_progress=None, state={},
+        memory=SimpleNamespace(scope_changed=False))
     with patch.dict(turn_result.RUNTIME['limits'], {'history_bytes': 10}):
         with pytest.raises(RuntimeError, match='exceeds the history limit'):
             turn_result._checkpoint(session, 'x' * 100, {'status': 'partial'})
@@ -288,7 +289,7 @@ def test_turn_result_partial_answer_child_summary_branches():
     session = SimpleNamespace(
         memory=SimpleNamespace(run_complete=True),
         child_results=SimpleNamespace(failed={('qa_engineer', 'task'): child}, completed={}),
-        child_recovery_errors={}, output_read_loop=None, model_failure=None,
+        child_recovery_errors={}, output_read_loop=None, model_failure=None, model_http_status=None,
         final_validation_error=None, recovery_limit=2, state=None)
     with patch.object(turn_result.child_tasks, 'recoverable_children', return_value=[]), \
          patch.object(turn_result, 'save_result', return_value='saved') as save:
@@ -303,7 +304,7 @@ def test_turn_result_partial_answer_recoverable_checkpoint():
     session = SimpleNamespace(
         memory=SimpleNamespace(run_complete=True),
         child_results=SimpleNamespace(failed={}, completed={}),
-        child_recovery_errors={}, output_read_loop=None, model_failure=None,
+        child_recovery_errors={}, output_read_loop=None, model_failure=None, model_http_status=None,
         final_validation_error=None, recovery_limit=2, state=None)
     with patch.object(turn_result.child_tasks, 'recoverable_children', return_value=[child]), \
          patch.object(turn_result.child_tasks, 'needs_checkpoint', return_value=True), \
@@ -365,3 +366,31 @@ def test_pi_session_assessment_skips_readiness_and_handles_unverified_evidence()
         assert session.run() == 'saved2'
     assert 'did not verify the assigned revision' in save.call_args.args[1]
     session.record_receipt.assert_called_once_with(receipt)
+
+
+@pytest.mark.parametrize('state, context', [
+    (None, None),
+    ({'messages': [{'role': 'user', 'content': 'task'}]}, {'network_recovery': False}),
+])
+def test_run_session_propagates_contract_error_without_recovery(state, context):
+    memory = Mock()
+    session = Mock()
+    session.run.side_effect = ContractError('bad')
+    with patch.object(pi_session, 'TurnMemory', return_value=memory), \
+         patch.object(pi_session, 'PiSession', return_value=session):
+        with pytest.raises(ContractError):
+            pi_session.run_session('task', {'tools': []}, state=state, run_context=context)
+    memory.finish_session.assert_called_once_with(False)
+    assert memory.outcome['reason'] == 'execution_error'
+
+
+def test_turn_result_contract_rate_limit_preserves_saved_artifacts():
+    artifact = {'name': 'report.md', 'content': 'detail'}
+    session = SimpleNamespace(state={}, saved_artifacts={'report.md': artifact},
+                              memory=SimpleNamespace(outcome=None))
+    with patch.object(turn_result, 'report_receipts', return_value=[]), \
+         patch.object(turn_result, '_checkpoint') as checkpoint:
+        answer = turn_result.contract_rate_limit(session)
+    assert '429' in answer
+    assert session.memory.outcome['artifacts'] == [artifact]
+    checkpoint.assert_called_once()

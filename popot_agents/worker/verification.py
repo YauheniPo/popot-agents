@@ -82,8 +82,9 @@ def requested_pull_request(messages, *, https_only=False):
     """Find the PR identified by the user or the delegated assignment."""
     targets = set()
     pattern = _HTTPS_PULL_REQUEST if https_only else _PULL_REQUEST
+    roles = {'user', 'assigning_agent', 'clarification'}
     for message in messages or ():
-        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
+        if not isinstance(message, dict) or message.get('role') not in roles:
             continue
         content = message.get('content')
         if isinstance(content, str):
@@ -324,25 +325,46 @@ def verified_roles(children, target, *, require_findings=False):
              or 'findings' in c.get('outcome', {}))}
 
 
+def _readiness_receipts(receipts, target):
+    return [r for r in receipts if r.get('kind') == 'pr_readiness' and r.get('source') == 'tool_result'
+            and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']]
+
+
+def _publication_supersedes(receipts, target, checked_at):
+    return any(r.get('kind') == 'publication' and r.get('source') == 'tool_result'
+               and (not r.get('repository') or (r.get('repository') == target['repository']
+                                                and r.get('pullRequest') == target['pullRequest']))
+               and _fresh(r, checked_at) for r in receipts)
+
+
+def _checks_supersede(receipts, target, latest, checked_at):
+    return any(r.get('revisionSource') == 'pr_checks' and r.get('source') == 'tool_result'
+               and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']
+               and (not r.get('revision') or r['revision'] == latest.get('revision'))
+               and r.get('status') != 'passed' and _fresh(r, checked_at) for r in receipts)
+
+
+def _requirement_matches(latest, requirement):
+    return (latest.get('coverageScope') == requirement[0]
+            and latest.get('minimumCoverage', -1) >= requirement[1])
+
+
 def readiness_observation(receipts, target, head, requirement, *, issues=False):
     if not isinstance(target, dict):
         return None
-    scoped = [r for r in receipts if r.get('kind') == 'pr_readiness' and r.get('source') == 'tool_result'
-              and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']]
+    scoped = _readiness_receipts(receipts, target)
     if not scoped:
         return None
     latest = max(scoped, key=lambda r: r.get('observedAt', ''))
     checked_at = _moment(latest.get('observedAt'))
-    if not checked_at or any(r.get('kind') == 'publication' and r.get('source') == 'tool_result'
-            and (not r.get('repository') or (r.get('repository') == target['repository']
-                                             and r.get('pullRequest') == target['pullRequest']))
-            and _fresh(r, checked_at) for r in receipts):
+    if not checked_at or _publication_supersedes(receipts, target, checked_at):
+        return None
+    if _checks_supersede(receipts, target, latest, checked_at):
         return None
     if head and latest.get('revision') != head:
         return None
     if issues and latest.get('issuesChecked') is not True:
         return None
-    if requirement and (latest.get('coverageScope') != requirement[0]
-                        or latest.get('minimumCoverage', -1) < requirement[1]):
+    if requirement and not _requirement_matches(latest, requirement):
         return None
     return latest
