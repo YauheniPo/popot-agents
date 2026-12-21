@@ -19,6 +19,8 @@ from ax_local.worker import remote_client, start
 from popot_agents.orchestrator.main import AgentRunError
 
 IMAGE = "localhost:5001/popot-agent-ax@sha256:" + "a" * 64
+POPEN_TARGET = "ax_local.api.ax_runner.subprocess.Popen"
+FIXTURE_COMMAND = ("ssh", "fixture-task")
 BLOCK = "01MA6TS5PJM7NBXXJTEDY7BEAP"
 SECOND_BLOCK = "01MA6TXRWMEDA09GQW5K98YMFW"
 PVC = {"name": "storage", "persistentVolumeClaim": {"claimName": "prometheus-resource-data"}}
@@ -32,8 +34,9 @@ def make_runner():
 
 class AxRunnerPatchCoverageTests(unittest.TestCase):
     def test_task_manifest_rejects_invalid_session_id(self):
+        runner = make_runner()
         with self.assertRaisesRegex(ValueError, "invalid session ID"):
-            make_runner().task_manifest("not-a-session")
+            runner.task_manifest("not-a-session")
 
     def test_stream_command_drains_stderr_after_closed_stdin(self):
         real_popen = subprocess.Popen
@@ -42,10 +45,49 @@ class AxRunnerPatchCoverageTests(unittest.TestCase):
         def spawn(*args, **kwargs):
             return real_popen([sys.executable, "-c", program], **kwargs)
 
+        runner = make_runner()
         with patch("ax_local.api.ax_runner.subprocess.Popen", side_effect=spawn):
             with self.assertRaisesRegex(AgentRunError, "stdin closed"):
-                make_runner()._stream_command(("ssh", "fixture-task"), 5, lambda message: None,
-                                              "x" * 200000)
+                runner._stream_command(("ssh", "fixture-task"), 5, lambda message: None,
+                                       "x" * 200000)
+
+    def test_stream_command_ignores_malformed_or_unknown_lines(self):
+        real_popen = subprocess.Popen
+        lines = [remote_client.PROGRESS_PREFIX + "not-json",
+                 remote_client.PROGRESS_PREFIX + "{}", "ignored"]
+        events = []
+
+        def spawn(*args, **kwargs):
+            program = "import sys; print('\\n'.join(sys.argv[1:]))"
+            return real_popen([sys.executable, "-c", program, *lines], **kwargs)
+
+        with patch(POPEN_TARGET, side_effect=spawn):
+            result = make_runner()._stream_command(FIXTURE_COMMAND, 5, events.append, "{}\n")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(events, [])
+
+    def test_stream_command_forwards_recognized_progress_message(self):
+        real_popen = subprocess.Popen
+        line = remote_client.PROGRESS_PREFIX + '{"event": "tool_call"}'
+        events = []
+
+        def spawn(*args, **kwargs):
+            return real_popen([sys.executable, "-c", "import sys; print(sys.argv[1])", line], **kwargs)
+
+        with patch("ax_local.api.ax_runner.is_progress_message", return_value=True), \
+             patch(POPEN_TARGET, side_effect=spawn):
+            make_runner()._stream_command(FIXTURE_COMMAND, 5, events.append, "{}\n")
+        self.assertEqual(events, [{"event": "tool_call"}])
+
+    def test_close_stream_process_ignores_already_exited_process_group(self):
+        process = MagicMock()
+        process.poll.return_value = None
+        with patch("ax_local.api.ax_runner.os.killpg", side_effect=ProcessLookupError):
+            AxAgentRunner._close_stream_process(process)
+        process.wait.assert_called_once_with(timeout=3)
+        process.stdin.close.assert_called_once_with()
+        process.stdout.close.assert_called_once_with()
+        process.stderr.close.assert_called_once_with()
 
     def test_after_turn_records_unconfirmed_snapshot_when_task_crashes(self):
         runner = make_runner()

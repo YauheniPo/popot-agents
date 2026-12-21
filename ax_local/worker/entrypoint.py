@@ -10,6 +10,8 @@ from .delegation import make_tools
 from .project_tools import make_tools as make_project_tools
 from .process_metrics import ProcessMetrics
 
+WORKSPACE_PATH = "/workspace"
+
 
 def prepare_socket(path: str) -> None:
     """Discard a dead listener left in a DATA snapshot, preserving other files."""
@@ -36,14 +38,14 @@ def prepare_directory(path: str, *, tool_user: bool) -> None:
         raise OSError(errno.ELOOP, 'Expected a directory without symlinks', path)
     # The fixed AX mount is owned by UID 1000 on every restore. The
     # supervisor can chown it, but lacks CAP_DAC_OVERRIDE and CAP_FOWNER.
-    if path == "/workspace":
+    if path == WORKSPACE_PATH:
         os.chown(path, 0, 0, follow_symlinks=False)
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino):
             raise OSError(errno.ESTALE, 'Directory changed while opening', path)
-        workspace = path == "/workspace" and tool_user
+        workspace = path == WORKSPACE_PATH and tool_user
         # AX starts control commands in /workspace. Allow the supervisor
         # group to traverse it without granting access to unrelated UIDs.
         os.fchmod(descriptor, 0o710 if workspace else 0o700)
@@ -54,7 +56,7 @@ def prepare_directory(path: str, *, tool_user: bool) -> None:
 
 
 def main() -> None:
-    os.makedirs("/workspace", mode=0o700, exist_ok=True)
+    os.makedirs(WORKSPACE_PATH, mode=0o700, exist_ok=True)
     if os.geteuid() == 0:
         # Substrate creates the private overlay root as 0700. UID 10001 needs
         # read/search permission on / for O_RDONLY | O_DIRECTORY traversal.
@@ -66,7 +68,7 @@ def main() -> None:
         # their POSIX semaphores need no access from other unprivileged users.
         # Pin each directory rather than following a replacement or symlink.
         tool_user = os.getenv("POPOT_TOOLS_UID") == "10001"
-        for path in ("/workspace", "/dev/shm"):
+        for path in (WORKSPACE_PATH, "/dev/shm"):
             prepare_directory(path, tool_user=tool_user)
     prepare_socket(SOCKET_PATH)
     tools = make_tools()
