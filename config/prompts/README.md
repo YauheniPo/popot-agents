@@ -47,6 +47,8 @@ You are {{role}}.
 | --- | --- |
 | `delegation/instructions` | `role`, `review_routing` |
 | `delegation/handoff` | `handoff`, `context` |
+| [workflow/github_run](workflow/github_run.md) | `url` — адрес открытого Issue или PR из подписанного события |
+| [workflow/github_check](workflow/github_check.md) | `url`, `event`, `source`, `sha` — PR, тип события, номер запуска или комментария и SHA для диагностики |
 | `workflow/publication_owner` | `owner`, `session_id` |
 | `workflow/verification_owner`, `workflow/verification_contributor` | `owner` |
 | `workflow/dependency_results` | `results` — JSON результатов зависимостей |

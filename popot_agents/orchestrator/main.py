@@ -29,7 +29,7 @@ from .session_store import SessionStore
 from .work_status import build_work_status
 from popot_agents.work_evidence import evidence_event
 from popot_agents.workflow_config import role_policy
-from .workflow import POLICY, WorkflowRun, continuation_fields, public_workflow, public_outcome_reason, validate_policy, recover_workflows, run_history
+from .workflow import POLICY, WorkflowRun, continuation_fields, public_workflow, public_outcome_reason, validate_policy, recover_workflows, recoverable_phase, run_history
 from .errors import AgentRunError
 from .workflow_execution import run_root
 
@@ -836,7 +836,8 @@ def create_server(
             try:
                 previous = (saved.get('roleConfig') or {}).get('_workflow', {}) if saved else {}
                 recovering = secrets.compare_digest(self.headers.get('X-Popot-Workflow-Recovery', ''), workflow_token)
-                if recovering and (previous.get('state') != 'running' or previous.get('phase') != 'checkpoint'):
+                if recovering and (previous.get('state') != 'running' or not recoverable_phase(previous)
+                        or payload.get('recoveryPoint') != [previous['run_id'], previous['phase'], previous['turns']]):
                     self._reply(409, {'error': 'workflow checkpoint is no longer pending'})
                     return
                 if ('resumeRunId' not in payload and not recovering and previous.get('state') == 'blocked'
@@ -859,7 +860,7 @@ def create_server(
                     self._workflow.set_authorization(authority)
                 if payload.get('requestId'):
                     self._workflow.meta['request_id'] = payload['requestId']
-                if recovering and isinstance(previous.get('checkpoint'), dict):
+                if recovering and previous.get('checkpoint'):
                     checkpoint = dict(previous['checkpoint'])
                     checkpoint.setdefault('run_id', self._workflow.meta['run_id'])
                     self._workflow.meta['checkpoint'] = checkpoint
@@ -908,6 +909,8 @@ def create_server(
                 worker_kwargs = {'deadline': self._workflow.deadline} if getattr(self, '_workflow', None) else {}
                 worker = (agents[agent].start_chat(session_id, worker_config, **worker_kwargs) if worker_config
                           else agents[agent].start_chat(session_id))
+                if getattr(self, '_workflow', None):
+                    self._workflow.meta['phase'] = 'queued'
                 record = ChatRecord(agent, worker, [], role, role_config)
                 with self.server.live_lock:
                     self.server.live[session_id] = record

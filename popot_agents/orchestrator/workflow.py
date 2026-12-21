@@ -12,7 +12,7 @@ from popot_agents.progress import redact_text
 from popot_agents.work_evidence import pr_progress_keys, tool_progress_receipt
 
 
-from popot_agents.workflow_config import INPUT_REASONS, POLICY, validate_policy, role_policy
+from popot_agents.workflow_config import INPUT_REASONS, POLICY as POLICY, validate_policy as validate_policy, role_policy
 
 
 def public_outcome_reason(outcome):
@@ -40,6 +40,8 @@ def public_workflow(saved, *, include_result=False):
     result.update(runId=meta.get('run_id'), startedAt=meta.get('started_at'),
                   finishedAt=meta.get('finished_at'), waitingFor=meta.get('waiting_for'))
     result['deadlineAt'] = datetime.fromtimestamp(meta['deadlineAt'], timezone.utc).isoformat()
+    if meta.get('github'):
+        result['github'] = meta['github']
     if meta['state'] in {'blocked', 'failed'}:
         result['reason'] = public_outcome_reason(meta.get('outcome'))
     if include_result and meta['state'] in {'completed', 'blocked', 'failed'}:
@@ -65,7 +67,22 @@ class WorkflowRun:
             reserve = min(policy['verification_reserve_seconds'], policy['total_seconds'] / 4)
             self.meta.update(verificationReserveSeconds=reserve,
                              implementationDeadlineAt=self.meta['deadlineAt'] - reserve)
+        if (self.meta.get('state') == 'running' and self.meta.get('phase') == 'waiting_for_network'
+                and _network_resume(self.meta)):
+            self._credit_network_downtime()
         self.deadline = time.monotonic() + max(0, self.meta['deadlineAt'] - time.time())
+
+    def _credit_network_downtime(self):
+        now = time.time()
+        pause = self.meta['networkResume']
+        used = self.meta.get('networkWaitSeconds', 0)
+        remaining = max(0, RUNTIME['timeouts']['network_wait_seconds'] - used)
+        elapsed = min(remaining, max(0, now - pause['pausedAt']))
+        self.meta['networkWaitSeconds'] = used + elapsed
+        self.meta['networkResume'] = {**pause, 'pausedAt': now}
+        for field in ('deadlineAt', 'implementationDeadlineAt'):
+            if self.meta.get(field) is not None:
+                self.meta[field] += elapsed
 
     def set_authorization(self, messages):
         if messages != self.meta.get('authorization'):
@@ -191,6 +208,7 @@ class WorkflowRun:
             'repeated_mcp_discovery_failure')
 
     def stop(self, result, reason):
+        self.meta.pop('networkResume', None)
         prior = result.get('outcome')
         outcome = {**(prior if isinstance(prior, dict) else {}), 'status': 'blocked', 'reason': reason}
         for key in ('evidence', 'errors', 'remaining_work'):
@@ -252,8 +270,39 @@ def run_history(saved, current):
     return history[-20:]
 
 
+def _network_resume(meta):
+    pause = meta.get('networkResume')
+    return (isinstance(pause, dict) and isinstance(pause.get('message'), str) and bool(pause['message'].strip())
+            and (pause.get('dependency') is True or isinstance(pause.get('dependency'), str) and bool(pause['dependency']))
+            and type(pause.get('spent')) in (int, float) and pause['spent'] >= 0
+            and type(pause.get('pausedAt')) in (int, float) and pause['pausedAt'] > 0)
+
+
+def recoverable_phase(meta):
+    """Only resume at a server-recorded boundary outside a worker send."""
+    phase = meta.get('phase')
+    if phase == 'queued':
+        return meta.get('turns') == 0 and bool(meta.get('original_task'))
+    checkpoint = meta.get('checkpoint')
+    if not isinstance(checkpoint, dict) or checkpoint.get('run_id', meta['run_id']) != meta['run_id']:
+        return False
+    if phase == 'waiting_for_network':
+        return _network_resume(meta) and bool(
+            not checkpoint or checkpoint.get('network_pause') or meta['networkResume'].get('setup'))
+    return phase == 'checkpoint'
+
+
+def recovery_message(workflow):
+    meta = workflow.meta
+    if meta['phase'] == 'queued':
+        return meta['original_task']
+    if meta['phase'] == 'waiting_for_network':
+        return meta['networkResume']['message']
+    return workflow.continuation()
+
+
 def recover_workflows(server, policy, token):
-    """Resume only durable completed-turn checkpoints, never an uncertain send."""
+    """Resume queued, checkpointed or parked work, never an uncertain send."""
     from threading import Thread, current_thread
     from http.client import HTTPConnection, HTTPException
     import sys
@@ -277,7 +326,9 @@ def recover_workflows(server, policy, token):
             workflow = WorkflowRun(role_policy(saved['roleConfig'], policy, stored=True), '', saved['roleConfig']['_workflow'])
             host, port = server.server_address[:2]
             host = '127.0.0.1' if host == '0.0.0.0' else host
-            body = json.dumps({'sessionId': sid, 'message': workflow.continuation()}).encode()
+            meta = workflow.meta
+            body = json.dumps({'sessionId': sid, 'message': recovery_message(workflow),
+                               'recoveryPoint': [meta['run_id'], meta['phase'], meta['turns']]}).encode()
             # Recovery re-enters this process' own API over loopback: dial the socket
             # directly so no clear-text URL is encoded and no ambient proxy applies.
             connection = HTTPConnection(host, port, timeout=max(1, workflow.remaining()) + 30)
@@ -315,7 +366,7 @@ def recover_workflows(server, policy, token):
             if selected_policy is None:
                 continue
             workflow = WorkflowRun(selected_policy, '', meta)
-            if meta.get('phase') != 'checkpoint' or not isinstance(meta.get('checkpoint'), dict):
+            if not recoverable_phase(meta):
                 checkpoint = meta.get('checkpoint')
                 checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
                 pending = [value.get('session_id') for _, value in checkpoint.get('failed_delegations', [])
@@ -334,7 +385,8 @@ def recover_workflows(server, policy, token):
                 server.store.save(sid, saved['agent'], saved['messages'], saved['role'],
                                   {**saved['roleConfig'], '_workflow': workflow.meta})
             elif workflow.remaining() < RUNTIME['timeouts']['min_turn_seconds'] or (
-                    meta['turns'] >= selected_policy['max_turns'] and not meta.get('awaiting_children')):
+                    meta['turns'] >= selected_policy['max_turns'] and not meta.get('awaiting_children')
+                    and meta['phase'] != 'waiting_for_network'):
                 workflow.stop({'answer':''}, 'workflow_budget_exhausted')
                 server.store.save(sid, saved['agent'], saved['messages'], saved['role'],
                                   {**saved['roleConfig'], '_workflow': workflow.meta})

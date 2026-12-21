@@ -42,7 +42,10 @@ def test_postgres_store_initialization_executes_all_schema_statements(monkeypatc
     connection = Connection()
     install_connection(monkeypatch, connection)
     PostgresSessionStore()
-    assert len(connection.statements) == 4
+    assert {statement.split()[5] for statement in connection.statements} == {
+        'agent_sessions', 'agent_github_deliveries', 'agent_run_details',
+        'agent_session_legacy_imports', 'agent_interventions',
+    }
 
 
 def test_postgres_store_workflow_children_and_run_details(monkeypatch):

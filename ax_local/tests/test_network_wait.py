@@ -254,3 +254,23 @@ def test_queue_budget_is_current_between_network_probes(monkeypatch, waiting_for
     assert service._startup_remaining(job) == 5
     assert service._startup_remaining(job) == 5
     assert run.metadata['networkWaitSeconds'] == 6
+
+
+@pytest.mark.parametrize('shutdown', ['crash', 'graceful'])
+def test_api_restart_during_parked_turn_restores_worker_checkpoint(tmp_path, shutdown):
+    from tests.test_automatic_recovery import resume
+
+    context = paused_workflow('root', tmp_path)
+    if shutdown == 'crash':
+        context.worker.after_turn.side_effect = SystemExit
+    else:
+        context.worker.after_turn.side_effect = lambda: setattr(context.service, 'closed', True)
+    with pytest.raises(SystemExit if shutdown == 'crash' else TimeoutError):
+        context.invoke()
+    saved = context.store.get(SESSION)['roleConfig']['_workflow']
+    assert saved['networkResume']['message'] == 'publish once'
+    meta, runner = resume(context.store, SESSION)
+    assert meta['run_id'] == saved['run_id'] and meta['turns'] == 1
+    runner.start_chat.return_value.restore.assert_called_once_with(
+        [], checkpoint={**CHECKPOINT, 'run_id': meta['run_id']})
+    runner.delegation.wait_for_network.assert_called_once()

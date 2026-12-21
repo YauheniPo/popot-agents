@@ -45,6 +45,8 @@ def continue_run(policy, previous, available, answers=None):
     from .workflow import WorkflowRun
     workflow = WorkflowRun(policy, previous['original_task'])
     workflow.set_authorization(previous.get('authorization') or [previous['original_task']])
+    if 'github' in previous:
+        workflow.meta['github'] = deepcopy(previous['github'])
     if not answers and 'artifact_requirements' in previous:
         for key in ('pr_requirements', 'artifact_requirements'):
             workflow.meta[key] = deepcopy(previous[key])
