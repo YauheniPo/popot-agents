@@ -324,7 +324,7 @@ test('WorkflowCard only offers artifact downloads when a publication needs appro
   const originalSetTimeout = globalThis.setTimeout;
   const originalClearTimeout = globalThis.clearTimeout;
   const timers = [];
-  globalThis.setTimeout = (fn, ms) => {
+  globalThis.setTimeout = (fn) => {
     timers.push(fn);
     return timers.length;
   };

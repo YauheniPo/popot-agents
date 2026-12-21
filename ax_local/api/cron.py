@@ -10,7 +10,7 @@ import threading
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
-from popot_agents.orchestrator.cron import cron_matches, validate_cron
+from popot_agents.orchestrator.cron import cron_matches, validate_cron as validate_cron
 from popot_agents.progress import observe_progress, trace_event
 
 

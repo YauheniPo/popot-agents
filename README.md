@@ -1143,11 +1143,32 @@ virtual environment as described above.
 
 ```bash
 python -m pip install --upgrade 'pip==26.3'
-cd "$(git rev-parse --show-toplevel)" && python -m pip install --group ci
-cd "$(git rev-parse --show-toplevel)" && npm ci --prefix popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
-cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s tests -p 'test_*.py'
-cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s ax_local/tests -p 'test_*.py'
+cd "$(git rev-parse --show-toplevel)"
+python -m pip install --group dev
+npm ci --prefix popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
+npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
+bash scripts/check.sh --fast
 ```
+
+Run [the check script](scripts/check.sh) from the repository root with the virtual environment active.
+
+- Before committing, use `bash scripts/check.sh --fast`. It runs Ruff, mypy on the modules
+  listed in `pyproject.toml`, ShellCheck, ESLint, role and JSON Schema validation, and focused
+  agent regression tests. CI runs this step before the full suite.
+- Before publishing, use `bash scripts/check.sh --full` on a clean revision. It runs the
+  static checks, all pytest tests with coverage, AX incident evaluations and Node tests.
+  Reports go to `reports/`. Supply an isolated PostgreSQL test database via `PGHOST`,
+  `PGDATABASE`, `PGUSER`, `PGPORT` and `PGPASSWORD`, and export `AGENT_TEST_POSTGRES=1`.
+  Inside an AX worker, manual checks can use `run_checks` with `postgres=true` to provision
+  this database. The worker image supplies the Python and ShellCheck dependencies.
+- To diagnose an existing local stack, use `bash scripts/check.sh --runtime`.
+  See [AX operations](ax_local/README.md) for the scope of the probes.
+
+In Pi, the backend and frontend roles run these checks automatically through the
+[Git check profiles](config/README.md#git-checks-в-pi). The `popot` profile installs missing
+npm dependencies from both lockfiles, runs `--fast` before commit and `--full` before push.
+When AX announces these checks, let the worker run them and retry the Git operation after
+fixing any failures.
 
 Pi tests require Node.js 22.19 or newer. Live cluster, provider and database checks require their documented opt-in
 settings and services. See [AX verification](ax_local/README.md) for these checks.

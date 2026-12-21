@@ -20,7 +20,7 @@ export function loggingEnvironment(config) {
 // Tool receipts originate from Python json.dumps, but gateway logging compacts
 // their JSON strings after the conversation identity has already been hashed.
 function spacedToolJson(text) {
-  if (typeof text !== 'string' || !/^[\s]*[\[{]/.test(text)) return null;
+  if (typeof text !== 'string' || !/^\s*[[{]/.test(text)) return null;
   try { JSON.parse(text); } catch { return null; }
   let result = '', quoted = false, escaped = false;
   for (const char of text) {

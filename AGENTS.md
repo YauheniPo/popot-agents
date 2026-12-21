@@ -33,6 +33,14 @@ Read the relevant guide before making changes:
   [CI](.github/workflows/ci.yml) for the current test commands and service setup.
   Select regression tests for the changed behavior from both `tests/` and
   `ax_local/tests/`; JavaScript checks live in `tests/*.mjs`.
+- For code changes in this repository run `bash scripts/check.sh --fast` before
+  committing. Fix reported errors and rerun. Before publication run
+  `bash scripts/check.sh --full` with an isolated PostgreSQL test database.
+  When AX announces the `popot` Git checks, let the worker run them automatically
+  on commit and push. For manual checks in AX use `run_checks` with the checkout
+  directory, an argv array and `postgres=true` for the full check. Reuse verified
+  results for the same clean revision and scope. Report missing prerequisites
+  and skipped checks.
 - For repository documentation alone, check links, heading anchors, and whitespace.
   Treat runtime prompt Markdown as behavior: use the prompt guide's checks and
   update only the affected baseline entries when intentionally changing policy.

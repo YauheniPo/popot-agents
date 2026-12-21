@@ -41,6 +41,8 @@ from popot_agents.workflow_config import (
 )
 
 from popot_agents.network import NetworkSetupUnavailable
+from .contracts import WorkflowCheckpoint
+from .git_checks import GitChecks
 from . import mcp_client, tool_calls, turn_request, turn_result
 from .context import refresh_repository_handoff, upsert_context
 from .delegation_plan import DelegationPlan
@@ -117,7 +119,8 @@ def _memory_messages(messages: list, run_context) -> list:
     return [{'role': 'user', 'content': text} for text in run_context.get('authorization', [])]
 
 
-def _checkpoint_matches_run(state, run_context):
+def _checkpoint_matches_run(state: WorkflowCheckpoint | None, run_context) -> bool:
+    """Allow checkpoints from the current run or a resumed input request."""
     run_id = run_context.get('run_id') if isinstance(run_context, dict) else None
     if not state or not state.get('messages'):
         return False
@@ -275,6 +278,9 @@ class PiSession:
         self.output_read_loop = None
         self.rejected_final_formats = set()
         self.check_cache = self._initial_checks()
+        self.git_checks = GitChecks(self.role_config)
+        if self.resuming and self.git_checks.profiles:
+            self.git_checks.pending.update(self.state.get('pending_git_checks', []))
         # Pi yields at the turn deadline unless the role explicitly limits rounds.
         self.max_tool_rounds = self.role_config.get('max_tool_rounds', math.inf)
         self.submission_budget = 10 if self.run_context is not None else 60
@@ -802,6 +808,8 @@ class PiSession:
             try:
                 self.checkout = prepare_pr_checkout(self.requirements['repository'], self.requirements['pullRequest'],
                                                (self.run_context or {}).get('target_revision'), self.tool_seconds())
+                if checks := self.git_checks.describe(self.checkout['directory']):
+                    self.checkout['git_checks'] = checks
                 progress.trace_event('pr_checkout_ready', **self.checkout)
                 self.record_receipt(observe_tool_result('prepare_pr_checkout', {}, json.dumps(self.checkout), self.turn_id))
             except (ToolInputError, ToolExecutionError, OSError) as exc:

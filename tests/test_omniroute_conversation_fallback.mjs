@@ -66,8 +66,8 @@ test('keeps native pipeline content and handles omitted bodies without invented 
     'i(b,h(g(j?.clientRawRequest)?.body)),i(b,h(c?.requestBody))')), /unsupported/);
 });
 test('resolves Python-spaced JSON tool receipts from compacted artifacts without changing strings', () => {
-  const compact='{"answer":"a,b: c\\\" d","items":[1,{"ok":true}]}';
-  const spaced='{"answer": "a,b: c\\\" d", "items": [1, {"ok": true}]}';
+  const compact='{"answer":"a,b: c\\" d","items":[1,{"ok":true}]}';
+  const spaced='{"answer": "a,b: c\\" d", "items": [1, {"ok": true}]}';
   const input={pipeline:{clientRawRequest:{body:{messages:[{role:'tool',content:compact}]}}}};
   assert.equal(resolve(fixture,input).has('tool '+spaced),false);
   const turns=resolve(patchConversationRoute(fixture),input);

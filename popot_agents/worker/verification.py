@@ -1,7 +1,13 @@
 """Bind reported repository verification to an observed immutable revision."""
+from __future__ import annotations
+
 import re
 from datetime import datetime, timezone
 from itertools import chain
+from typing import TYPE_CHECKING, TypeGuard
+
+if TYPE_CHECKING:
+    from .contracts import AgentOutcome, DelegationResult, VerificationEvidence
 
 _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)',
                           re.IGNORECASE)
@@ -80,7 +86,7 @@ def _fresh(receipt, reported):
 
 def requested_pull_request(messages, *, https_only=False):
     """Find the PR identified by the user or the delegated assignment."""
-    targets = set()
+    targets: set[tuple[str, str, int]] = set()
     pattern = _HTTPS_PULL_REQUEST if https_only else _PULL_REQUEST
     roles = {'user', 'assigning_agent', 'clarification'}
     for message in messages or ():
@@ -186,9 +192,14 @@ def _is_repository_typo(repo, expected_repo):
     return len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]
 
 
-def observed_revision(report, receipts, target=None):
-    observed = [r['revision'] for r in receipts if COMMIT_SHA.fullmatch(r.get('revision',''))
-                and r.get('status') not in {'failed','unknown'}]
+def _is_revision(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and COMMIT_SHA.fullmatch(value) is not None
+
+
+def observed_revision(report: AgentOutcome | None, receipts: list[VerificationEvidence],
+                      target: str | None = None) -> str | None:
+    observed = [sha for r in receipts if _is_revision(sha := r.get('revision'))
+                and r.get('status') not in {'failed', 'unknown'}]
     requested = (report or {}).get('revision') or target
     if requested:
         return requested if requested in observed else None
@@ -224,7 +235,7 @@ def published_pr_state(receipts, target):
 
 def _observed_pr_head(receipt, sha):
     return (receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
-            and COMMIT_SHA.fullmatch(sha or ''))
+            and _is_revision(sha))
 
 
 def _record_pinned_check(checks_by_sha, receipt, sha):
@@ -250,10 +261,10 @@ def _selected_checks(checks_by_sha, head, unpinned_checks):
 
 def _match_pr_checks(receipts):
     head = unpinned_checks = None
-    checks_by_sha = {}
+    checks_by_sha: dict[str, VerificationEvidence] = {}
     for r in receipts:
         sha = r.get('revision')
-        if _current_pr_assessment(r) and COMMIT_SHA.fullmatch(sha or ''):
+        if _current_pr_assessment(r) and _is_revision(sha):
             head, unpinned_checks = r, None
             _record_pinned_check(checks_by_sha, r, sha)
         elif _observed_pr_head(r, sha):
@@ -269,7 +280,7 @@ def _match_pr_checks(receipts):
 
 def _fresh_revision_receipt(receipt, reported, target):
     """True when this receipt can pin the accepted revision for the given target."""
-    if not COMMIT_SHA.fullmatch(receipt.get('revision', '')) or not _fresh(receipt, reported):
+    if not _is_revision(receipt.get('revision')) or not _fresh(receipt, reported):
         return False
     if not (_current_pr_assessment(receipt)
             or receipt.get('revisionSource') == 'pr_head' and receipt.get('status') not in {'failed', 'unknown'}):
@@ -282,9 +293,9 @@ def _fresh_revision_receipt(receipt, reported, target):
 
 def acceptance_revision(children, receipts, target=None):
     children = list(children)
-    implementations = [c for c in children if c.get('stage') != 'pr_readiness' and c.get('role') in {'backend_engineer','frontend_engineer'}]
+    implementations: list[DelegationResult] = [c for c in children if c.get('stage') != 'pr_readiness' and c.get('role') in {'backend_engineer','frontend_engineer'}]
     # Reversing keeps the last report when timestamps tie, as the stable sort did.
-    latest = max(reversed(implementations), key=lambda c:c.get('reportedAt',''), default={})
+    latest: DelegationResult = max(reversed(implementations), key=lambda c: c.get('reportedAt', '')) if implementations else {}
     revision = latest.get('outcome',{}).get('revision')
     reported = _moment(latest.get('reportedAt'))
     if target is AMBIGUOUS:
@@ -309,7 +320,7 @@ def acceptance_revision(children, receipts, target=None):
 
 def latest_verification(children, target):
     """A later verdict supersedes earlier verification of the same revision."""
-    latest = {}
+    latest: dict[str, DelegationResult] = {}
     for child in sorted(children, key=lambda c: _moment(c.get('reportedAt')) or _EPOCH):
         if child.get('stage') != 'pr_readiness' and child.get('role') and (
                 target is None or child.get('outcome', {}).get('revision') == target):

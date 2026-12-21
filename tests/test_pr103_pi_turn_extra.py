@@ -243,7 +243,7 @@ def test_turn_result_export_handoff_and_input_reason_paths():
 
 def test_turn_result_checkpoint_history_limit():
     session = SimpleNamespace(
-        messages=[], child_results=SimpleNamespace(snapshot=Mock(return_value={})),
+        role_config={}, messages=[], child_results=SimpleNamespace(snapshot=Mock(return_value={})),
         child_recoveries={}, handoff_recoveries=set(), tool_evidence=[],
         included_intervention_ids=set(), delivered_intervention_ids=set(), user_updates={},
         requirements=None, published_pr=None, auto_checkout=False, sonar_report={},

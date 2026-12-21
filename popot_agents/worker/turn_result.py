@@ -26,6 +26,7 @@ from popot_agents.workflow_config import INPUT_REASONS
 
 from . import child_tasks, model_transport
 from .final_result import parse_result, retained_receipts
+from .contracts import AgentOutcome, WorkflowCheckpoint
 from .sonar_report import report_artifact
 from .turn_memory import parse_summary
 from .verification import (
@@ -225,17 +226,21 @@ def _export_artifacts(session, outcome, pull_request):  # NOSONAR (S3776)
         outcome['artifacts'] = list(session.saved_artifacts.values())
 
 
-def _checkpoint(session, answer, outcome, *, network_pause=None):  # NOSONAR (S3776)
+def _checkpoint(session, answer: str, outcome: AgentOutcome, *, network_pause=None):  # NOSONAR (S3776)
     status = outcome['status']
-    checkpoint = {'messages': [] if status == 'completed' else [*session.messages, {'role': 'assistant', 'content': answer}],
-                  **session.child_results.snapshot(),
-                  'child_recoveries': session.child_recoveries,
-                  'handoff_recoveries': sorted(session.handoff_recoveries),
-                  'tool_evidence': session.tool_evidence,
-                  'included_intervention_ids': sorted(session.included_intervention_ids),
-                  'intervention_ids': sorted(session.delivered_intervention_ids),
-                  'user_updates': session.user_updates,
-                  'outcome': outcome}
+    checkpoint: WorkflowCheckpoint = {
+        'messages': [] if status == 'completed' else [*session.messages, {'role': 'assistant', 'content': answer}],
+        **session.child_results.snapshot(),
+        'child_recoveries': session.child_recoveries,
+        'handoff_recoveries': sorted(session.handoff_recoveries),
+        'tool_evidence': session.tool_evidence,
+        'included_intervention_ids': sorted(session.included_intervention_ids),
+        'intervention_ids': sorted(session.delivered_intervention_ids),
+        'user_updates': session.user_updates,
+        'outcome': outcome,
+    }
+    if session.role_config.get('git_checks') and session.git_checks.pending:
+        checkpoint['pending_git_checks'] = sorted(session.git_checks.pending)
     if session.memory.scope_changed:
         checkpoint['memory_scope_changed'] = True
     if network_pause:
@@ -249,8 +254,9 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):  # NOSONAR (S3
     if status == 'completed':
         checkpoint['completed_delegations'] = {}
     if session.requirements and session.requirements.get('repair'):
-        checkpoint.update(pr_repair=True, pr_observations=sorted(session.pr_observations |
-            pr_progress_keys(session.child_results.observations())))
+        checkpoint['pr_repair'] = True
+        checkpoint['pr_observations'] = sorted(session.pr_observations |
+                                               pr_progress_keys(session.child_results.observations()))
         if session.checkout and status == 'partial':
             digest = pr_tree_digest(session.checkout['directory'], session.remaining_or_none())
             if digest:
@@ -476,6 +482,10 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
     if status == 'completed' and pinned_revision and revision != pinned_revision:
         status, reason = 'partial', 'verification_revision_missing'
         report['remaining_work'].append('Observe and verify the requested revision ' + pinned_revision)
+    if status == 'completed' and session.role_config.get('git_checks') and session.git_checks.pending:
+        status, reason = 'partial', 'git_check_failed'
+        report['remaining_work'].extend('Fix the check failure and retry ' + item
+                                        for item in sorted(session.git_checks.pending))
     outcome = {'status': status, 'reason': reason}
     for key in ('evidence', 'remaining_work', 'errors'):
         outcome[key] = list(dict.fromkeys(item.strip() for item in report.get(key, [])
@@ -537,7 +547,7 @@ def contract_rate_limit(session):
 def wait_for_network(session, round_number, service=None, retry_read=None):
     """Keep the last completed tool exchange, without generating a fallback answer."""
     session.memory.run_complete = False
-    outcome = {'status': 'partial', 'reason': 'waiting_for_network', 'evidence': [],
+    outcome: AgentOutcome = {'status': 'partial', 'reason': 'waiting_for_network', 'evidence': [],
                'errors': [], 'remaining_work': ['Resume generation from the saved tool results']}
     if session.saved_artifacts:
         outcome['artifacts'] = list(session.saved_artifacts.values())

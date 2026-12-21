@@ -15,7 +15,7 @@ RUN . /tmp/build-versions.env \
     && echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf \
     && apt-get update && apt-get install -y --no-install-recommends \
     "postgresql-$POSTGRES_VERSION" \
-    bash build-essential ca-certificates curl git jq pkg-config ripgrep rsync unzip \
+    bash build-essential ca-certificates curl git jq pkg-config ripgrep rsync shellcheck unzip \
     && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/initdb" /usr/local/bin/initdb \
     && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/postgres" /usr/local/bin/postgres \
     && rm -rf /var/lib/apt/lists/*
@@ -54,7 +54,7 @@ COPY skills /app/skills
 COPY popot_agents/worker /app/popot_agents/worker
 COPY ax_local/__init__.py /app/ax_local/
 COPY ax_local/worker /app/ax_local/worker
-COPY config/runtime.json /app/config/runtime.json
+COPY config/runtime.json config/git_checks.json /app/config/
 COPY memory/config.json /app/memory/config.json
 COPY config/prompts /app/config/prompts
 COPY evals/__init__.py evals/runtime.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/

@@ -430,10 +430,11 @@ def test_run_checks_replaces_shared_cache_only_with_fresh_reports(monkeypatch):
             return self.stdout, ''
 
     cache = {'stale': {'cache_key': 'stale'}}
+    fresh = {'cache_key': 'fresh', 'reused': False, 'exit_code': 0}
     cases = [
-        ({'cache_key': 'fresh', 'reused': False}, {'fresh': {'cache_key': 'fresh', 'reused': False}}),
-        ({'cache_key': 'ignored', 'reused': True}, {'fresh': {'cache_key': 'fresh', 'reused': False}}),
-        ({'reused': False}, {}),
+        (fresh, {'fresh': fresh}),
+        ({'cache_key': 'ignored', 'reused': True, 'exit_code': 0}, {'fresh': fresh}),
+        ({'reused': False, 'exit_code': 0}, {}),
     ]
     for report, expected in cases:
         process = Process(report)
@@ -443,6 +444,16 @@ def test_run_checks_replaces_shared_cache_only_with_fresh_reports(monkeypatch):
             timeout_seconds=5, check_cache=cache))
         assert result == report
         assert cache == expected
+
+    cache['previous'] = {'cache_key': 'previous'}
+    for stdout, message in [('{"exit_code":"0"}', 'exit_code'), ('{truncated', 'Invalid check runner JSON')]:
+        process = Process({})
+        process.stdout = stdout
+        monkeypatch.setattr(tools.subprocess, 'Popen', lambda *args, _process=process, **kwargs: _process)
+        with pytest.raises(tools.ToolExecutionError, match=message):
+            tools.execute_tool('run_checks', {'directory': 'repo', 'command': ['true']},
+                               ['run_checks'], check_cache=cache)
+        assert 'previous' in cache
 
 
 @pytest.mark.parametrize('command', [

@@ -10,6 +10,7 @@ if [[ ! -f "$ROOT/.env" ]]; then
   exit 1
 fi
 
+(cd "$ROOT" && python3 -m ax_local.preflight --startup)
 bash "$ROOT/evals/up.sh"
 
 if [[ ! -s "$LOCAL/kubeconfig" || ! -s "$LOCAL/kubeconfig-container" || \

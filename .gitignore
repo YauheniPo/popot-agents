@@ -25,3 +25,5 @@ htmlcov/
 .idea/
 .DS_Store
 .tool-results/
+
+/scripts/node_modules/

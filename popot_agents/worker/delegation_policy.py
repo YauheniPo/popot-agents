@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-from popot_agents.child_results import completed_answer  # Compatibility import for existing callers.
+from popot_agents.child_results import completed_answer as completed_answer  # Compatibility import for existing callers.
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.tools import ToolInputError

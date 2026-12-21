@@ -1012,3 +1012,16 @@ def test_newer_ci_invalidates_passed_assessment(remote, conclusion):
     assert readiness_observation([assessment, ci], target, SHA, None) is None
     other = dict(ci, pullRequest=75)
     assert readiness_observation([assessment, other], target, SHA, None) == assessment
+
+
+def test_native_readiness_rejects_non_boolean_verdict_without_leaking_input(monkeypatch):
+    from subprocess import CompletedProcess
+    from popot_agents import tools
+
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test'})
+    result = CompletedProcess([], 0, '{"ready":"private-value"}', '')
+    monkeypatch.setattr(tools.subprocess, 'run', lambda *args, **kwargs: result)
+    args = dict(repository='team/repo', number=1, sonar_project='', coverage_scope='patch', minimum_coverage=100)
+    with pytest.raises(tools.ToolExecutionError, match='ready') as error:
+        tools.execute_tool('pr_readiness', args, ['pr_readiness'])
+    assert 'private-value' not in str(error.value)

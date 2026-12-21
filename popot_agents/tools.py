@@ -47,7 +47,7 @@ class SavedToolOutputUnavailable(ToolExecutionError):
     code = 'saved_output_unavailable'
 
 
-TOOL_SCHEMAS = {
+TOOL_SCHEMAS: dict[str, dict] = {
     "calculate": {
         "type": "function",
         "function": {
@@ -93,7 +93,9 @@ TOOL_SCHEMAS.update({
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
-        "Full suites can run before committing changes, here or in bash. "
+        "When the checkout lists automatic git_checks, let AX run them on git commit and git push. "
+        "Fix failures and retry the Git operation. Otherwise follow the project's documented checks. "
+        "For scripts/check.sh use --fast before committing and --full with postgres=true on the clean revision. "
         "A reused result identifies the local log or sourceSessionId of a verified dependency. "
         "It is not a new verification. Use focused tests to investigate failures. "
         "Set fresh=true when a new full execution is needed to verify a suspected flaky check. "
@@ -577,6 +579,17 @@ def _readiness_error(result):
     return message
 
 
+def _validate_report(data, contract):
+    from pydantic import TypeAdapter, ValidationError
+
+    try:
+        TypeAdapter(contract).validate_python(data, strict=True)
+    except ValidationError as exc:
+        error = exc.errors(include_input=False, include_url=False)[0]
+        field = next(iter(error['loc']), 'result')
+        raise ToolExecutionError(f"Invalid {contract.__name__} field {field} ({error['type']})") from None
+
+
 def execute_tool(name: str, arguments: dict, allowed: list[str],
                  *, timeout_seconds: float | None = None, check_cache: dict | None = None,
                  network_recovery: bool = False) -> str:
@@ -607,6 +620,8 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
             raise ReadinessOffline(data['offline'])
         if result.returncode not in (0, 1) or not isinstance(data, dict) or 'ready' not in data:
             raise ToolExecutionError('PR readiness could not read remote evidence')
+        from .worker.contracts import PRReadiness
+        _validate_report(data, PRReadiness)
         return result.stdout
     if name == 'run_checks':
         if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres', 'fresh', 'timeout_ms'} \
@@ -640,8 +655,13 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 raise
         if process.returncode:
             raise ToolExecutionError('Check runner failed: ' + stderr[-2000:])
-        if check_cache is not None:
+        from .worker.contracts import ToolResult
+        try:
             report = json.loads(stdout)
+        except json.JSONDecodeError:
+            raise ToolExecutionError('Invalid check runner JSON') from None
+        _validate_report(report, ToolResult)
+        if check_cache is not None:
             key = report.get('cache_key')
             if not report.get('reused'):
                 check_cache.clear()

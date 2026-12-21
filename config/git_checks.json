@@ -1,0 +1,43 @@
+{
+  "popot": {
+    "npm_ci": ["scripts", "popot_agents/worker/pi"],
+    "files": ["scripts/check.sh", "popot_agents/__init__.py"],
+    "before_commit": {"command": ["bash", "scripts/check.sh", "--fast"]},
+    "before_push": {"command": ["bash", "scripts/check.sh", "--full"], "postgres": true}
+  },
+  "pre_commit": {
+    "files": [".pre-commit-config.yaml"],
+    "before_commit": {"command": ["pre-commit", "run"]}
+  },
+  "npm": {
+    "npm_ci": ["."],
+    "files": ["package.json"],
+    "before_commit": {"command": ["npm", "run", "lint"]},
+    "before_push": {"command": ["npm", "run", "test"]}
+  },
+  "pytest": {
+    "files": ["pytest.ini"],
+    "before_push": {"command": ["python", "-m", "pytest", "-q"]}
+  },
+  "python": {
+    "files": ["pyproject.toml", "tests"],
+    "before_push": {"command": ["python", "-m", "pytest", "-q"]}
+  },
+  "go": {
+    "files": ["go.mod"],
+    "before_commit": {"command": ["go", "vet", "./..."]},
+    "before_push": {"command": ["go", "test", "./..."]}
+  },
+  "maven": {
+    "files": ["pom.xml", "mvnw"],
+    "before_push": {"command": ["./mvnw", "verify"]}
+  },
+  "gradle": {
+    "files": ["gradlew"],
+    "before_push": {"command": ["./gradlew", "check"]}
+  },
+  "make": {
+    "files": ["Makefile"],
+    "before_push": {"command": ["make", "test"]}
+  }
+}

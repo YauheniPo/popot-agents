@@ -7,13 +7,17 @@ import shlex
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
 from popot_agents import tools
 from popot_agents.work_evidence import executed_commands
 
+from .contracts import PublicationReceipt
 from .delegation_policy import _publication_command
 from .mcp_client import MCPToolError
 
 REFS_HEADS = 'refs/heads/'
+_RECEIPT = TypeAdapter(PublicationReceipt)
 
 
 class PublicationBlocked(tools.ToolInputError):
@@ -37,9 +41,11 @@ def journal(operation, method='claim', *, preview=None, base=None):
         conn.request('POST', '/publications', json.dumps(body),
                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
         response = conn.getresponse()
-        state = json.loads(response.read(4096)).get('state') if response.status == 200 else None
-    except (HTTPException, OSError, ValueError, AttributeError) as exc:
-        raise PublicationBlocked('Publication journal unavailable. Reconcile remote state before retrying.') from exc
+        state = None
+        if response.status == 200:
+            state = _RECEIPT.validate_json(response.read(4096), strict=True)['state']
+    except (HTTPException, OSError, ValueError):
+        raise PublicationBlocked('Publication journal unavailable. Reconcile remote state before retrying.') from None
     finally:
         conn.close()
     if state == 'pending_approval':
@@ -177,13 +183,15 @@ def _git_failure(result, ref=None):  # NOSONAR (S3776)
     return None
 
 
-def shell_publication(arguments, execute):
+def shell_publication(arguments, execute, *, before_push=None):
     if not any(_publication_command(words) == 'push' for words in executed_commands(arguments.get('command'))):
         return execute(arguments)
     if arguments['command'].strip().startswith('gh '):
         return _merge(arguments, execute)
     op, cwd, url, ref, pinned, options = _push_plan(arguments)
     base = _remote_head(cwd, options, url, ref)
+    if before_push and base != op['sha']:
+        before_push(cwd, op['sha'])
     preview = _push_preview(cwd, base, op)
     state = journal(op, preview=preview, base=base)
     if base == op['sha']:

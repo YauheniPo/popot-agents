@@ -331,6 +331,8 @@ class ToolBatch:
         session.messages.append({"role": "tool", "tool_call_id": call.call_id, "content": model_output})
         receipt = observe_tool_result(call.name, call.arguments, output, call.call_id)
         if receipt:
+            if call.name == 'run_checks':
+                session.git_checks.bind_receipt(receipt, call.arguments)
             session.record_receipt(receipt)
         session.memory.observe(call.call_id, call.name, call.arguments, model_output)
         digest = _observation_digest(call.name, call.arguments, output)
@@ -465,6 +467,8 @@ class ToolBatch:
 
     def call_local(self, call):  # NOSONAR (S3776)
         session = self.session
+        if call.name == 'bash':
+            session.git_checks.before_shell(session, call)
         exported = (re.fullmatch(r'(?:/workspace/)?artifacts/([A-Za-z0-9][A-Za-z0-9._-]{0,199})',
                                 call.arguments['path'])
                     if call.name == 'read_tool_output' and isinstance(call.arguments.get('path'), str) else None)
@@ -477,7 +481,8 @@ class ToolBatch:
             return self.read_workspace(call)
         elif call.name == 'bash' and (session.run_context or {}).get('publication_journal'):
             output = shell_publication(call.arguments, lambda params: tools.execute_tool(
-                'bash', params, session.allowed, timeout_seconds=session.tool_seconds()))
+                'bash', params, session.allowed, timeout_seconds=session.tool_seconds()),
+                before_push=lambda cwd, sha: session.git_checks.before_push(session, call.call_id, cwd, sha))
         elif call.name == 'pr_readiness' and (session.run_context or {}).get('network_recovery'):
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds(),
                                         network_recovery=True)

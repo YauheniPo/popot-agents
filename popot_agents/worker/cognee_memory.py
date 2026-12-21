@@ -16,8 +16,11 @@ import time
 import math
 from pathlib import Path
 import uuid
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib import error, parse, request
+
+if TYPE_CHECKING:
+    from .contracts import MemoryRecord
 
 
 # stdio starts this file directly; the Cognee sync image mounts it separately.
@@ -152,7 +155,7 @@ class CogneeMemory:
         except ValueError:
             raise MemoryServiceError('Cognee returned an invalid JSON response') from None
 
-    def session_event(self, event: dict):
+    def session_event(self, event: MemoryRecord):
         return self._request('/api/v1/popot/session', json.dumps(event).encode())
 
     def memory_progress(self, session_id: str, snapshot: dict):

@@ -16,6 +16,7 @@
 !popot_agents/worker/**
 !config/
 !config/runtime.json
+!config/git_checks.json
 !memory/
 !memory/config.json
 !config/prompts/

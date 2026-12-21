@@ -345,3 +345,10 @@ def test_github_publication_uncertain_and_attempted(monkeypatch):
     module.create_or_find = lambda args, send: send('create_pull_request', args)
     assert pj.github_publication('create_pull_request', {}, call, set()) == 'created'
     assert journals == ['claim', 'confirm']
+
+
+def test_malformed_publication_state_blocks_without_exposing_response(monkeypatch):
+    _http(monkeypatch, status=200, payload={'state': ['private-value']})
+    with pytest.raises(pj.PublicationBlocked, match='Reconcile remote state') as error:
+        pj.journal({'action': 'push'})
+    assert 'private-value' not in str(error.value)

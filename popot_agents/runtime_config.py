@@ -10,6 +10,7 @@ from popot_agents.role_env import validate_role_env_names
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "runtime.json"
+GIT_CHECKS_PATH = DEFAULT_PATH.with_name("git_checks.json")
 MEMORY_PATH = Path(__file__).resolve().parents[1] / "memory" / "config.json"
 RECALL_MODES = ('CHUNKS', 'GRAPH_COMPLETION', 'HYBRID')
 MEMORY_FIELDS = {"summary_attempts", "summary_max_tokens", "summary_retry_max_tokens", "recall_top_k",
@@ -36,17 +37,51 @@ FIELDS = {
 }
 
 
+def load_git_checks(names: list[str]) -> dict:
+    """Resolve checks only from trusted deployment configuration, never the checkout."""
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names) or len(set(names)) != len(names):
+        raise ValueError('git_checks must be a list of unique profile names')
+    if not names:
+        return {}
+    profiles = json.loads(GIT_CHECKS_PATH.read_text(encoding='utf-8'))
+    if not isinstance(profiles, dict) or set(names) - profiles.keys():
+        raise ValueError('git_checks contains unknown profiles')
+    for name in names:
+        _validate_git_check(name, profiles[name])
+    return {name: profiles[name] for name in names}
+
+
+def _validate_git_check(name, profile):
+    stages = {'before_commit', 'before_push'}
+    if (not isinstance(profile, dict) or not stages.intersection(profile)
+            or set(profile) - stages - {'files', 'npm_ci'}):
+        raise ValueError(f'Invalid git_checks profile {name}')
+    for field in ('files', 'npm_ci'):
+        paths = profile.get(field, [] if field == 'npm_ci' else None)
+        if not isinstance(paths, list) or (field == 'files' and not paths) or any(
+                not isinstance(path, str) or not path or Path(path).is_absolute()
+                or '..' in Path(path).parts or '\0' in path for path in paths):
+            raise ValueError(f'Invalid git_checks {field} for {name}')
+    for stage in stages.intersection(profile):
+        options = profile[stage]
+        argv = options.get('command') if isinstance(options, dict) else None
+        if (not isinstance(argv, list) or not argv or set(options) - {'command', 'postgres'}
+                or not all(isinstance(arg, str) and arg.strip() and '\0' not in arg for arg in argv)
+                or type(options.get('postgres', False)) is not bool):
+            raise ValueError(f'Invalid git_checks command for {name}.{stage}')
+
+
 def load_memory_config(path: str | Path | None = None) -> dict:
     """Read the agent integration section; Compose validates the service settings."""
-    config_path = Path(path or os.getenv("POPOT_MEMORY_CONFIG", MEMORY_PATH))
+    configured = os.getenv("POPOT_MEMORY_CONFIG", MEMORY_PATH)
+    config_path = Path(path or configured)
     with config_path.open(encoding="utf-8") as file:
         config = json.load(file)
     settings = config.get('x-agent') if isinstance(config, dict) else None
-    _validate_memory_settings(settings)
-    return settings
+    return _validate_memory_settings(settings)
 
 
-def _validate_memory_settings(settings):
+def _validate_memory_settings(settings) -> dict:
     if not isinstance(settings, dict) or set(settings) != MEMORY_FIELDS | {'timeouts', 'recall_mode'}:
         raise ValueError('memory config has invalid x-agent fields')
     if settings['recall_mode'] not in RECALL_MODES:
@@ -55,6 +90,7 @@ def _validate_memory_settings(settings):
         _validate_memory_int_field(key, settings[key])
     _validate_memory_timeouts(settings['timeouts'])
     _validate_memory_limits(settings)
+    return settings
 
 
 def _validate_memory_int_field(key, value):
@@ -89,10 +125,10 @@ def validate_model_parameters(parameters: dict, label: str = "model parameters")
             raise ValueError(f'{label}.reasoning_effort must be none, minimal, low, medium, high, xhigh or max')
         if 'reasoning' in parameters:
             raise ValueError(f'{label} must use either reasoning or reasoning_effort, not both')
-    temperature = parameters.get("temperature")
-    if "temperature" in parameters and (type(temperature) not in (int, float)
-                                        or not 0 <= temperature <= 2):
-        raise ValueError(f"{label}.temperature must be between 0 and 2")
+    if "temperature" in parameters:
+        temperature = parameters["temperature"]
+        if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+            raise ValueError(f"{label}.temperature must be between 0 and 2")
     max_tokens = parameters.get("max_tokens")
     if "max_tokens" in parameters and (type(max_tokens) is not int or max_tokens <= 0):
         raise ValueError(f"{label}.max_tokens must be positive")
@@ -171,7 +207,8 @@ def _validate_field_value(field, value, settings):
 
 def load_runtime_config(path: str | Path | None = None) -> dict:
     """Read and validate shared settings; changes take effect on restart."""
-    config_path = Path(path or os.getenv("POPOT_RUNTIME_CONFIG", DEFAULT_PATH))
+    configured = os.getenv("POPOT_RUNTIME_CONFIG", DEFAULT_PATH)
+    config_path = Path(path or configured)
     with config_path.open(encoding="utf-8") as file:
         settings = json.load(file)
     if not isinstance(settings, dict) or set(settings) != set(FIELDS) | {"role_env_names"}:
