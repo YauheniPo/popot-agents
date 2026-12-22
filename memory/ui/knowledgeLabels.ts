@@ -22,7 +22,8 @@ export function activeGraph<T extends { nodes: Node[]; links: Link[] }>(graph: T
     }
   }
   for (const node of graph.nodes) {
-    if (node.stage === "summary" && hidden.has(String(node.source_chunk_id))) hidden.add(node.id);
+    const source = typeof node.source_chunk_id === "string" ? node.source_chunk_id : "";
+    if (node.stage === "summary" && hidden.has(source)) hidden.add(node.id);
   }
   const removed = new Set<string>();
   const kept = new Set<string>();

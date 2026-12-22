@@ -1245,3 +1245,11 @@ def test_nonzero_shell_exit_cannot_be_saved_as_a_fix():
                                          'quote': 'exit_code=2'}]}) == 0
         assert 'private diagnostic' not in str(memory.summary_messages('blocked'))
         assert memory.tools[-1]['status'] == 'error'
+
+
+def test_memory_save_skips_after_scope_change():
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+    memory.scope_changed = True
+    assert memory.save({'memories': [{'kind': 'fix', 'source': 'user', 'text': 'x', 'quote': 'x'}]}) == 0
+    memory.client.remember.assert_not_called()

@@ -128,12 +128,60 @@ def _checkpoint_matches_run(state, run_context):
                 and (state.get('outcome') or {}).get('reason') in INPUT_REASONS)
 
 
+def _task_messages(task):
+    if isinstance(task, str):
+        return [{'role': 'user', 'content': task}]
+    return list(task)
+
+
+def _refined_role_config(role_config, messages, extra_tools, deadline, state, run_context):
+    if (role_config.get('harness2', {}).get('enabled') and (run_context or {}).get('stage') != 'pr_readiness'
+            and not _checkpoint_matches_run(state, run_context)):
+        from .harness2 import refine_role
+        return refine_role(messages, role_config, deadline=deadline,
+                           tool_names=list(extra_tools or {}))
+    return role_config
+
+
+def _create_session(task, role_config, extra_tools, memory, deadline, turn_timeout, state,
+                    discovery_cache, run_context):
+    try:
+        return PiSession(task, role_config, extra_tools=extra_tools, memory=memory,
+                         deadline=deadline, turn_timeout=turn_timeout, state=state,
+                         discovery_cache=discovery_cache, run_context=run_context), None
+    except ContractError as exc:
+        if exc.offline and (run_context or {}).get('network_recovery'):
+            raise NetworkSetupUnavailable from exc
+        if exc.rate_limited and state is not None and run_context:
+            if not _checkpoint_matches_run(state, run_context):
+                state.clear()
+            result = rate_limit_result(state)
+            memory.outcome = result['outcome']
+            state.update(run_id=run_context.get('run_id'), outcome=memory.outcome)
+            return None, result['answer']
+        raise
+
+
+def _run_session_turn(session, memory, state, run_context):
+    try:
+        answer = session.run()
+    except ContractError as exc:
+        if state is None:
+            raise
+        if exc.offline and (run_context or {}).get('network_recovery'):
+            return turn_result.wait_for_network(session, session.current_round), False
+        if exc.rate_limited:
+            return turn_result.contract_rate_limit(session), False
+        raise
+    return answer, memory.run_complete
+
+
 @worker_model_scope()
 def run_session(task: str | list[dict[str, str]], role_config: dict | None = None,
              *, extra_tools: dict | None = None, timeout_seconds: float | None = None,
              state: dict | None = None, discovery_cache=None, run_context=None) -> str:
     turn_timeout = _turn_budget(timeout_seconds)
-    messages = [{'role': 'user', 'content': task}] if isinstance(task, str) else list(task)
+    messages = _task_messages(task)
     memory_context = _memory_messages(messages, run_context)
     role_config = prepare_role_config(role_config)
     deadline = time.monotonic() + turn_timeout
@@ -143,37 +191,12 @@ def run_session(task: str | list[dict[str, str]], role_config: dict | None = Non
     memory.start_session()
     success = False
     try:
-        if (role_config.get('harness2', {}).get('enabled') and (run_context or {}).get('stage') != 'pr_readiness'
-                and not _checkpoint_matches_run(state, run_context)):
-            from .harness2 import refine_role
-            role_config = refine_role(messages, role_config, deadline=deadline,
-                                      tool_names=list(extra_tools or {}))
-        try:
-            session = PiSession(task, role_config, extra_tools=extra_tools, memory=memory,
-                                deadline=deadline, turn_timeout=turn_timeout, state=state,
-                                discovery_cache=discovery_cache, run_context=run_context)
-        except ContractError as exc:
-            if exc.offline and (run_context or {}).get('network_recovery'):
-                raise NetworkSetupUnavailable from exc
-            if exc.rate_limited and state is not None and run_context:
-                if not _checkpoint_matches_run(state, run_context):
-                    state.clear()
-                result = rate_limit_result(state)
-                memory.outcome = result['outcome']
-                state.update(run_id=run_context.get('run_id'), outcome=memory.outcome)
-                return result['answer']
-            raise
-        try:
-            answer = session.run()
-        except ContractError as exc:
-            if state is None:
-                raise
-            if exc.offline and (run_context or {}).get('network_recovery'):
-                return turn_result.wait_for_network(session, session.current_round)
-            if exc.rate_limited:
-                return turn_result.contract_rate_limit(session)
-            raise
-        success = memory.run_complete
+        role_config = _refined_role_config(role_config, messages, extra_tools, deadline, state, run_context)
+        session, answer = _create_session(task, role_config, extra_tools, memory, deadline, turn_timeout,
+                                          state, discovery_cache, run_context)
+        if session is None:
+            return answer
+        answer, success = _run_session_turn(session, memory, state, run_context)
         return answer
     except Exception as exc:
         memory.outcome = {'status': 'failed', 'reason': 'execution_error',
@@ -646,6 +669,19 @@ class PiSession:
             return turn_result.wait_for_children(self, report=report)
         return turn_result.save_result(self, detail, 'partial', 'pi_interrupted', report)
 
+    def _switch_memory_scope(self, message):
+        if self.memory.enabled and project_dataset([message], default=self.memory.dataset) != self.memory.dataset:
+            self.memory.enabled = False
+            self.memory.scope_changed = True
+            self.messages = [m for m in self.messages if not (m.get('role') == 'user'
+                             and self.recall_context and m.get('content') == self.recall_context)]
+            self.recall_context = ''
+
+    def _checkout_matches_requirements(self):
+        return (not self.checkout or (self.requirements and self.requirements.get('repair')
+                and self.requirements['repository'] == self.checkout['repository']
+                and self.requirements['pullRequest'] == self.checkout['pull_request']))
+
     def include_interventions(self):
         for item in _pending_interventions():
             if item['id'] not in self.included_intervention_ids:
@@ -657,17 +693,10 @@ class PiSession:
                     # An undelivered intervention stays queued for the next turn.
                     self.user_context.pop()
                     raise
-                if self.memory.enabled and project_dataset([message], default=self.memory.dataset) != self.memory.dataset:
-                    self.memory.enabled = False
-                    self.memory.scope_changed = True
-                    self.messages = [m for m in self.messages if not (m.get('role') == 'user'
-                                     and self.recall_context and m.get('content') == self.recall_context)]
-                    self.recall_context = ''
+                self._switch_memory_scope(message)
                 self.messages.append(message)
                 self.user_updates[item['id']] = item['message']
-                if self.checkout and (not self.requirements or not self.requirements.get('repair')
-                                 or self.requirements['repository'] != self.checkout['repository']
-                                 or self.requirements['pullRequest'] != self.checkout['pull_request']):
+                if not self._checkout_matches_requirements():
                     self.checkout = None
                 self.included_intervention_ids.add(item['id'])
                 progress.trace_event('intervention_included', intervention_id=item['id'])

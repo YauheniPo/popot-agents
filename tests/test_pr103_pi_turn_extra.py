@@ -162,9 +162,9 @@ def test_pi_session_turn_early_exits_and_forced_final_fallback():
     session.network_pause = None
     session.max_tool_rounds = 100
     session.refresh_publication = Mock(return_value=None)
+    session.remaining_or_none = lambda: 100
     session.run_context = None
     session.requirements = None
-    session.remaining_or_none = lambda: 100
     session.final_reserve = 0
     session.turn_timeout = 100
     session.repository_handoff = False
@@ -368,3 +368,31 @@ def test_pi_session_assessment_skips_readiness_and_handles_unverified_evidence()
         assert session.run() == 'saved2'
     assert 'did not verify the assigned revision' in save.call_args.args[1]
     session.record_receipt.assert_called_once_with(receipt)
+
+
+@pytest.mark.parametrize('state, context', [
+    (None, None),
+    ({'messages': [{'role': 'user', 'content': 'task'}]}, {'network_recovery': False}),
+])
+def test_run_session_propagates_contract_error_without_recovery(state, context):
+    memory = Mock()
+    session = Mock()
+    session.run.side_effect = ContractError('bad')
+    with patch.object(pi_session, 'TurnMemory', return_value=memory), \
+         patch.object(pi_session, 'PiSession', return_value=session):
+        with pytest.raises(ContractError):
+            pi_session.run_session('task', {'tools': []}, state=state, run_context=context)
+    memory.finish_session.assert_called_once_with(False)
+    assert memory.outcome['reason'] == 'execution_error'
+
+
+def test_turn_result_contract_rate_limit_preserves_saved_artifacts():
+    artifact = {'name': 'report.md', 'content': 'detail'}
+    session = SimpleNamespace(state={}, saved_artifacts={'report.md': artifact},
+                              memory=SimpleNamespace(outcome=None))
+    with patch.object(turn_result, 'report_receipts', return_value=[]), \
+         patch.object(turn_result, '_checkpoint') as checkpoint:
+        answer = turn_result.contract_rate_limit(session)
+    assert '429' in answer
+    assert session.memory.outcome['artifacts'] == [artifact]
+    checkpoint.assert_called_once()
