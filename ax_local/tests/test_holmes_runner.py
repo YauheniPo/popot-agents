@@ -41,6 +41,12 @@ class HolmesRunnerTests(unittest.TestCase):
         modules['holmes.core.tool_calling_llm'].ToolCallingLLM = self.agent
         modules['holmes.core.tools_utils.tool_executor'].ToolExecutor = self.executor
         modules['holmes.plugins.toolsets'].load_toolsets_from_config = self.load_tools
+        self.metrics = Mock()
+        self.metrics.tools = [SimpleNamespace(name=name) for name in (
+            'execute_prometheus_instant_query', 'execute_prometheus_range_query', 'unrelated_tool')]
+        module = 'holmes.plugins.toolsets.prometheus.prometheus'
+        modules[module] = ModuleType(module)
+        modules[module].PrometheusToolset = Mock(return_value=self.metrics)
         self.modules = modules
 
     def run_runner(self):
@@ -73,7 +79,11 @@ class HolmesRunnerTests(unittest.TestCase):
             output = self.run_runner()
         self.load_tools.assert_called_once_with({'ax/pods': {'enabled': True}})
         self.toolset.check_prerequisites.assert_called_once_with()
-        self.executor.assert_called_once_with([self.toolset])
+        self.executor.assert_called_once_with([self.toolset, self.metrics])
+        self.metrics.check_prerequisites.assert_called_once_with()
+        self.assertEqual(self.metrics.config['prometheus_url'], 'http://prometheus.otel-system.svc:9090')
+        self.assertEqual([tool.name for tool in self.metrics.tools],
+                         ['execute_prometheus_instant_query', 'execute_prometheus_range_query'])
         self.llm.assert_called_once_with(
             model='openai/diagnostic-model', api_key='test-provider-secret',
             api_base='http://gateway/v1',

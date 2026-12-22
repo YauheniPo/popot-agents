@@ -163,7 +163,7 @@
     }
   },
   "holmes/diagnosis": {
-    "sha256": "00889dcb3216270d15a9868493e6c2cc905b0df01845f6c5061f767b4ad047ab"
+    "sha256": "0a468194503a9dcb21dbfc56870b3104a7f749e4b1edb93ab71683ce0db36fd7"
   },
   "holmes/final_report": {
     "sha256": "f0c58a99bdfcba37bad8fa03769f66ccebca22cc90ff7dd3120f91d41d9be4f5"

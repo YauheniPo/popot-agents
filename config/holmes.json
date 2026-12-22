@@ -18,6 +18,11 @@
   },
   "active_deadline_seconds": 600,
   "ttl_seconds_after_finished": 86400,
+  "automatic": {
+    "enabled": true,
+    "cooldown_seconds": 900,
+    "max_jobs_per_day": 4
+  },
   "resources": {
     "requests": {
       "cpu": "100m",

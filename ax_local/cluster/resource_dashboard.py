@@ -16,8 +16,8 @@ def dashboard() -> dict:
     panels = []
     panel_ids = count(1)
 
-    def panel(title, expression, unit, legend, description='', *, width=12):
-        index = len(panels)
+    def panel(title, expression, unit, legend, description='', *, width=12, slot=None):
+        index = len(panels) if slot is None else slot
         panels.append({
             'id': next(panel_ids), 'title': title, 'type': 'timeseries',
             'description': description,
@@ -137,6 +137,19 @@ def dashboard() -> dict:
         'options': {'orientation': 'horizontal', 'displayMode': 'gradient',
                     'reduceOptions': {'values': False, 'calcs': ['lastNotNull'], 'fields': ''}},
     })
+
+    # Two 16-unit panels above end at y=104. Keep existing panel IDs stable.
+    holmes = 'namespace="ax-diagnostics",pod=~"holmes-ax-.+"'
+    panel('Holmes investigations by phase', f'sum by(phase)(kube_pod_status_phase{{{holmes}}} == 1)',
+          'short', '{{phase}}', 'Pods at each scrape, including finished investigations until TTL cleanup. '
+          'Succeeded means the runner finished. It does not confirm the diagnosis.', slot=26)
+    panel('Holmes investigation duration', f'kube_pod_completion_time{{{holmes}}} - '
+          f'on(namespace,pod,uid) kube_pod_start_time{{{holmes}}}', 's', '{{pod}}',
+          'Time from pod start to completion.', slot=27)
+    panel('Holmes memory', f'max by(pod)(container_memory_working_set_bytes{{{holmes},container="holmes"}})',
+          'bytes', '{{pod}}', 'Sampled working set. Short jobs can finish between scrapes.', slot=28)
+    panel('Holmes CPU time', f'sum by(pod)(container_cpu_usage_seconds_total{{{holmes},container="holmes"}})',
+          's', '{{pod}}', 'Cumulative CPU time through the last scrape. This can miss the end of a run.', slot=29)
 
     def variable(name, query):
         return {'name': name, 'label': name.title(), 'type': 'query',

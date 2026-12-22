@@ -6,7 +6,7 @@
 | Файл | Что менять |
 | --- | --- |
 | [monitoring.json](monitoring.json) | Настройки Grafana/Prometheus и секции `resources` для Grafana, Prometheus, kube-state-metrics и OTEL |
-| [holmes.json](holmes.json) | Бюджет шагов и токенов, параметры LLM, ресурсы Job, deadline, время хранения завершённых Job и адрес шлюза Holmes |
+| [holmes.json](holmes.json) | Лимиты автоматической диагностики, бюджет шагов и токенов, параметры LLM, ресурсы Job, deadline, время хранения завершённых Job и адрес шлюза Holmes |
 | [omniroute/combos.json](omniroute/combos.json) | Состав, порядок моделей и бюджеты fallback для `ax-free` и `ax-ollama` |
 | [omniroute/settings.json](omniroute/settings.json) | Настройки шлюза, лимиты логирования, провайдеры, cooldown/circuit breaker и разрешения ключа AX |
 | [agents.json](agents.json) | Профили провайдеров, endpoint, имя переменной модели, параметры запросов |
@@ -301,9 +301,14 @@ Prometheus имеет лимит памяти 2Gi и requests 100m/512Mi: лим
 Оператор при изменении ресурсов требует полный блок requests/limits с CPU/памятью.
 Настройки Grafana и kube-state-metrics должны оставаться в файле.
 
-**Holmes** — `holmes.json` читается при создании нового исследования через роль
-или CLI. Настройки и runner передаются в Job через ConfigMap; отдельная сборка
-образа для изменения этих значений не нужна. Уже работающие исследования
+**Holmes** — AX API читает секцию `automatic` при старте. Для отключения
+[автоматических расследований](../ax_local/README.md#автоматическая-диагностика)
+задайте `enabled=false` и перезапустите API. Настройки `cooldown_seconds`
+и `max_jobs_per_day` ограничивают частоту запуска только через `ax-free`.
+Для сохранения суточного лимита оставьте `ttl_seconds_after_finished` не меньше 86400.
+
+Остальные параметры читаются при создании Job через API или CLI. Настройки и
+runner передаются в Job через ConfigMap. Уже работающие исследования
 лучше завершить до обновления общих ConfigMap. Подготовить окружение без LLM:
 
 ```bash

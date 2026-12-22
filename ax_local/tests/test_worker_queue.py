@@ -386,6 +386,7 @@ class AxWorkerCapacityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             server = create_server({'test': self.runner}, port=0, session_dir=directory)
             self.runner.worker_queue.timeout_seconds = 0.02
+            server.incidents = SimpleNamespace(http_503=threading.Event())
             for index in range(10):
                 self.runner.worker_queue.acquire(f'occupied-{index}')
             try:
@@ -393,6 +394,7 @@ class AxWorkerCapacityTests(unittest.TestCase):
                     status, result = chat_tests.TaskSessionTests._post_to_handler(
                         server.RequestHandlerClass, server, {'agent': 'test', 'message': 'waiting'})
                 self.assertEqual(status, 503, result)
+                self.assertTrue(server.incidents.http_503.is_set())
                 self.assertIn('queue timed out', result['error'])
                 run.assert_not_called()
                 self.assertEqual(server.store.list_chats(), [])

@@ -22,6 +22,7 @@ class CronScheduler:
         if os.getenv('AX_GITHUB_MCP_PROBE_ENABLED') == 'true' and github and 'url' in github:
             self.entries.append(('backend_engineer', -1, {'schedule': '*/5 * * * *', 'task': 'GitHub MCP probe'}))
         self.probe_failures = 0
+        self.worker_unavailable = None
         self.roles, self.runners, self.store = roles, runners, store
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
@@ -162,6 +163,8 @@ class CronScheduler:
                     self.jobs.discard(threading.current_thread())
 
     def _record_probe(self, meta, probe):
+        if probe.get('reason') == 'worker_unavailable' and self.worker_unavailable is not None:
+            self.worker_unavailable.set()
         previous = self.probe_failures
         self.probe_failures = 0 if probe['ok'] else previous + 1
         fields = {**probe, 'server': 'github', 'consecutive_failures': self.probe_failures}

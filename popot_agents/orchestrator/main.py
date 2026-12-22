@@ -483,6 +483,8 @@ def create_server(
                 self._progress_broken = True
 
         def _reply(self, status: int, payload: dict) -> None:
+            if status == 503 and (incidents := getattr(self.server, 'incidents', None)):
+                incidents.http_503.set()
             if getattr(self, '_wants_progress', False) and getattr(self, '_progress_scope', None) is None:
                 self._begin_progress(payload.get('sessionId'), role=payload.get('role'))
             if getattr(self, '_stream_started', False) or getattr(self, '_turn_progress', None):
