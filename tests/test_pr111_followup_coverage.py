@@ -1,5 +1,7 @@
+import hashlib
+import io
 import json
-import subprocess
+import runpy
 import sys
 import threading
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ import pytest
 
 import ax_local.api.delegation as delegation
 from popot_agents import tools
+from popot_agents.repository_handoff import REVIEW_REPOSITORY_BUNDLE
 from popot_agents.worker import checks, child_tasks, tool_calls
 from popot_agents.worker.pi_session import PiSession
 from popot_agents.work_evidence import evidence_event, observe_tool_result
@@ -93,25 +96,19 @@ def test_read_workspace_keeps_missing_file_when_fallback_fails():
     assert exc.value is missing
 
 
-def test_file_worker_missing_read_exits_with_read_code(tmp_path):
-    script = """
-import io, json, pathlib, runpy, sys
-from unittest.mock import patch
-from popot_agents import tools
-root = pathlib.Path(sys.argv[1])
-with patch.object(tools, 'WORKSPACE_ROOT', root), \\
-     patch.object(sys, 'argv', ['file_worker.py', 'read']), \\
-     patch.object(sys, 'stdin', io.StringIO(json.dumps({'path': 'missing.txt'}))):
-    try:
-        runpy.run_module('popot_agents.worker.file_worker', run_name='__main__')
-    except SystemExit as exc:
-        code = exc.code
-print(code)
-"""
-    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)],
-                            capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == '3'
+def _file_worker_exit_code(tmp_path, action):
+    with patch.object(tools, 'WORKSPACE_ROOT', tmp_path), \
+         patch.object(sys, 'argv', ['file_worker.py', action]), \
+         patch.object(sys, 'stdin', io.StringIO(json.dumps({'path': 'missing.txt'}))):
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_module('popot_agents.worker.file_worker', run_name='__main__')
+    return exc.value.code
+
+
+def test_file_worker_missing_path_uses_action_exit_code(tmp_path, capsys):
+    assert _file_worker_exit_code(tmp_path, 'read') == 3
+    assert 'missing.txt' in capsys.readouterr().err
+    assert _file_worker_exit_code(tmp_path, 'read_tool_output') == 2
 
 
 def test_wait_dependencies_wraps_export_validation_error():
@@ -132,3 +129,41 @@ def test_wait_dependencies_wraps_export_validation_error():
     blocked = getattr(delegation, 'DependencyBlocked', Exception)
     with pytest.raises(blocked, match='Dependency export failed: bad export'):
         service._wait_dependencies(job)
+
+
+def test_dependency_exports_skip_repository_handoff_only_payloads():
+    content = 'bundle'
+    artifact = {'name': REVIEW_REPOSITORY_BUNDLE, 'content': content,
+                'sha256': hashlib.sha256(content.encode()).hexdigest()}
+    job = SimpleNamespace(config={'_ax_delegation': {}}, dependency_artifacts={})
+    report = {'sessionId': 'dep-1', 'outcome': {'revision': HEAD}}
+    delegation.DelegationService._dependency_exports(job, [report], [[artifact]])
+    assert job.dependency_artifacts == {}
+    assert 'artifacts' not in report
+    assert 'artifacts_unavailable' not in report
+
+
+@pytest.mark.parametrize('child', [
+    {'stage': 'code_review', 'outcome': {'revision': HEAD}},
+    {'stage': 'pr_readiness', 'outcome': {'revision': BASE}},
+])
+def test_reusable_assessment_requires_matching_stage_and_revision(child):
+    source = 'child-assessment'
+    assessment_key = ('pr_readiness', 'o/r', 111, HEAD, 'patch', 100, False)
+    call = SimpleNamespace(
+        arguments={'role': 'code_reviewer', 'task': 'assess PR'},
+        revision=HEAD, delegation_scope='subtask', identity=None,
+        completed_child=None, delegation_key=None)
+    session = SimpleNamespace(
+        child_results=SimpleNamespace(completed={source: child}, failed={}))
+    with patch.object(child_tasks, '_assignment', return_value=(assessment_key, None)), \
+         patch.object(child_tasks, '_select_child', return_value=('assignment', None)), \
+         patch.object(child_tasks, 'reusable_assessment',
+                      return_value={'sourceSessionId': source}), \
+         patch.object(child_tasks, 'enforce_child_recovery', return_value=False), \
+         patch.object(child_tasks, '_check_replacement'), \
+         patch.object(child_tasks, '_handoff'), \
+         patch.object(child_tasks, '_submit', return_value='submitted'), \
+         patch.object(child_tasks.progress, 'trace_event') as trace:
+        assert child_tasks._delegate(session, call) == 'submitted'
+        trace.assert_not_called()
