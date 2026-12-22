@@ -74,7 +74,7 @@ class MemoryMetrics:
             if result['decision'] == 'selected':
                 self.add(f'selected_total{{source="{result.get("retrieval")}"}}')
 
-    def turn(self, payload, snapshot):
+    def turn(self, payload, snapshot):  # NOSONAR (S3776)
         info = snapshot.get('inspection')
         if not info or snapshot['read'] in ('pending', 'requesting'):
             return

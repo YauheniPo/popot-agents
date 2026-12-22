@@ -662,7 +662,8 @@ def test_delegation_reuses_only_current_scoped_success_across_roles(remote, chan
     assert delegate.call_count == int(change != 'same')
     if change == 'same':
         result = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'again')
-        assert result['executed'] is False and result['sessionId'] == sid
+        assert result['executed'] is False
+        assert result['sessionId'] == sid
         assert result['observedAt'] == receipt['observedAt']
 
 

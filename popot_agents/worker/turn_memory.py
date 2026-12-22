@@ -163,7 +163,17 @@ def pack_recall(result):  # NOSONAR (S3776)
     return chunks, results, warming_up
 
 
-_PROJECT_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)+[\w.-]+\.\w+')
+_PROJECT_PATH = re.compile(r'(?<![\w./-])[\w./-]+\.\w+')
+_PATH_SEGMENT = re.compile(r'[\w.-]+')
+_FILE_SEGMENT = re.compile(r'[\w.-]+\.\w+')
+
+
+def _project_paths(text):
+    for path in _PROJECT_PATH.findall(text):
+        segments = path.split('/')
+        valid = len(segments) > 1 and _FILE_SEGMENT.fullmatch(segments[-1])
+        if valid and all(_PATH_SEGMENT.fullmatch(part) for part in segments[:-1]):
+            yield path
 
 
 class TurnMemory:
@@ -232,7 +242,7 @@ class TurnMemory:
         except (RuntimeError, OSError, ValueError) as exc:
             trace('memory_progress_failed', error_type=type(exc).__name__)
 
-    def record_request(self, request_id, messages, result, failure, elapsed):
+    def record_request(self, request_id, messages, result, failure, elapsed):  # NOSONAR (S3776)
         inspection = self.progress.get('inspection')
         if not inspection or not request_id:
             return
@@ -248,7 +258,7 @@ class TurnMemory:
             for item in messages:
                 content = item.get('content')
                 if isinstance(content, str) and content != self.recall_context:
-                    for path in _PROJECT_PATH.findall(content):
+                    for path in _project_paths(content):
                         self.recalled_paths.pop(path, None)
         output = message.get('content')
         names = [scrub(str(call['function'].get('name', '')))[:128]
@@ -280,7 +290,7 @@ class TurnMemory:
             self.cost_usd += cost
             self.cost_reported = True
 
-    def finish_session(self, success):
+    def finish_session(self, success):  # NOSONAR (S3776)
         if not self.session_started:
             return
         try:
@@ -320,7 +330,7 @@ class TurnMemory:
         self.tools.append({'name': 'memory.capture', 'status': 'error', 'output_chars': 0,
                            'error_type': type(exc).__name__, 'phase': phase})
 
-    def context(self, seconds: float) -> str:
+    def context(self, seconds: float) -> str:  # NOSONAR (S3776)
         if not self.enabled or seconds < MEMORY["timeouts"]["memory_recall_min_seconds"]:
             return ''
         try:
@@ -345,13 +355,18 @@ class TurnMemory:
             selected = (r for r in results if r['decision'] == 'selected')
             for entry, chunk in zip(selected, chunks, strict=True):
                 text = chunk['text'] if isinstance(chunk, dict) else chunk
-                for path in set(_PROJECT_PATH.findall(text)):
+                for path in set(_project_paths(text)):
                     # Ambiguous and flagged references cannot identify a reliable source.
                     self.recalled_paths[path] = None if entry['warnings'] or path in self.recalled_paths else entry
             if chunks:
                 self.recall_context = render_prompt('memory/context') + '\n' + json.dumps(chunks, ensure_ascii=False)
                 inspection['context_chars'] = len(self.recall_context)
-            outcome = 'retrieved' if chunks else 'warming_up' if warming_up else 'empty'
+            if chunks:
+                outcome = 'retrieved'
+            elif warming_up:
+                outcome = 'warming_up'
+            else:
+                outcome = 'empty'
             self.tools.append({'name': 'cognee.recall', 'status': 'success',
                                'output_chars': len(json.dumps(result)),
                                'recall_outcome': outcome, 'chunks': len(chunks)})

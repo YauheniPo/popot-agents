@@ -273,13 +273,19 @@ class PiSession:
         self.output_read_loop = None
         self.rejected_final_formats = set()
         self.check_cache = {}
-        if not self.resuming and self.run_id and self.run_context.get('target_revision'):
-            for receipt in self.run_context.get('dependency_checks', []):
-                if receipt['runId'] == self.run_id and receipt['revision'] == self.run_context['target_revision']:
-                    self.check_cache[receipt['suiteKey']] = receipt
+        self._load_dependency_checks()
         # Pi yields at the turn deadline unless the role explicitly limits rounds.
         self.max_tool_rounds = self.role_config.get('max_tool_rounds', math.inf)
         self.submission_budget = 10 if self.run_context is not None else 60
+
+    def _load_dependency_checks(self):
+        context = self.run_context or {}
+        revision = context.get('target_revision')
+        if self.resuming or not self.run_id or not revision:
+            return
+        for receipt in context.get('dependency_checks', []):
+            if receipt['runId'] == self.run_id and receipt['revision'] == revision:
+                self.check_cache[receipt['suiteKey']] = receipt
 
     def _restore(self, task):  # NOSONAR (S3776)
         self.messages = [{"role": "user", "content": task}] if isinstance(task, str) else list(task)

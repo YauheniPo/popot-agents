@@ -349,7 +349,7 @@ def _requirement_matches(latest, requirement):
             and latest.get('minimumCoverage', -1) >= requirement[1])
 
 
-def readiness_observation(receipts, target, head, requirement, *, issues=False):
+def readiness_observation(receipts, target, head, requirement, *, issues=False):  # NOSONAR (S3776)
     if not isinstance(target, dict):
         return None
     scoped = _readiness_receipts(receipts, target)

@@ -14,6 +14,9 @@ from popot_agents.network import READINESS_URLS, reachable
 from popot_agents.pr_checks import SONAR_CRITERIA, ci_result, finding_count, guardian_check, guardian_status
 
 
+CODECOV_HOST = 'api.codecov.io'
+
+
 class OfflineRead(Exception):
     """Stop the complete assessment instead of reporting a stale partial result."""
 
@@ -24,7 +27,7 @@ def api(host, path, headers=None, body=None, *, retry=True):  # NOSONAR (S3776)
         conn.request('POST' if body else 'GET', path, body=json.dumps(body) if body else None,
                      headers={'User-Agent': 'popot-agents', 'Content-Type': 'application/json', **(headers or {})})
         response = conn.getresponse()
-        if retry and host == 'api.codecov.io' and body is None and response.status in (403, 429):
+        if retry and host == CODECOV_HOST and body is None and response.status in (403, 429):
             delay = response.getheader('Retry-After')
             if delay in ('1', '2', '3', '4', '5'):
                 conn.close()
@@ -160,11 +163,11 @@ def coverage(repository, number, sha, scope, fallback=None):
     owner, repo = repository.split('/')
     path = f'/api/v2/github/{owner}/repos/{repo}'
     if scope == 'project':
-        data = api('api.codecov.io', path + '/commits/' + sha)
+        data = api(CODECOV_HOST, path + '/commits/' + sha)
         totals = data['totals'] if data['commitid'] == sha else {}
     else:
         try:
-            data = api('api.codecov.io', path + f'/compare/?pullid={number}')
+            data = api(CODECOV_HOST, path + f'/compare/?pullid={number}')
         except (OSError, RuntimeError):
             # Codecov can rate-limit GitHub comparisons. Sonar reports new code
             # separately, with a denominator including both lines and conditions.
