@@ -163,17 +163,43 @@ def pack_recall(result):  # NOSONAR (S3776)
     return chunks, results, warming_up
 
 
-_PROJECT_PATH = re.compile(r'(?<![\w./-])[\w./-]+\.\w+')
-_PATH_SEGMENT = re.compile(r'[\w.-]+')
-_FILE_SEGMENT = re.compile(r'[\w.-]+\.\w+')
+def _word_character(char):
+    return char.isalnum() or char == '_'
+
+
+def _path_character(char):
+    return _word_character(char) or char in '.-/'
+
+
+def _valid_project_path(candidate):
+    parts = candidate.split('/')
+    if len(parts) < 2 or not all(parts):
+        return False
+    return bool(parts[-1].rsplit('.', 1)[0])
 
 
 def _project_paths(text):
-    for path in _PROJECT_PATH.findall(text):
-        segments = path.split('/')
-        valid = len(segments) > 1 and _FILE_SEGMENT.fullmatch(segments[-1])
-        if valid and all(_PATH_SEGMENT.fullmatch(part) for part in segments[:-1]):
-            yield path
+    start = 0
+    while start < len(text):
+        if not _path_character(text[start]):
+            start += 1
+            continue
+        end = start + 1
+        while end < len(text) and _path_character(text[end]):
+            end += 1
+        dot = end - 1
+        while dot > start:
+            if text[dot] == '.' and dot + 1 < end and _word_character(text[dot + 1]):
+                break
+            dot -= 1
+        if dot > start:
+            candidate_end = dot + 2
+            while candidate_end < end and _word_character(text[candidate_end]):
+                candidate_end += 1
+            candidate = text[start:candidate_end]
+            if _valid_project_path(candidate):
+                yield candidate
+        start = end
 
 
 class TurnMemory:

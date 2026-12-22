@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from popot_agents.worker.turn_memory import TurnMemory, project_dataset, scrub, parse_summary
+from popot_agents.worker.turn_memory import (
+    TurnMemory, _project_paths, parse_summary, project_dataset, scrub,
+)
 from popot_agents.worker.pi_session import run_session
 from popot_agents.runtime_config import MEMORY, RUNTIME
 
@@ -589,6 +591,24 @@ class TurnMemoryTests(unittest.TestCase):
             self.assertEqual(memory.context(20), '')
         self.assertEqual(memory.progress['read'], 'empty')
         self.assertEqual(memory.progress['inspection']['results'][0]['decision'], 'record_limit')
+
+    def test_project_paths_extracts_relative_paths_and_ignores_invalid_tokens(self):
+        text = (
+            'See src/real.py, ./src/other.py and src/a-b/c_d.py. '
+            'Ignore /src/abs.py, src//double.py, src/README, '
+            'src/.py and README.py; keep src/foo.py-extra and '
+            'src/foo.py/./bar.'
+        )
+        self.assertEqual(
+            list(_project_paths(text)),
+            [
+                'src/real.py',
+                './src/other.py',
+                'src/a-b/c_d.py',
+                'src/foo.py',
+                'src/foo.py',
+            ],
+        )
 
     def test_recall_matches_only_subsequent_successful_calls_with_new_paths(self):
         client = Mock()
