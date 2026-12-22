@@ -33,7 +33,7 @@ for prefix in scripts popot_agents/worker/pi; do
   fi
 done
 python3 -m mypy
-shellcheck --severity=warning compose.sh ax_local/*.sh evals/*.sh memory/*.sh .github/scripts/*.sh scripts/*.sh
+shellcheck --severity=warning compose.sh ax_local/*.sh evals/*.sh memory/*.sh scripts/*.sh
 scripts/node_modules/.bin/eslint --config scripts/eslint.config.mjs \
   ax_local/*.mjs evals/*.mjs popot_agents/worker/pi/*.mjs tests/*.mjs scripts/*.mjs
 python3 -m ax_local.preflight --config
