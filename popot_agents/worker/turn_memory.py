@@ -178,24 +178,34 @@ def _valid_project_path(candidate):
     return bool(parts[-1].rsplit('.', 1)[0])
 
 
+def _path_end(text, start):
+    end = start + 1
+    while end < len(text) and _path_character(text[end]):
+        end += 1
+    return end
+
+
+def _candidate_end(text, start, end):
+    dot = end - 1
+    while dot > start:
+        if text[dot] == '.' and dot + 1 < end and _word_character(text[dot + 1]):
+            candidate_end = dot + 2
+            while candidate_end < end and _word_character(text[candidate_end]):
+                candidate_end += 1
+            return candidate_end
+        dot -= 1
+    return None
+
+
 def _project_paths(text):
     start = 0
     while start < len(text):
         if not _path_character(text[start]):
             start += 1
             continue
-        end = start + 1
-        while end < len(text) and _path_character(text[end]):
-            end += 1
-        dot = end - 1
-        while dot > start:
-            if text[dot] == '.' and dot + 1 < end and _word_character(text[dot + 1]):
-                break
-            dot -= 1
-        if dot > start:
-            candidate_end = dot + 2
-            while candidate_end < end and _word_character(text[candidate_end]):
-                candidate_end += 1
+        end = _path_end(text, start)
+        candidate_end = _candidate_end(text, start, end)
+        if candidate_end is not None:
             candidate = text[start:candidate_end]
             if _valid_project_path(candidate):
                 yield candidate
