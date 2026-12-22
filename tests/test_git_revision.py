@@ -297,16 +297,43 @@ class GitRevisionTests(unittest.TestCase):
                                     role=config, run_context=scope)
                 git.assert_not_called()
 
-    def test_checkout_can_retry_after_fetch_failure_without_replacing_another_repository(self):
+    @patch.object(Path, 'rename', side_effect=PermissionError('supervisor cannot rename'))
+    @patch('shutil.rmtree', side_effect=PermissionError('supervisor cannot remove'))
+    def test_checkout_can_retry_after_fetch_failure_without_replacing_another_repository(self, remove, rename):
         with self.assertRaisesRegex(tools.ToolExecutionError, 'refs/pull/90/head'):
             tools.prepare_pr_checkout('example/repo', 90, None, 10)
         self.assertEqual(list(self.root.iterdir()), [self.source])
         self.git('update-ref', 'refs/pull/90/head', self.sha)
         prepared = tools.prepare_pr_checkout('example/repo', 90, None, 10)
         self.assertEqual(prepared['local_head_at_setup'], self.sha)
+        remove.assert_not_called()
+        rename.assert_not_called()
         with patch.object(tools, '_public_url', return_value='https://example.com/other.git'):
             with self.assertRaisesRegex(tools.ToolInputError, 'different origin'):
                 tools.prepare_pr_checkout('example/repo', 90, None, 10)
+
+    def test_failed_cleanup_preserves_git_error(self):
+        with patch.object(tools, '_file_action', side_effect=tools.ToolExecutionError('cleanup failed')), \
+                patch.object(tools, 'trace_event') as trace:
+            with self.assertRaisesRegex(tools.ToolExecutionError, 'refs/pull/90/head'):
+                tools.prepare_pr_checkout('example/repo', 90, None, 10)
+        trace.assert_called_once_with('pr_checkout_cleanup_failed', reason='ToolExecutionError')
+
+    def test_checkout_actions_preserve_unrelated_directories(self):
+        name = 'pr-checkout-' + 'a' * 32
+        staged = self.root / name
+        staged.symlink_to(self.source, target_is_directory=True)
+        with self.assertRaises(tools.ToolExecutionError):
+            tools._file_action('discard_checkout', {'path': name})
+        self.assertTrue((self.source / 'version.txt').is_file())
+        staged.unlink()
+        staged.mkdir()
+        destination = 'pr-90.example.repo'
+        (self.root / destination).mkdir()
+        for target in (destination, '../outside'):
+            with self.subTest(target=target), self.assertRaises(tools.ToolExecutionError):
+                tools._file_action('install_checkout', {'path': name, 'destination': target})
+        self.assertTrue(staged.is_dir())
 
     def test_updated_pr_refreshes_clean_checkout_and_protects_dirty_checkout(self):
         ref = 'refs/pull/90/head'

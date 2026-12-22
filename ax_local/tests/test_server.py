@@ -45,7 +45,7 @@ class AxServerTests(unittest.TestCase):
                              ('https://platform.sophea.ai/api/v1', 'example-chat:free', 'private-sophea-key'))
         with patch.dict(os.environ, {**environment, 'COGNEE_API_URL': 'http://memory.test',
                                      'COGNEE_PASSWORD': 'memory-test-key'}, clear=True):
-            manifest = runner.task_manifest('0123456789abcdef', roles['analyst'])
+            manifest = runner.worker_launch('0123456789abcdef', roles['analyst'])
         self.assertNotIn('private-sophea-key', json.dumps(manifest))
 
         del environment['SOPHEA_API_KEY']
@@ -178,16 +178,14 @@ class AxServerTests(unittest.TestCase):
             server = make_server()
         runner = create.call_args.args[0]['omniroute_cloud']
         try:
-            manifests = {name: runner.task_manifest('0123456789abcdef', role)
+            manifests = {name: runner.worker_launch('0123456789abcdef', role)
                          for name, role in roles.items()}
-            env = {item['name']: item['value'] for item in manifests['reviewer']['spec']['env']}
-            env.update(json.loads(env['AX_CAPABILITIES_JSON']))
+            env = manifests['reviewer']['env']
             self.assertEqual(env['HARNESS2_IMPROVER_MODEL'], 'ax-free')
             self.assertEqual(server.provider_routes[env['HARNESS2_PROXY_TOKEN']].model, 'ax-free')
             self.assertNotEqual(env['HARNESS2_PROXY_TOKEN'], env['AX_PROXY_TOKEN'])
             self.assertNotIn('private-gateway-key', json.dumps(manifests))
-            ordinary = {item['name']: item['value'] for item in manifests['backend']['spec']['env']}
-            ordinary.update(json.loads(ordinary.get('AX_CAPABILITIES_JSON', '{}')))
+            ordinary = manifests['backend']['env']
             self.assertNotIn('HARNESS2_PROXY_TOKEN', ordinary)
         finally:
             runner.shutdown_worker_queue()
@@ -236,8 +234,8 @@ class AxServerTests(unittest.TestCase):
         for name, runner in runners.items():
             self.assertEqual(server.provider_routes[runner.proxy_token].name, name)
             self.assertIs(runner.delegation, server.delegation)
-            manifest = runner.task_manifest('0123456789abcdef')
-            env = {item['name']: item['value'] for item in manifest['spec']['env']}
+            manifest = runner.worker_launch('0123456789abcdef')
+            env = manifest['env']
             from urllib.parse import urlsplit
             self.assertEqual(env['HARNESS_UPSTREAM_HOST'],
                              urlsplit(server.provider_routes[runner.proxy_token].base_url).hostname)
@@ -342,8 +340,8 @@ class AxServerTests(unittest.TestCase):
             runner = create.call_args.args[0][provider]
             try:
                 for role in ('backend_engineer', 'code_reviewer'):
-                    manifest = runner.task_manifest('0123456789abcdef', {'_ax_role': role})
-                    env = {item['name']: item['value'] for item in manifest['spec']['env']}
+                    manifest = runner.worker_launch('0123456789abcdef', {'_ax_role': role})
+                    env = manifest['env']
                     parameters = profiles[provider]['model_parameters']
                     self.assertEqual(json.loads(env['HARNESS_MODEL_PARAMETERS_JSON']), parameters)
                     calls = []
@@ -454,7 +452,7 @@ class ServerMainTests(unittest.TestCase):
                             {'AX_LOCAL_WORKER_IMAGE': 'worker@sha256:' + 'a' * 64}):
                 server_module.main()
                 self.assertEqual(os.environ['AX_LOCAL_BASE_URL'],
-                                 f"http://127.0.0.1:{server_module.AX_CONFIG['proxy']['port']}/v1")
+                                 f"http://popot-api.internal:{server_module.AX_CONFIG['proxy']['port']}/v1")
             self.assertEqual(startup, ['delegation', 'cron', 'pool'])
             a2a.server_close.assert_called_once_with()
             self.assertEqual(pool.started, 1)

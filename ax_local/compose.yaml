@@ -158,14 +158,15 @@ services:
         condition: service_healthy
         required: false
     networks:
-      - default
-      - kind
+      default: {}
+      kind:
+        aliases: [popot-api.internal]
     environment:
       AX_SESSIONS_SOCKET: /run/popot-sessions/workflow.sock
       AX_TERMINAL_SOCKET: /run/ax-terminal.sock
       AX_LOCAL_API_PORT: 8002
       AX_WORKER_LEASE_DIR: /var/lib/popot-worker-leases
-      COGNEE_API_URL: http://cognee:8000
+      COGNEE_API_URL: http://popot-cognee.internal:8000
       AX_LOCAL_PGHOST: db
       AX_LOCAL_PGPORT: 5432
       AX_LOCAL_KUBECONFIG: /run/ax-local/kubeconfig
@@ -178,13 +179,13 @@ services:
       - worker-leases:/var/lib/popot-worker-leases
       - workflow-cards:/run/popot-sessions
       - type: bind
-        source: ./.local/kubeconfig-container
+        source: ./.local/ax04/kubeconfig-container
         target: /run/ax-local/kubeconfig
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ./.local/worker-image
+        source: ./.local/ax04/worker-image
         target: /run/ax-local/worker-image
         read_only: true
         bind:

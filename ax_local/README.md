@@ -3,8 +3,8 @@
 AX — runtime агентов в проекте. Все роли используют цикл Pi, а `popot_agents`
 выполняет запросы к моделям и инструментам, проверяет результаты и сохраняет
 контрольные точки. Создание и восстановление sandbox выполняет AX.
-AX v0.3.1 и совместимый Agent Substrate работают в локальном
-кластере `kind-popot-ax` поверх Docker. Compose проект `popot-ax-local` запускает
+AX v0.4.0 и Agent Substrate v1.1.0 работают в локальном
+кластере `kind-popot-ax04` поверх Docker. Compose проект `popot-ax-local` запускает
 PostgreSQL, AX API и MCP сервер. MCP доступен на `http://127.0.0.1:8003/mcp`;
 API на порту 8002 доступен только контейнерам Compose.
 
@@ -16,9 +16,8 @@ Pi воркер сохраняет полученные результаты и 
 запуска автоматически не переносятся и не удаляются.
 
 Интерактивная [схема архитектуры AX](architecture.html) открывается прямо в
-браузере без сервера. В начале показаны путь запроса через Popot API, ax-server,
-Redis и ax-controller и отдельный путь масштабирования WorkerPool через
-ate-controller. Далее схема показывает создание sandbox и harness, suspend/resume,
+браузере без сервера. Запрос идёт через Popot API и ax-server в Substrate.
+Масштабированием WorkerPool управляет ate-controller. Схема показывает создание sandbox и harness, suspend/resume,
 сохранение среды при ошибке, удаление Task после простоя, A2A-делегирование,
 очередь сессий и память проекта Cognee: recall, проверку доказательств,
 разделение текста и метаданных, индексацию графа. Это учебная симуляция по коду
@@ -291,6 +290,11 @@ setup проекта; runtime не придумывает её по одному
 bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"
 ```
 
+Если Docker не может определить адрес реестра при загрузке метаданных базового
+образа, скрипт повторяет сборку worker через 5 секунд и ещё раз через 10 секунд.
+При третьей неудаче он возвращает ошибку Docker до публикации образа и
+перезапуска API. Повторы не запускают импорт навыков Cognee заново.
+
 Новые настройки применяются после перезапуска API и создания новой сессии;
 существующие сессии сохраняют исходную конфигурацию роли.
 
@@ -452,23 +456,10 @@ GitHub MCP. Поддерживаются также `create_branch` с явны�
 
 ## Suspend и продолжение сессии
 
-Режим задаётся полем `snapshot_mode` в `ax_local/config.json`:
-
-- `data` (по умолчанию): Substrate сохраняет durable-файлы `/workspace` в RustFS
-  (`ate-snapshots/popot-ax/`). При resume используется штатный `COLD_BOOT`: Python
-  запускается из образа с восстановленными файлами, API загружает сохранённый
-  диалог перед новым сообщением. Память процесса и фоновые процессы не сохраняются.
-- `full`: сохраняет также память процесса. Это явный opt-in для runtime, на котором
-  пройден native lifecycle-тест. На текущем локальном ARM64 воспроизведён
-  `illegal instruction` после FULL и golden restore; поэтому DATA не использует
-  стандартный для AX `GOLDEN` resume.
-
-DATA уменьшает объём сохраняемого состояния, исключая RAM процесса. Чтобы
-не раздувать snapshot, держите в `/workspace` рабочие файлы, а временные данные
-инструментов — в `/tmp`. Установленные зависимости лучше включать в worker image.
-Фрагменты передачи истории находятся в `/tmp` и не попадают в durable snapshot.
-`up.sh` применяет настройки контроллера и пересобирает API/worker автоматически.
-Уже созданный Task сохраняет свой режим; новая настройка действует на новые Task.
+AX v0.4.0 поддерживает здесь только `snapshot_mode=data`. Substrate сохраняет
+файлы `/workspace` в RustFS. После `ax resume task` API запускает процесс заново
+и восстанавливает диалог из PostgreSQL. Память процесса и фоновые процессы
+не сохраняются. Временные файлы держите в `/tmp`, зависимости включайте в образ.
 
 После успешного ответа API сначала сохраняет переписку в PostgreSQL, затем
 вызывает `ax suspend task` и ждёт подтверждённого состояния `Suspended`.
@@ -533,7 +524,7 @@ cd "$(git rev-parse --show-toplevel)" && AX_TEST_LIVE=1 PYTHONDONTWRITEBYTECODE=
 Тест требует три настоящих цикла suspend/resume одного Task с сохранением
 файлов и всего диалога, проверяет SHA-256 бинарного файла 1 MiB и историю
 после удаления Task. Подмена resume новой пустой средой приводит к падению теста.
-Для проверки FULL используйте `AX_TEST_SNAPSHOT_MODE=full`; для другого образа —
+Для проверки другого образа задайте
 `AX_TEST_WORKER_IMAGE=localhost:5001/popot-agent-ax@sha256:...`.
 Срок хранения проверяется с искусственно увеличенным возрастом сессии.
 
@@ -549,20 +540,9 @@ FIFO до **5400 секунд (90 минут)**. Слот резервирует
 
 Подтверждение `ax delete task` означает принятие асинхронного запроса. API
 освобождает слот только после явного `NotFound` при проверке Task; timeout и
-ошибка проверки оставляют слот занятым для повторной очистки. В atelet операции
-`Run`, `Restore` и `Terminate` одного Actor UID синхронизированы файловой
-блокировкой с deadline. `Terminate` сохраняет отметку окончательной остановки
-вне очищаемых runtime-каталогов: поздний Run/Restore того же UID отклоняется.
-Checkpoint/suspend такую отметку не создают, поэтому обычное возобновление
-сохранённой сессии сохраняется. Новый Actor получает другой UID.
-
-Проверка `cd "$(git rev-parse --show-toplevel)" && AX_TEST_STOP_LIVE=1 python3 -m unittest ax_local.tests.test_worker_stop_live`
-требует локального Docker/AX и установленной lifecycle-защиты. Она отменяет
-собственные тестовые задачи, проверяет исчезновение реальных gVisor-процессов
-и отсутствие свежих метрик через 25 секунд. Одного исчезновения Task для этой
-проверки недостаточно. Node-исправление можно установить через
-`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/substrate_cleanup.py --apply --atelet-only`,
-не перезапуская gVisor worker pods с чужими активными задачами.
+ошибка проверки оставляют слот занятым для повторной очистки. Удалением Actor
+и снимков управляет Substrate. Проверка полного цикла описана в разделе
+[Suspend и продолжение сессии](#suspend-и-продолжение-сессии).
 
 Параметры `max_workers`, `warm_workers`, `worker_pool_idle_seconds` и
 `worker_queue_timeout_seconds` находятся в `ax_local/config.json`. Worker в suspend занимает логический слот до удаления по суточному
@@ -595,35 +575,10 @@ deadline и возвращает
 При прерывании workflow клиент получает сохранённые evidence и явный blocked outcome,
 а не только HTTP 504; неизвестные внешние эффекты по-прежнему требуют сверки.
 
-В Lens вычислительные pod имеют имена `popot-workers-<hash>-<suffix>`:
-`worker_pool_name` в `ax_local/config.json` задаёт имя WorkerPool. Пространство
-`ate-demo-counter` сохраняется для совместимости с существующими AX-сессиями.
-При простое пул держит ноль pod (`warm_workers=0`). Первый запрос запускает pod
-и ждёт его регистрации в Substrate. По мере поступления запросов API увеличивает
-`WorkerPool.spec.replicas` в пределах доступной памяти и `max_workers=16`.
-Отдельные запуски evals используют общий пул без проверки памяти в AX API.
-Через 60 секунд без спроса
-контроллер уменьшает пул до нуля, если реестр акторов подтверждает отсутствие
-назначений. Пока API или evals ждёт регистрации pod, файловая блокировка
-удерживает пул от уменьшения. При нехватке ресурсов запрос ждёт worker в пределах своего дедлайна.
-Одна сессия — AX Task/actor внутри worker, а не отдельный Kubernetes pod.
-
-При нескольких раннерах регистрация свободного worker и его фактическое выделение
-могут разойтись. Если Substrate отклонил запуск с `ActorResumeFailed` и точной
-причиной `ResourceExhausted: no free workers available`, API повторяет `resume`
-того же Task не чаще раза в секунду в пределах исходного startup deadline.
-Сообщение модели ещё не отправлено; повтор не запускает задачу агента заново.
-Ожидание видно как `worker_capacity_wait`. Другие ошибки запуска завершают попытку.
-Назначенные акторы других раннеров также сбрасывают 60-секундный таймер простоя
-пула; отсчёт начинается после освобождения всей наблюдаемой мощности.
-
-`bootstrap.sh`, `up.sh` и `rebuild-worker.sh` переводят прежний пул `counter`
-в `popot-workers`: копируют образ, replicas, sandbox class и настройки template,
-ждут готовности новых pod и регистрации в Substrate, затем удаляют старый пул.
-Миграция ждёт освобождения старых worker акторами из всех atespace, включая
-внутренние golden actors; при таймауте занятый пул сохраняется, запуск прекращается.
-Идентификаторы сессий и snapshots при переименовании сохраняются. Выполняйте
-передеплой между запросами: запуск также может заменять неисправные worker.
+В Kubernetes пул `ax-workers` расположен в namespace `ate-workers`.
+Задачи AX используют atespace `default`. Проверка готовности учитывает наличие
+зарегистрированного gVisor runtime у активного worker. При отсутствии нагрузки
+пул может уменьшаться до `warm_workers` (по умолчанию 0).
 
 После успешного запуска API/MCP `up.sh` автоматически запускает
 `cluster/deployment_cleanup.py`. Очистка ограничена локальным kind-контекстом,
@@ -632,12 +587,8 @@ Job, терминальные pod и старые ReplicaSet с нулевыми
 Deployment и одна предыдущая версия остаются для rollback. Работающие ресурсы,
 AX Task, переписка, snapshots и тома базы сохраняются.
 
-При запуске `up.sh` локальный atelet получает параметр `--image-cache-max-bytes=8589934592`.
-Он проверяет кеш слоёв gVisor при старте и каждые пять минут. Цель в 8 ГиБ
-действует независимо от свободного места внутри Docker Desktop. Слои, на которые
-ссылаются песочницы, и недавно загруженные слои могут временно превышать эту
-цель. Для проверки используйте `kubectl --kubeconfig ax_local/.local/kubeconfig --context kind-popot-ax -n ate-system logs -l app=atelet --tail=100`.
-Каталоги слоёв вручную удалять нельзя.
+Для просмотра пула используйте
+`kubectl --kubeconfig ax_local/.local/ax04/kubeconfig -n ate-workers get workerpool ax-workers`.
 
 В Docker удаляются остановленные Compose-контейнеры Popot только из этого
 checkout и неиспользуемые dangling-образы с меткой `com.popot.project=popot-agents`.
@@ -687,9 +638,9 @@ API и процессы evals регистрируют свои Task в обще
 выхода контроллер пула проверяет фазу зарегистрированных Task, запрашивает
 `suspend` для осиротевшей задачи и повторяет ранее начатое удаление для
 `Terminating`. Подтверждённый `Suspended` сохраняет песочницу и освобождает
-вычислительный worker. После запуска API также восстанавливает задачи старой
-версии, если в его хранилище есть соответствующая сессия. Задачи без записи о
-владельце или сохранённой сессии требуют отдельной проверки. Когда назначений и
+вычислительный worker. Восстановление ограничено задачами с записью о владении
+для этого кластера. Чужие Task и совпадения ID со старыми сессиями в PostgreSQL
+не дают права приостанавливать их. Когда назначений и
 ожидающих запросов нет, через
 `worker_pool_idle_seconds` пул возвращается к `warm_workers`.
 
@@ -880,7 +831,7 @@ after indexing. Details: [memory/README.md](../memory/README.md).
 | `worker/delegation.py` | Инструмент `delegate_task` внутри AX harness. |
 | `worker/` | Код, выполняемый внутри AX Task. |
 | `cluster/` | Подготовка kubeconfig для API контейнера. |
-| `cluster/controller_tools.*` | Локальная адаптация AX-контроллера для запуска инструментов с UID/GID 10001. |
+| `worker/start.py` | Запуск приватного процесса через stdin команды `ax ssh` после восстановления Task |
 | `docker/` | Dockerfile и списки файлов для сборки API и Task образов. |
 | `tests/` | Локальные тесты AX варианта. |
 
@@ -927,8 +878,8 @@ Compose API/MCP. Уже запущенные контейнеры Compose при
 модели и необходимые ключи только для профилей, используемых ролями; отсутствие
 этих настроек приводит к явной ошибке. Неиспользуемым профилям ключи не нужны.
 
-AX v0.3.1 поддерживает только литералы в `Task.env`, поэтому ключ провайдера
-остаётся в API-контейнере. В AX Task передаётся временный токен прокси, привязанный
+Ключ провайдера остаётся в API-контейнере. Процессу воркера через stdin
+передаётся временный токен прокси, привязанный
 к конкретному профилю и модели. Прокси доступен внутри локальной Docker-сети `kind`.
 
 Дополнительные токены сначала разрешаются общим списком имён
@@ -952,8 +903,9 @@ Shell и MCP выбранной роли получают
 Для применения изменений пересоберите worker через `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`
 и начните новую сессию: существующие sandbox/snapshot сохраняют старый runtime.
 Опубликованная история автоматически не переписывается.
-AX v0.3.1 сохраняет переданные значения как литералы в спецификации Task;
-администраторы с доступом к Task могут их видеть.
+Значения выбранных переменных поступают через stdin управляющего процесса.
+В спецификации Task остаются только путь к сокету и таймаут.
+
 
 Файл `ax_local/config.json` задаёт context и atespace, workspace,
 ресурсы и debug для Task, таймауты AX, backend сессий, `delegation` и `proxy`.
@@ -2029,31 +1981,22 @@ HTTP 409. После завершения задачи сессию можно �
 Сообщение в активную cron-сессию (`POST /messages`) также возвращает HTTP 409:
 дождитесь завершения cron, затем продолжайте диалог с тем же `sessionId`.
 
-Команда также обновляет локальный AX-контроллер, если адаптация для инструментов
-ещё не установлена. В AX v0.3.1 Task не задаёт `securityContext`: процессы
-начинают работу с UID 0 без возможности переключить пользователя. Для нашего
-образа и ролей с shell, файловыми или MCP-инструментами адаптация добавляет
-`CHOWN`, `DAC_OVERRIDE` и `FOWNER` для подготовки и доступа harness к приватному workspace,
-а также `SETUID/SETGID`, чтобы launcher запускал инструменты с UID/GID 10001
-без Linux capabilities. Проверяются закреплённая версия AX и отдельный kubeconfig
-`ax_local/.local/kubeconfig`. Повторный запуск не пересобирает контроллер,
-если версия адаптации уже установлена.
+### Запуск воркера и права доступа
 
-Entrypoint подготавливает приватную файловую систему actor для UID 10001:
-добавляет чтение и проход через `/` (корень overlay с `0700` становится `0755`),
-чтобы UID 10001 мог открывать каталоги через `O_RDONLY | O_DIRECTORY`,
-и назначает `/workspace` и `/dev/shm` владельца UID/GID 10001 с правами `0700`.
-POSIX-семафоры multiprocessing/Ansible доступны всем инструментам этого UID;
-другим непривилегированным пользователям доступ не нужен. Для ролей без
-локальных или MCP-инструментов оба каталога остаются у root с теми же правами.
-Каталоги открываются с `O_NOFOLLOW`: симлинк вместо каталога останавливает запуск.
-При DATA resume права устанавливаются повторно; отказ в смене владельца
-останавливает запуск, без перехода к общедоступным правам. Управляющий socket
-находится вне пользовательского workspace: `/run/popot/chat.sock`, в каталоге
-root с правами `0700`. Инструменты не могут подменить его. Права записи в `/`
-сохраняются; это позволяет инструментам запускать Python и читать его библиотеки.
-После обновления нужны новая адаптация контроллера (`bash "$(git rev-parse --show-toplevel)/ax_local/cluster/controller_tools.sh"`)
-и пересборка API/worker (`bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`); существующие Tasks используют старый шаблон.
+API применяет Gateway и Task с `spec.profile` и `sessionId`, затем явно
+вызывает `ax resume task`. AX запускает начальную команду как UID 1000.
+Она открывает проход к точке монтирования. Через `ax ssh` API передаёт
+параметры запуска в stdin `worker/start.py`. Воркера можно использовать
+после ответа его сокета. Одного статуса Running недостаточно.
+
+При каждом старте entrypoint проверяет каталоги и владельцев. Инструменты
+выполняются как UID/GID 10001 без capabilities. Каталог `/workspace` имеет
+режим 0710 и группу 0 для прохода управляющего процесса, `/dev/shm` — 0700.
+Управляющий сокет находится в приватном каталоге root `/run/popot`.
+Проверить права и восстановление можно с помощью
+`AX_TEST_WORKSPACE_PERMISSIONS_LIVE=1 python -m pytest ax_local/tests/test_workspace_permissions_live.py`
+с `AX_TEST_WORKER_IMAGE`, содержащим digest образа.
+
 
 Для проверки через подключённый к Codex/Claude `popot-ax` MCP попросите:
 
@@ -2258,59 +2201,32 @@ Docker-образы устанавливают SDK автоматически. �
 
 ## Подготовка
 
-Версии AX, Substrate, `ko`, `kubectl`, OmniRoute, Holmes, Cognee, PostgreSQL,
+Версии AX, установщика, Substrate, `kubectl`, OmniRoute, Holmes, Cognee, PostgreSQL,
 nginx и базовых образов Python/Go/Node задаются в одном файле
 `pyproject.toml`, в секции `[tool.popot.build]`. Её читает
 `ax_local/cluster/build_versions.py`; bootstrap и оба AX Dockerfile получают
-от него проверенные shell-переменные, а проверки локальных патчей и Holmes — словарь.
+от него проверенные shell-переменные, а Holmes — словарь.
 Для Compose используйте [обёртку проекта](../compose.sh):
 обёртка загружает версии и передаёт образы в Dockerfile через именованные build contexts.
 `up.sh`, bootstrap и `rebuild-worker.sh` делают это автоматически. Для ручного
 `docker build` передайте `--build-context python-base=docker-image://<PYTHON_IMAGE>`
 и `--build-context go-base=docker-image://<GO_IMAGE>` из этой секции.
 При обновлении AX меняйте `AX_VERSION` и
-`AX_COMMIT` вместе и проверяйте совместимость Substrate и наших патчей.
+`AX_COMMIT` вместе и проверяйте совместимость Substrate и установщика.
 
-Для локального ARM64-кластера [gvisor-runtime.json](gvisor-runtime.json)
-закрепляет сборку gVisor из коммита
-`93dbdc19004bd65e526b0f100cefc1f390e3c2bc`
-([upstream PR #17176](https://github.com/google/gvisor/pull/17176)).
-Это сборка до официального релиза с исправлением обхода `O_DIRECTORY|O_NOFOLLOW`
-через симлинк каталога. AMD64 в этом манифесте сохраняет прежний upstream pin;
-исправление для него здесь не собиралось и не проверялось.
+Сервер, CLI и runner закреплены на [AX v0.4.0](https://github.com/google/ax/releases/tag/v0.4.0).
+Только для создания кластера используется [установщик AX с Substrate v1.1.0](https://github.com/google/ax/commit/049b56ea6337daa90395542ad668e4626d063abb).
+Он поставляет gVisor 20261207.3. Локальные сборки контроллера, atelet и gVisor не нужны.
 
-Архив содержит весь release fileset, включая `runsc` и `gvisor-bin/`.
-Он собран Bazel 9.3.1, target `//debian:gvisor-release-tar-zstd`, с параметрами
-`--config=aarch64 -c opt --jobs=2 --local_resources=memory=2048` в образе
-`us-central1-docker.pkg.dev/gvisor-presubmit/gvisor-presubmit-images/default_aarch64@sha256:485fb1a8e7dd871774537a20fcae5f185708f07045ac3849805113029a6bdf19`.
-`bootstrap.sh` и `rebuild-worker.sh` автоматически вызывают
-`cluster/gvisor_runtime.py` до проверки воркеров и запуска API. Установщик
-проверяет SHA256 локального архива в `ax_local/.local/gvisor/<commit>/` и
-копии в RustFS. Если локального кеша нет, он скачивает архив из RustFS;
-если архива нет нигде, собирает закреплённый коммит в указанном Docker-образе.
-Version stamp задаётся явно, поэтому shallow checkout не меняет версию сборки.
-Первая сборка занимает несколько минут; повторный запуск не пересобирает
-и не загружает заново уже проверенный архив. Параллельные вызовы в одном
-checkout сериализуются файловым lock.
-
-Перед изменением `gvisor-default` установщик проверяет архив в RustFS,
-при необходимости загружает его и сверяет SHA256 скачанной копии.
-Затем меняет только ARM64 asset и метки
-происхождения, проверяя `resourceVersion`, и читает результат обратно.
-Проверки SHA256 не отключаются при ошибке сборки, сети или хранилища:
-раскатка останавливается до запуска API. После повторной установки upstream
-Substrate следующий bootstrap/rebuild восстанавливает выбранный pin.
-Запуск отдельно на подготовленном кластере:
-
-```bash
-cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/gvisor_runtime.py
-```
-
-Существующие snapshots сохраняют runtime, которым были созданы; новый pin
-не означает автоматическое обновление уже сохранённой памяти процессов.
-Перед переключением проверяйте FULL/DATA suspend/resume и live-тест
-`ax_local/tests/test_workspace_permissions_live.py`: он проверяет доступ UID
-10001, отказ на симлинке каталога и допустимый путь с завершающим `/`.
+При переходе с v0.3.1 сохраните неопубликованные изменения из старых песочниц
+до запуска `up.sh`. Он пересоздаёт API и MCP. Данные нового кластера лежат в
+`ax_local/.local/ax04`. Автоматического переноса старых Task и снимков нет.
+Старый кластер и его kubeconfig можно оставить для диагностики.
+Если до обновления работал туннель Grafana, проверьте через `ps -axo pid,ppid,command`,
+какой контекст обслуживает порт 3002. Для `kind-popot-ax` завершите через SIGTERM
+только родительский процесс `ax_local/cluster/resource_monitoring.py forward`
+из этого проекта и выполните `python3 ax_local/cluster/resource_monitoring.py ensure-forward`.
+У нового процесса `kubectl` должен быть контекст `kind-popot-ax04`.
 
 Нужны работающий Docker Desktop с BuildKit и Compose 2.17+, `git`, Go 1.27.3+,
 `kubectl` 1.37.2 и Python 3.11+.
@@ -2319,9 +2235,10 @@ AX-скрипты используют встроенный `tomllib`. `up.sh` �
 настройки сборки до запуска контейнеров. В Docker версии читает отдельный
 этап сборки на Python 3.12; дополнительных Python-зависимостей для этого нет.
 Для выбранного провайдера подготовьте его ключ в `.env`, если он требуется.
-При отсутствии `ko` bootstrap установит версию из `KO_VERSION`
-в `ax_local/.local/bin`; `kind` ставит скрипт Agent Substrate.
-Первый запуск скачивает исходники и контейнерные образы и может занять время.
+Установщик AX при необходимости загружает kind. Для первого запуска нужны
+доступ к репозиториям и реестрам образов и свободный порт 5001 на loopback
+либо работающий `kind-registry` с таким пробросом.
+
 
 Запустите AX из любого каталога этого репозитория:
 
@@ -2334,10 +2251,10 @@ bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"
 пересобирает worker, обновляет его в локальном registry и пересоздаёт API/MCP.
 Используется `POPOT_DB_PASSWORD` из существующего `.env`. Все команды выполняются
 через эту точку входа. Она также запускает остановленные локальные контейнеры
-`kind-registry` и `popot-ax-control-plane` и выставляет таймаут
+`kind-registry` и `popot-ax04-control-plane` и выставляет таймаут
 `atenet-router` из `ax.route_timeout_seconds` (по умолчанию 3600 секунд).
 Для настройки роутера скрипт вызывает `kubectl` с явными путём к локальному
-`ax_local/.local/kubeconfig` и контекстом `kind-popot-ax`; рабочий контекст
+`ax_local/.local/ax04/kubeconfig` и контекстом `kind-popot-ax04`; рабочий контекст
 пользователя не меняется.
 
 Для другого провайдера поменяйте `agent` нужной роли и заполните переменные
@@ -2355,13 +2272,10 @@ kubeconfig для API-контейнера при первом
 Ранее запущенный на хосте модуль `ax_local.server` можно остановить через
 `Ctrl+C`: Compose запускает собственный API контейнер.
 
-Bootstrap фиксирует AX на `v0.3.1`, Substrate — на commit из его `go.mod`,
-строит runner под архитектуру машины и сохраняет digest образа в
-`ax_local/.local/worker-image`. Он использует свой `KUBECONFIG` и готовит
-копию для API контейнера. API контейнер подключается к Docker сети `kind` и
-к Kubernetes API узла `popot-ax-control-plane`, без Docker socket. Если имя `popot-ax` или
-`kind-registry` занято несовместимым локальным ресурсом, скрипт останавливается.
-Состояние `.local/` игнорируется Git.
+Bootstrap проверяет коммиты и версию встроенных манифестов Substrate,
+собирает CLI и вызывает `ax-installer local start` с закреплёнными образами.
+После публикации worker в локальный реестр `rebuild-worker.sh` записывает
+digest в `ax_local/.local/ax04/worker-image`.
 
 Прокси в API контейнере использует endpoint из профиля и принимает запросы
 только с токеном текущего запуска. Для локального Ollama проверьте, что он
@@ -2408,13 +2322,13 @@ AX-прокси вычитает `proxy.response_margin_seconds` из `ax_local/
 тарифицироваться провайдером. HTTP 401/403 повторно не запрашиваются.
 После изменения конфигурации/кода примените `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"`.
 
-Первый `run_task` ждёт готовности AX Task до `ax.startup_timeout_seconds` из
-`config/runtime.json`; `curl` до ответа ничего не выводит. Если ожидание
+Первый `run_task` ждёт готовности AX Task до `startup_timeout_seconds` из
+`ax_local/config.json`. `curl` до ответа ничего не выводит. Если ожидание
 затянулось, проверяйте фазу Task в другом терминале, пока запрос выполняется:
 
 ```bash
 cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml exec -T api \
-  ax --context=kind-popot-ax --atespace=ate-demo-counter get tasks
+  ax --context=kind-popot-ax04 --atespace=default get tasks
 cd "$(git rev-parse --show-toplevel)" && bash compose.sh --env-file .env -f ax_local/compose.yaml logs --since=10m api \
   | rg 'AX task|POST /tasks'
 ```
@@ -2438,122 +2352,17 @@ MCP предоставляет `run_task`, `send_message`, `answer_questions`, `
 прежний `agent` и конфигурацию роли. Если прежний профиль больше не используется
 ни одной ролью, API сообщает, что профиль сохранённой сессии недоступен.
 
-## Восстановление сессии после ошибки очистки workspace
-
-Обычная пересборка `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"` и первоначальный
-`bootstrap.sh` также собирают Substrate API с очисткой golden-копий
-шаблонов. Удаление `ActorTemplate` берёт тот же lease, что и фоновый reconciler,
-завершает его actor в `ate-golden` и держит lease до удаления шаблона.
-Если завершение не подтверждено, шаблон сохраняется и API возвращает ошибку
-для повторной попытки. Это закрывает гонку, при которой короткая задача уже
-удалена, а служебная копия продолжает работать и отправлять метрики с её ID.
-
-Сборка проверяет закреплённый commit Substrate и локальный kind-контекст,
-запускает регрессионные Go-тесты с отдельным PostgreSQL testcontainer,
-собирает `ate-api-server` и ждёт rollout реплик. Отдельного шага применения
-не требуется. Данные сессий и исторические трейсы сохраняются.
-Уже зависшие golden-копии автоматически
-не удаляются: их следует проверить и завершить через Substrate API.
-
-Если API сообщает `Timed out deleting previous AX task`, а контроллер сначала
-сообщил `permission denied` при удалении `durable-dir`, затем `runsc state:
-exit status 128`, примените локальное исправление для закреплённой версии
-Substrate:
-
-```bash
-cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/substrate_cleanup.py --apply
-```
-
-Без `--apply` команда только выводит описание изменений. При применении она
-проверяет отдельный kubeconfig, настроенный kind-контекст и commit Substrate,
-добавляет патч в локальный checkout, запускает тест helper, собирает Linux-образ
-`atelet` через локальный `ko` и обновляет существующий DaemonSet в `ate-system`.
-Для локальных пауз планировщика таймаут health-проб `atelet` составляет минимум
-5 секунд; liveness допускает 6 последовательных отказов с прежним периодом
-10 секунд. Readiness проверяется не чаще раза в 5 секунд. Уже более терпимые
-настройки сохраняются; проверки не отключаются.
-Также собирается `ateom-gvisor` и обновляется `workerImage` настроенного
-gVisor WorkerPool. Его worker-поды проходят rollout; применяйте исправление
-после завершения активных задач. Каждый компонент обновляется только после
-успешных тестов и сборки его образа.
-
-Изменения затрагивают службу очистки `atelet`: ей добавляются файловые
-capabilities `DAC_OVERRIDE` и `FOWNER` для удаления каталогов другого UID,
-включая вложенные каталоги со sticky bit. Это расширяет доступ `atelet` к
-смонтированным файлам; capabilities worker/агентов не меняются. Патч повторной
-очистки действует только для gVisor: если bundle и runsc-state существуют и
-уже пусты после предыдущего `resetActorDirs`, повторный TerminateWorkload
-пропускается и очистка durable-dir продолжается. Ошибки чтения каталогов
-останавливают очистку, а не считаются успешным завершением.
-
-Патч `ateom-gvisor` обрабатывает частичное удаление: `guest` уже отсутствует,
-а `_pause` ещё остался, либо `delete` удалил состояние контейнера и затем
-завершился ошибкой отсутствующего filestore. После ошибки `runsc state` или
-`delete` выполняется `runsc list -quiet` с root конкретного actor. Очистка
-продолжается только если нужного ID больше нет. Этот режим перечисляет ID
-без загрузки состояния; повреждённый существующий контейнер не пропускается.
-Если ID ещё есть или проверка списка не удалась, исходная ошибка сохраняется.
-
-После успешного rollout повторите исходный запрос **с тем же `sessionId`**.
-API повторно запросит удаление старой Task, создаст worker и восстановит
-сохранённую историю из PostgreSQL. Содержимое удаляемого workspace не
-восстанавливается из истории. Скрипт не меняет записи сессий и не запускает
-повторно пользовательскую задачу самостоятельно.
-
-Это отдельный локальный патч, не обновление upstream Substrate. `ax_local/up.sh`
-применяет его автоматически после bootstrap или запуска существующего
-kind-кластера, до запуска API. При ошибке установки исправления запуск
-останавливается. Повторный upstream deploy `atelet` может заменить образ
-или capabilities; следующий `up.sh` обнаружит это и применит исправление снова.
-То же относится к замене `workerImage` на upstream-образ.
-
-После успешного rollout скрипт сохраняет версию патча и digest образа в
-`.local/substrate-cleanup.json` и `.local/gvisor-cleanup.json`. При следующем
-запуске он сверяет их с DaemonSet и WorkerPool, проверяет capabilities и ждёт
-готовности rollout.
-Если исправление уже установлено, сборка и обновление DaemonSet пропускаются.
-После установки старой версией скрипта без этого файла первый запуск выполнит
-сборку ещё раз и создаст отметку для последующих проверок.
-
 ## Ограничения локального запуска
 
-- Адаптер вызывает `ax ssh` для каждого сообщения. Для длинной истории он
-  передаёт запрос несколькими частями, так как AX v0.3.1 не пересылает stdin
-  в `ax ssh`. Это проверяет AX Task lifecycle, но добавляет накладные расходы
-  CLI и туннеля к задержке ответа.
-- После ответа пользовательская сессия приостанавливается. Через 24 часа
-  без продолжения API удаляет AX Task; следующий запрос восстанавливает историю
-  из PostgreSQL в новом worker. После удаления Task файлы AX workspace не
-  восстанавливаются. Явное удаление чата также удаляет его историю.
-- Если удаление старой Task не завершилось, восстановление сессии ждёт его
-  в пределах `ax.cli_timeout_seconds` (для делегирования также действует
-  оставшийся бюджет родителя). Таймаут этого этапа возвращается как HTTP 502
-  с `Timed out deleting previous AX task`, до запуска worker и обращения к
-  модели. Неудачная очистка после idle timeout пишет
-  `AX task cleanup not confirmed` в лог API. Проверяйте статус Task и лог
-  `deployment/ax-controller` в `ax-system`: увеличение лимитов модели
-  не устраняет ошибку удаления actor в Substrate.
-- В используемой версии Substrate `atelet` работает как UID/GID 0 с
-  `capabilities.drop: [ALL]`, а инструменты Popot создают файлы как UID/GID
-  10001. Созданные `write_file` каталоги имеют режим `0770` до применения
-  umask; очистка durable workspace через `os.RemoveAll` может получить
-  `permission denied`. Actor к этому моменту уже остановлен. При повторном
-  удалении очистка может упасть раньше на `runsc state` для отсутствующего
-  sandbox. Для этого случая выше описан локальный патч `substrate_cleanup.py`;
-  одна диагностика адаптера его не исправляет. Не удаляйте записи Task из хранилища вручную: это скроет
-  незавершённую очистку ресурсов.
-- Используется WorkerPool `popot-workers` в пространстве `ate-demo-counter`,
-  созданный из совместимого demo-пула Agent Substrate. Кластер служит только
-  для разработки.
-
-Источники: [AX v0.3.1](https://github.com/google/ax/tree/v0.3.1),
-[контракт runner](https://github.com/google/ax/blob/v0.3.1/docs/runner.md),
-[локальный kind для Agent Substrate](https://github.com/agent-substrate/substrate/blob/main/README.md#quickstart-development).
-
-The startup worker-health check also synchronizes Substrate WorkerPool CPU/RAM
-from `task_resources` in `ax_local/config.json`. It waits for the replacement
-pods and their registry entries before allowing tasks, so changing task resources
-also updates the workers that host the gVisor sandboxes.
+- Песочницы используют [Gateway AX](https://github.com/google/ax/blob/v0.4.0/docs/manifests.md).
+  Ролям с `permissions.internet=true` разрешён TLS на порт 443 для доменов
+  из `https_hosts` в `ax_local/config.json`. Для нового домена добавьте
+  точное имя или разрешённую маску поддомена и пересоберите API.
+- API и Cognee доступны по сетевым именам `popot-api.internal` и
+  `popot-cognee.internal`. Прямого подключения по IP песочнице не требуется.
+- Для долгих запросов через прокси сохраняется настройка `route_timeout_seconds`
+  в `atenet-router`. Проверка пула не удаляет pod и не меняет лимиты worker.
+- После удаления Task история в PostgreSQL остаётся, файлы workspace теряются.
 
 Code review turns inherit the shared 3300-second budget (within the AX 3600-second route
 timeout). The AX worker reserves up to `model.final_answer_reserve_seconds`
@@ -2602,7 +2411,7 @@ Runner отключает thinking и задаёт выходной бюджет
 
 ServiceAccount `ax-diagnostics/holmes` получает только `get/list/watch` для
 `pods`, `pods/log`, `events` в `ax-system`, `ate-system`, namespace `atespace`
-из `ax_local/config.json` (сейчас `ate-demo-counter`), `otel-system`,
+из `ax_local/config.json` (сейчас `default`), `otel-system`,
 `ax-diagnostics` и `kube-system`. Граница доступа — namespace:
 все pod внутри этих namespace доступны. Чтение secrets, других namespace,
 nodes, `exec` и изменения ресурсов не разрешены. Встроенные toolsets Holmes
@@ -2639,8 +2448,8 @@ env, команды и сообщения termination в результат не
 
 ```bash
 cd "$(git rev-parse --show-toplevel)" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ax_local.tests.test_holmes
-cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can-i list pods -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
-cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/kubeconfig --context=kind-popot-ax auth can-i get secrets -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
+cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/ax04/kubeconfig --context=kind-popot-ax04 auth can-i list pods -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
+cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/ax04/kubeconfig --context=kind-popot-ax04 auth can-i get secrets -n ax-system --as=system:serviceaccount:ax-diagnostics:holmes
 ```
 
 Ожидается `yes` для pod и `no` для secrets. Изменение модели применяется к
@@ -2651,8 +2460,10 @@ cd "$(git rev-parse --show-toplevel)" && kubectl --kubeconfig=ax_local/.local/ku
 `bash "$(git rev-parse --show-toplevel)/ax_local/up.sh"` настраивает существующий Prometheus и запускает Grafana:
 <http://127.0.0.1:3002/d/popot-resources>. Панель доступна локально без входа,
 с правами просмотра. Можно выбирать namespace, pod, role, task и имя процесса.
-Подробный `debug`-экспорт traces/metrics Collector отключён; реальные экспорты
-в Prometheus и Jaeger сохраняются. Конфигурация проверяется бинарником Collector
+Collector отправляет метрики в Prometheus и трассировки в Jaeger без дублирования
+через `debug`. Для логов AX оставляет единственный экспортёр `debug` в режиме
+`basic`, который выводит количество записей без их содержимого. Jaeger 2 хранит
+в памяти до 10 000 трассировок. Конфигурация проверяется бинарником Collector
 до применения, изменение хеша вызывает его rollout.
 Grafana ограничена 1 ядром CPU и 512 MiB памяти; прежние 500m/256Mi вызывали
 throttling и таймауты API при обновлении дашборда.
@@ -2719,6 +2530,29 @@ HTTP-доступность Grafana. После готовности серви�
 Его лог: `ax_local/.local/resource-monitoring-forward.log`. Соединение слушает
 только `127.0.0.1` и автоматически восстанавливается после замены pod Grafana.
 Установщик проверяет локальный kind context; production-кластеры не поддерживает.
+
+#### Архив истории Prometheus
+
+Из корня проекта выполните `python3 -m ax_local.cluster.prometheus_history`.
+Команда копирует закрытые блоки в `ax_local/.local/prometheus-history/` на Mac.
+Каталог общий для версий AX в этом checkout. Сохраните его при переходе в новый
+checkout и ограничьте доступ к нему, поскольку метки содержат данные сессий.
+Команда повторно использует неизменившиеся блоки и удаляет заменённые или
+просроченные блоки только после успешной записи нового списка. Это зеркало
+действующего срока хранения Prometheus, без бессрочного накопления истории.
+
+На Mac с настроенным заданием `local.popot-agents.prometheus-history` команда
+запускается раз в час. Проверить задание можно через
+`launchctl print "gui/$(id -u)/local.popot-agents.prometheus-history"`.
+Перед удалением старого кластера выполните копирование ещё раз. Активный журнал
+WAL и незакрытые блоки в зеркало не входят. Для переноса последних часов
+сохраните и старый том до сверки данных.
+
+При первичном подключении постоянного тома `up.sh` проверяет SHA-256 и временные
+границы блоков, восстанавливает их из архива и затем переносит данные нового
+Prometheus. На уже подключённом томе импорт повторно не выполняется.
+Описания панелей загружаются из репозитория. Архив не включает ручные
+изменения в базе Grafana, данные Phoenix, Cognee или песочницы AX.
 
 Изменения сборщика процессов попадают в новые Task после
 `bash "$(git rev-parse --show-toplevel)/ax_local/rebuild-worker.sh"`. Проверка без обращений к модели:

@@ -1,6 +1,5 @@
 import unittest
 import os
-import json
 import socket
 import stat
 import tempfile
@@ -13,22 +12,16 @@ from ax_local.worker import entrypoint
 
 
 class EntrypointTests(unittest.TestCase):
-    def test_capability_bundle_cannot_override_unrelated_environment(self):
-        for value in ('[]', '{"HOME":"/tmp"}', '{"AX_DELEGATION_TOKEN":123}'):
-            with self.subTest(value=value), patch.dict(os.environ,
-                    {'AX_CAPABILITIES_JSON': value, 'HOME': '/workspace'}, clear=True):
-                with self.assertRaises(ValueError):
-                    entrypoint.load_capabilities()
-                self.assertEqual(os.environ['HOME'], '/workspace')
-
-    def test_capability_bundle_restores_resource_metrics(self):
-        values = {'POPOT_RESOURCE_METRICS_ROLE': 'backend_engineer',
-                  'POPOT_RESOURCE_METRICS_CALL_ID': 'call-root'}
-        with patch.dict(os.environ, {'AX_CAPABILITIES_JSON': json.dumps(values)}, clear=True):
-            entrypoint.load_capabilities()
-            self.assertEqual(os.environ['POPOT_RESOURCE_METRICS_ROLE'], 'backend_engineer')
-            self.assertEqual(os.environ['POPOT_RESOURCE_METRICS_CALL_ID'], 'call-root')
-            self.assertNotIn('AX_CAPABILITIES_JSON', os.environ)
+    def test_trusted_worker_starts_outside_the_restored_checkout(self):
+        from ax_local.worker.start import start
+        with patch("builtins.open"), patch("subprocess.Popen") as popen:
+            start({"command": ["python"], "env": {"AX_PROXY_TOKEN": "fixture"}})
+        self.assertEqual(popen.call_args.args[0], ["python"])
+        options = popen.call_args.kwargs
+        self.assertEqual(options["cwd"], "/app")
+        self.assertEqual(options["env"]["AX_PROXY_TOKEN"], "fixture")
+        self.assertEqual(options["env"]["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(options["env"]["PYTHONSAFEPATH"], "1")
 
     def test_data_restart_removes_only_a_stale_socket(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -72,12 +65,12 @@ class EntrypointTests(unittest.TestCase):
             self.assertTrue(use_pi)
             self.assertEqual(modes["/"] & 0o555, 0o555)
             self.assertEqual(modes["/"] & 0o022, 0)
-            self.assertEqual(modes["/workspace"], 0o700)
-            self.assertEqual(owners, {99: [10001, 10001], 100: [10001, 10001]})
+            self.assertEqual(modes["/workspace"], 0o710)
+            self.assertEqual(owners, {99: [10001, 0], 100: [10001, 10001]})
             self.assertEqual(modes["/dev/shm"], 0o700)
 
         with patch.dict(os.environ, {"POPOT_TOOLS_UID": "10001"}), \
-             patch("ax_local.worker.entrypoint.os.makedirs"), \
+             patch("ax_local.worker.entrypoint.os.chown"), patch("ax_local.worker.entrypoint.os.makedirs"), \
              patch("ax_local.worker.entrypoint.os.open",
                    side_effect=lambda path, flags: next(fd for fd, name in directories.items() if name == path)) as opened, \
              patch("ax_local.worker.entrypoint.os.lstat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_dev=1, st_ino=1)), \
@@ -100,7 +93,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_ax_entrypoint_supplies_the_delegation_tool_to_session_harness(self):
         tools = {"delegate_task": {"schema": {}, "call": lambda *_: ""}}
-        with patch("ax_local.worker.entrypoint.os.makedirs"), \
+        with patch("ax_local.worker.entrypoint.os.chown"), patch("ax_local.worker.entrypoint.os.makedirs"), \
              patch("ax_local.worker.entrypoint.os.geteuid", return_value=10001), \
              patch("ax_local.worker.entrypoint.make_tools", return_value=tools), \
              patch("ax_local.worker.entrypoint.serve") as serve:
@@ -109,7 +102,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_workspace_setup_fails_closed_without_required_capabilities(self):
         with patch.dict(os.environ, {"POPOT_TOOLS_UID": "10001"}), \
-             patch.object(entrypoint.os, "makedirs"), \
+             patch.object(entrypoint.os, "chown"), patch.object(entrypoint.os, "makedirs"), \
              patch.object(entrypoint.os, "geteuid", return_value=0), \
              patch.object(entrypoint.os, "stat", return_value=SimpleNamespace(st_mode=0o755)), \
              patch.object(entrypoint.os, "open", return_value=99), \
@@ -135,7 +128,7 @@ class EntrypointTests(unittest.TestCase):
             real_open = os.open
             real_lstat = os.lstat
             with patch.dict(os.environ, {'POPOT_TOOLS_UID': '10001'}), \
-                 patch.object(entrypoint.os, 'makedirs'), \
+                 patch.object(entrypoint.os, 'chown'), patch.object(entrypoint.os, 'makedirs'), \
                  patch.object(entrypoint.os, 'geteuid', return_value=0), \
                  patch.object(entrypoint.os, 'stat', return_value=SimpleNamespace(st_mode=0o755)), \
                  patch.object(entrypoint.os, 'open', side_effect=lambda path, flags:
@@ -152,7 +145,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_role_without_local_tools_keeps_private_root_workspace(self):
         with patch.dict(os.environ, {}, clear=True), \
-             patch.object(entrypoint.os, "makedirs"), \
+             patch.object(entrypoint.os, "chown"), patch.object(entrypoint.os, "makedirs"), \
              patch.object(entrypoint.os, "geteuid", return_value=0), \
              patch.object(entrypoint.os, "stat", return_value=SimpleNamespace(st_mode=0o755)), \
              patch.object(entrypoint.os, "open", return_value=99), \

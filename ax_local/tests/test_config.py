@@ -10,11 +10,17 @@ from ax_local.config import load_ax_config
 class AxConfigTests(unittest.TestCase):
     def test_snapshot_mode_defaults_to_data_and_requires_explicit_supported_value(self):
         self.assertEqual(load_ax_config().get('snapshot_mode'), 'data')
-        for value in ('auto', '', 'FULL', None, True, {}):
+        for value in ('auto', '', 'full', 'FULL', None, True, {}):
             settings = load_ax_config()
             settings['snapshot_mode'] = value
             with self.subTest(value=value):
                 self.assert_invalid(settings, 'snapshot_mode')
+
+    def test_gateway_hosts_and_worker_namespace_are_validated(self):
+        for key, value in (('https_hosts', ['*']), ('https_hosts', ['https://example.com']),
+                           ('worker_namespace', 'bad/name'), ('atespace', '')):
+            with self.subTest(key=key, value=value):
+                self.assert_invalid({**load_ax_config(), key: value}, 'namespace' if key == 'worker_namespace' else key)
 
     def test_tool_mode_defaults_to_true_for_existing_configs(self):
         settings = load_ax_config()

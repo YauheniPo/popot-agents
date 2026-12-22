@@ -43,9 +43,9 @@ class OmniRouteTests(unittest.TestCase):
         self.addCleanup(proxy.server_close)
         self.addCleanup(proxy.shutdown)
         runner.base_url = f'http://127.0.0.1:{proxy.server_port}/v1'
-        manifest = runner.task_manifest('0123456789abcdef', role)
+        manifest = runner.worker_launch('0123456789abcdef', role)
         self.assertNotIn('private-gateway-key', json.dumps(manifest))
-        worker_env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        worker_env = manifest['env']
         self.assertNotIn('OMNIROUTE_API_KEY', worker_env)
         self.assertEqual(worker_env['HARNESS_API_KEY_ENV'], 'AX_PROXY_TOKEN')
         upstream_calls = []

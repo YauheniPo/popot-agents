@@ -258,9 +258,14 @@ def ci_criterion(runs, guardian, combined, basic):
     return {'state': 'unknown' if ci == 'observed' else ci, 'value': detail}
 
 
-def scan_alerts(root, number, revisions):
+def scan_alerts(root, number, revisions, head):
     ref = quote(f'refs/pull/{number}/merge', safe='')
     analyses = pages(f'{root}/code-scanning/analyses?ref={ref}&per_page=100')
+    if not analyses:
+        # GitHub can retain only the head ref after a PR is merged.
+        ref = quote(f'refs/pull/{number}/head', safe='')
+        analyses = pages(f'{root}/code-scanning/analyses?ref={ref}&per_page=100')
+        revisions = {head}
     if not any(a.get('commit_sha') in revisions and not a.get('error') for a in analyses):
         return None
     alerts = set()
@@ -272,13 +277,14 @@ def scan_alerts(root, number, revisions):
 
 def mergeability(current):
     merge_state = current.get('mergeable_state')
-    state = 'failed'
+    state = 'not_applicable' if current['state'] == 'closed' else 'failed'
     if current['state'] == 'open':
         if merge_state == 'unknown':
             state = 'unknown'
         elif current.get('draft') is False and current.get('mergeable') is True and merge_state in {'clean', 'has_hooks'}:
             state = 'passed'
-    return {'state': state, 'value': {'state': current['state'], 'draft': current.get('draft'),
+    return {'state': state, 'value': {'state': current['state'], 'merged': current.get('merged'),
+                                     'draft': current.get('draft'),
                                      'mergeable_state': merge_state}}
 
 
@@ -308,7 +314,7 @@ def _assessment_criteria(repository, number, sha, project, scope, minimum, *,
         criteria['coverage_patch'] = criterion(lambda: coverage(repository, number, sha, 'patch'), bool)
     criteria['open_review_threads'] = criterion(lambda: remaining_threads(repository, number), lambda n: n == 0)
     if full_assessment or 'github-advanced-security' in apps:
-        criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions), lambda n: n == 0)
+        criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions, sha), lambda n: n == 0)
     return criteria
 
 

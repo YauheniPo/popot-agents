@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 import os
@@ -19,84 +18,49 @@ from popot_agents.runtime_config import RUNTIME
 class AxRunnerTests(unittest.TestCase):
     def test_repository_bundle_uses_control_payload_instead_of_bounded_environment(self):
         payload = {'revision': 'a' * 40, 'sha256': 'b' * 64, 'content': 'x' * 40000}
-        manifest = self.runner.task_manifest('c' * 16, {'_ax_delegation': {'repository_bundle': payload}})
-        environment = {e['name']: e['value'] for e in manifest['spec']['env']}
+        manifest = self.runner.worker_launch('c' * 16, {'_ax_delegation': {'repository_bundle': payload}})
+        environment = manifest['env']
         self.assertNotIn('_ax_delegation', json.loads(environment['HARNESS_ROLE_JSON']))
         chat = AxChat(self.runner, 'popot-chat-' + 'c' * 16, 30, repository_bundle=payload)
         with patch.object(chat, 'resume'), patch.object(self.runner, 'remote', return_value={'answer': 'verified'}) as remote:
             chat.send('verify source')
         self.assertEqual(remote.call_args.args[1]['repository_bundle'], payload)
 
-    def test_missing_capacity_condition_does_not_retry(self):
-        for status, stdout in [(1, ''), (0, 'Conditions:\n  Status Unknown'), (0, 'Phase: Failed')]:
-            with self.subTest(status=status, stdout=stdout), patch.object(
-                    self.runner, '_run', return_value=subprocess.CompletedProcess([], status, stdout)):
-                self.assertFalse(self.runner._capacity_unavailable('fixture-task', 1))
+    def test_gateway_only_permits_external_tls_for_internet_roles(self):
+        for internet in (True, False):
+            config = {'permissions': {'internet': internet}}
+            gateway = self.runner.gateway_manifest(config)
+            rules = gateway['spec']['egress']
+            tls = [rule['tlsPassthrough'] for rule in rules if 'tlsPassthrough' in rule]
+            self.assertEqual(bool(tls), internet)
+            if internet:
+                self.assertIn("github.com", tls[0]["hostnames"])
+                self.assertNotIn("*", tls[0]["hostnames"])
+                self.assertEqual(tls[0]["ports"], {"numbers": [443]})
+            task = self.runner.task_manifest("0123456789abcdef", config)
+            self.assertEqual(task['spec']['gateway']['name'], gateway['metadata']['name'])
 
-    def test_capacity_probe_consuming_the_deadline_never_resumes(self):
-        chat = AxChat(self.runner, 'fixture-task', 30)
-        now = [0]
-        def delayed_probe(*args):
-            now[0] = 5
-            return True
-        with patch.object(chat, 'is_alive', return_value=False), patch.object(chat, 'close'), \
-                patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorResumeFailed')), \
-                patch.object(self.runner, '_capacity_unavailable', side_effect=delayed_probe), \
-                patch.object(self.runner, '_run') as command, patch('time.monotonic', side_effect=lambda: now[0]), \
-                self.assertRaises(AgentRunError):
-            self.runner._wait_for_chat(chat, lambda limit: limit, 5)
-        command.assert_not_called()
+    def test_resume_delivers_role_environment_only_over_stdin(self):
+        chat = AxChat(self.runner, 'popot-chat-' + 'd' * 16, 90,
+                      launch={'command': ['python'], 'env': {'AX_PROXY_TOKEN': 'fixture'}})
+        with patch.object(self.runner, '_run') as run:
+            self.runner._start_worker(chat, lambda limit: min(limit, 31))
+        resume, ssh = run.call_args_list
+        self.assertEqual(resume.args, ('resume', 'task', chat.container_name))
+        self.assertEqual(ssh.args[:3], ('ssh', chat.container_name, '--'))
+        self.assertNotIn('fixture', str(ssh.args))
+        self.assertEqual(json.loads(ssh.kwargs['input']), chat.launch)
+        self.assertEqual(ssh.kwargs['timeout'], 31)
 
-    def test_capacity_race_retries_same_task_before_any_message_is_sent(self):
-        chat = AxChat(self.runner, 'fixture-task', 30)
-        description = subprocess.CompletedProcess([], 0,
-            'Phase: Failed\nConditions:\n  Ready False ActorResumeFailed rpc error: code = ResourceExhausted desc = no free workers available\n')
-        with patch.object(chat, 'is_alive', side_effect=[False, False, True]), \
-                patch.object(self.runner, 'task_status', side_effect=[('Failed', 'ActorResumeFailed'), ('Running', 'TaskRunning')]), \
-                patch.object(self.runner, '_run', return_value=description) as command, \
-                patch.object(chat, 'close') as close, \
-                patch('ax_local.api.ax_runner.time.sleep'):
-            result = self.runner._wait_for_chat(chat, lambda limit: limit, None)
-        self.assertIs(result, chat)
-        self.assertEqual([c.args[:3] for c in command.call_args_list],
-                         [('describe', 'task', 'fixture-task'), ('resume', 'task', 'fixture-task')])
-        close.assert_not_called()
-
-    def test_capacity_polling_waits_before_retrying_again(self):
-        chat = AxChat(self.runner, 'fixture-task', 30)
-        with patch.object(chat, 'is_alive', side_effect=[False, False, True]), \
-                patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorResumeFailed')), \
-                patch.object(self.runner, '_capacity_unavailable', return_value=True), patch.object(self.runner, '_run') as command, \
-                patch('time.monotonic', return_value=1), patch('time.sleep'):
-            self.assertIs(self.runner._wait_for_chat(chat, lambda limit: limit, 5), chat)
-        self.assertEqual([call.args[:2] for call in command.call_args_list], [('resume', 'task')])
-
-    def test_capacity_retry_keeps_original_startup_deadline(self):
-        chat = AxChat(self.runner, 'fixture-task', 30)
-        clock = [0.0]
-        description = subprocess.CompletedProcess([], 0,
-            'Phase: Failed\nConditions:\n  Ready False ActorResumeFailed rpc error: code = ResourceExhausted desc = no free workers available\n')
-        with patch.object(chat, 'is_alive', return_value=False), \
-                patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorResumeFailed')), \
-                patch.object(self.runner, '_run', return_value=description) as command, \
-                patch.object(chat, 'close'), \
-                patch('ax_local.api.ax_runner.time.monotonic', side_effect=lambda: clock[0]), \
-                patch('ax_local.api.ax_runner.time.sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0]+seconds)), \
-                self.assertRaises(AgentRunError):
-            self.runner._wait_for_chat(chat, lambda limit: min(limit, 3-clock[0]), 3)
-        self.assertLessEqual(clock[0], 3)
-        self.assertGreater(sum(c.args[0]=='resume' for c in command.call_args_list), 0)
-
-    def test_other_resume_failures_are_terminal_and_do_not_repeat_resume(self):
-        chat = AxChat(self.runner, 'fixture-task', 30)
-        description = subprocess.CompletedProcess([], 0,
-            'Phase: Failed\nConditions:\n  Ready False ActorResumeFailed rpc error: code = PermissionDenied desc = unauthorized\n')
-        with patch.object(chat, 'is_alive', return_value=False), \
-                patch.object(self.runner, 'task_status', return_value=('Failed', 'ActorResumeFailed')), \
-                patch.object(self.runner, '_run', return_value=description) as command, \
-                patch.object(chat, 'close'), self.assertRaises(AgentRunError):
-            self.runner._wait_for_chat(chat, lambda limit: limit, None)
-        self.assertEqual([c.args[0] for c in command.call_args_list], ['describe'])
+    def test_resume_failure_never_reissues_a_write(self):
+        missing = subprocess.CompletedProcess([], 1, '', 'NotFound')
+        ok = subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(self.runner, '_run', side_effect=[
+                missing, ok, ok, AgentRunError('rejected'), missing]) as run, self.assertRaisesRegex(AgentRunError, 'rejected'):
+            self.runner.start_chat("0123456789abcdef")
+        self.assertEqual([call.args[0] for call in run.call_args_list], ['get', 'apply', 'apply', 'resume', 'delete'])
+        self.assertEqual([json.loads(call.kwargs['input'])['kind'] for call in run.call_args_list[1:3]],
+                         ['Gateway', 'Task'])
 
     def test_transport_disconnect_recovers_the_same_request_without_resending_work(self):
         failure = self.runner._command_error('ssh', subprocess.CompletedProcess([], 1, '',
@@ -108,7 +72,7 @@ class AxRunnerTests(unittest.TestCase):
              patch('ax_local.api.ax_runner.time.sleep'):
             result = self.runner.remote('task', {'action': 'message', 'message': 'publish'},
                                         timeout=10, on_progress=progress.append)
-        requests = [json.loads(base64.urlsafe_b64decode(call.args[1]))
+        requests = [json.loads(call.args[1])
                     for call in command.call_args_list]
         self.assertEqual([p['action'] for p in requests], ['message', 'recover', 'recover'])
         self.assertEqual(len({p['request_id'] for p in requests}), 1)
@@ -151,18 +115,6 @@ class AxRunnerTests(unittest.TestCase):
                 self.runner.remote('task', {'action': 'message', 'message': 'publish'})
         command.assert_called_once()
 
-    def test_upload_restarts_before_consume_without_appending_duplicate_chunks(self):
-        failure = self.runner._command_error('ssh', subprocess.CompletedProcess([], 1, '',
-            'rpc error: code = Unavailable'))
-        with patch.object(self.runner, '_remote_command', side_effect=[failure,
-                {'status': 'ok'}, {'status': 'ok'}, {'answer': 'done'}]) as command, \
-             patch('ax_local.api.ax_runner.time.sleep'):
-            result = self.runner.remote('task', {'action': 'message', 'message': 'я' * 20000}, timeout=3)
-        actions = [call.args[1] for call in command.call_args_list]
-        self.assertEqual(actions, ['--chunk', '--chunk', '--chunk', '--consume'])
-        self.assertEqual(command.call_args_list[0].args[2:], command.call_args_list[1].args[2:])
-        self.assertEqual(result['answer'], 'done')
-
     def test_stream_enforces_the_configured_response_line_limit(self):
         from ax_local.worker.remote_client import RESPONSE_PREFIX
         real_popen = subprocess.Popen
@@ -174,11 +126,11 @@ class AxRunnerTests(unittest.TestCase):
 
         with patch('ax_local.api.ax_runner.subprocess.Popen', side_effect=spawn):
             with patch.dict(RUNTIME['limits'], socket_message_bytes=len(response) + 1):
-                result = self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None)
+                result = self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None, '{}\n')
                 self.assertEqual(json.loads(result.stdout.removeprefix(RESPONSE_PREFIX)), payload)
             with patch.dict(RUNTIME['limits'], socket_message_bytes=len(response)):
                 with self.assertRaisesRegex(AgentRunError, 'worker response is too large'):
-                    self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None)
+                    self.runner._stream_command(('ssh', 'fixture-task'), 10, lambda message: None, '{}\n')
 
     def test_unterminated_reply_respects_limit_and_polls_model_routes(self):
         from ax_local.api.model_routes import LiveModelRoutes
@@ -192,7 +144,7 @@ class AxRunnerTests(unittest.TestCase):
              patch('ax_local.api.ax_runner.subprocess.Popen', side_effect=spawn), \
              patch.dict(RUNTIME['limits'], socket_message_bytes=50):
             with self.assertRaisesRegex(AgentRunError, 'worker response is too large'):
-                self.runner._stream_command(('ssh', 'fixture-task'), 10, stream)
+                self.runner._stream_command(('ssh', 'fixture-task'), 10, stream, '{}\n')
             flush.assert_called()
 
     def test_stream_failure_keeps_bounded_redacted_stderr_and_does_not_retry(self):
@@ -205,7 +157,7 @@ class AxRunnerTests(unittest.TestCase):
             return real_popen([sys.executable, '-c', program, secret], **kwargs)
         with patch('ax_local.api.ax_runner.subprocess.Popen', side_effect=spawn) as popen:
             with self.assertRaises(AgentRunError) as caught:
-                self.runner._stream_command(('ssh', 'fixture-task'), 5, lambda message: None)
+                self.runner._stream_command(('ssh', 'fixture-task'), 5, lambda message: None, '{}\n')
         _, failure = _worker_failure(caught.exception, 'worker_message')
         self.assertEqual(failure['diagnostic']['command'], 'ssh')
         self.assertEqual(failure['diagnostic']['exit_code'], 7)
@@ -247,23 +199,22 @@ class AxRunnerTests(unittest.TestCase):
         with patch.dict(os.environ, values):
             for path in directory.glob('*.json'):
                 role = json.loads(path.read_text())
-                env = {item['name']: item['value'] for item in
-                       self.runner.task_manifest('0123456789abcdef', role)['spec']['env']}
+                env = self.runner.worker_launch('0123456789abcdef', role)['env']
                 can_publish = 'create_pull_request' in role.get('mcpServers', {}).get('github', {}).get('tools', [])
                 self.assertEqual('GIT_AUTHOR_NAME' in env, can_publish, path.stem)
                 self.assertEqual('GIT_AUTHOR_EMAIL' in env, can_publish, path.stem)
                 if can_publish:
                     self.assertEqual(env['GIT_AUTHOR_NAME'], 'Owner')
                     self.assertEqual(env['GIT_AUTHOR_EMAIL'], 'owner@example.com')
-                self.assertLessEqual(len(env), 32)
+                self.assertNotIn("AX_CAPABILITIES_JSON", env)
 
     def test_server_checkpoints_and_delegation_inputs_do_not_enter_worker_environment(self):
         role = {'_ax_role': 'code_reviewer', '_workflow_coordinator': True,
                 'instructions': 'Review the supplied change', 'tools': ['calculate'],
                 '_ax_delegation': {'input': 'контекст ' * 6000, 'parent_session_id': 'a' * 16},
                 '_workflow': {'checkpoint': {'messages': ['x' * 40000]}}}
-        manifest = self.runner.task_manifest('0123456789abcdef', role)
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        manifest = self.runner.worker_launch('0123456789abcdef', role)
+        env = manifest['env']
         self.assertLessEqual(max(len(value.encode()) for value in env.values()), 32768)
         worker_role = json.loads(env['HARNESS_ROLE_JSON'])
         self.assertNotIn('_ax_delegation', worker_role)
@@ -277,9 +228,8 @@ class AxRunnerTests(unittest.TestCase):
         role={'_ax_role':'code_reviewer','agent':'omniroute_cloud',
               '_ax_metrics_call_id':'call-root',
               '_ax_delegation':{'root_session_id':'a'*16,'root_call_id':'call-root'}}
-        env={item['name']:item['value'] for item in
-             self.runner.task_manifest('b'*16,role)['spec']['env']}
-        metrics = json.loads(env['AX_CAPABILITIES_JSON'])
+        env=self.runner.worker_launch('b'*16,role)['env']
+        metrics = env
         self.assertEqual(metrics['POPOT_RESOURCE_METRICS_SESSION_ID'],'b'*16)
         self.assertEqual(metrics['POPOT_RESOURCE_METRICS_ROOT_SESSION_ID'],'a'*16)
         self.assertEqual(metrics['POPOT_RESOURCE_METRICS_CALL_ID'],'call-root')
@@ -289,9 +239,8 @@ class AxRunnerTests(unittest.TestCase):
     def test_invalid_delegated_root_session_falls_back_to_the_task_session(self):
         role={'_ax_role':'code_reviewer',
               '_ax_delegation':{'root_session_id':'not-a-session','root_call_id':'call-root'}}
-        env={item['name']:item['value'] for item in
-             self.runner.task_manifest('b'*16,role)['spec']['env']}
-        metrics = json.loads(env['AX_CAPABILITIES_JSON'])
+        env=self.runner.worker_launch('b'*16,role)['env']
+        metrics = env
         self.assertEqual(metrics['POPOT_RESOURCE_METRICS_ROOT_SESSION_ID'],'b'*16)
         self.assertEqual(metrics['POPOT_RESOURCE_METRICS_CALL_ID'],'call-root')
 
@@ -307,23 +256,15 @@ class AxRunnerTests(unittest.TestCase):
                                            'AX_DELEGATION_TOKEN': 'grant'},
             policy={'poll_interval_seconds': 1})
         with patch.dict(os.environ, {name: 'fixture' for name in role['env_names']}):
-            env = self.runner.task_manifest('a' * 16, role)['spec']['env']
-        self.assertLessEqual(len(env), 32)
+            env = self.runner.worker_launch('a' * 16, role)['env']
+        self.assertEqual(env["AX_DELEGATION_TOKEN"], "grant")
+        self.assertNotIn("AX_CAPABILITIES_JSON", env)
 
     def test_control_socket_is_outside_the_tool_owned_workspace(self):
-        manifest = self.runner.task_manifest('0123456789abcdef', {'tools': ['bash']})
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        manifest = self.runner.worker_launch('0123456789abcdef', {'tools': ['bash']})
+        env = manifest['env']
         self.assertEqual(env['HARNESS_SOCKET_PATH'], '/run/popot/chat.sock')
         self.assertEqual(env['POPOT_TOOLS_UID'], '10001')
-
-    def test_chunked_restore_uses_one_deadline_and_stops_before_consuming_on_timeout(self):
-        payload = {'action': 'restore', 'messages': ['x' * 100000]}
-        with patch('ax_local.api.ax_runner.time.monotonic', side_effect=[0, 1, 3, 11]), \
-             patch.object(self.runner, '_remote_command', return_value={'status': 'ok'}) as command:
-            with self.assertRaises(subprocess.TimeoutExpired):
-                self.runner.remote('task', payload, timeout=10)
-        self.assertEqual([c.kwargs['timeout'] for c in command.call_args_list], [9, 7])
-        self.assertFalse(any('--consume' in c.args for c in command.call_args_list))
 
     def test_oversized_request_is_rejected_before_any_remote_side_effect(self):
         payload = {'messages': ['я' * 128]}
@@ -341,11 +282,9 @@ class AxRunnerTests(unittest.TestCase):
         for config, expected in [({'_ax_role': 'backend_engineer',
                                   'instructions': 'private instructions'}, 'backend_engineer'),
                                  ({}, 'unassigned')]:
-            manifest = self.runner.task_manifest('0123456789abcdef', config)
-            env = {item['name']: item['value'] for item in manifest['spec']['env']}
+            manifest = self.runner.worker_launch('0123456789abcdef', config)
+            env = manifest['env']
             with patch.dict(os.environ, env, clear=True):
-                from ax_local.worker.entrypoint import load_capabilities
-                load_capabilities()
                 exporter = ProcessMetrics.from_env()
             payload = make_payload([sample], task=exporter.task, role=exporter.role,
                                    timestamp_ns=123456789)
@@ -359,49 +298,38 @@ class AxRunnerTests(unittest.TestCase):
 
     def test_memory_dns_outage_does_not_prevent_worker_startup(self):
         with patch.dict(RUNTIME, {'role_env_names': ['COGNEE_API_URL', 'COGNEE_PASSWORD']}), \
-             patch.dict(os.environ, {'COGNEE_API_URL': 'http://cognee:8000',
+             patch.dict(os.environ, {'COGNEE_API_URL': 'http://popot-cognee.internal:8000',
                                      'COGNEE_PASSWORD': 'memory-password'}), \
              patch('socket.gethostbyname', side_effect=socket.gaierror('memory offline')):
-            manifest = self.runner.task_manifest('0123456789abcdef', {
+            manifest = self.runner.worker_launch('0123456789abcdef', {
                 'env_names': ['COGNEE_API_URL', 'COGNEE_PASSWORD'],
             })
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
-        self.assertEqual(env['COGNEE_API_URL'], 'http://cognee:8000')
-
-    def test_memory_address_uses_kind_network_ip_instead_of_docker_dns(self):
-        with patch.dict(RUNTIME, {'role_env_names': ['COGNEE_API_URL', 'COGNEE_PASSWORD']}), \
-             patch.dict(os.environ, {'COGNEE_API_URL': 'http://cognee:8000',
-                                     'COGNEE_PASSWORD': 'memory-password'}), \
-             patch('socket.gethostbyname', return_value='172.18.0.8'):
-            manifest = self.runner.task_manifest('0123456789abcdef', {
-                'env_names': ['COGNEE_API_URL', 'COGNEE_PASSWORD'],
-            })
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
-        self.assertEqual(env['COGNEE_API_URL'], 'http://172.18.0.8:8000')
+        env = manifest['env']
+        self.assertEqual(env['COGNEE_API_URL'], 'http://popot-cognee.internal:8000')
 
     def test_task_adds_only_selected_role_env_values(self):
         with patch.dict(RUNTIME, {"role_env_names": ["GITHUB_TOKEN"]}), \
              patch.dict(os.environ, {"GITHUB_TOKEN": "selected-secret", "OTHER_TOKEN": "other-secret"}):
-            manifest = self.runner.task_manifest("0123456789abcdef", {
+            manifest = self.runner.worker_launch("0123456789abcdef", {
                 "instructions": "x", "tools": [], "env_names": ["GITHUB_TOKEN"]})
-        env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+        env = manifest['env']
         self.assertEqual(env["GITHUB_TOKEN"], "selected-secret")
         self.assertNotIn("OTHER_TOKEN", env)
         self.assertNotIn("selected-secret", env["HARNESS_ROLE_JSON"])
         self.assertEqual(json.loads(env["HARNESS_TOOL_ENV_NAMES_JSON"]), ["GITHUB_TOKEN"])
         with patch.dict(RUNTIME, {"role_env_names": []}), \
              patch.dict(os.environ, {"GITHUB_TOKEN": "selected-secret"}):
-            revoked = self.runner.task_manifest("0123456789abcdef", {
+            revoked = self.runner.worker_launch("0123456789abcdef", {
                 "env_names": ["GITHUB_TOKEN"]})
-        self.assertNotIn("GITHUB_TOKEN", {item["name"] for item in revoked["spec"]["env"]})
-        revoked_env = {item["name"]: item["value"] for item in revoked["spec"]["env"]}
+        self.assertNotIn("GITHUB_TOKEN", revoked["env"])
+        revoked_env = revoked['env']
         self.assertEqual(json.loads(revoked_env["HARNESS_TOOL_ENV_NAMES_JSON"]), [])
 
     def test_task_rejects_missing_role_env_without_exposing_values(self):
         with patch.dict(RUNTIME, {"role_env_names": ["GITHUB_TOKEN"]}), \
              patch.dict(os.environ, {"GITHUB_TOKEN": ""}):
             with self.assertRaisesRegex(Exception, "GITHUB_TOKEN"):
-                self.runner.task_manifest("0123456789abcdef", {"env_names": ["GITHUB_TOKEN"]})
+                self.runner.worker_launch("0123456789abcdef", {"env_names": ["GITHUB_TOKEN"]})
 
     def setUp(self):
         self.runner = AxAgentRunner(
@@ -413,15 +341,15 @@ class AxRunnerTests(unittest.TestCase):
         )
 
     def test_task_uses_existing_harness_without_credential_values(self):
-        manifest = self.runner.task_manifest("0123456789abcdef", {
+        manifest = self.runner.worker_launch("0123456789abcdef", {
             "instructions": "Be concise", "tools": ["calculate"],
         })
-        self.assertEqual(manifest["kind"], "Task")
-        self.assertEqual(manifest["metadata"]["name"], "popot-chat-0123456789abcdef")
-        self.assertEqual(manifest["spec"]["command"],
-                         ["python", "-u", "-m", "ax_local.worker.entrypoint"])
-        self.assertTrue(manifest["spec"]["debug"])
-        env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+        task = self.runner.task_manifest("0123456789abcdef")
+        self.assertEqual(task["kind"], "Task")
+        self.assertEqual(task["metadata"]["name"], "popot-chat-0123456789abcdef")
+        self.assertEqual(manifest["command"], ["python", "-u", "-m", "ax_local.worker.entrypoint"])
+        self.assertNotIn("HARNESS_ROLE_JSON", json.dumps(task))
+        env = manifest["env"]
         self.assertEqual(env["HARNESS_MODEL"], "test-model")
         self.assertEqual(env["HARNESS_SESSION_MODE"], "http")
         self.assertEqual(json.loads(env["HARNESS_ROLE_JSON"])["tools"], ["calculate"])
@@ -432,8 +360,8 @@ class AxRunnerTests(unittest.TestCase):
                        "mcpServers": {"git": {"tools": ["git_status"]}}}
         with patch.dict(AX_CONFIG, {"tool_mode": False}):
             runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url)
-        manifest = runner.task_manifest("0123456789abcdef", stored_role)
-        env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+        manifest = runner.worker_launch("0123456789abcdef", stored_role)
+        env = manifest['env']
         worker_role = json.loads(env["HARNESS_ROLE_JSON"])
         self.assertIn("utc_time", worker_role["tools"])
         self.assertIn("write_file", worker_role["tools"])
@@ -450,16 +378,16 @@ class AxRunnerTests(unittest.TestCase):
                                         tool_mode=True)
         role = {"tools": ["calculate"], "permissions": {"workspace": "persistent"}}
         for runner, config in ((probe_runner, {**role, "_ax_harness2_probe": True}), (eval_runner, role)):
-            manifest = runner.task_manifest("0123456789abcdef", config)
-            env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+            manifest = runner.worker_launch("0123456789abcdef", config)
+            env = manifest['env']
             self.assertEqual(json.loads(env["HARNESS_ROLE_JSON"])["tools"], ["calculate"])
 
     def test_only_tool_roles_request_privilege_drop_capabilities(self):
         for config in ({"tools": ["bash"]}, {"tools": ["write_file"]},
                        {"mcpServers": {"fetch": {}}}, {"tools": ["calculate"]}, {}):
             with self.subTest(config=config):
-                manifest = self.runner.task_manifest("0123456789abcdef", config)
-                env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+                manifest = self.runner.worker_launch("0123456789abcdef", config)
+                env = manifest['env']
                 if config.get("mcpServers") or set(config.get("tools", [])) & {"bash", "write_file"}:
                     self.assertEqual(env["POPOT_TOOLS_UID"], "10001")
                 else:
@@ -471,28 +399,27 @@ class AxRunnerTests(unittest.TestCase):
             base_url="http://172.18.0.5:8004/v1", context="kind-popot-ax",
             proxy_token="session-capability",
         )
-        manifest = runner.task_manifest("0123456789abcdef")
-        env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+        manifest = runner.worker_launch("0123456789abcdef")
+        env = manifest['env']
         self.assertEqual(env["HARNESS_API_KEY_ENV"], "AX_PROXY_TOKEN")
         self.assertEqual(env["AX_PROXY_TOKEN"], "session-capability")
         self.assertNotIn("private-provider-key", json.dumps(manifest))
 
-    def test_ax_manifest_uses_configured_workspace_and_resources(self):
-        ax = AX_CONFIG
-        self.assertEqual(self.runner.workspace_manifest()["metadata"]["name"],
-                         ax["workspace_name"])
+    def test_ax_04_manifest_uses_profile_and_session_id(self):
         manifest = self.runner.task_manifest("0123456789abcdef")
-        self.assertEqual(manifest["metadata"]["atespace"], ax["atespace"])
-        self.assertEqual(manifest["spec"]["resources"], ax["task_resources"])
-        self.assertEqual(manifest["spec"]["debug"], ax["task_debug"])
+        self.assertEqual(manifest["metadata"]["atespace"], AX_CONFIG["atespace"])
+        spec = manifest["spec"]
+        self.assertEqual(spec["profile"], {"image": self.runner.image,
+            "resources": {"limits": AX_CONFIG["task_resources"]["limits"]}})
+        self.assertEqual(spec["commands"], ["chmod", "0711", "/workspace"])
+        self.assertEqual(spec["debug"], AX_CONFIG["task_debug"])
+        self.assertEqual(spec["sessionId"], "0123456789abcdef")
+        self.assertTrue(spec["gateway"]["name"])
+        self.assertFalse({"image", "command", "workspaces", "resources"} & spec.keys())
 
-    def test_task_uses_configured_snapshot_mode_and_pins_it_for_its_lifetime(self):
-        for mode in ('data', 'full'):
-            with self.subTest(mode=mode), patch.dict(AX_CONFIG, {'snapshot_mode': mode}):
-                runner = AxAgentRunner(image=self.runner.image, model='test', base_url=self.runner.base_url)
-            manifest = runner.task_manifest('0123456789abcdef')
-            env = {item['name']: item['value'] for item in manifest['spec']['env']}
-            self.assertEqual(env.get('POPOT_SESSION_SNAPSHOT'), mode)
+    def test_task_uses_data_snapshots(self):
+        env = self.runner.worker_launch("0123456789abcdef")["env"]
+        self.assertEqual(env["POPOT_SESSION_SNAPSHOT"], "data")
 
     def test_requires_local_context_and_digest_image(self):
         with self.assertRaises(ValueError):
@@ -543,8 +470,8 @@ class AxRunnerTests(unittest.TestCase):
 
     def test_short_turn_leaves_time_for_a_model_call_after_setup(self):
         from popot_agents.worker.pi_session import run_session
-        manifest = self.runner.task_manifest('0123456789abcdef', {'timeout_seconds': 34})
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        manifest = self.runner.worker_launch('0123456789abcdef', {'timeout_seconds': 34})
+        env = manifest['env']
         chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 900)
         reply = {'choices': [{'message': {'content': 'verified'}}]}
         def remote(_container, payload, **_kwargs):
@@ -565,16 +492,18 @@ class AxRunnerTests(unittest.TestCase):
             self.assertFalse(chat.is_alive())
         self.assertEqual(chat.probe_issue, "AX ssh connection failed")
 
-    def test_start_creates_workspace_and_task_then_probes(self):
+    def test_start_applies_gateway_and_task_then_resumes_and_starts_private_chat(self):
         missing = subprocess.CompletedProcess([], 1, "", "rpc error: code = NotFound")
         applied = subprocess.CompletedProcess([], 0, "", "")
-        with patch.object(self.runner, "_run", side_effect=[missing, applied, applied]) as run, \
+        with patch.object(self.runner, "_run", side_effect=[missing, applied, applied, applied, applied]) as run, \
              patch.object(self.runner, "remote", return_value={"status": "ok"}):
             chat = self.runner.start_chat("0123456789abcdef")
         self.assertEqual(chat.container_name, "popot-chat-0123456789abcdef")
         manifests = [json.loads(call.kwargs["input"]) for call in run.call_args_list
-                     if "input" in call.kwargs]
-        self.assertEqual([item["kind"] for item in manifests], ["Workspace", "Task"])
+                     if call.args[0] == "apply"]
+        self.assertEqual([item["kind"] for item in manifests], ["Gateway", "Task"])
+        self.assertEqual([call.args[0] for call in run.call_args_list], ["get", "apply", "apply", "resume", "ssh"])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), chat.launch)
 
     def test_lookup_connection_error_does_not_apply_task(self):
         unavailable = subprocess.CompletedProcess([], 1, "", "connection refused")
@@ -591,8 +520,8 @@ class AxRunnerTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_ax_manifest_reserves_time_to_return_and_record_the_answer(self):
-        manifest = self.runner.task_manifest("0123456789abcdef", {"timeout_seconds": 300})
-        env = {item["name"]: item["value"] for item in manifest["spec"]["env"]}
+        manifest = self.runner.worker_launch("0123456789abcdef", {"timeout_seconds": 300})
+        env = manifest['env']
         from popot_agents.runtime_config import RUNTIME
         self.assertEqual(env["HARNESS_TURN_TIMEOUT_SECONDS"], str(300 - RUNTIME['timeouts']['turn_response_margin_seconds']))
 
@@ -600,7 +529,7 @@ class AxRunnerTests(unittest.TestCase):
         present = subprocess.CompletedProcess([], 0, "", "")
         deleted = subprocess.CompletedProcess([], 0, "", "")
         applied = subprocess.CompletedProcess([], 0, "", "")
-        with patch.object(self.runner, "_run", side_effect=[present, deleted, applied, applied]) as run, \
+        with patch.object(self.runner, "_run", side_effect=[present, deleted, applied, applied, applied, applied]) as run, \
              patch.object(self.runner, "remote", return_value={"status": "ok"}):
             self.runner.start_chat("0123456789abcdef")
         self.assertEqual(run.call_args_list[1].args[:3],
@@ -652,22 +581,22 @@ class AxRunnerTests(unittest.TestCase):
         missing = subprocess.CompletedProcess([], 1, "", "rpc error: code = NotFound")
         applied = subprocess.CompletedProcess([], 0, "", "")
         described = subprocess.CompletedProcess([], 0,
-            "Name: popot-chat-0123456789abcdef\nPhase: Failed\nConditions:\n"
+            "Name: popot-chat-0123456789abcdef\nState: Crashed\nConditions:\n"
             "  TYPE STATUS REASON MESSAGE\n  Ready False ImagePullBackOff image unavailable\n", "")
         deleted = subprocess.CompletedProcess([], 0, "", "")
         with patch.object(self.runner, "_run",
-                          side_effect=[missing, applied, applied, described, deleted, missing]) as run, \
+                          side_effect=[missing, applied, applied, applied, applied, described, deleted, missing]) as run, \
              patch("ax_local.api.ax_runner.AxChat.is_alive", return_value=False), \
              patch("ax_local.api.ax_runner.time.monotonic", side_effect=[0, 301, 301, 301]), \
              patch("ax_local.api.ax_runner.time.sleep"):
-            with self.assertRaisesRegex(AgentRunError, "Failed.*ImagePullBackOff") as caught:
+            with self.assertRaisesRegex(AgentRunError, "Crashed.*ImagePullBackOff") as caught:
                 self.runner.start_chat("0123456789abcdef")
-        self.assertEqual(caught.exception.diagnostic['phase'], 'Failed')
+        self.assertEqual(caught.exception.diagnostic['phase'], 'Crashed')
         self.assertEqual(caught.exception.diagnostic['reason'], 'ImagePullBackOff')
-        self.assertEqual(run.call_args_list[3].args[:3],
+        self.assertEqual(run.call_args_list[5].args[:3],
                          ("describe", "task", "popot-chat-0123456789abcdef"))
 
-    def test_large_restore_is_chunked_for_ax_ssh_argument_limit(self):
+    def test_large_restore_uses_one_stdin_request_without_cli_payload(self):
         response = subprocess.CompletedProcess([], 0, 'POPOT_AX_RESPONSE:{"status":"ok"}\n', '')
         with patch.object(self.runner, "_run", return_value=response) as run:
             result = self.runner.remote("popot-chat-0123456789abcdef",
@@ -675,7 +604,8 @@ class AxRunnerTests(unittest.TestCase):
                                             "role": "user", "content": "a" * 100000,
                                         }]})
         self.assertEqual(result, {"status": "ok"})
-        self.assertGreater(len(run.call_args_list), 2)
+        run.assert_called_once()
+        self.assertEqual(json.loads(run.call_args.kwargs['input'])['messages'][0]['content'], 'a' * 100000)
         self.assertTrue(all(len(arg) < 60000 for call in run.call_args_list
                             for arg in call.args if isinstance(arg, str)))
 

@@ -118,7 +118,7 @@ def test_server_workflow_cards_startup_and_shutdown(monkeypatch):
     monkeypatch.setattr(ax_server, 'KubernetesWorkerPool', Mock(return_value=Mock()))
     monkeypatch.setattr(ax_server, 'WorkerPoolController', Mock(return_value=worker_pool))
     monkeypatch.setattr(ax_server, 'AX_CONFIG', {
-        'atespace': 'a', 'worker_pool_name': 'pool', 'warm_workers': 0, 'max_workers': 1,
+        'atespace': 'a', 'worker_namespace': 'workers', 'worker_pool_name': 'pool', 'warm_workers': 0, 'max_workers': 1,
         'worker_pool_idle_seconds': 1, 'delegation': {'port': 1}})
     monkeypatch.delenv('POPOT_MODEL_ROUTE_SOCKET', raising=False)
     monkeypatch.setenv('AX_TERMINAL_SOCKET', '/tmp/terminal.sock')

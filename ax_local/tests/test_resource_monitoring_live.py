@@ -1,6 +1,5 @@
 """Opt-in resource collection check against gVisor, with no model calls."""
 
-import base64
 import json
 import os
 from pathlib import Path
@@ -11,28 +10,29 @@ from urllib.request import urlopen
 from unittest.mock import patch
 import uuid
 
-from ax_local.api.ax_runner import AxAgentRunner
+from ax_local.api.ax_runner import AxAgentRunner, AxChat
+from ax_local.api.worker_pool import KubernetesWorkerPool, WorkerPoolController
+from ax_local.config import AX_CONFIG
 
 
 @unittest.skipUnless(os.getenv('AX_TEST_LIVE'), 'requires local AX monitoring and worker image')
 class LiveResourceMonitoringTests(unittest.TestCase):
     def test_child_process_cpu_and_rss_reach_prometheus(self):
         root = Path(__file__).resolve().parents[2]
-        environment = {'PATH': str(root / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH'],
-                       'KUBECONFIG': str(root / 'ax_local/.local/kubeconfig')}
+        environment = {'PATH': str(root / 'ax_local/.local/ax04/bin') + os.pathsep + os.environ['PATH'],
+                       'KUBECONFIG': str(root / 'ax_local/.local/ax04/kubeconfig')}
         with patch.dict(os.environ, environment):
-            runner = AxAgentRunner(image=(root / 'ax_local/.local/worker-image').read_text().strip(),
-                                   model='unused', base_url='http://localhost:1/v1')
+            runner = AxAgentRunner(image=(root / 'ax_local/.local/ax04/worker-image').read_text().strip(),
+                                   model='unused', base_url='http://popot-api.internal:1/v1')
             session_id = uuid.uuid4().hex[:16]
             call_id = 'live-metrics-call'
-            manifest = runner.task_manifest(session_id, {'_ax_role': 'backend_engineer',
-                'agent': 'omniroute_cloud', '_ax_metrics_call_id': call_id})
+            role = {'_ax_role': 'backend_engineer',
+                'agent': 'omniroute_cloud', '_ax_metrics_call_id': call_id}
+            manifest = runner.task_manifest(session_id, role)
             name = manifest['metadata']['name']
             script = '''
 import subprocess, time
-from ax_local.worker.entrypoint import load_capabilities
 from ax_local.worker.process_metrics import ProcessMetrics
-load_capabilities()
 child = subprocess.Popen(['python', '-c', 'import time; data=bytearray(16*1024*1024); exec("while True: sum(range(20000)); time.sleep(0.002)")'])
 try:
     with ProcessMetrics.from_env():
@@ -41,9 +41,8 @@ finally:
     child.terminate()
     child.wait()
 '''
-            encoded = base64.b64encode(script.encode()).decode()
-            manifest['spec']['command'] = ['python', '-u', '-c',
-                "import base64; exec(base64.b64decode('" + encoded + "'))"]
+            launch = runner.worker_launch(session_id, role)
+            launch['command'] = ['python', '-u', '-c', script]
 
             def query(expression):
                 url = ('http://127.0.0.1:3002/api/datasources/proxy/uid/popot-prometheus/api/v1/query?'
@@ -53,8 +52,20 @@ finally:
                 self.assertEqual(data['status'], 'success', data)
                 return data['data']['result']
 
+            # This probe launches a custom process directly, bypassing start_chat admission.
+            pool = WorkerPoolController(
+                KubernetesWorkerPool(runner.context, AX_CONFIG['worker_namespace'],
+                                     AX_CONFIG['worker_pool_name'], environment['KUBECONFIG']),
+                warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
+                idle_seconds=AX_CONFIG['worker_pool_idle_seconds'])
+            pool.start()
+            self.addCleanup(pool.close)
+            pool.acquire(name, deadline=time.monotonic() + AX_CONFIG['startup_timeout_seconds'])
+            self.addCleanup(pool.release, name)
             try:
+                runner._run('apply', '-f', '-', input=json.dumps(runner.gateway_manifest(role)))
                 runner._run('apply', '-f', '-', input=json.dumps(manifest))
+                runner._start_worker(AxChat(runner, name, 90, launch=launch), lambda limit: limit)
                 deadline = time.monotonic() + 110
                 rows = []
                 while time.monotonic() < deadline:

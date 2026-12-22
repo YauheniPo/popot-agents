@@ -187,7 +187,6 @@ def _sanitize_saved_delegations(session):
 
 
 def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR (S3776)
-    session.include_interventions()
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
     # Keep Pi exchanges intact on the verified 1M-token route. Bound the
     # serialized transcript too, since every request crosses the AX bridge.
@@ -263,7 +262,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
             assessment = session.scoped_assessment([*session.tool_evidence, *session.child_results.observations()], session.current_revision())
             if assessment:
                 scope['latest_pr_assessment'] = {k: assessment[k] for k in
-                    ('revision', 'status', 'summary', 'sourceSessionId') if k in assessment}
+                    ('revision', 'status', 'summary', 'pullRequestState', 'sourceSessionId') if k in assessment}
         request_messages.append({'role': 'system', 'content':
             render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))})
     checks = session.child_checks()

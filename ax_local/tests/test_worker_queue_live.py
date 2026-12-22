@@ -17,11 +17,11 @@ from tests import test_chat as chat_tests
 class LiveWorkerQueueTests(unittest.TestCase):
     def test_suspended_workers_fill_configured_slots_and_next_starts_after_delete(self):
         root = Path(__file__).resolve().parents[2]
-        image = (root / 'ax_local/.local/worker-image').read_text().strip()
-        environment = {'PATH': str(root / 'ax_local/.local/bin') + os.pathsep + os.environ['PATH'],
-                       'KUBECONFIG': str(root / 'ax_local/.local/kubeconfig')}
+        image = (root / 'ax_local/.local/ax04/worker-image').read_text().strip()
+        environment = {'PATH': str(root / 'ax_local/.local/ax04/bin') + os.pathsep + os.environ['PATH'],
+                       'KUBECONFIG': str(root / 'ax_local/.local/ax04/kubeconfig')}
         with patch.dict(os.environ, environment), tempfile.TemporaryDirectory() as directory:
-            runner = LifecycleRunner(image=image, model='unused', base_url='http://localhost:1/v1')
+            runner = LifecycleRunner(image=image, model='unused', base_url='http://popot-api.internal:1/v1')
             def task_names():
                 # The CLI table contains only metadata; never retrieve manifests/env.
                 result = runner._run('get', 'tasks')

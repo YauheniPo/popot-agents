@@ -34,6 +34,8 @@ def remote(monkeypatch):
         if 'status?' in endpoint:
             return states['combined']
         if 'code-scanning/analyses' in endpoint:
+            if '%2Fhead' in endpoint:
+                return states.get('head_analyses', [])
             return states.get('analyses', [{'commit_sha': SHA}])
         if 'code-scanning' in endpoint:
             return states.get('head_alerts' if '%2Fhead' in endpoint else 'merge_alerts', [])
@@ -270,6 +272,17 @@ def test_native_tool_uses_role_context_and_bounded_timeout(monkeypatch):
             tools.execute_tool('pr_readiness', args, ['pr_readiness'])
 
 
+@pytest.mark.parametrize('scan,expected', [
+    ({'commit_sha': SHA}, 'passed'),
+    ({'commit_sha': SHA, 'error': 'analysis failed'}, 'unknown'),
+    ({'commit_sha': 'b' * 40}, 'unknown'),
+])
+def test_missing_merge_ref_requires_successful_scan_of_exact_head(remote, scan, expected):
+    remote['pr'].update(state='closed', merged=True, merge_commit_sha='b' * 40)
+    remote.update(analyses=[], head_analyses=[scan])
+    assert check()['criteria']['code_scanning_alerts']['state'] == expected
+
+
 def test_only_confirmed_scans_can_establish_zero_alerts(remote, monkeypatch):
     remote['analyses'] = [{'commit_sha':'old'}]
     assert check()['criteria']['code_scanning_alerts']['state'] == 'unknown'
@@ -457,6 +470,98 @@ def criteria(texts, mode='assess', scope='project'):
 
 
 INCIDENT_CONTEXT = {'authorization': [INCIDENT], **criteria([INCIDENT], 'repair')}
+
+
+@pytest.mark.parametrize('merged,changes,expected', [
+    (True, {}, 'merged_verified'),
+    (True, {'analyses': []}, 'merged'),
+    (True, {'threads': 1}, 'merged'),
+    (True, {'issues': 1}, 'merged'),
+    (True, {'combined': {'total_count': 1, 'state': 'failure'}}, 'merged'),
+    (True, {'hotspots': 1}, 'merged'),
+    (False, {}, 'closed'),
+])
+def test_closed_pr_stops_repair_after_delegated_assessment(remote, merged, changes, expected):
+    from ax_local.api.delegation import _revision_observations
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    remote['pr'].update(state='closed', merged=merged)
+    remote.update(changes)
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    report = check()
+    assert not report['ready']
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(report), 'read')
+    receipt['runId'] = 'run'
+    saved = evidence_event(json.dumps({'event': 'work_evidence', 'receipt': receipt}))
+    observations = _revision_observations({'sessionId': 'review', 'roleConfig': {
+        '_ax_delegation': {'run_id': 'run'}, '_work_evidence': [saved]}})
+    child = {'role': 'code_reviewer', 'stage': 'pr_readiness', 'observations': observations,
+             'outcome': {'status': 'completed', 'revision': SHA}}
+    state = {'messages': [{'role': 'user', 'content': INCIDENT}], 'run_id': 'run',
+             'completed_delegations': {'review': child}, 'outcome': {'status': 'partial'}}
+    context = {'authorization': [INCIDENT], 'run_id': 'run', **criteria([INCIDENT], 'repair', 'patch')}
+    helper = AgentReliabilityTests()
+    answer, result, requests = helper.run_sequence([helper.result()], state=state, run_context=context,
+                                                    role={'_ax_role': 'planner', 'tools': ['calculate']})
+    assert result['outcome']['reason'] == 'pull_request_' + expected
+    if expected == 'merged_verified':
+        assert result['outcome']['status'] == 'completed'
+        assert result['outcome']['verification_status'] == 'passed'
+        assert not result['outcome']['remaining_work']
+        assert 'separate PR' not in answer
+    else:
+        assert result['outcome']['status'] == 'blocked'
+    assert result['outcome']['revision'] == SHA
+    assert ('PR merged' if merged else 'PR closed') in answer
+    assert 'mergeable=failed' not in answer
+    if 'analyses' in changes:
+        assert 'code_scanning_alerts=unknown' in answer
+    assert not requests
+
+
+def test_merged_pr_does_not_replace_missing_coverage_or_another_deliverable(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    remote['pr'].update(state='closed', merged=True)
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    report = check()
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(report), 'read')
+    assert receipt['mergedChecksPassed']
+    del report['criteria']['coverage_patch']
+    incomplete = observe_tool_result('pr_readiness', args, json.dumps(report), 'partial')
+    assert not incomplete.get('mergedChecksPassed')
+
+    state = {'messages': [{'role': 'user', 'content': INCIDENT}], 'tool_evidence': [receipt],
+             'outcome': {'status': 'partial'}}
+    context = {'authorization': [INCIDENT], **criteria([INCIDENT], 'repair', 'patch'),
+               'artifact_requirements': {'report.txt': {'copy': True}}}
+    _, result, requests = AgentReliabilityTests().run_sequence([], state=state, run_context=context)
+    assert not requests
+    assert result['outcome']['status'] == 'blocked'
+
+
+@pytest.mark.parametrize('case', ['reopened', 'previous_run', 'changed_head', 'assessment_only'])
+def test_closed_receipt_does_not_block_unrelated_turn(remote, case):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch'}
+    remote['pr'].update(state='closed', merged=case != 'reopened')
+    closed = observe_tool_result('pr_readiness', args, json.dumps(check()), 'closed')
+    closed.update(runId='old' if case == 'previous_run' else 'run', observedAt='2020-01-01T00:00:00Z')
+    receipts = [closed]
+    if case == 'reopened':
+        remote['pr'].update(state='open')
+        receipts.append(dict(observe_tool_result('pr_readiness', args, json.dumps(check()), 'open'), runId='run'))
+    mode = 'assess' if case == 'assessment_only' else 'repair'
+    context = {'authorization': [INCIDENT], 'run_id': 'run', **criteria([INCIDENT], mode, 'patch')}
+    if case == 'changed_head':
+        context['target_revision'] = 'b' * 40
+    state = {'messages': [{'role': 'user', 'content': INCIDENT}], 'run_id': 'run',
+             'tool_evidence': receipts, 'outcome': {'status': 'partial'}}
+    helper = AgentReliabilityTests()
+    _, result, requests = helper.run_sequence([helper.result()], state=state, run_context=context)
+    assert len(requests) == 1
+    assert result['outcome']['reason'] not in ('pull_request_closed', 'pull_request_merged_verified')
 
 
 def test_run_preserves_merge_requirements_from_original_request():

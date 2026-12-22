@@ -130,11 +130,11 @@ class RuntimeConfigTests(unittest.TestCase):
         from ax_local.api.ax_runner import AxAgentRunner
         from ax_local.config import AX_CONFIG
         runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'test', 'http://model/v1')
-        manifest = runner.task_manifest('0123456789abcdef')
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        manifest = runner.worker_launch('0123456789abcdef')
+        env = manifest['env']
         self.assertEqual(env['HARNESS_TURN_TIMEOUT_SECONDS'],
                          str(RUNTIME['timeouts']['turn_seconds'] - RUNTIME['timeouts']['turn_response_margin_seconds']))
-        self.assertEqual(manifest['spec']['resources'], AX_CONFIG['task_resources'])
+        self.assertEqual(runner.task_manifest('0123456789abcdef')['spec']['profile']['resources'], AX_CONFIG['task_resources'])
         self.assertGreater(AX_CONFIG['route_timeout_seconds'],
                            RUNTIME['timeouts']['max_turn_seconds'] + AX_CONFIG['response_margin_seconds'])
 
@@ -177,8 +177,8 @@ class RuntimeConfigTests(unittest.TestCase):
         from ax_local.api.ax_runner import AxAgentRunner
         with patch.dict(RUNTIME['timeouts'], {'turn_response_margin_seconds': 9}):
             runner = AxAgentRunner("worker@sha256:" + "a" * 64, "test", "http://model/v1")
-            manifest = runner.task_manifest('0123456789abcdef', {'timeout_seconds': 120})
-            env = {item['name']: item['value'] for item in manifest['spec']['env']}
+            manifest = runner.worker_launch('0123456789abcdef', {'timeout_seconds': 120})
+            env = manifest['env']
             self.assertEqual(env['HARNESS_TURN_TIMEOUT_SECONDS'], '111')
 
     def test_shared_final_answer_reserve_changes_runtime_behavior(self):
@@ -324,8 +324,8 @@ class RuntimeConfigTests(unittest.TestCase):
         from ax_local.api.ax_runner import AxAgentRunner
         runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'test', 'http://model/v1',
                               model_parameters={"temperature": 0.3, "max_tokens": 512})
-        manifest = runner.task_manifest('0123456789abcdef')
-        env = {item['name']: item['value'] for item in manifest['spec']['env']}
+        manifest = runner.worker_launch('0123456789abcdef')
+        env = manifest['env']
         calls = []
 
         def urlopen(call, timeout):
@@ -364,8 +364,8 @@ class RuntimeConfigTests(unittest.TestCase):
                 parameters = {'reasoning': reasoning, 'max_tokens': 4096}
                 runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'test', 'http://model/v1',
                                        model_parameters=parameters)
-                manifest = runner.task_manifest('0123456789abcdef')
-                env = {item['name']: item['value'] for item in manifest['spec']['env']}
+                manifest = runner.worker_launch('0123456789abcdef')
+                env = manifest['env']
                 calls = []
 
                 def respond(call, timeout):
@@ -405,8 +405,8 @@ class RuntimeConfigTests(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'test', 'http://model/v1',
                                        model_parameters=parameters)
-                manifest = runner.task_manifest('0123456789abcdef')
-                env = {item['name']: item['value'] for item in manifest['spec']['env']}
+                manifest = runner.worker_launch('0123456789abcdef')
+                env = manifest['env']
                 calls = []
 
                 def respond(call, timeout):

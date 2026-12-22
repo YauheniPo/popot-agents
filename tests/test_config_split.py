@@ -86,9 +86,9 @@ settings = json.loads(open(os.environ['POPOT_RUNTIME_CONFIG']).read())
 runner = AxAgentRunner('worker@sha256:' + 'a' * 64, 'test', 'http://model/v1')
 try:
     manifest = runner.task_manifest('0123456789abcdef')
-    assert manifest['spec']['resources']['limits']['memory'] == '4Gi'
+    assert manifest['spec']['profile']['resources']['limits']['memory'] == '4Gi'
     assert runner.worker_queue.max_workers == 4
-    env = {item['name']: item['value'] for item in manifest['spec']['env']}
+    env = runner.worker_launch('0123456789abcdef')['env']
     timeouts = settings['timeouts']
     turn_budget = timeouts['turn_seconds'] - timeouts['turn_response_margin_seconds']
     actual = env['HARNESS_TURN_TIMEOUT_SECONDS']

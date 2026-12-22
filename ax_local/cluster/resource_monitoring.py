@@ -31,6 +31,7 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 from ax_local.resource_config import load_monitoring
 from ax_local.cluster.build_versions import BUILD_VERSIONS
+from ax_local.cluster import prometheus_history
 
 LOCAL = ROOT / 'ax_local/.local'
 NS = 'otel-system'
@@ -86,12 +87,21 @@ def extend_prometheus_config(original: str, node: str, address: str, *, scrape_i
 
 
 def without_collector_debug(original: str) -> str:
-    """Remove the upstream detailed debug exporter without changing real sinks."""
-    updated = re.sub(r'(?m)^  debug:\s*\n(?: {4}[^\n]*\n|[ \t]*\n)*', '', original)
-    updated = re.sub(r'(?m)^(\s+exporters:) *\[([^\]\n]*)\]',
-        lambda match: match[1] + ' [' + ', '.join(
-            name.strip() for name in match[2].split(',') if name.strip() != 'debug') + ']', updated)
-    return re.sub(r'(?m)^ +-[ ]+debug[ ]*\n', '', updated)
+    """Keep summary logging only where debug is the sole destination."""
+    def remove_duplicate_debug(match):
+        if match['inline'] is not None:
+            names = [name.strip() for name in match['inline'].split(',')]
+        else:
+            names = [line.partition('-')[2].strip() for line in match['block'].splitlines()[1:]]
+        if 'debug' not in names:
+            return match[0]
+        sinks = [name for name in names if name != 'debug'] or ['debug']
+        return match['key'] + ' [' + ', '.join(sinks) + ']'
+
+    updated = re.sub(r'(?m)^(?P<key> +exporters:) *(?:\[(?P<inline>[^\]\n]*)\]|'
+                     r'(?P<block>(?:\n +- +\S+)+))', remove_duplicate_debug, original)
+    debug = '  debug:\n    verbosity: basic\n' if 'exporters: [debug]' in updated else ''
+    return re.sub(r'(?m)^ {2}debug: *\n(?: {4}[^\n]*\n|[ \t]*\n)*', debug, updated)
 
 
 def with_eval_retention(original):
@@ -161,7 +171,7 @@ class Cluster:
     def __init__(self):
         config = json.loads((ROOT / 'ax_local/config.json').read_text())
         self.context = local_context(config)
-        self.command = ['kubectl', f'--kubeconfig={LOCAL / "kubeconfig"}',
+        self.command = ['kubectl', f'--kubeconfig={LOCAL / "ax04/kubeconfig"}',
                         f'--context={self.context}', '--request-timeout=30s']
 
     def run(self, *args, input=None):
@@ -225,12 +235,16 @@ def migrate_prometheus_storage(cluster, prom):
         'restartPolicy': 'Never', 'automountServiceAccountToken': False,
         'securityContext': spec['securityContext'],
         'containers': [{'name': 'copy', 'image': spec['containers'][0]['image'],
-                        'command': ['sh', '-c', 'sleep 180'],
+                        'command': ['sh', '-c', 'sleep 1800'],
                         'volumeMounts': [{'name': 'data', 'mountPath': '/data'}]}],
         'volumes': [{'name': 'data', 'persistentVolumeClaim': {'claimName': 'prometheus-resource-data'}}]})
     cluster.apply([helper])
     try:
         cluster.run('-n', NS, 'wait', '--for=condition=Ready', f'pod/{name}', '--timeout=60s')
+        # Restore only into the detached PVC. The running writer stays available throughout.
+        restored = prometheus_history.restore(cluster, name, prom['metadata']['creationTimestamp'])
+        if restored:
+            print(f'Restored {restored} archived Prometheus blocks', flush=True)
         cluster.run('-n', NS, 'exec', 'deployment/prometheus', '--', 'kill', '-STOP', '1')
         try:
             source = subprocess.Popen(cluster.command + ['-n', NS, 'exec', 'deployment/prometheus',
@@ -257,8 +271,10 @@ def migrate_prometheus_storage(cluster, prom):
 def configure_jaeger(cluster):
     containers = cluster.get('deployment', 'jaeger')['spec']['template']['spec']['containers']
     jaeger, = (c for c in containers if c['name'] == 'jaeger')
-    args = [arg for arg in jaeger.get('args', []) if not arg.startswith('--memory.max-traces=')]
-    args.append('--memory.max-traces=10000')
+    # Jaeger 2 embeds the all-in-one config. Replace stale v1 flags on interrupted upgrades.
+    setting = '--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces='
+    args = [arg for arg in jaeger.get('args', []) if not arg.startswith(('--memory.max-traces=', setting))]
+    args.append(setting + '10000')
     limits = jaeger.setdefault('resources', {}).setdefault('limits', {})
     if jaeger.get('args') == args and limits.get('memory') == '512Mi':
         return

@@ -1,5 +1,4 @@
 """Opt-in fork/join integration using real AX sandboxes and deterministic model replies."""
-import base64
 import json
 import os
 import tempfile
@@ -66,10 +65,9 @@ main()
 
 
 class FixtureRunner(AxAgentRunner):
-    def task_manifest(self,*args,**kwargs):
-        manifest=super().task_manifest(*args,**kwargs)
-        encoded=base64.b64encode(SCRIPT.encode()).decode()
-        manifest['spec']['command']=['python','-u','-c',"import base64;exec(base64.b64decode('"+encoded+"'))"]
+    def worker_launch(self,*args,**kwargs):
+        manifest=super().worker_launch(*args,**kwargs)
+        manifest['command'] = ['python', '-u', '-c', SCRIPT]
         return manifest
 
 
@@ -89,8 +87,8 @@ class TimedService(DelegationService):
 class LiveAsyncDelegationTests(unittest.TestCase):
     def test_parent_and_children_overlap_and_dependent_starts_after_both_results(self):
         host=network_address_toward(kind_control_plane_host(AX_CONFIG['context']),6443)
-        runner=FixtureRunner(image=os.environ['AX_TEST_WORKER_IMAGE'],model='fixture',base_url='http://localhost:1/v1')
-        pool=WorkerPoolController(KubernetesWorkerPool(AX_CONFIG['context'], AX_CONFIG['atespace'],
+        runner=FixtureRunner(image=os.environ['AX_TEST_WORKER_IMAGE'],model='fixture',base_url='http://popot-api.internal:1/v1')
+        pool=WorkerPoolController(KubernetesWorkerPool(AX_CONFIG['context'], AX_CONFIG['worker_namespace'],
             AX_CONFIG['worker_pool_name'], os.environ['KUBECONFIG']),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'], idle_seconds=60)
         runner.worker_pool=pool
@@ -102,7 +100,7 @@ class LiveAsyncDelegationTests(unittest.TestCase):
         policy={'max_depth':2,'max_calls_per_turn':8,'turn_timeout_seconds':180,'poll_interval_seconds':.1}
         sid=uuid.uuid4().hex[:16]
         with tempfile.TemporaryDirectory() as directory:
-            service=TimedService(roles,policy,{'fixture':runner},SessionStore(directory),f'http://{host}:0')
+            service=TimedService(roles,policy,{'fixture':runner},SessionStore(directory),'http://popot-api.internal:0')
             runner.delegation=service
             server=start_a2a_server(service,host,0)
             parent=None

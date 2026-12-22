@@ -12,7 +12,7 @@ EVALS="${POPOT_EVAL_LAUNCHER_ROOT:-$ROOT/evals}"
 DIRECTORY="$(cd "${1:?Usage: bash evals/publish.sh BASELINE_DIRECTORY [--baseline]}" && pwd)"
 shift
 cd "$ROOT"
-export KUBECONFIG="${KUBECONFIG:-$ROOT/ax_local/.local/kubeconfig}"
+export KUBECONFIG="${KUBECONFIG:-$ROOT/ax_local/.local/ax04/kubeconfig}"
 
 if [[ ! -f "$DIRECTORY/report.json" || ! -f "$DIRECTORY/config.json" ]]; then
   echo "Saved report.json and config.json are required" >&2

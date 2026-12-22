@@ -274,10 +274,41 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):  # NOSONAR (S3
     session.state.update(checkpoint)
 
 
-def _assess_requirements(session, target, report, *, published):
+def closed_pr_repair(session):
+    """A closed PR cannot be repaired by assigning another worker to its head."""
+    context = session.run_context or {}
+    if not session.requirements or not session.requirements.get('repair'):
+        return None
+    if context.get('root_session_id') and context['root_session_id'] != context.get('session_id'):
+        return None
+    receipts = [*session.tool_evidence, *session.child_results.observations()]
+    if not any(r.get('pullRequestState') for r in receipts):
+        return None
+    evidence = session.scoped_assessment(receipts, context.get('target_revision') or session.current_revision())
+    if not evidence or evidence.get('revisionSource') != 'pr_assessment' or evidence.get('runId') != session.run_id:
+        return None
+    state = evidence.get('pullRequestState')
+    if state not in ('merged', 'closed'):
+        return None
+    detail = f"{evidence['repository']}#{evidence['pullRequest']} at {evidence['revision']}: {evidence['summary']}"
+    if (state == 'merged' and evidence.get('mergedChecksPassed') is True
+            and not session.published_pr and not session.artifact_requirements and not session.child_results.failed
+            and all(child.get('stage') == 'pr_readiness' for child in session.child_results.completed.values())):
+        return save_result(session, detail, 'completed', 'pull_request_merged_verified', {
+            'revision': evidence['revision'], 'evidence': [detail], 'verification_status': 'passed',
+            'errors': [], 'remaining_work': []})
+    action = ('Use a separate PR for follow-up changes.' if state == 'merged'
+              else 'Reopen the PR or specify an open PR before requesting repairs.')
+    return save_result(session, detail + '\n' + action, 'blocked', 'pull_request_' + state, {
+        'revision': evidence['revision'], 'evidence': [detail], 'errors': [], 'remaining_work': [action]})
+
+
+def _assess_requirements(session, target, report, *, published, merged_verification=False):
     receipts = [*session.tool_evidence, *session.child_results.observations()]
     scope = session.requirements['coverage_scope']
     evidence = session.scoped_assessment(receipts, target)
+    if merged_verification:
+        return bool(evidence and evidence.get('mergedChecksPassed') is True and not published)
     # A failed verdict can finish a read-only assessment, never a published change.
     negative_assessment = (not published and not session.requirements['repair']
                            and report.get('verification_status') == 'failed'
@@ -349,7 +380,8 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
     root_assessment = not owner or owner == (session.run_context or {}).get('session_id')
     published = bool(pull_request and session.published_pr == pull_request)
     if (session.requirements and root_assessment and not session.assessment_stage and claimed_completed
-            and not _assess_requirements(session, target, report, published=published)):
+            and not _assess_requirements(session, target, report, published=published,
+                                         merged_verification=reason == 'pull_request_merged_verified')):
         status, reason = 'partial', 'publication_checks_unverified'
     findings = list(report.get('findings', []))
     if session.owns_verification:

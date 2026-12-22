@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 from pathlib import Path
@@ -27,19 +26,20 @@ class AXProgressTests(unittest.TestCase):
             message = json.dumps({'event': 'tool_call', 'name': 'read_file', 'arguments': {'path': 'app.py'}})
             script = f'''import sys,time,pathlib
 sys.stderr.write('x' * 250000); sys.stderr.flush()
+assert sys.stdin.read() == '界' * 150000
 print({PROGRESS_PREFIX + json.dumps(message)!r}, flush=True)
 deadline=time.monotonic()+2
 while not pathlib.Path({str(signal_file)!r}).exists() and time.monotonic()<deadline: time.sleep(.01)
 print({RESPONSE_PREFIX + json.dumps({'answer':'done'})!r}, flush=True)
 '''
-            process = subprocess.Popen([sys.executable, '-u', '-c', script], stdout=subprocess.PIPE,
+            process = subprocess.Popen([sys.executable, '-u', '-c', script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, start_new_session=True)
             received = []
             def notify(message):
                 received.append(message)
                 signal_file.touch()
             with patch('ax_local.api.ax_runner.subprocess.Popen', return_value=process):
-                result = self.runner()._remote_command('task', 'encoded', timeout=3, on_progress=notify)
+                result = self.runner()._remote_command('task', '界' * 150000, timeout=3, on_progress=notify)
             self.assertEqual(received, [message])
             self.assertEqual(result, {'answer': 'done'})
             self.assertTrue(signal_file.exists())
@@ -47,7 +47,7 @@ print({RESPONSE_PREFIX + json.dumps({'answer':'done'})!r}, flush=True)
 
     def test_cli_timeout_kills_and_reaps_process_without_leaking_arguments(self):
         process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         started = time.monotonic()
         with patch('ax_local.api.ax_runner.subprocess.Popen', return_value=process):
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
@@ -74,7 +74,7 @@ print({RESPONSE_PREFIX + json.dumps({'answer':'done'})!r}, flush=True)
                         connection.sendall(body[-3:])
                 thread = threading.Thread(target=respond)
                 thread.start()
-                payload = base64.urlsafe_b64encode(json.dumps({'action':'message','message':'work','progress':True}).encode()).decode()
+                payload = json.dumps({'action':'message','message':'work','progress':True})
                 output = io.StringIO()
                 with patch.dict('os.environ', {'HARNESS_SOCKET_PATH': path}), redirect_stdout(output):
                     result = call(payload)

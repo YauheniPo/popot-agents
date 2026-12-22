@@ -18,8 +18,10 @@ COMMIT = r'[0-9a-f]{40}'
 TAG = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}'
 IMAGE = rf'[A-Za-z0-9][A-Za-z0-9._:/-]*:{TAG}(?:@sha256:[0-9a-f]{{64}})?'
 PATTERNS = {
-    'AX_VERSION': RELEASE, 'AX_COMMIT': COMMIT,
-    'SUBSTRATE_COMMIT': COMMIT, 'KO_VERSION': RELEASE,
+    'AX_VERSION': RELEASE, 'AX_COMMIT': COMMIT, 'AX_INSTALLER_COMMIT': COMMIT,
+    'SUBSTRATE_COMMIT': COMMIT, 'SUBSTRATE_VERSION': RELEASE,
+    'AX_SERVER_IMAGE': r'ghcr\.io/google/ax/ax-server@sha256:[0-9a-f]{64}',
+    'AX_RUNNER_VOLUME_IMAGE': r'ghcr\.io/google/ax/ax-runner-volume@sha256:[0-9a-f]{64}',
     'KUBECTL_VERSION': RELEASE, 'OMNIROUTE_VERSION': TAG, 'HOLMES_VERSION': TAG,
     'GRAFANA_VERSION': TAG, 'KUBE_STATE_METRICS_VERSION': TAG,
     'COGNEE_VERSION': r'(?:main-[0-9a-f]{7}|[0-9]+[.][0-9]+[.][0-9]+)', 'COGNEE_COMMIT': COMMIT,

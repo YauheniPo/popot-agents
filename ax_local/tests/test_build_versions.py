@@ -13,8 +13,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PINS = ('[project]\nname = "fixture"\n\n[tool.popot.build]\n'
         'AX_VERSION = "v0.4.0"\nAX_COMMIT = "' + 'a' * 40 + '"\n'
-        'SUBSTRATE_COMMIT = "' + 'b' * 40 + '"\nKO_VERSION = "v0.20.0"\n')
+        'SUBSTRATE_COMMIT = "' + 'b' * 40 + '"\nSUBSTRATE_VERSION = "v1.1.0"\n')
 SERVICE_PINS = {
+    'AX_INSTALLER_COMMIT': 'e' * 40,
+    'AX_SERVER_IMAGE': 'ghcr.io/google/ax/ax-server@sha256:' + 'c' * 64,
+    'AX_RUNNER_VOLUME_IMAGE': 'ghcr.io/google/ax/ax-runner-volume@sha256:' + 'd' * 64,
     'OMNIROUTE_VERSION': '9.8.7', 'COGNEE_VERSION': 'main-ccccccc',
     'COGNEE_COMMIT': 'c' * 40, 'COGNEE_SOURCE_SHA256': 'd' * 64,
     'HOLMES_VERSION': '0.99.0', 'POSTGRES_VERSION': '18',
@@ -66,17 +69,62 @@ class BuildVersionTests(unittest.TestCase):
             self.assertNotEqual(invalid.returncode, 0)
             self.assertEqual(invalid.stdout, '')
 
+    def test_bootstrap_checks_the_installer_before_starting_the_cluster(self):
+        from ax_local.cluster.build_versions import BUILD_VERSIONS as versions
+
+        with tempfile.TemporaryDirectory() as directory:
+            ax = Path(directory) / 'ax_local'
+            local = ax / '.local/ax04'
+            binary = local / 'bin'
+            binary.mkdir(parents=True)
+            (ax / 'cluster').mkdir()
+            for name in ('bootstrap.sh', 'config.json', 'cluster/build_versions.py'):
+                shutil.copyfile(ROOT / 'ax_local' / name, ax / name)
+            shutil.copyfile(ROOT / 'pyproject.toml', ax.parent / 'pyproject.toml')
+            (ax / 'container_kubeconfig.py').write_text('')
+            for name in ('ax', 'substrate', 'installer'):
+                (local / 'src' / name / '.git').mkdir(parents=True)
+            pin = local / 'src/installer/internal/install/substrate/manifests/version.txt'
+            pin.parent.mkdir(parents=True)
+            for name in ('git', 'go', 'kubectl', 'docker', 'ax-installer', 'ax'):
+                command = binary / name
+                command.write_text("""#!/bin/sh
+case "$(basename "$0") $*" in
+  git*installer*) echo "$AX_INSTALLER_COMMIT";;
+  git*substrate*) echo "$SUBSTRATE_COMMIT";;
+  git*) echo "$AX_COMMIT";;
+  "docker port "*) echo 127.0.0.1:5001;;
+  ax-installer*) echo "$KUBECONFIG $* $AX_SERVER_IMAGE $AX_RUNNER_VOLUME_IMAGE";;
+esac
+""")
+                command.chmod(0o700)
+            env = {**os.environ, **versions, 'PATH': str(binary) + os.pathsep + os.environ['PATH']}
+
+            def bootstrap(version):
+                pin.write_text(version)
+                return subprocess.run(['bash', str(ax / 'bootstrap.sh')], env=env,
+                                      capture_output=True, text=True, timeout=15)
+
+            rejected = bootstrap('v1.0.0')
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn('embedded Substrate version', rejected.stderr)
+            self.assertNotIn('local start', rejected.stdout)
+            result = bootstrap(versions['SUBSTRATE_VERSION'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), f"{local}/kubeconfig local start --name popot-ax04 "
+                             f"--workers 1 {versions['AX_SERVER_IMAGE']} {versions['AX_RUNNER_VOLUME_IMAGE']}")
+
     def test_shell_and_python_read_the_same_shared_versions(self):
         from ax_local.cluster.build_versions import DEFAULT_PATH, load_build_versions
         self.assertEqual(DEFAULT_PATH, ROOT / 'pyproject.toml')
         versions = load_build_versions()
         exported = subprocess.run([sys.executable, str(ROOT / 'ax_local/cluster/build_versions.py')],
                                   check=True, capture_output=True, text=True)
-        result = subprocess.run(['sh', '-c', 'eval "$1"; printf "%s\\n" "$AX_VERSION" "$AX_COMMIT" "$SUBSTRATE_COMMIT" "$KO_VERSION"',
+        result = subprocess.run(['sh', '-c', 'eval "$1"; printf "%s\\n" "$AX_VERSION" "$AX_COMMIT" "$SUBSTRATE_COMMIT" "$SUBSTRATE_VERSION"',
                                  'version-check', exported.stdout],
                                 check=True, capture_output=True, text=True)
         self.assertEqual(result.stdout.splitlines(),
-                         [versions[key] for key in ('AX_VERSION', 'AX_COMMIT', 'SUBSTRATE_COMMIT', 'KO_VERSION')])
+                         [versions[key] for key in ('AX_VERSION', 'AX_COMMIT', 'SUBSTRATE_COMMIT', 'SUBSTRATE_VERSION')])
 
     def test_python_consumers_follow_changed_shared_commits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -86,18 +134,15 @@ class BuildVersionTests(unittest.TestCase):
             (scripts.parent / '__init__.py').touch()
             (scripts / '__init__.py').touch()
             source = ROOT / 'ax_local/cluster'
-            for name in ('build_versions.py', 'controller_tools.py', 'worker_health.py',
-                         'worker_pool.py', 'substrate_cleanup.py', 'substrate_api.py', 'holmes.py'):
+            for name in ('build_versions.py', 'holmes.py'):
                 shutil.copyfile(source / name, scripts / name)
             (root / 'pyproject.toml').write_text(PINS)
             (root / 'config').mkdir()
             shutil.copyfile(ROOT / 'config/holmes.json', root / 'config/holmes.json')
             code = (f'import sys; sys.path.append({str(ROOT)!r}); '
-                    'from ax_local.cluster import controller_tools, worker_health, substrate_cleanup, substrate_api, holmes; '
-                    'assert controller_tools.AX_COMMIT == "a" * 40; '
-                    'assert worker_health.SUBSTRATE_COMMIT == "b" * 40; '
-                    'assert substrate_cleanup.PIN == "b" * 40; '
-                    'assert substrate_api.PIN == "b" * 40; '
+                    'from ax_local.cluster import build_versions, holmes; '
+                    'assert build_versions.BUILD_VERSIONS["AX_COMMIT"] == "a" * 40; '
+                    'assert build_versions.BUILD_VERSIONS["SUBSTRATE_COMMIT"] == "b" * 40; '
                     'assert holmes.IMAGE == "robustadev/holmes:0.99.0"; '
                     'assert holmes.investigation_job("Check AX", "test-model")["spec"]'
                     '["template"]["spec"]["containers"][0]["image"] == holmes.IMAGE')
@@ -116,7 +161,7 @@ class BuildVersionTests(unittest.TestCase):
                     PINS.replace('python:3.13-slim', 'python:$(false)'),
                     PINS.replace('d' * 64, 'invalid-checksum'),
                     PINS.replace('main-ccccccc', 'main-aaaaaaa'),
-                    PINS + 'UNKNOWN = "v1.0.0"\n',
+                    PINS + 'UNKNOWN = "v1.1.0"\n',
                     '[project]\nname = "fixture"\n']
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'pyproject.toml'
@@ -134,7 +179,7 @@ class BuildVersionTests(unittest.TestCase):
                             + '\n[tool.other]\nAX_VERSION = "ignored"\n')
             self.assertEqual(load_build_versions(path), {
                 'AX_VERSION': 'v0.4.0', 'AX_COMMIT': 'a' * 40,
-                'SUBSTRATE_COMMIT': 'b' * 40, 'KO_VERSION': 'v0.20.0', **SERVICE_PINS})
+                'SUBSTRATE_COMMIT': 'b' * 40, 'SUBSTRATE_VERSION': 'v1.1.0', **SERVICE_PINS})
 
 
 if __name__ == '__main__':

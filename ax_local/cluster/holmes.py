@@ -33,9 +33,9 @@ def omniroute_ca_bundle():
 def scope(config):
     if not re.fullmatch(r'kind-[a-z0-9-]+', config['context']):
         raise ValueError('Holmes requires a local kind context')
-    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', config['atespace']):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', config['worker_namespace']):
         raise ValueError('Invalid AX worker namespace')
-    return ('ax-system', 'ate-system', config['atespace'],
+    return ('ax-system', 'ate-system', config['worker_namespace'],
             'otel-system', 'ax-diagnostics', 'kube-system')
 
 
@@ -193,7 +193,7 @@ def main():
     key = os.environ.get('OMNIROUTE_API_KEY', '').strip()
     if not key:
         raise ValueError('Set OMNIROUTE_API_KEY in .env before running Holmes')
-    command = ['kubectl', f'--kubeconfig={ROOT / "ax_local/.local/kubeconfig"}',
+    command = ['kubectl', f'--kubeconfig={ROOT / "ax_local/.local/ax04/kubeconfig"}',
                f'--context={config["context"]}']
 
     def kube(*arguments, payload=None):

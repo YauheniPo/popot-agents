@@ -16,19 +16,19 @@ RUN . /build-versions.env \
     && git clone --depth 1 --branch "$AX_VERSION" https://github.com/google/ax.git /src/ax \
     && test "$(git -C /src/ax rev-parse HEAD)" = "$AX_COMMIT"
 WORKDIR /src/ax
-RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
-    go build -trimpath -o /ax ./cmd/ax
+RUN . /build-versions.env && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
+    go build -trimpath -ldflags "-X github.com/google/ax/internal/version.Version=$AX_VERSION" -o /ax ./cmd/ax
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS substrate-cli
 ARG TARGETOS
 ARG TARGETARCH
 COPY --from=build-versions /build-versions.env /build-versions.env
 RUN . /build-versions.env \
-    && git clone --filter=blob:none https://github.com/agent-substrate/substrate.git /src/substrate \
+    && git clone --depth 1 --branch "$SUBSTRATE_VERSION" https://github.com/agent-substrate/substrate.git /src/substrate \
     && git -C /src/substrate checkout "$SUBSTRATE_COMMIT" \
     && test "$(git -C /src/substrate rev-parse HEAD)" = "$SUBSTRATE_COMMIT"
 WORKDIR /src/substrate
-RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
+RUN . /build-versions.env && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
     go build -mod=vendor -trimpath -o /kubectl-ate ./cmd/kubectl-ate
 
 FROM python-base

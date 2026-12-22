@@ -361,7 +361,7 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-bot-2.0/pull/118 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
+https://github.com/YauheniPo/popot-agents/pull/103 подготовь чтобы не было никаких падений в CI и issues 0 и new covarage 100% и не было security sonarqube проблем и все комментриии порезолвлены
 TASK_TEXT
 )" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
@@ -735,8 +735,8 @@ Missing or empty selected values fail that role's startup. Keep values out of
 role files; role session records store names, not credential values. Reserved
 runtime variable names such as `HARNESS_*` and `AX_*` cannot be selected. Removing
 a name from the runtime allowlist also blocks it in previously saved sessions.
-AX v0.3.1 passes the selected values as literal Task environment values, so
-operators with access to AX Task specifications can see them.
+AX v0.4.0 delivers role credentials to the worker through SSH stdin.
+The Task manifest contains only the socket path and turn timeout in its environment.
 
 AX roles can also define a `cron` list of `{ "schedule": "0 9 * * 1-5", "task": "..." }`
 entries. The AX API runs them in UTC as separate persisted sessions. See
@@ -823,7 +823,7 @@ Cognee adapter. The gateway and AX worker images install this group. The worker 
 uses the SDK's automatic protocol negotiation: modern servers use `2026-07-28`,
 and older servers use the supported initialize handshake. The gateway accepts
 both `2026-07-28` and the existing `2025-11-25` curl requests.
-The same file's `[tool.popot.build]` section pins AX, Substrate, ko, kubectl,
+The same file's `[tool.popot.build]` section pins AX, the local installer, Substrate, kubectl,
 OmniRoute, Holmes, Cognee, Phoenix, PostgreSQL, nginx and the Python/Go/Node base images.
 Cognee also pins the UI source commit and archive SHA256; update its version,
 commit and checksum together. Launchers load these values automatically.
