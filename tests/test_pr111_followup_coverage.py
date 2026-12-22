@@ -143,27 +143,86 @@ def test_dependency_exports_skip_repository_handoff_only_payloads():
     assert 'artifacts_unavailable' not in report
 
 
+def _readiness_receipt(observed_at):
+    return {
+        'kind': 'pr_readiness', 'source': 'tool_result', 'status': 'passed',
+        'revisionSource': 'pr_assessment', 'runId': 'run-1', 'repository': 'o/r',
+        'pullRequest': 111, 'revision': HEAD, 'baseRevision': BASE,
+        'observedAt': observed_at, 'coverageScope': 'patch', 'minimumCoverage': 100,
+        'issuesChecked': False, 'summary': 'assessment', 'sourceSessionId': 'child-assessment',
+    }
+
+
+def _assessment_session(child, observed_at):
+    receipt = _readiness_receipt(observed_at)
+    session = SimpleNamespace(
+        run_id='run-1',
+        requirements={'repository': 'o/r', 'pullRequest': 111,
+                      'coverage_scope': 'patch', 'minimum_coverage': 100, 'issues': False},
+        tool_evidence=[receipt],
+        child_results=SimpleNamespace(completed={'child-assessment': child}, failed={},
+                                      observations=lambda: []))
+    session.scoped_assessment = lambda receipts, target: PiSession.scoped_assessment(session, receipts, target)
+    return session, receipt
+
+
+def test_reusable_assessment_requires_matching_scoped_revision():
+    from datetime import datetime, timezone
+    observed_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    session, receipt = _assessment_session(
+        {'stage': 'pr_readiness', 'outcome': {'revision': HEAD}}, observed_at)
+    assert child_tasks.reusable_assessment(session, HEAD) == receipt
+    assert child_tasks.reusable_assessment(session, BASE) is None
+
+
 @pytest.mark.parametrize('child', [
-    {'stage': 'code_review', 'outcome': {'revision': HEAD}},
-    {'stage': 'pr_readiness', 'outcome': {'revision': BASE}},
+    {'stage': 'code_review', 'role': 'code_reviewer', 'outcome': {'revision': HEAD}},
+    {'stage': 'pr_readiness', 'role': 'pr_readiness', 'outcome': {'revision': BASE}},
 ])
-def test_reusable_assessment_requires_matching_stage_and_revision(child):
-    source = 'child-assessment'
+def test_delegate_skips_reuse_for_mismatched_stage_or_revision(child):
+    from datetime import datetime, timezone
+    observed_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    session, _ = _assessment_session(child, observed_at)
     assessment_key = ('pr_readiness', 'o/r', 111, HEAD, 'patch', 100, False)
     call = SimpleNamespace(
         arguments={'role': 'code_reviewer', 'task': 'assess PR'},
         revision=HEAD, delegation_scope='subtask', identity=None,
         completed_child=None, delegation_key=None)
-    session = SimpleNamespace(
-        child_results=SimpleNamespace(completed={source: child}, failed={}))
     with patch.object(child_tasks, '_assignment', return_value=(assessment_key, None)), \
          patch.object(child_tasks, '_select_child', return_value=('assignment', None)), \
-         patch.object(child_tasks, 'reusable_assessment',
-                      return_value={'sourceSessionId': source}), \
          patch.object(child_tasks, 'enforce_child_recovery', return_value=False), \
          patch.object(child_tasks, '_check_replacement'), \
          patch.object(child_tasks, '_handoff'), \
-         patch.object(child_tasks, '_submit', return_value='submitted'), \
+         patch.object(child_tasks, '_submit', return_value='submitted') as submit, \
          patch.object(child_tasks.progress, 'trace_event') as trace:
         assert child_tasks._delegate(session, call) == 'submitted'
+        submit.assert_called_once()
         trace.assert_not_called()
+
+
+def test_delegate_reuses_matching_readiness_assessment():
+    from datetime import datetime, timezone
+    observed_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    child = {'stage': 'pr_readiness', 'role': 'pr_readiness', 'outcome': {'revision': HEAD}}
+    session, receipt = _assessment_session(child, observed_at)
+    assessment_key = ('pr_readiness', 'o/r', 111, HEAD, 'patch', 100, False)
+    call = SimpleNamespace(
+        arguments={'role': 'code_reviewer', 'task': 'assess PR'},
+        revision=HEAD, delegation_scope='subtask', identity=None,
+        completed_child=None, delegation_key=None)
+    with patch.object(child_tasks, '_assignment', return_value=(assessment_key, None)), \
+         patch.object(child_tasks, '_select_child', return_value=('assignment', None)), \
+         patch.object(child_tasks, 'enforce_child_recovery', return_value=False), \
+         patch.object(child_tasks, '_check_replacement'), \
+         patch.object(child_tasks, '_handoff'), \
+         patch.object(child_tasks, '_submit', return_value='submitted') as submit, \
+         patch.object(child_tasks.progress, 'trace_event') as trace:
+        reused = json.loads(child_tasks._delegate(session, call))
+        assert reused == {
+            'sessionId': 'child-assessment', 'role': 'pr_readiness', 'executed': False,
+            'stage': 'pr_readiness', 'state': 'TASK_STATE_COMPLETED', 'revision': HEAD,
+            'observedAt': receipt['observedAt'], 'answer': 'assessment',
+            'notice': 'Reused prior observation. Omit revision to refresh the live PR.',
+        }
+        submit.assert_not_called()
+        trace.assert_called_once_with('pr_assessment_reused', session_id='child-assessment', revision=HEAD)

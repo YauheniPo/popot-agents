@@ -212,6 +212,12 @@ def _project_paths(text):
         start = end
 
 
+def _canonical_path(path):
+    while path.startswith('./'):
+        path = path[2:]
+    return path
+
+
 class TurnMemory:
     def __init__(self, role: dict, messages: list[dict], *, client=None, session_request_limit=float('inf')):
         env = safe_tool_env()
@@ -236,6 +242,7 @@ class TurnMemory:
         self.saved_count = 0
         self.recall_context = ''
         self.recalled_paths = {}
+        self.checkout_directory = None
         self.memory_calls = set()
         self.progress = {'read': 'pending', 'write': 'pending', 'chunks': 0, 'notes': []}
         self.session_started = False
@@ -295,7 +302,7 @@ class TurnMemory:
                 content = item.get('content')
                 if isinstance(content, str) and content != self.recall_context:
                     for path in _project_paths(content):
-                        self.recalled_paths.pop(path, None)
+                        self.recalled_paths.pop(_canonical_path(path), None)
         output = message.get('content')
         names = [scrub(str(call['function'].get('name', '')))[:128]
                  for call in (message.get('tool_calls') or [])[:16] if isinstance(call, dict)
@@ -392,6 +399,7 @@ class TurnMemory:
             for entry, chunk in zip(selected, chunks, strict=True):
                 text = chunk['text'] if isinstance(chunk, dict) else chunk
                 for path in set(_project_paths(text)):
+                    path = _canonical_path(path)
                     # Ambiguous and flagged references cannot identify a reliable source.
                     self.recalled_paths[path] = None if entry['warnings'] or path in self.recalled_paths else entry
             if chunks:
@@ -435,8 +443,15 @@ class TurnMemory:
             return
         paths = arguments.get('command') if name == 'run_checks' else [arguments.get('path')]
         for path in paths if isinstance(paths, list) else ():
-            if isinstance(path, str) and (entry := self.recalled_paths.get(path.removeprefix('./'))):
+            if isinstance(path, str) and (entry := self.recalled_paths.get(self._action_path(path))):
                 entry.setdefault('action_match', name)
+
+    def _action_path(self, path):
+        path = _canonical_path(path)
+        checkout = _canonical_path(self.checkout_directory or '').rstrip('/')
+        if checkout and path.startswith(checkout + '/'):
+            return path[len(checkout) + 1:]
+        return path
 
     def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:  # NOSONAR (S3776)
         if not self.enabled:

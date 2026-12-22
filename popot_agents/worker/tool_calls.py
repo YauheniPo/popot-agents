@@ -326,6 +326,7 @@ class ToolBatch:
         receipt = observe_tool_result(call.name, call.arguments, output, call.call_id)
         if receipt:
             session.record_receipt(receipt)
+        session.memory.checkout_directory = (getattr(session, 'checkout', None) or {}).get('directory')
         session.memory.observe(call.call_id, call.name, call.arguments, model_output)
         digest = _observation_digest(call.name, call.arguments, output)
         if digest is None:

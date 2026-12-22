@@ -632,6 +632,37 @@ class TurnMemoryTests(unittest.TestCase):
                          ['read_file', None, None, None, None])
         self.assertNotIn('src/real.py', str(snapshot))
 
+    def test_recall_matches_dot_slash_paths_in_both_directions(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'See ./src/other.py'}, {'text': 'Check ././src/alpha.py'}]
+        messages = [{'role': 'user', 'content': TASK}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, messages, client=client)
+            recalled = memory.context(60)
+            calls = [{'id': key, 'function': {'name': 'read_file'}} for key in ('from-memory', 'from-action')]
+            memory.record_request('a' * 32, [*messages, {'role': 'user', 'content': recalled}],
+                                  {'choices': [{'message': {'tool_calls': calls}}]}, None, 1)
+            memory.observe('from-memory', 'read_file', {'path': 'src/other.py'}, 'contents')
+            memory.observe('from-action', 'read_file', {'path': './src/alpha.py'}, 'contents')
+        records = memory.progress['inspection']['results']
+        self.assertEqual([r.get('action_match') for r in records], ['read_file', 'read_file'])
+        self.assertEqual(set(memory.recalled_paths), {'src/other.py', 'src/alpha.py'})
+
+    def test_recall_matches_checkout_fallback_action_path(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'See src/other.py'}]
+        messages = [{'role': 'user', 'content': TASK}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, messages, client=client)
+            memory.checkout_directory = '/workspace/checkout'
+            recalled = memory.context(60)
+            calls = [{'id': 'fallback', 'function': {'name': 'read_file'}}]
+            memory.record_request('a' * 32, [*messages, {'role': 'user', 'content': recalled}],
+                                  {'choices': [{'message': {'tool_calls': calls}}]}, None, 1)
+            memory.observe('fallback', 'read_file', {'path': '/workspace/checkout/src/other.py'}, 'contents')
+        records = memory.progress['inspection']['results']
+        self.assertEqual([r.get('action_match') for r in records], ['read_file'])
+
     def test_only_new_successful_checks_match_recalled_paths(self):
         client = Mock()
         reports = {'fresh': {'exit_code': 0}, 'failed': {'exit_code': 1},
