@@ -459,12 +459,17 @@ class DelegationService:
                               if child.config['_ax_delegation']['parent_session_id'] == session_id}
             child_sessions.update(self.retained_children(session_id))
             approvals = []
-            if scope := run.metadata.get('publication_scope'):
+            last_push = None
+            scope = run.metadata.get('publication_scope')
+            if scope and session_id in {run.root_id, owner_id}:
                 ledger = self.store.run_details(run.root_id, scope)
                 for item in ledger.get('publications', {}).values():
-                    if item['state'] == 'approved' and session_id in {run.root_id, owner_id}:
+                    if item['state'] == 'approved':
                         approvals.append({k: item[k] for k in ('action', 'repo', 'target', 'sha', 'digest', 'requester')
                                           if k in item})
+                    elif (item['state'] == 'confirmed' and item['action'] == 'push'
+                          and (last_push is None or item['updated'] > last_push['updated'])):
+                        last_push = item
             return {'run_id':run.metadata.get('run_id'), 'root_session_id':run.root_id,
                 'network_recovery': (job or run).workflow is not None,
                 'session_id':session_id,'role':grant.role,
@@ -477,6 +482,7 @@ class DelegationService:
                 'available_child_sessions':sorted(child_sessions), 'publication_journal': True,
                 **({'resumed_from': run.metadata['resumed_from']} if run.metadata.get('resumed_from') else {}),
                 **({'approved_publications': approvals} if approvals else {}),
+                **({'last_confirmed_push': {k: last_push[k] for k in ('repo', 'target', 'sha')}} if last_push else {}),
                 'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),

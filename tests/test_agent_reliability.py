@@ -1676,6 +1676,24 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(len(bodies), 1)
         self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
 
+    def test_follow_up_push_guidance_survives_the_one_time_approval(self):
+        from tests.test_harness_loops import tool_call
+        root, owner = 'a' * 16, 'b' * 16
+        push = {'repo': 'example/app', 'target': 'topic', 'sha': '1' * 40}
+        context = {'root_session_id': root, 'publication_owner': owner, 'publication_journal': True,
+                   'last_confirmed_push': push, 'approved_publications': [dict(push, sha='2' * 40)]}
+        for sid in (root, owner, 'c' * 16):
+            with self.subTest(session=sid):
+                step = {'tool_calls': [tool_call('calc', 'calculate', {'expression': '1+1'})]}
+                _, _, bodies = self.run_sequence([step, self.result()], run_context=dict(context, session_id=sid))
+                self.assertEqual(len(bodies), 2)
+                for i, body in enumerate(bodies):
+                    scope = next(m['content'] for m in body['messages'] if m['role'] == 'system'
+                                 and m['content'].startswith('Current server-delivered task scope'))
+                    self.assertEqual('approved_publications' in scope, i == 0)
+                    self.assertEqual(push['sha'] in scope, sid in (root, owner))
+                    self.assertEqual('Never ask_user for push approval' in scope, sid in (root, owner))
+
     def test_unassigned_publication_owner_prompt_explains_child_assignment(self):
         _, _, bodies = self.run_sequence([self.result()], run_context={
             'publication_owner': None, 'session_id': 'a' * 16})

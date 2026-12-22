@@ -265,6 +265,11 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
             scope['tool_seconds_remaining'] = int(session.tool_seconds())
         if session.run_context.get('user_answers'):
             scope['user_answers'] = session.run_context['user_answers']
+        if session.run_context.get('publication_journal') and session.run_context.get('session_id') in (
+                session.run_context.get('root_session_id'), session.run_context.get('publication_owner')):
+            scope['push_policy'] = render_prompt('workflow/push_policy')
+            if session.run_context.get('last_confirmed_push'):
+                scope['last_confirmed_push'] = session.run_context['last_confirmed_push']
         if round_number == 1 and session.run_context.get('approved_publications'):
             scope['approved_publications'] = session.run_context['approved_publications']
             scope['next_publication_step'] = render_prompt('workflow/approved_publication')

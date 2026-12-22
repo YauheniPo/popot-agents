@@ -65,6 +65,33 @@ def test_turn_selection_export_and_retention(api):
     assert historical['run'] == RUN
 
 
+def test_unchanged_rejected_child_revision_stops_offering_paid_continuations(api):
+    api.delegation.retained_children.return_value = set()
+    previous = api.store.get(ROOT)['roleConfig']['_workflow']
+    previous['outcome'].update(reason='delegated_task_blocked', remaining_work=['Verify the revision'],
+                               evidence=['PR checked'], errors=['Revision mismatch'])
+    child = previous['checkpoint']['failed_delegations'][0][1]
+    child.update(resumable=False, target_revision='1' * 40,
+                 outcome={'status': 'failed', 'reason': 'child_reconciliation_invalid', 'revision': '2' * 40})
+    assert can_continue(previous)
+    resumed = continue_run(POLICY, previous, set())
+    checkpoint = resumed.meta['checkpoint']
+    resumed.record({'answer': 'Still blocked', 'outcome': previous['outcome']}, checkpoint)
+    assert resumed.meta['outcome']['reason'] == 'delegated_task_blocked'
+
+    def card():
+        api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow': resumed.meta})
+        return lookup(api, ROOT, None)
+
+    assert not card()['canContinue']
+    assert not can_continue(resumed.meta)
+    checkpoint['pr_observations'] = ['a' * 64]
+    assert card()['canContinue']
+    checkpoint['pr_observations'] = []
+    checkpoint['failed_delegations'][0][1]['target_revision'] = '3' * 40
+    assert card()['canContinue']
+
+
 def test_socket_cannot_send_arbitrary_messages_or_replay_pending_run(api, tmp_path, monkeypatch):
     api.delegation.retained_children.return_value = set()
     monkeypatch.chdir(tmp_path)

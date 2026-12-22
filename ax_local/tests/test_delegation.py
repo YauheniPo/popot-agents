@@ -1396,6 +1396,23 @@ class DelegationTests(unittest.TestCase):
                         self.assertTrue(parent.checkpoint['failed_delegations'])
                         self.assertNotIn(task['id'], parent.checkpoint['completed_delegations'])
 
+    def test_resumed_coordinator_sees_last_confirmed_push_separately_from_approval(self):
+        run, scope = 'a' * 32, 'b' * 32
+        self.store.save(self.parent, 'test', [], 'tech_lead', self.roles['tech_lead'])
+        op = {'action': 'push', 'repo': 'example/app', 'target': 'feature', 'state': 'confirmed'}
+        records = {
+            'latest': dict(op, sha='2' * 40, updated='2026-01-01T10:00:00Z', preview='private diff'),
+            'older': dict(op, sha='1' * 40, updated='2026-01-01T09:00:00Z'),
+            'pending': dict(op, sha='3' * 40, updated='2026-01-01T11:00:00Z', state='approved'),
+        }
+        self.store.run_details(self.parent, scope, lambda details: details.update(publications=records))
+        with self.service.workflow(self.parent, time.monotonic() + 5, max_turns=4,
+                                   metadata={'run_id': run, 'publication_scope': scope}):
+            context = self.service.turn_context(self.parent)
+            self.assertEqual(context['last_confirmed_push'],
+                             {'repo': 'example/app', 'target': 'feature', 'sha': '2' * 40})
+            self.assertEqual([item['sha'] for item in context['approved_publications']], ['3' * 40])
+
     def test_approved_repair_reconciles_only_a_verified_chain_of_pushes(self):
         sid, run, scope = 'a' * 16, 'b' * 32, 'c' * 32
         old, middle, head = ('d' * 40, 'e' * 40, 'f' * 40)
@@ -1416,7 +1433,7 @@ class DelegationTests(unittest.TestCase):
         first = '1' * 16
 
         def recover(*, role='backend_engineer', pin=None, last=None, check=None, later=(), newer=False,
-                    replaced=False, approval_revision=old, reason='publication_approval_required'):
+                    replaced=False, approval_revision=old, reason='publication_approval_required', follow_up=None):
             children = ChildResults()
             key = (role, 'repair')
             if replaced:
@@ -1429,6 +1446,11 @@ class DelegationTests(unittest.TestCase):
                 'sessionId': sid, 'role': role, 'answer': 'waiting', 'resumable': True,
                 'outcome': {'status': 'blocked', 'reason': reason, 'revision': approval_revision}}})
             children.record_response(key, pending, session_id=sid, revision=old)
+            if follow_up:
+                children.deliver_reports({sid: {
+                    'sessionId': sid, 'role': role, 'answer': 'waiting for the next push', 'resumable': True,
+                    'outcome': {'status': 'blocked', 'reason': 'agent_reported', 'revision': follow_up}}})
+                children.record_response(key, pending, session_id=sid, revision=middle)
             parent = Mock(runner=None)
             parent.get_checkpoint.return_value = children.snapshot()
             records = {'first': dict(operation, base=old, sha=middle, updated='2026-01-01T09:00:00Z'),
@@ -1436,6 +1458,8 @@ class DelegationTests(unittest.TestCase):
                                   'updated': '2026-01-01T10:00:00Z', **(last or {})}}
             if newer:
                 records['third'] = dict(operation, base=head, sha='0' * 40, updated='2026-01-01T11:00:00Z')
+            if follow_up:
+                records['first']['claimedRun'] = scope
             self.store.run_details(self.parent, scope, lambda details: details.update(publications=records))
             config = {'_ax_delegation': {'parent_session_id': self.parent, 'state': 'TASK_STATE_COMPLETED',
                       'run_id': run, 'revision': pin, 'answer': 'verified', 'outcome': {
@@ -1457,9 +1481,17 @@ class DelegationTests(unittest.TestCase):
                         self.assertEqual(resolution['session_id'], first if replaced else sid)
                         self.assertEqual(resolution['resolved_by'], sid)
                         self.assertIn(sid, accepted['completed_delegations'])
+            accepted = recover(follow_up=head)
+            self.assertFalse(accepted['failed_delegations'])
+            self.assertEqual(accepted['resolved_delegations'][0]['revision'], head)
             stale = dict(base, kind='revision', revisionSource='pr_head', status='observed',
                          revision=middle, observedAt='2026-01-01T10:00:03Z')
             for case in ({'pin': old}, {'role': 'qa_engineer'}, {'later': [stale]}, {'newer': True},
+                         {'follow_up': head, 'pin': middle}, {'follow_up': middle},
+                         {'follow_up': head, 'reason': 'workflow_turn_limit'},
+                         {'follow_up': head, 'last': {'actor': self.parent}},
+                         {'follow_up': head, 'last': {'state': 'unknown'}},
+                         {'follow_up': head, 'check': {'status': 'failed'}},
                          {'replaced': True, 'approval_revision': '0' * 40},
                          {'replaced': True, 'reason': 'workflow_turn_limit'},
                          {'replaced': True, 'pin': old, 'approval_revision': middle},

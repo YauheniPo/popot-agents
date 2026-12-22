@@ -71,6 +71,21 @@ def _verified_repair(receipt, target, head):
     return assessment and assessment['status'] == 'passed' and not verification_failed(receipt['outcome'])
 
 
+def _repair_pause(pending, sid, head):
+    previous = pending.get('previous_failure')
+    if pending.get('session_id') != sid or not previous:
+        return False
+    outcome = pending.get('outcome') or {}
+    if outcome.get('reason') == 'publication_approval_required':
+        return True
+    # A worker may pause for a follow-up push itself, before calling the journal.
+    # The original approval must belong to this worker, and the candidate must
+    # be exactly the commit it subsequently published and verified.
+    return (outcome.get('status') == 'blocked' and outcome.get('reason') == 'agent_reported'
+            and outcome.get('revision') == head and previous.get('session_id') == sid
+            and (previous.get('outcome') or {}).get('reason') == 'publication_approval_required')
+
+
 def reconcile_repair(store, run, checkpoint, receipt, assignment):
     """Advance only an inferred pre-approval head, never an explicit revision."""
     sid = receipt['sessionId']
@@ -83,20 +98,15 @@ def reconcile_repair(store, run, checkpoint, receipt, assignment):
         return
     head = receipt['outcome'].get('revision')
     for _, pending in checkpoint.get('failed_delegations', []):
-        # previous_failure identifies the original failure, possibly from a replaced worker.
-        # Only the current owner's approval stop can advance the inferred revision.
-        outcome = pending.get('outcome') or {}
         base = pending.get('target_revision')
-        if (pending.get('session_id') != sid or not pending.get('previous_failure')
-                or outcome.get('reason') != 'publication_approval_required'
-                or not base or base == head):
+        if not base or base == head or not _repair_pause(pending, sid, head):
             continue
         if not _verified_repair(receipt, target, head):
             return
         scope = run.metadata.get('publication_scope', run.metadata['run_id'])
         records = store.run_details(run.root_id, scope).get('publications', {})
         if _confirmed_chain(records, sid, assignment['run_id'], target['repository'], base, head,
-                            outcome.get('revision')):
+                            pending['outcome'].get('revision')):
             pending['target_revision'] = head
 
 
