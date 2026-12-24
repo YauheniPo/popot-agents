@@ -627,6 +627,46 @@ def test_parallel_pr_repairs_wait_for_the_same_implementer(second_role, number, 
         assert 'await_tasks' in receipt['next_step']
 
 
+@pytest.mark.parametrize('change', ['same', 'head', 'base', 'failed', 'stale', 'scope', 'run', 'unscoped'])
+def test_delegation_reuses_only_current_scoped_success_across_roles(remote, change):
+    from unittest.mock import Mock
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    sid = 'a' * 16
+    remote['pr']['base'] = {'sha': 'b' * 40}
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch', 'minimum_coverage': 100}
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(check()), 'original')
+    receipt.update(sourceSessionId=sid, runId='run')
+    if change == 'failed':
+        receipt['status'] = 'failed'
+    if change == 'stale':
+        receipt['observedAt'] = '2020-01-01T00:00:00+00:00'
+    if change == 'run':
+        receipt['runId'] = 'old'
+    reports = [receipt]
+    if change == 'base':
+        reports.append({**receipt, 'revisionSource': 'pr_head', 'kind': 'revision',
+                        'status': 'observed', 'baseRevision': 'c' * 40})
+    state = {'run_id': 'run', 'messages': [{'role': 'user', 'content': INCIDENT}],
+             'outcome': {'status': 'partial'}, 'completed_delegations': {sid: {
+                 'sessionId': sid, 'role': 'code_reviewer', 'stage': 'pr_readiness',
+                 'observations': reports, 'answer': 'Ready', 'outcome': {'status': 'completed', 'revision': SHA}}}}
+    params = {'role':'qa_engineer', 'stage':'pr_readiness', 'task':'Read status'}
+    if change != 'unscoped':
+        params['revision'] = 'd' * 40 if change == 'head' else SHA
+    call = {'tool_calls':[{'id':'again','function':{'name':'delegate_task','arguments':json.dumps(params)}}]}
+    delegate = Mock(return_value=json.dumps({'sessionId': 'f'*16, 'role': 'qa_engineer', 'pending': True}))
+    context = {**INCIDENT_CONTEXT, 'run_id':'run', 'pr_requirements':dict(
+        INCIDENT_CONTEXT['pr_requirements'], coverage_scope='project' if change == 'scope' else 'patch')}
+    _, _, bodies = helper.run_sequence([call, helper.result()], state=state, delegate=delegate, run_context=context)
+    assert delegate.call_count == int(change != 'same')
+    if change == 'same':
+        result = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'again')
+        assert result['executed'] is False
+        assert result['sessionId'] == sid
+        assert result['observedAt'] == receipt['observedAt']
+
+
 def test_rephrased_assessment_uses_pending_session_after_checkpoint():
     from unittest.mock import Mock
     from tests.test_agent_reliability import AgentReliabilityTests
@@ -785,6 +825,25 @@ def test_stale_analysis_or_mismatched_component_cannot_pass(remote):
         assert not check()['ready']
     with patch.object(pr, '_sonar_measures', side_effect=ValueError('Unexpected Sonar PR')):
         assert check()['criteria']['sonar_new_vulnerabilities']['state'] == 'unknown'
+
+
+@pytest.mark.parametrize('status,delay,calls', [(403,'2',2), (429,'1',2), (403,None,1), (403,'60',1), (401,'1',1)])
+def test_codecov_recovers_only_a_short_explicit_throttle(status, delay, calls):
+    from unittest.mock import Mock
+    throttled = Mock(status=status)
+    throttled.getheader.return_value = delay
+    good = Mock(status=200)
+    good.read.return_value = json.dumps({'head_commit': SHA, 'totals': {'patch': {'hits':5, 'lines':5}}})
+    with patch.object(pr, 'HTTPSConnection') as connect, patch('time.sleep') as sleep:
+        connect.return_value.getresponse.side_effect = [throttled, good]
+        result = pr.coverage('team/repo', 74, SHA, 'patch')
+    assert connect.call_count == calls
+    if calls == 2:
+        sleep.assert_called_once_with(int(delay))
+        assert result['percent'] == 100
+    else:
+        sleep.assert_not_called()
+        assert result is None
 
 
 def test_full_assessment_does_not_replace_missing_codecov_with_sonar(remote, monkeypatch):

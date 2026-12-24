@@ -190,15 +190,20 @@ print('data: ' + json.dumps({'id': 1, 'result': {'content': [{'type': 'text', 't
                                                    text=True)
                         os.close(slave)
                         try:
-                            self.assertIn('Ctrl+D', process.stderr.readline())
+                            prompt = process.stderr.readline()
+                            if prompt.startswith('AX warning: only '):
+                                self.assertIn('GiB free on the project disk.', prompt)
+                                prompt = process.stderr.readline()
+                            self.assertIn('Ctrl+D', prompt)
                             os.write(master, task.encode() + b'\x04')
                             _, stderr = process.communicate(timeout=5)
                             self.assertEqual(process.returncode, 0, stderr)
                         finally:
+                            # Release the stdin reader in the shell's command substitution too.
+                            os.close(master)
                             if process.poll() is None:
                                 process.kill()
                                 process.communicate()
-                            os.close(master)
                     else:
                         run = subprocess.run(['bash', str(SCRIPT)], cwd=ROOT, env=environment,
                                              input=task, text=True, capture_output=True)

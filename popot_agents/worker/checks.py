@@ -102,8 +102,29 @@ def _check_key(directory, revision, argv, env):
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
 
 
-def _cached_full_check(cached, key, root):
+def _suite_key(directory, revision, argv, env):
+    """Only share plain full-suite runs. Coverage and JUnit need local output files."""
+    if not (directory / '.git').exists() or argv[0] not in {'python', 'python3', 'pytest'}:
+        return None
+    flags = argv[1:] if argv[0] == 'pytest' else argv[3:]
+    if argv[0] != 'pytest' and argv[1:3] != ['-m', 'pytest']:
+        return None
+    if any(not re.fullmatch(r'-[qvsx]+|-r[A-Za-z]+', flag) for flag in flags):
+        return None
+    return hashlib.sha256(json.dumps([revision, argv, env, sys.version], sort_keys=True).encode()).hexdigest()
+
+
+def _cached_full_check(cached, key, root, suite_key, revision):
     for report in cached:
+        if (suite_key and report.get('suiteKey') == suite_key and report.get('sourceSessionId')
+                and report.get('revision') == revision and report.get('source') == 'tool_result'
+                and report.get('tool') == 'run_checks' and report.get('kind') == 'checks'
+                and report.get('workingTreeClean') is True and report.get('status') == 'passed'
+                and report.get('exitCode') == 0):
+            return {'executed': False, 'reused': True, 'sourceSessionId': report['sourceSessionId'],
+                    'revision': report['revision'], 'observedAt': report['observedAt'],
+                    'summary': report['summary'], 'exit_code': 0, 'elapsed_seconds': 0,
+                    'notice': 'Verified dependency result. Use fresh=true for independent execution.'}
         path = report.get('output_path')
         if (report.get('cache_key') == key and isinstance(path, str)
                 and re.fullmatch(r'\.tool-results/[a-f0-9]{32}\.txt', path) and (root / path).is_file()):
@@ -123,7 +144,8 @@ def run_checks(arguments, root, timeout, *, cached=()):
     key = None
     if revision and dirty == 0 and not arguments.get('postgres') and full_pytest(arguments['command']):
         key = _check_key(directory, revision, arguments['command'], env)
-        if key and not arguments.get('fresh') and (previous := _cached_full_check(cached, key, root)):
+        suite = _suite_key(directory, revision, arguments['command'], env)
+        if key and not arguments.get('fresh') and (previous := _cached_full_check(cached, key, root, suite, revision)):
             return previous
     output_dir = root / '.tool-results'
     output_dir.mkdir(mode=0o700, exist_ok=True)
@@ -146,6 +168,8 @@ def run_checks(arguments, root, timeout, *, cached=()):
     if (key and result['revision_after'] == revision and result['dirty_after'] == 0
             and result['exit_code'] in (0, 1) and result['summary'] and 'error' not in result):
         result['cache_key'] = key
+        if suite:
+            result['suite_key'] = suite
     return result
 
 

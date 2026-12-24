@@ -266,6 +266,9 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except FileNotFoundError as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(3 if sys.argv[1] == 'read' else 2) from exc
     except (ValueError, OSError, KeyError, UnicodeError) as exc:
         print(exc, file=sys.stderr)
         raise SystemExit(2) from exc

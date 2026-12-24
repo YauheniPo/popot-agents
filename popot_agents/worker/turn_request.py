@@ -124,13 +124,14 @@ def initialize(session):  # NOSONAR (S3776)
 def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     if final:
         return []
-    catalog = session.child_results.artifact_catalog()
     child_artifact_tools = {'read_child_artifact', 'copy_child_artifact'}
     selected_schemas = []
     for schema in session.schemas:
         name = schema['function']['name']
-        if name in child_artifact_tools and not catalog:
-            continue
+        if name in child_artifact_tools:
+            catalog = session.child_results.artifact_catalog(include_dependencies=name == 'read_child_artifact')
+            if not catalog:
+                continue
         selected = session.mcp_tools.get(name, {})
         if name in child_artifact_tools or name == 'delegate_task' or selected.get('server') == 'cognee':
             schema = deepcopy(schema)

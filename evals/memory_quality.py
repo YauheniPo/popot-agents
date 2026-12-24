@@ -109,8 +109,16 @@ def evaluate(recall, answer=None):
                          'recall_ms': elapsed if enabled else 0, 'correct': result['answer'].strip() == expected,
                          **{k: v for k, v in result.items() if k != 'answer'}})
     hit_rate = sum(bool(r) for r in ranks) / len(ranks)
+    effect = {'helped': 0, 'hurt': 0, 'unchanged': 0}
+    for left, right in zip(runs[::2], runs[1::2]):
+        enabled, baseline = (left, right) if left['memory'] else (right, left)
+        if enabled['correct'] == baseline['correct']:
+            effect['unchanged'] += 1
+        else:
+            effect['helped' if enabled['correct'] else 'hurt'] += 1
     return {'ranks': ranks, 'recall@3': hit_rate, 'precision@3': hit_rate / 3,
-            'mrr': sum(1 / r for r in ranks if r) / len(ranks), 'runs': runs}
+            'mrr': sum(1 / r for r in ranks if r) / len(ranks), 'runs': runs,
+            'paired_effect': effect if runs else None}
 
 
 def ollama(messages):

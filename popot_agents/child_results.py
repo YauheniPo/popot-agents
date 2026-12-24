@@ -168,8 +168,9 @@ class ChildResults:
     waiting and worker lifecycle remain the caller's responsibility.
     """
 
-    def __init__(self, checkpoint=None):
+    def __init__(self, checkpoint=None, *, dependency_artifacts=None):
         checkpoint = checkpoint or {}
+        self.dependency_artifacts = dependency_artifacts or {}
         self.failed = {tuple(key): deepcopy(value)
                        for key, value in checkpoint.get('failed_delegations', [])}
         self.completed = deepcopy(checkpoint.get('completed_delegations', {}))
@@ -210,9 +211,9 @@ class ChildResults:
                     yield check
         yield from observed
 
-    def artifact(self, name, *, session_id=None, text_only=True):
+    def artifact(self, name, *, session_id=None, text_only=True, include_dependencies=False):
         """Resolve a verified export, never a path in another sandbox."""
-        matches = [(source, item) for source, item in self._exports()
+        matches = [(source, item) for source, item in self._exports(include_dependencies)
                    if item.get('name') == name and (session_id is None or source == session_id)]
         if not matches:
             raise ValueError('No matching exported artifact from a known direct child; '
@@ -221,7 +222,7 @@ class ChildResults:
             raise ValueError('Artifact name is ambiguous; select its source using session_id.')
         source, artifact = matches[0]
         validate_artifacts([artifact])
-        if text_only and 'encoding' in artifact:
+        if text_only and 'encoding' in artifact and source not in self.dependency_artifacts:
             raise ValueError('The artifact reader supports exported text artifacts only.')
         return source, deepcopy(artifact)
 
@@ -286,13 +287,16 @@ class ChildResults:
         return (f"Restore artifacts/{name} from child {receipt['session_id']} "
                 f"using {method}. Expected SHA-256 {receipt['sha256']}.")
 
-    def artifact_catalog(self):
-        """Text manifests available to the model-facing artifact reader."""
+    def artifact_catalog(self, *, include_dependencies=False):
+        """Only explicit dependencies also allow paged base64 reads."""
         return [{'session_id': source, 'name': item['name'], 'sha256': item.get('sha256')}
-                for source, item in self._exports()
-                if isinstance(item.get('name'), str) and 'encoding' not in item]
+                for source, item in self._exports(include_dependencies)
+                if isinstance(item.get('name'), str) and ('encoding' not in item or source in self.dependency_artifacts)]
 
-    def _exports(self):
+    def _exports(self, include_dependencies=False):
+        if include_dependencies:
+            for source, items in self.dependency_artifacts.items():
+                yield from ((source, item) for item in items)
         for source, child in self._reports():
             if not source:
                 continue

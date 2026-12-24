@@ -307,7 +307,15 @@ known; repeating these calls does not create a structural task blocker.
 Requests for a different project remain rejected. Worker events report
 `memory_recalled`, `memory_saved`, `memory_skipped`, `memory_recall_failed` and
 `memory_capture_failed`. Recall events and Cognee session tool traces distinguish
-`useful`, `empty`, and `warming_up` outcomes and include the useful chunk count.
+`retrieved`, `empty`, and `warming_up` outcomes. Older events used `useful`
+for retrieval alone. Sessions and Agent Memory Quality also show whether a
+unique project path from an included passage matched a successful `read_file`
+or a fresh `run_checks` argument. Previously visible paths, flagged records and
+ambiguous matches get no credit. Missing matches mean unknown influence.
+These observations do not change recall ranking, retention or permissions.
+For paired synthetic trials, `evals.memory_quality.evaluate` reports how often
+adding context helped, hurt or left correctness unchanged. Without answer
+trials the paired effect is unavailable.
 Warming-up notices are not injected as project knowledge. Capture skipped for lack
 of remaining time emits `memory_skipped` with `insufficient_time`.
 A successful task answer alone does not prove indexing

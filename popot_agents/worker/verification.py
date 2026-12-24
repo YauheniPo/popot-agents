@@ -349,7 +349,7 @@ def _requirement_matches(latest, requirement):
             and latest.get('minimumCoverage', -1) >= requirement[1])
 
 
-def readiness_observation(receipts, target, head, requirement, *, issues=False):
+def readiness_observation(receipts, target, head, requirement, *, issues=False):  # NOSONAR (S3776)
     if not isinstance(target, dict):
         return None
     scoped = _readiness_receipts(receipts, target)
@@ -363,8 +363,32 @@ def readiness_observation(receipts, target, head, requirement, *, issues=False):
         return None
     if head and latest.get('revision') != head:
         return None
+    for r in receipts:
+        if (r.get('source') == 'tool_result' and r.get('revisionSource') == 'pr_head'
+                and r.get('repository') == target['repository'] and r.get('pullRequest') == target['pullRequest']
+                and (_moment(r.get('observedAt')) or checked_at) >= checked_at
+                and (r.get('revision') != latest.get('revision') or
+                     r.get('baseRevision') and r['baseRevision'] != latest.get('baseRevision'))):
+            return None
     if issues and latest.get('issuesChecked') is not True:
         return None
     if requirement and not _requirement_matches(latest, requirement):
         return None
     return latest
+
+
+def reusable_assessment(session, revision):
+    """Share recent evidence only for an explicitly pinned assignment in this run."""
+    if not revision or not session.run_id or not session.requirements:
+        return None
+    receipts = [*session.tool_evidence, *session.child_results.observations()]
+    item = session.scoped_assessment(receipts, revision)
+    if (not item or item.get('runId') != session.run_id or item.get('status') != 'passed'
+            or item.get('revisionSource') != 'pr_assessment' or not item.get('baseRevision')
+            or item.get('coverageScope') != session.requirements['coverage_scope']
+            or item.get('minimumCoverage') != session.requirements['minimum_coverage']):
+        return None
+    age = (datetime.now(timezone.utc) - _moment(item['observedAt'])).total_seconds()
+    if 0 <= age <= 60:
+        return item
+    return None

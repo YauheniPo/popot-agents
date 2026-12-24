@@ -119,6 +119,59 @@ class AsyncServiceTests(unittest.TestCase):
     send=delegation.DelegationTests.send
     wait_task=delegation.DelegationTests.wait_task
 
+    def test_dependency_export_rejects_wrong_revision_and_corrupt_content(self):
+        source = 'a' * 16
+        job = Mock(config={'_ax_delegation': {'revision': 'b' * 40}}, dependency_artifacts={})
+        report = {'sessionId': source, 'outcome': {'revision': 'c' * 40}}
+        exports = [[{'name': 'report.txt', 'content': 'changed', 'sha256': '0' * 64}]]
+        self.service._dependency_exports(job, [report], exports)
+        self.assertIn('artifacts_unavailable', report)
+        self.assertFalse(job.dependency_artifacts)
+        report = {'sessionId': source, 'outcome': {'revision': 'b' * 40}}
+        with self.assertRaises(ValueError):
+            self.service._dependency_exports(job, [report], exports)
+        self.assertFalse(job.dependency_artifacts)
+
+    def test_dependency_can_read_verified_export_without_inheriting_child_or_prompt_bytes(self):
+        import hashlib
+        import base64
+        text = 'report contents only on demand'
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        context = {}
+
+        def callback(chat, task):
+            if task == 'consume':
+                context.update(self.service.turn_context(chat.session_id))
+            return {'answer': 'done', 'outcome': {'status': 'completed', 'evidence': ['verified'],
+                'artifacts': [{'name': 'report.txt', 'content': text, 'sha256': digest},
+                              {'name':'screen.png', 'content':base64.b64encode(b'\x89PNG').decode(),
+                               'sha256':hashlib.sha256(b'\x89PNG').hexdigest(), 'encoding':'base64'}]}}
+
+        self.runner.callback = callback
+        with self.service.workflow(self.parent, time.monotonic()+8, max_turns=4, metadata={'run_id':'a'*32}), \
+                self.service.turn(self.parent, 8):
+            source = self.send(task='produce')['id']
+            self.wait_task(source)
+            task = self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': {
+                'messageId':'consume', 'role':'ROLE_USER', 'parts':[{'text':'consume'}],
+                'metadata':{'depends_on':[source]}}})['task']
+            self.wait_task(task['id'])
+        helper = reliability.AgentReliabilityTests()
+        _, state, bodies = helper.run_sequence([
+            call('read_child_artifact', {'name': 'report.txt', 'session_id': source}),
+            call('read_child_artifact', {'name': 'screen.png', 'session_id':source}, 'image'),
+            call('read_child_artifact', {'name': 'report.txt', 'session_id':'b'*16}, 'other'),
+            helper.result()], role={'tools': ['read_tool_output']}, run_context=context)
+        self.assertNotIn(text, str(bodies[0]))
+        self.assertIn(digest, str(bodies[0]))
+        result = json.loads(next(m['content'] for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'call'))
+        self.assertEqual((result['content'], result['sourceSessionId']), (text, source))
+        outputs = {m['tool_call_id']:json.loads(m['content']) for m in bodies[-1]['messages'] if m['role']=='tool'}
+        self.assertEqual(outputs['image']['encoding'], 'base64')
+        self.assertEqual(base64.b64decode(outputs['image']['content']), b'\x89PNG')
+        self.assertTrue(outputs['other']['isError'])
+        self.assertNotIn(source, state.get('completed_delegations', {}))
+
     def test_dependency_prevents_start_until_its_result_and_failure_blocks_without_a_worker(self):
         entered,release=threading.Event(),threading.Event()
         self.addCleanup(release.set)
@@ -202,7 +255,6 @@ class AsyncServiceTests(unittest.TestCase):
     def test_pool_saturation_keeps_a_nested_path_available_and_cancellation_releases_every_lease(self):
         from ax_local.api.worker_queue import WorkerQueue
         from ax_local.tests.test_worker_queue import wait_for
-        from ax_local.api.delegation import A2AError
         self.policy['max_depth']=3
         self.policy['max_calls_per_turn']=8
         self.roles['tech_lead']['allowed_roles']=['backend_engineer','qa_engineer']

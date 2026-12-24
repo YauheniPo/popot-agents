@@ -7,7 +7,6 @@ import math
 import uuid
 import os
 import re
-import sys
 import time
 
 from popot_agents.prompts import render_prompt
@@ -164,6 +163,61 @@ def pack_recall(result):  # NOSONAR (S3776)
     return chunks, results, warming_up
 
 
+def _word_character(char):
+    return char.isalnum() or char == '_'
+
+
+def _path_character(char):
+    return _word_character(char) or char in '.-/'
+
+
+def _valid_project_path(candidate):
+    parts = candidate.split('/')
+    if len(parts) < 2 or not all(parts):
+        return False
+    return bool(parts[-1].rsplit('.', 1)[0])
+
+
+def _path_end(text, start):
+    end = start + 1
+    while end < len(text) and _path_character(text[end]):
+        end += 1
+    return end
+
+
+def _candidate_end(text, start, end):
+    dot = end - 1
+    while dot > start:
+        if text[dot] == '.' and dot + 1 < end and _word_character(text[dot + 1]):
+            candidate_end = dot + 2
+            while candidate_end < end and _word_character(text[candidate_end]):
+                candidate_end += 1
+            return candidate_end
+        dot -= 1
+    return None
+
+
+def _project_paths(text):
+    start = 0
+    while start < len(text):
+        if not _path_character(text[start]):
+            start += 1
+            continue
+        end = _path_end(text, start)
+        candidate_end = _candidate_end(text, start, end)
+        if candidate_end is not None:
+            candidate = text[start:candidate_end]
+            if _valid_project_path(candidate):
+                yield candidate
+        start = end
+
+
+def _canonical_path(path):
+    while path.startswith('./'):
+        path = path[2:]
+    return path
+
+
 class TurnMemory:
     def __init__(self, role: dict, messages: list[dict], *, client=None, session_request_limit=float('inf')):
         env = safe_tool_env()
@@ -187,6 +241,9 @@ class TurnMemory:
         self.cost_reported = False
         self.saved_count = 0
         self.recall_context = ''
+        self.recalled_paths = {}
+        self.checkout_directory = None
+        self.memory_calls = set()
         self.progress = {'read': 'pending', 'write': 'pending', 'chunks': 0, 'notes': []}
         self.session_started = False
         self.scope_changed = False
@@ -228,7 +285,7 @@ class TurnMemory:
         except (RuntimeError, OSError, ValueError) as exc:
             trace('memory_progress_failed', error_type=type(exc).__name__)
 
-    def record_request(self, request_id, messages, result, failure, elapsed):
+    def record_request(self, request_id, messages, result, failure, elapsed):  # NOSONAR (S3776)
         inspection = self.progress.get('inspection')
         if not inspection or not request_id:
             return
@@ -236,6 +293,16 @@ class TurnMemory:
             m.get('role') == 'user' and m.get('content') == self.recall_context for m in messages))
         choices = (result or {}).get('choices') or []
         message = choices[0].get('message') or {} if choices else {}
+        self.memory_calls.clear()
+        if included and not failure:
+            self.memory_calls.update(call['id'] for call in message.get('tool_calls') or []
+                                     if isinstance(call, dict) and isinstance(call.get('id'), str))
+        if self.memory_calls and self.recalled_paths:
+            for item in messages:
+                content = item.get('content')
+                if isinstance(content, str) and content != self.recall_context:
+                    for path in _project_paths(content):
+                        self.recalled_paths.pop(_canonical_path(path), None)
         output = message.get('content')
         names = [scrub(str(call['function'].get('name', '')))[:128]
                  for call in (message.get('tool_calls') or [])[:16] if isinstance(call, dict)
@@ -266,11 +333,15 @@ class TurnMemory:
             self.cost_usd += cost
             self.cost_reported = True
 
-    def finish_session(self, success):
+    def finish_session(self, success):  # NOSONAR (S3776)
         if not self.session_started:
             return
         try:
-            if self.progress.get('inspection', {}).get('attempts', 0) > 1:
+            info = self.progress.get('inspection', {})
+            matched = sum(bool(r.get('action_match')) for r in info.get('results', []))
+            if info.get('with_memory'):
+                trace('memory_action_matches', matched=matched, selected=self.progress['chunks'])
+            if info.get('attempts', 0) > 1 or matched:
                 self.memory_progress()
             outcome = self.outcome or {}
             errors = [] if self.scope_changed else [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
@@ -302,7 +373,7 @@ class TurnMemory:
         self.tools.append({'name': 'memory.capture', 'status': 'error', 'output_chars': 0,
                            'error_type': type(exc).__name__, 'phase': phase})
 
-    def context(self, seconds: float) -> str:
+    def context(self, seconds: float) -> str:  # NOSONAR (S3776)
         if not self.enabled or seconds < MEMORY["timeouts"]["memory_recall_min_seconds"]:
             return ''
         try:
@@ -323,10 +394,23 @@ class TurnMemory:
             inspection['elapsed_ms'] = round((time.monotonic() - started) * 1000)
             chunks, results, warming_up = pack_recall(result)
             inspection['results'] = results
+            self.recalled_paths.clear()
+            selected = (r for r in results if r['decision'] == 'selected')
+            for entry, chunk in zip(selected, chunks, strict=True):
+                text = chunk['text'] if isinstance(chunk, dict) else chunk
+                for path in set(_project_paths(text)):
+                    path = _canonical_path(path)
+                    # Ambiguous and flagged references cannot identify a reliable source.
+                    self.recalled_paths[path] = None if entry['warnings'] or path in self.recalled_paths else entry
             if chunks:
                 self.recall_context = render_prompt('memory/context') + '\n' + json.dumps(chunks, ensure_ascii=False)
                 inspection['context_chars'] = len(self.recall_context)
-            outcome = 'useful' if chunks else 'warming_up' if warming_up else 'empty'
+            if chunks:
+                outcome = 'retrieved'
+            elif warming_up:
+                outcome = 'warming_up'
+            else:
+                outcome = 'empty'
             self.tools.append({'name': 'cognee.recall', 'status': 'success',
                                'output_chars': len(json.dumps(result)),
                                'recall_outcome': outcome, 'chunks': len(chunks)})
@@ -348,11 +432,33 @@ class TurnMemory:
                   error=scrub(str(exc))[:500])
         return ''
 
+    def _match_action(self, call_id, name, arguments, failed, report):
+        if call_id not in self.memory_calls:
+            return
+        self.memory_calls.discard(call_id)
+        if failed or name not in {'read_file', 'run_checks'} or not isinstance(arguments, dict):
+            return
+        if name == 'run_checks' and (not isinstance(report, dict) or report.get('exit_code') != 0
+                                     or report.get('reused') or report.get('executed') is False):
+            return
+        paths = arguments.get('command') if name == 'run_checks' else [arguments.get('path')]
+        for path in paths if isinstance(paths, list) else ():
+            if isinstance(path, str) and (entry := self.recalled_paths.get(self._action_path(path))):
+                entry.setdefault('action_match', name)
+
+    def _action_path(self, path):
+        path = _canonical_path(path)
+        checkout = _canonical_path(self.checkout_directory or '').rstrip('/')
+        if checkout and path.startswith(checkout + '/'):
+            return path[len(checkout) + 1:]
+        return path
+
     def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:  # NOSONAR (S3776)
         if not self.enabled:
             return
         is_error = False
         error_code = None
+        parsed = None
         try:
             parsed = json.loads(output)
             is_error = bool(parsed.get('isError'))
@@ -362,6 +468,7 @@ class TurnMemory:
                 error_code = 'check_failed'
         except (ValueError, AttributeError, TypeError):
             pass
+        self._match_action(call_id, name, arguments, is_error, parsed)
         if name == 'bash' and (failed := re.match(r'exit_code=(-?[1-9]\d{0,3})(?:\n|$)', output)):
             is_error = True
             error_code = 'exit_code_' + failed[1].replace('-', 'signal_')
