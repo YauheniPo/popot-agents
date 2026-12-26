@@ -19,7 +19,7 @@ from popot_agents.worker.turn_memory import pack_recall
 
 ROOT = Path(__file__).resolve().parents[1]
 WEEKLY_DIR = Path.home() / '.local/state/popot-agents/memory-ab'
-MODEL = 'deepseek-v4.1-flash:1017'
+MODEL = 'deepseek-v4.1-flash:1214'
 CASES = (
     ('What is the Nimbus orchid sensor calibration code?',
      'The Nimbus orchid sensor calibration code is IVORY-4827.', 'IVORY-4827'),

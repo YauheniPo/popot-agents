@@ -86,7 +86,8 @@ def test_read_workspace_keeps_missing_file_when_fallback_fails():
     executor = object.__new__(tool_calls.ToolBatch)
     executor.reads = None
     executor.session = SimpleNamespace(allowed=[], tool_seconds=lambda: 10,
-                                       checkout={'directory': 'repo'})
+                                       checkout={'directory': 'repo'},
+                                       memory=SimpleNamespace(correction_attempts=0, corrections=0))
     call = SimpleNamespace(call_id='c1', name='read_file', arguments={'path': 'src/a.py'})
     missing = tools.MissingWorkspaceFile('missing')
     with patch.object(tool_calls.tools, 'execute_tool',
@@ -94,6 +95,8 @@ def test_read_workspace_keeps_missing_file_when_fallback_fails():
         with pytest.raises(tools.MissingWorkspaceFile) as exc:
             executor.read_workspace(call)
     assert exc.value is missing
+    assert executor.session.memory.correction_attempts == 1
+    assert executor.session.memory.corrections == 0
 
 
 def _file_worker_exit_code(tmp_path, action):

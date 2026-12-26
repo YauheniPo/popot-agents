@@ -54,6 +54,7 @@
         "AUTO_FEEDBACK": "true",
         "IMPROVE_AUTO_ENABLED": "true",
         "IMPROVE_REVIEW_CONFLICTS": "true",
+        "AX_MEMORY_REVIEW_CALLS": "4",
         "IMPROVE_STAGES_DISABLED": "persist_agent_traces,update_user_preferences",
         "IMPROVE_DISTILL_MAX_BATCHES_PER_RUN": "1",
         "LLM_PROVIDER": "openai",

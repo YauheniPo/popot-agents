@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import time
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request
@@ -28,6 +29,7 @@ from cognee.modules.users.methods import get_authenticated_user, get_default_use
 from cognee.modules.users.models import User
 
 from popot_agents.prompts import render_prompt
+from popot_agents.progress import redact_text
 
 from health import HELD, HealthStore
 from retrieval import MultilingualRanker, context_factor, graph_sources, retrieve
@@ -61,7 +63,8 @@ def source_settings():
     env = json.loads(CONFIG_PATH.read_text())['services']['cognee']['environment']
     sources = {'memory/config.json': {k: env[k] for k in (
         'IMPROVE_AUTO_ENABLED', 'IMPROVE_REVIEW_CONFLICTS', 'AUTO_FEEDBACK',
-        'TELEMETRY_DISABLED', 'EMBEDDING_PROVIDER', 'GRAPH_EXTRACTOR')}}
+        'TELEMETRY_DISABLED', 'EMBEDDING_PROVIDER', 'GRAPH_EXTRACTOR', 'EMBEDDING_MODEL',
+        'AX_MULTILINGUAL_MODEL', 'CACHE_BACKEND', 'IMPROVE_DISTILL_MAX_BATCHES_PER_RUN') if k in env}}
     ci = Path('/app/project-workflows/ci.yml')
     if ci.is_file():
         versions = re.findall(r"""(?m)^[ \t]*python-version:[ \t]*['"]?([0-9.]+)['"]?[ \t]*$""", ci.read_text())
@@ -91,6 +94,36 @@ def document(row, project):
     return {'id': str(row.id), 'text': text, 'record': record, 'attributable': attributable}
 
 
+def archived_lesson(row):
+    """Only read small, hash-matched text files from the local Cognee data volume."""
+    meta = row.external_metadata or {}
+    nodes = meta.get('node_set') if isinstance(meta, dict) else None
+    if not isinstance(nodes, list) or 'session_learnings' not in nodes:
+        return None
+    location = urlsplit(row.raw_data_location)
+    if location.scheme != 'file' or location.netloc:
+        return None
+    path = Path(unquote(location.path)).resolve()
+    if not path.is_relative_to(Path(os.environ['DATA_ROOT_DIRECTORY']).resolve()):
+        return None
+    try:
+        with path.open('rb') as source:
+            data = source.read(8501)
+        if len(data) > 8500 or hashlib.md5(data, usedforsecurity=False).hexdigest() != row.content_hash:
+            return None
+        return {'raw': data.decode(), 'metadata': meta}
+    except (OSError, UnicodeError):
+        return None
+
+
+async def load_lessons(rows, docs):
+    for row, doc in zip(rows, docs, strict=True):
+        if not doc['attributable']:
+            lesson = await asyncio.to_thread(archived_lesson, row)
+            if lesson:
+                doc['lesson'] = lesson
+
+
 async def scan_dataset(user, dataset, *, sources=None, batches=None):  # NOSONAR (S3776)
     async with scan_lock:
         rows = await get_dataset_data(dataset.id)
@@ -110,13 +143,24 @@ async def scan_dataset(user, dataset, *, sources=None, batches=None):  # NOSONAR
                         continue
                     for source in fact.sources:
                         conflicts[str(source.get('data_id'))] = conflict.attribute[:100]
-        sources = source_settings() if dataset.name in store.local_projects else {}
+        settings = source_settings() if dataset.name in store.local_projects else {}
         owner, key = str(user.id), str(dataset.id)
-        report = store.scan(owner, key, dataset.name, docs, conflicts, sources)
+        report = store.scan(owner, key, dataset.name, docs, conflicts, settings)
         if batches is not None:
-            batch = store.curate(owner, key, docs)
+            await load_lessons(rows, docs)
+            batch = store.curate(owner, key, docs, pool=True)
+            report['jobs'] = store.enqueue(owner, key, dataset.name, docs, int(time.time()))
+            report['source_dataset'] = dataset
+            if report['jobs']:
+                report['comparison'] = store.comparison(owner, key, dataset.name, docs)
             if batch:
                 batches[key] = batch
+        elif sources is None and report.get('items'):
+            await load_lessons(rows, docs)
+            previews = {d['id']: d['lesson']['raw'] for d in docs if d.get('lesson')}
+            for item in report['items']:
+                if item['id'] in previews:
+                    item['text'] = redact_text(previews[item['id']])
         return report
 
 
@@ -177,7 +221,7 @@ async def inventory_loop():
 
 
 def limit_vendor_review():
-    # In 1.6.12 the reviewer can split a failed batch and retry each half.
+    # Cognee can split a failed batch and retry each half.
     # Limit at its single prompt boundary so even a split consumes the same quota.
     reviewer = import_module('cognee.tasks.memify.review_conflicts.review_entities')
     ask = reviewer._ask_llm
@@ -201,17 +245,183 @@ class Curation(BaseModel):
     pairs: list[CoveragePair]
 
 
-async def review_memory(owner, dataset, batch):
+class CleanupDecision(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str
+    action: Literal['delete', 'restore', 'update', 'ask']
+    reason: str = Field(min_length=1, max_length=240)
+    keep: list[int] = Field(strict=True)
+
+
+class CleanupReview(BaseModel):
+    decisions: list[CleanupDecision]
+
+
+def reserve_memory():
+    limit = int(os.getenv('AX_MEMORY_REVIEW_CALLS', '4'))
+    return store.reserve_memory_call(int(time.time()), min(4, limit))
+
+
+async def semantic_batch(pool):
+    try:
+        pairs = await asyncio.to_thread(ranker.similar_pairs, pool) if os.getenv('AX_MULTILINGUAL_MODEL') else {}
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning('Memory neighbours unavailable (%s)', type(exc).__name__)
+        pairs = {}
+    keys = list(dict.fromkeys([*list(pool)[:12], *pairs.values(), *pool]))[:24]
+    batch = {key: pool[key] for key in keys}
+    for key, other in pairs.items():
+        batch[key]['similar_to'] = other
+    return batch
+
+
+def backup_document(job, dataset, doc):
+    from reindex import memory_document, save_archive
+
+    lesson = doc.get('lesson')
+    record = doc['record'] if not lesson else {'project': dataset.name, 'note': lesson['raw'].strip(),
+                                                'source': 'session_learnings'}
+    data = json.dumps(record, ensure_ascii=False)
+    text, _ = memory_document(data, dataset.name)
+    if text != (lesson['raw'].strip() if lesson else doc['text']) or len(data.encode()) > 100000:
+        raise ValueError('Record cannot be restored')
+    path = storage / 'memory-backups' / f"{job['revision']}-{job['digest']}.json"
+    archive = {'version': 1, 'datasets': [{'id': str(dataset.id), 'name': dataset.name,
+               'documents': [{'row': {'id': doc['id']}, 'text': data, 'deleted': True}]}]}
+    if lesson:
+        archive['original_lesson'] = lesson
+    if not path.exists():
+        save_archive(path, archive)
+    if json.loads(path.read_text()) != archive:
+        raise ValueError('Memory backup verification failed')
+    return path.name
+
+
+async def purge(user, dataset, job):
+    from cognee import datasets
+
+    owner, key = str(user.id), str(dataset.id)
+    async with scan_lock:
+        rows = await get_dataset_data(dataset.id)
+        row = next((r for r in rows if str(r.id) == job['doc']['id']), None)
+        if row is None:
+            return
+        doc = document(row, dataset.name)
+        if job['doc'].get('lesson'):
+            await load_lessons([row], [doc])
+        if not store.authorized(owner, key, job, doc):
+            return
+        backup = await asyncio.to_thread(backup_document, job, dataset, doc)
+        receipt = await datasets.delete_data(dataset.id, row.id, user)
+        if (receipt.get('status') != 'success' or receipt.get('data_remaining') is not False
+                or str(receipt.get('data_id')) != doc['id'] or str(receipt.get('dataset_id')) != key):
+            raise RuntimeError('No verified deletion receipt')
+        store.purged(job['revision'], backup)
+
+
+def candidate_input(job):
+    doc = job['doc']
+    record = doc['record']
+    notes = ([{'kind': 'lesson', 'text': doc['lesson']['raw']}] if doc.get('lesson')
+             else record['memories'])
+    return {'final': job['state'] == 'waiting', 'cause': redact_text(job['cause']),
+            'previous_reason': redact_text(job['reason']),
+            'date': str(record.get('recorded_at', ''))[:40], 'archived': job['archived'],
+            'notes': [{'kind': m['kind'], 'text': redact_text(m['text'])} for m in notes]}
+
+
+async def comparison_input(batch, active):
+    candidates = {key: candidate_input(job) for key, job in batch.items()}
+    texts = [' '.join(m['text'] for m in item['notes']) for item in candidates.values()]
+    if active:
+        indices = await asyncio.to_thread(ranker.neighbours, texts, [d['text'] for d in active])
+        for item, neighbours in zip(candidates.values(), indices, strict=True):
+            item['current'] = [dict(active[i], text=redact_text(active[i]['text'])) for i in neighbours]
+    return candidates
+
+
+async def review_candidates(user, dataset, jobs, active):
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
 
-    if not store.reserve_review(int(time.time())):
+    if not reserve_memory():
         stats['deferred'] += 1
-        return
+        return False
+    batch = {job['doc']['id']: job for job in jobs}
+    candidates = await comparison_input(batch, active)
     stats['prompts'] += 1
     async with asyncio.timeout(90):
         response = await LLMGateway.acreate_structured_output(
-            text_input=json.dumps({key: {k: item[k] for k in ('text', 'date', 'scope')}
-                                   for key, item in batch.items()}, ensure_ascii=False),
+            text_input=json.dumps(candidates, ensure_ascii=False),
+            system_prompt=render_prompt('memory/cleanup'), response_model=CleanupReview)
+    decisions = CleanupReview.model_validate(response, strict=True).decisions
+    if len(decisions) != len(batch) or {d.id for d in decisions} != batch.keys():
+        raise ValueError('Unexpected review IDs')
+    if any(d.keep and d.action != 'update' for d in decisions):
+        raise ValueError('Unexpected note selection')
+    if any(d.action == 'ask' and candidates[d.id]['final'] for d in decisions):
+        raise ValueError('Expected a final review decision')
+    for decision in decisions:
+        job = batch[decision.id]
+        accepted = store.resolve(str(user.id), str(dataset.id), job, decision.action,
+                                 redact_text(decision.reason), decision.keep, int(time.time()))
+        if accepted and decision.action == 'delete' and store.authorized(
+                str(user.id), str(dataset.id), job, job['doc']):
+            await purge(user, dataset, job)
+    return True
+
+
+async def review_due(user, due, reports):
+    def priority(pair):
+        job = pair[1]
+        return (0, job['deadline']) if job['state'] == 'waiting' else (1, job['queued'])
+
+    due.sort(key=priority)
+    while due:
+        dataset, first = due[0]
+        active = next(r.get('comparison', []) for r in reports if r.get('source_dataset') == dataset)
+        expired = first['state'] == 'waiting'
+        jobs = [job for ds, job in due if ds.id == dataset.id and job['state'] == first['state']][:14]
+        if not await review_candidates(user, dataset, jobs, active) or not expired:
+            return
+        reviewed = {job['revision'] for job in jobs}
+        due = [(ds, job) for ds, job in due if job['state'] == 'waiting' and job['revision'] not in reviewed]
+
+
+async def maintain_memory(user, reports, batches, now):
+    due = []
+    for report in reports:
+        jobs = report.get('jobs', [])
+        for job in jobs:
+            if job['state'] == 'approved':
+                try:
+                    await purge(user, report['source_dataset'], job)
+                except Exception as exc:
+                    stats['errors'] += 1
+                    logger.warning('Memory deletion deferred (%s)', type(exc).__name__)
+            elif job['state'] == 'pending' or (job['deadline'] and job['deadline'] <= now):
+                due.append((report['source_dataset'], job))
+    if not os.getenv('LLM_API_KEY') or os.getenv('IMPROVE_REVIEW_CONFLICTS') != 'true':
+        return
+    if due:
+        await review_due(user, due, reports)
+    elif batches:
+        key, pool = next(iter(batches.items()))
+        await review_memory(str(user.id), key, pool)
+
+
+async def review_memory(owner, dataset, batch):
+    from cognee.infrastructure.llm.LLMGateway import LLMGateway
+
+    if not reserve_memory():
+        stats['deferred'] += 1
+        return
+    batch = await semantic_batch(batch)
+    payload = {key: {k: item[k] for k in ('date', 'scope', 'similar_to') if k in item}
+               | {'text': redact_text(item['text'])} for key, item in batch.items()}
+    stats['prompts'] += 1
+    async with asyncio.timeout(90):
+        response = await LLMGateway.acreate_structured_output(
+            text_input=json.dumps(payload, ensure_ascii=False),
             system_prompt=render_prompt('memory/curation'),
             response_model=Curation)
     pairs = [(p.redundant, p.retained) for p in Curation.model_validate(response).pairs]
@@ -231,6 +441,12 @@ async def scheduled_scan():  # NOSONAR (S3776)
     reports = await scan_all(user, batches=batches if enabled else None)
     last_scan = int(time.time())
     stats['scans'] += 1
+    if enabled and (batches or any(r.get('jobs') for r in reports)):
+        try:
+            await maintain_memory(user, reports, batches, last_scan)
+        except Exception as exc:
+            stats['errors'] += 1
+            logger.warning('Memory cleanup deferred (%s)', type(exc).__name__)
     queue = []
     disputes = []
     for report in reports:
@@ -241,14 +457,11 @@ async def scheduled_scan():  # NOSONAR (S3776)
         version = store.pending(owner_id, key, disputed)
         if version:
             (disputes if disputed else queue).append((key, version))
-    if (not (disputes or queue or batches) or not os.getenv('LLM_API_KEY') or not enabled
+    if (not (disputes or queue) or not os.getenv('LLM_API_KEY') or not enabled
             or os.getenv('IMPROVE_REVIEW_CONFLICTS') != 'true'):
         return
     if not store.budget_available(last_scan):
         stats['deferred'] += 1
-        return
-    if batches and not disputes:
-        await review_memory(owner_id, *next(iter(batches.items())))
         return
     key, version = (disputes or queue)[0]
     status = 'failed'
@@ -328,7 +541,7 @@ class Decision(BaseModel):
     dataset: UUID
     document: UUID
     revision: int = Field(gt=0)
-    action: Literal['verify','archive','hold','undo']
+    action: Literal['verify','archive','hold','undo','keep','approve_delete']
 
 
 def install(app):  # NOSONAR (S3776)
@@ -425,8 +638,12 @@ def install(app):  # NOSONAR (S3776)
         projects = await scan_all(user)
         for report in projects:
             report['review'] = store.review(str(user.id), report['dataset'])
+            jobs = store.queue_status(str(user.id), report['dataset'])
             for item in report['items']:
+                if item['id'] in jobs:
+                    item['cleanup'] = jobs[item['id']]
                 item['history'] = store.history(str(user.id), report['dataset'], item['id'])
+            report['items'].sort(key=lambda i: jobs.get(i['id'], {}).get('deadline') or float('inf'))
         return JSONResponse({'projects': projects, 'checked': int(time.time()), 'scheduled': last_scan},
                             headers={'Cache-Control': 'no-store'})
 

@@ -1,6 +1,8 @@
 """Rank only attributable, policy-filtered sources. Never pass a vendor prompt to AX."""
 import asyncio
 import hashlib
+import heapq
+import json
 import logging
 import os
 import re
@@ -87,6 +89,48 @@ class MultilingualRanker:
         finally:
             self.lock.release()
 
+    def similar_pairs(self, pool):
+        """Find same-scope neighbours locally. Only the reviewer can archive a pair."""
+        if self.model is None or not self.lock.acquire(blocking=False):
+            return {}
+        try:
+            keys = list(pool)
+            targets = {}
+            best = {}
+            for start in range(0, len(keys), 128):
+                group = keys[start:start + 128]
+                vectors = dict(zip(group, self.model.embed([pool[k]['text'] for k in group], batch_size=8),
+                                   strict=True))
+                if not targets:
+                    targets = {k: vectors[k] for k in keys[:12]}
+                for key, vector in targets.items():
+                    scores = ((float(vector @ vec), other) for other, vec in vectors.items()
+                              if other != key and pool[key]['scope'] == pool[other]['scope'])
+                    best[key] = max(best.get(key, (0, '')), max(scores, default=(0, '')))
+            return {key: other for key, (score, other) in best.items() if score >= .88}
+        finally:
+            self.lock.release()
+
+    def neighbours(self, candidates, current):
+        """Compare incoming and archived candidates against the same current knowledge."""
+        if self.model is not None and self.lock.acquire(blocking=False):
+            try:
+                targets = list(self.model.embed(candidates, batch_size=8))
+                best = [[] for _ in targets]
+                for start in range(0, len(current), 128):
+                    refs = list(self.model.embed(current[start:start + 128], batch_size=8))
+                    for scores, target in zip(best, targets, strict=True):
+                        scores.extend((float(target @ ref), -i) for i, ref in enumerate(refs, start))
+                        scores[:] = heapq.nlargest(2, scores)
+                return [[-index for _, index in scores] for scores in best]
+            except (RuntimeError, ValueError, OSError) as exc:
+                logging.getLogger(__name__).warning('Local comparison unavailable (%s)', type(exc).__name__)
+            finally:
+                self.lock.release()
+        words = [set(text.casefold().split()) for text in current]
+        return [sorted(range(len(words)), key=lambda i: len(query & words[i]), reverse=True)[:2]
+                for query in (set(text.casefold().split()) for text in candidates)]
+
 
 def _time_window(query, now):
     dates = re.findall(r'\b\d{4}-\d{2}-\d{2}\b', query)
@@ -121,6 +165,70 @@ def context_factor(record, role, query, now):
             day = stamp.astimezone(timezone.utc).date().isoformat()
             factor *= 1.6 if window[0] <= day <= window[1] else 0.6
     return factor
+
+
+def _statements(hit, sources):
+    """Only combine whole, attributable records. Never expand a filtered passage."""
+    doc = (hit.get('raw') or {}).get('document_id')
+    source = sources.get(doc)
+    if not source or source['text'] != hit['text']:
+        return None
+    record = source['raw']['external_metadata']['popot_memory']['record']
+    notes = record.get('memories')
+    if (not record.get('project') or not record.get('references') or not isinstance(notes, list)
+            or not all(isinstance(n, dict) and n.get('kind') in ('fact', 'rule', 'fix', 'failure')
+                       and isinstance(n.get('text'), str) for n in notes)):
+        return None
+    lines = [n['kind'].capitalize() + ': ' + n['text'].strip() for n in notes]
+    if '\n\n'.join(lines) != hit['text']:
+        return None
+    return record, lines
+
+
+def _combine(left, right, parts):
+    a, first = parts[0]
+    b, second = parts[1]
+    if (a['project'] != b['project'] or a['references'] != b['references']
+            or a.get('source_blobs') != b.get('source_blobs') or not set(first).intersection(second)):
+        return None
+    merged = dict(zip(first + second, a['memories'] + b['memories'], strict=True))
+    lines = list(merged)
+    sources = [{'document': hit['raw']['document_id'], 'date': record.get('recorded_at'),
+                'statements': [lines.index(line) for line in statements]}
+               for hit, (record, statements) in zip((left, right), parts, strict=True)]
+    record = {'project': a['project'], 'references': a['references'], 'sources': sources,
+              'memories': list(merged.values()), 'source_blobs': a.get('source_blobs')}
+    text = '\n\n'.join(lines)
+    if len(text) + len(json.dumps(record, ensure_ascii=False)) > 3500:
+        return None
+    return {'text': text, 'retrieval': left.get('retrieval'),
+            'raw': {'external_metadata': {'popot_memory': {'record': record}}}}
+
+
+def _selected(ranked, limit, reference):
+    if not reference or len(ranked) < 2:
+        return ranked[:limit]
+    sources = {s['raw']['document_id']: s for s in reference[1]
+               if isinstance(s, dict) and isinstance(s.get('raw'), dict) and s['raw'].get('document_id')}
+    selected, parts = [], {}
+    for hit in ranked:
+        current = _statements(hit, sources)
+        if current:
+            for index, previous in parts.items():
+                merged = _combine(selected[index], hit, (previous, current))
+                if merged:
+                    selected[index] = merged
+                    del parts[index]
+                    break
+            else:
+                if len(selected) < limit:
+                    parts[len(selected)] = current
+                    selected.append(hit)
+        elif len(selected) < limit:
+            selected.append(hit)
+        if len(selected) == limit and not parts:
+            break
+    return selected
 
 
 def _distinct(hits):
@@ -227,7 +335,8 @@ async def retrieve(mode, limit, chunks, graph, filter_hits, *, seconds=10, obser
         if text in scores:
             scores[text] *= 2
     ranked = sorted(scores, key=scores.get, reverse=True)
-    selected = [candidates[key] for key in ranked[:limit]]
+    ordered = [candidates[key] for key in ranked]
+    selected = _selected(ordered, limit, reference if mode == 'HYBRID' else None)
     if not selected and warming:
         selected.append(warming)
     if not selected and fallback and fallback.endswith('_empty'):

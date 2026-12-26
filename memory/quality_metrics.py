@@ -14,7 +14,7 @@ class MemoryMetrics:
                                     'graph_error', 'chunks_error', 'lexical_error', 'lexical_timeout']),
             ('recalls', 'status', ['retrieved', 'useful', 'empty', 'warming_up', 'failed']),
             ('action_matches', 'status', ['read_file', 'run_checks', 'unknown']),
-            ('records', 'decision', ['selected', 'context_limit', 'record_limit', 'duplicate']),
+            ('records', 'decision', ['selected', 'context_limit', 'record_limit', 'duplicate', 'revision_mismatch']),
             ('candidates', 'decision', ['kept', 'excluded']),
             ('requests', 'context', ['included', 'absent']),
             ('feedback', 'status', ['completed', 'failed', 'skipped', 'disabled']),
@@ -37,7 +37,10 @@ class MemoryMetrics:
         for bound in self.bounds:
             self.counts[f'recall_seconds_bucket{{le="{bound}"}}'] = 0
         for key in ('recall_seconds_count', 'recall_seconds_sum', 'context_chars_total',
-                    'saved_notes_total', 'repeated_errors_total', 'review_flags_total'):
+                    'saved_notes_total', 'repeated_errors_total', 'review_flags_total',
+                    'reused_checks_total', 'correction_attempts_total', 'corrections_total',
+                    'resumes_total', 'resumes_completed_total', 'resume_actions_total',
+                    'resume_action_seconds_total', 'cost_usd_total', 'priced_turns_total'):
             self.counts[key] = 0
 
     def add(self, key, amount=1):
@@ -73,6 +76,20 @@ class MemoryMetrics:
         for result in info['results']:
             if result['decision'] == 'selected':
                 self.add(f'selected_total{{source="{result.get("retrieval")}"}}')
+
+    def agent(self, payload):
+        self.add('reused_checks_total', payload.reused_checks)
+        self.add('correction_attempts_total', payload.correction_attempts)
+        self.add('corrections_total', payload.corrections)
+        if payload.resumed:
+            self.add('resumes_total')
+            self.add('resumes_completed_total', int(payload.outcome == 'completed'))
+            if payload.first_action_ms is not None:
+                self.add('resume_actions_total')
+                self.add('resume_action_seconds_total', payload.first_action_ms / 1000)
+        if payload.cost_reported:
+            self.add('priced_turns_total')
+            self.add('cost_usd_total', payload.cost_usd)
 
     def turn(self, payload, snapshot):  # NOSONAR (S3776)
         info = snapshot.get('inspection')

@@ -43,8 +43,9 @@ _PATH = re.compile(r'(?<![\w/.-])(?:/workspace/)?artifacts/([a-zA-Z0-9][a-zA-Z0-
 def _readiness(target, value):
     if value is None:
         return None
-    if not target or not isinstance(value, dict) or set(value) != {
-            'mode', 'coverage_scope', 'minimum_coverage', 'issues'}:
+    if (not target or not isinstance(value, dict) or set(value) - {'readiness_only'} != {
+            'mode', 'coverage_scope', 'minimum_coverage', 'issues'}
+            or type(value.get('readiness_only', False)) is not bool):
         raise ContractError('Invalid PR criteria')
     scope, minimum = value['coverage_scope'], value['minimum_coverage']
     if (value['mode'] not in ('repair', 'assess') or type(value['issues']) is not bool
@@ -53,7 +54,8 @@ def _readiness(target, value):
             or (scope in ('none', 'unspecified') and minimum != 0)):
         raise ContractError('Invalid PR criteria')
     return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
-            'issues': value['issues'], 'repair': value['mode'] == 'repair'}
+            'issues': value['issues'], 'repair': value['mode'] == 'repair',
+            **({'readiness_only': True} if value.get('readiness_only') else {})}
 
 
 def _artifacts(items, names, texts):  # NOSONAR (S3776)

@@ -196,7 +196,36 @@ test('MemoryHealth renders a clean report without pending reviews', async () => 
   view.runEffects();
   await flush();
   view.render();
-  assert.match(text(view.tree), /0 need review/);
+  assert.match(text(view.tree), /0 awaiting your decision/);
   assert.match(text(view.tree), /Pending/);
   view.cleanup();
+});
+
+test('MemoryHealth limits approval to the seven-day window and sends the displayed revision', async () => {
+  const snapshot = report();
+  const items = snapshot.projects[0].items;
+  items[0].cleanup = {state: 'waiting', deadline: snapshot.checked + 1, reason: 'Potential duplicate'};
+  items[1].cleanup = {state: 'waiting', deadline: snapshot.checked, reason: 'Expired'};
+  items[2].cleanup = {state: 'approved', deadline: null, reason: 'Approved'};
+  const decisions = [];
+  tenantRuntime.cogniInstance = {
+    fetch: async (url, init) => {
+      if (init.method === 'POST') decisions.push(JSON.parse(init.body));
+      return {ok: true, json: async () => snapshot};
+    },
+  };
+  for (const [label, action] of [['Keep in memory', 'keep'], ['Approve deletion', 'approve_delete']]) {
+    const view = mount(MemoryHealth);
+    view.runEffects();
+    await flush();
+    view.render();
+    assert.match(text(view.tree), /1 awaiting your decision/);
+    assert.match(text(view.tree), /Deadline passed/);
+    assert.match(text(view.tree), /Waiting for backup/);
+    const buttons = view.findAll('button').filter(b => text(b) === label);
+    assert.equal(buttons.length, 1);
+    await buttons[0].props.onClick();
+    assert.deepEqual(decisions.at(-1), {dataset: 'ds1', document: 'doc-1', revision: 1, action});
+    view.cleanup();
+  }
 });

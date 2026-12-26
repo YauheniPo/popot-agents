@@ -1,10 +1,12 @@
 """Small, revision-scoped symbol and import graph for repository guidance."""
 import ast
+import json
 import os
 import re
 import subprocess
+import tempfile
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 _SCRIPT_IMPORT = re.compile(r"""\b(?:from\s+|import\s*|require\s*\(\s*)['"]([.\w/@-]{1,140})['"]""")
 _SCRIPT_SYMBOL = re.compile(r'\b(?:class|function|const|interface|type)\s+(\w{1,100})')
@@ -45,6 +47,35 @@ def _git_runner(repository, deadline):
             input=data, stderr=subprocess.DEVNULL, timeout=max(.01, deadline - time.monotonic()),
             env={'PATH': os.environ['PATH'], 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0'})
     return git
+
+
+def locate_symbols(repository, files, names):
+    """Run Cognee's Enola on a private copy of committed blobs, without repository config."""
+    git = _git_runner(repository, time.monotonic() + 0.5)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / 'source'
+        root.mkdir()
+        paths = {}
+        for path, oid in files.items():
+            if int(git('cat-file', '-s', oid)) > 160_000:
+                continue
+            local = f'file{len(paths)}{PurePosixPath(path).suffix}'
+            (root / local).write_bytes(git('cat-file', 'blob', oid))
+            paths[local] = path
+        if not paths:
+            return {}
+        output = subprocess.check_output(
+            ['/usr/local/bin/enola', 'locate', '--json', '--names', ','.join(names), '.'],
+            cwd=root, env={'HOME': tmp, 'ENOLA_NO_UPDATE_CHECK': '1'}, timeout=0.8,
+            stderr=subprocess.DEVNULL)
+        result = {}
+        for entry in json.loads(output)['names']:
+            if entry['match'] != 'one' or entry['name'] not in names:
+                continue
+            symbol, = entry['symbols']
+            if symbol.get('body_hash') and symbol.get('file') in paths:
+                result[paths[symbol['file']] + '#' + entry['name']] = [symbol['body_hash'], symbol['line']]
+        return result
 
 
 def _tree_files(git, revision):

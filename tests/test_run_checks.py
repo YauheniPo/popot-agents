@@ -176,6 +176,34 @@ def test_dependency_suite_reused_only_for_an_identical_clean_checkout(tmp_path, 
     assert (tmp_path / 'count').read_text() == 'xxxx'
 
 
+def test_partial_turn_reuses_only_its_last_uninvalidated_suite(tmp_path):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_harness_loops import tool_call
+
+    repo = tools.WORKSPACE_ROOT / 'repo'
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                    'commit', '--allow-empty', '-qm', 'Fixture'], check=True)
+    script = tmp_path / 'pytest'
+    script.write_text('#!/bin/sh\necho "1 passed"\n')
+    script.chmod(0o700)
+    helper = AgentReliabilityTests()
+    state = {}
+    def step(tag, invalidate=False):
+        call = tool_call(tag, 'run_checks', {'directory': 'repo', 'command': ['pytest', '-q']})
+        calls = [call, tool_call('shell', 'bash', {'command': 'pwd'})] if invalidate else [call]
+        _, _, bodies = helper.run_sequence([{'tool_calls': calls}, helper.result('partial', remaining=['Review'])],
+            role={'tools': ['run_checks', 'bash'], 'permissions': {'shell': True, 'workspace': 'persistent'}},
+            state=state, env={'PATH': str(tmp_path) + ':' + os.environ['PATH']},
+            run_context={'run_id': 'r', 'session_id': 'a'*16})
+        return json.loads(next(m['content'] for m in bodies[-1]['messages'] if m.get('tool_call_id') == tag))
+
+    assert not step('first').get('reused')
+    assert step('second')['reused']
+    assert step('third', invalidate=True)['reused']
+    assert not step('fourth').get('reused')
+
+
 def test_reused_check_does_not_create_new_evidence():
     from popot_agents.work_evidence import observe_tool_result
     assert observe_tool_result('run_checks', {}, '{"reused":true}', 'same-check') is None

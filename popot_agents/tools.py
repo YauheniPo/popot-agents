@@ -303,6 +303,47 @@ def _existing_checkout(destination: Path, url: str, commit: str | None, deadline
     return f'reused checkout at {destination}\n{actual}\nexit_code=0\n{head}\n'
 
 
+def source_blobs(directory, revision, paths, remaining):
+    """Read only Git object IDs for literal, repository-relative source paths."""
+    if not directory or not paths or remaining <= 0 or not re.fullmatch(r'HEAD|[0-9a-f]{40}', str(revision)):
+        return None
+    names = sorted({p for p in paths if isinstance(p, str) and len(p) <= 240
+                    and re.fullmatch(r'[\w.-]+(?:/[\w.-]+)*', p) and not {'.', '..'} & set(p.split('/'))})[:40]
+    if not names:
+        return None
+    try:
+        result = _run_command(['git', '--literal-pathspecs', '-c', 'core.quotePath=false',
+                               'ls-tree', '-z', revision, '--', *names],
+                              timeout=min(remaining, 2), cwd=workspace_path(directory))
+    except (OSError, ToolExecutionError, ToolInputError):
+        return None
+    if not result.startswith('exit_code=0\n') or '[output truncated]' in result:
+        return None
+    objects = dict.fromkeys(names)
+    for line in result.partition('\n')[2].split('\0'):
+        info, _, name = line.partition('\t')
+        if name in objects and info.startswith('100') and ' blob ' in info:
+            objects[name] = info.split()[-1]
+    return objects
+
+
+def source_symbols(directory, objects, names, remaining):
+    """Optional memory evidence. Never pass note text or workspace credentials to Enola."""
+    if not directory or not objects or not names or remaining < 1.5:
+        return {}
+    files = {path: oid for path, oid in objects.items()
+             if path.endswith(('.py', '.js', '.ts', '.tsx', '.mjs', '.go'))
+             and oid and re.fullmatch('[a-f0-9]{40}', oid)}
+    if not files or len(files) > 8:
+        return {}
+    try:
+        args = {'directory': str(directory), 'files': files, 'names': sorted(names)[:24]}
+        return json.loads(_file_action('source_symbols', args, min(2, remaining)))
+    except (OSError, ValueError, ToolExecutionError, subprocess.TimeoutExpired) as exc:
+        trace_event('memory_symbols_unavailable', error_type=type(exc).__name__)
+        return {}
+
+
 def pr_tree_digest(directory, remaining):
     """Hash tracked changes and nonignored new files as the tool user; never export contents."""
     if not remaining:

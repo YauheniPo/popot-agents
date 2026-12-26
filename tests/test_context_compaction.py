@@ -59,7 +59,7 @@ class ContextCompactionTests(unittest.TestCase):
                 role={'tools': ['read_file']})
         results = {m['tool_call_id']: m['content'] for m in requests[-1]['messages'] if m['role'] == 'tool'}
         self.assertEqual(list(results), ['billing', 'shipping'])
-        self.assertTrue(json.loads(results['billing'])['context_compacted'])
+        self.assertEqual(results['billing'], 'x' * 9000)
         self.assertEqual(results['shipping'], 'y' * 9000)
 
     def test_request_archives_old_exchanges_with_large_assistant_arguments(self):

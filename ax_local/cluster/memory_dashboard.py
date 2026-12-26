@@ -132,6 +132,21 @@ def dashboard():
           'round(sum by(status) (increase(popot_memory_action_matches_total[1h])))', legend=STATUS_LEGEND,
           description='One observation per included passage. Unknown means no unique new path matched a successful '
                       'file read or check. A match does not establish that the passage caused success.')
+    def average(total, observations):
+        return rate(total) + ' / (' + rate(observations) + POSITIVE_SUFFIX
+
+    panel('Included passages matched to actions', ratio('action_matches_total', 'status!="unknown"'),
+          'percentunit', 'Matched', 'Unique paths in successful reads and fresh checks. This is a proxy for use.')
+    panel('Checks reused · last hour', 'round(sum(increase(popot_memory_reused_checks_total[1h])))',
+          legend='Reused', description='Cached results returned without running the command again.')
+    panel('Automatic checkout corrections', average('corrections_total', 'correction_attempts_total'),
+          'percentunit', 'Accepted', 'Corrected reads or check requests accepted by the tool. A test can still fail.')
+    panel('Resumed turns completed', average('resumes_completed_total', 'resumes_total'),
+          'percentunit', 'Completed', 'Includes continuations after waiting for delegated work.')
+    panel('Time to first successful action after resume', average('resume_action_seconds_total', 'resume_actions_total'),
+          's', 'Average', 'From worker turn start through the first successful file read, write, shell or fresh check.')
+    panel('Reported cost per priced turn', average('cost_usd_total', 'priced_turns_total'), 'currencyUSD',
+          'Average', 'Includes only turns with at least one provider cost observation. Partial usage may undercount.')
     for item in panels[inventory_start:]:
         item['options'] = {'legend': {'displayMode': 'table', 'placement': 'bottom', 'calcs': ['lastNotNull']},
                            'tooltip': {'mode': 'multi', 'sort': 'desc'}}

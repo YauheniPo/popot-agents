@@ -46,6 +46,40 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertNotIn(old, messages)
         self.assertTrue(any('new evidence' in m for m in messages))
 
+    def test_planner_gets_bounded_pr_context_only_once_per_turn(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+        client = Mock()
+        client.recall.return_value = [{'text': 'prior guide ' + str(i) + 'x' * 1200} for i in range(8)]
+        helper = AgentReliabilityTests()
+        with patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}):
+            _, _, bodies = helper.run_sequence([call('calculate', {'expression':'2+2'}), helper.result(),
+                {'content':'{"memories":[]}'}], role={**ROLE, '_ax_role':'planner', 'tools':['calculate']},
+                env=ENV, run_context={'authorization':[TASK], 'pr_requirements':{
+                    'repository':'owner/repo', 'pullRequest':68, 'repair':True, 'coverage_scope':'patch',
+                    'minimum_coverage':100, 'issues':True}})
+        self.assertEqual(client.recall.call_args.kwargs['top_k'], 2)
+        self.assertEqual(str(bodies[0]['messages']).count('prior guide'), 2)
+        self.assertNotIn('prior guide', str(bodies[1]['messages']))
+        self.assertEqual(client.memory_progress.call_args.args[1]['inspection']['with_memory'], 1)
+
+    def test_pinned_work_only_recalls_checks_for_the_same_clean_revision(self):
+        client = Mock()
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+        memory.observe('tests', 'run_checks', {}, json.dumps({'exit_code': 0, 'summary': '5 passed',
+            'revision': 'a'*40, 'revision_after': 'a'*40, 'dirty': 0, 'dirty_after': 0}))
+        memory.save({'memories': [{'kind':'check', 'text':'5 passed', 'source':'tests', 'quote':'5 passed'}]})
+        record = json.loads(client.remember.call_args.args[0])
+        client.recall.return_value = [{'text':'5 passed','raw':{'external_metadata':{'popot_memory':{'record':record}}}},
+                                      {'text':'Keep stable order'}]
+        self.assertIn('5 passed', memory.context(60, revision='a'*40))
+        other = memory.context(60, revision='b'*40)
+        self.assertNotIn('5 passed', other)
+        self.assertIn('Keep stable order', other)
+        self.assertEqual(memory.progress['inspection']['results'][0]['decision'], 'revision_mismatch')
+
     def test_conflicts_and_old_check_results_are_flagged_without_deletion(self):
         client = Mock()
         record = {'recorded_at': '2024-01-01T10:00:00Z', 'memories': [{'kind':'check'}]}
@@ -344,6 +378,7 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'child_pending')
         self.assertEqual(event['status'], 'completed')
         self.assertEqual(event['reason'], 'child_pending')
+        self.assertEqual(client.memory_progress.call_args.args[1]['write'], 'skipped')
         self.assertEqual(event['errors'], [])
         client.remember.assert_not_called()
 
@@ -679,6 +714,8 @@ class TurnMemoryTests(unittest.TestCase):
                 memory.observe(key, 'run_checks', {'command': ['pytest', f'tests/{key}.py']}, json.dumps(report))
         records = memory.progress['inspection']['results']
         self.assertEqual([r.get('action_match') for r in records], ['run_checks', None, None, None])
+        self.assertEqual(memory.reused_checks, 1)
+        self.assertIsNotNone(memory.first_action_ms)
 
     def test_recall_distinguishes_retrieved_empty_and_warming_up(self):
         for result, outcome, count in [

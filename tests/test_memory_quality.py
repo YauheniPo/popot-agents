@@ -39,6 +39,26 @@ def test_memory_action_counts_are_bounded_and_exclude_unseen_records():
     assert 'popot_memory_action_matches_total' in str(dashboard())
 
 
+def test_agent_metrics_are_bounded_and_do_not_infer_cost_or_first_action():
+    from memory.quality_metrics import MemoryMetrics
+    from ax_local.cluster.memory_dashboard import dashboard
+
+    metrics = MemoryMetrics()
+    payload = SimpleNamespace(outcome='completed', resumed=True, reused_checks=1, corrections=2,
+                              correction_attempts=3, first_action_ms=250, cost_reported=True, cost_usd=0.01)
+    metrics.agent(payload)
+    metrics.agent(SimpleNamespace(outcome='partial', resumed=True, first_action_ms=None, cost_reported=False,
+                                  cost_usd=999, reused_checks=0, corrections=0, correction_attempts=0))
+    report = metrics.render()
+    panels = str(dashboard())
+    for metric, value in [('reused_checks', 1), ('corrections', 2), ('correction_attempts', 3),
+                          ('resumes', 2), ('resumes_completed', 1), ('resume_action_seconds', 0.25),
+                          ('resume_actions', 1), ('cost_usd', 0.01), ('priced_turns', 1)]:
+        key = 'popot_memory_' + metric + '_total'
+        assert f'{key} {value}\n' in report
+        assert key in panels
+
+
 def test_synthetic_search_scores_rank_and_checks_identical_paired_questions():
     from evals.memory_quality import evaluate, CASES, DISTRACTORS
 

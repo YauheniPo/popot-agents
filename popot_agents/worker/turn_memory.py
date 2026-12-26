@@ -11,7 +11,7 @@ import time
 
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
-from popot_agents.tools import safe_tool_env
+from popot_agents.tools import safe_tool_env, source_blobs, source_symbols
 from popot_agents.progress import trace_event, redact_text as scrub
 from popot_agents.telemetry import safe_value
 from popot_agents.network import NetworkSetupUnavailable, reachable
@@ -100,12 +100,90 @@ def _review_flags(text, record, entry, assignments):
         if (datetime.now(timezone.utc) - recorded).days >= 30:
             entry['warnings'].append('Check result is at least 30 days old. Verify against the current revision.')
     for key, value in re.findall(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})', text):
-        assignments.setdefault(key, {}).setdefault(value, []).append(entry)
+        normalized = value.removesuffix('.') if len(value) > 1 else value
+        assignments.setdefault(key, {}).setdefault(normalized, []).append(entry)
 
 
-def pack_recall(result):  # NOSONAR (S3776)
+def _unrelated_check(record, revision):
+    notes = record.get('memories')
+    if not revision or not isinstance(notes, list) or not notes:
+        return False
+    if not all(isinstance(note, dict) and note.get('kind') == 'check' for note in notes):
+        return False
+    return any(not isinstance(note.get('provenance'), dict)
+               or note['provenance'].get('revision') != revision for note in notes)
+
+
+_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:py|js|mjs|ts|tsx|go|sh|md|txt|toml|json|ya?ml|properties)\b')
+
+
+_CODE_NAME = re.compile(r'\b(?:[a-zA-Z_]\w{1,79}(?=\()|[a-zA-Z_]\w{0,39}_\w{1,40}|[A-Z][a-z]+[A-Z]\w{1,60})\b', re.ASCII)
+
+
+def _source_evidence(directory, revision, texts, seconds):
+    started = time.monotonic()
+    paths = {path for text in texts for path in _SOURCE_PATH.findall(text)}
+    objects = source_blobs(directory, revision, paths, seconds)
+    names = {name for text in texts if _SOURCE_PATH.search(text)
+             for name in _CODE_NAME.findall(_SOURCE_PATH.sub(' ', text))}
+    return objects, source_symbols(directory, objects, names, seconds - (time.monotonic() - started))
+
+
+def _symbol_hint(previous, text, symbols):
+    paths = set(_SOURCE_PATH.findall(text))
+    names = set(_CODE_NAME.findall(_SOURCE_PATH.sub(' ', text)))
+    hints = []
+    for key, (digest, line) in symbols.items():
+        path, name = key.split('#')
+        if path not in paths or name not in names:
+            continue
+        baseline = previous.get(key) if isinstance(previous, dict) else None
+        status = 'located'
+        if baseline:
+            status = 'unchanged' if digest == baseline else 'changed'
+        hints.append(f'{name} {status} at {path}:{line}')
+    return ', '.join(hints[:3])
+
+
+def _add_symbol_hints(chunks, pending, symbols, char_limit):
+    """Spend only spare context on locations, after the last note was selected."""
+    remaining = char_limit - len(json.dumps(chunks, ensure_ascii=False))
+    for chunk, entry, previous in pending:
+        hint = _symbol_hint(previous, chunk['text'], symbols)
+        if not hint:
+            continue
+        suffix = '. Enola: ' + hint
+        space = MEMORY['chunk_chars'] - len(json.dumps(chunk, ensure_ascii=False))
+        if len(suffix) <= min(remaining, space):
+            chunk['source_warning'] += suffix
+            entry['warnings'][0] = chunk['source_warning']
+            remaining -= len(suffix)
+
+
+def _source_warning(record, text, objects):
+    previous = record.pop('source_blobs', None)
+    if objects is None:
+        return 'Source version unavailable. Verify before use.' if previous else ''
+    changed = []
+    unknown = []
+    for path in sorted(set(_SOURCE_PATH.findall(text))):
+        baseline = previous.get(path) if isinstance(previous, dict) else None
+        if not baseline or path not in objects:
+            unknown.append(path)
+        elif objects[path] != baseline:
+            changed.append(path)
+    if changed:
+        return 'Source changed or removed. Recheck ' + ', '.join(changed[:5])
+    if unknown:
+        return 'No recorded source version. Verify ' + ', '.join(unknown[:5])
+    return ''
+
+
+def pack_recall(result, *, char_limit=None, revision=None, objects=None, symbols=None):  # NOSONAR (S3776)
     """Keep Cognee rank order and admit whole, distinct records only."""
-    chunks, results = [], []
+    if char_limit is None:
+        char_limit = MEMORY['context_chars']
+    chunks, results, pending = [], [], []
     seen = set()
     assignments = {}
     warming_up = False
@@ -122,6 +200,8 @@ def pack_recall(result):  # NOSONAR (S3776)
         raw = item.get('raw')
         raw = raw if isinstance(raw, dict) else {}
         record = _provenance(raw)
+        warning = _source_warning(record, text, objects)
+        previous = record.pop('source_symbols', None)
         chunk_id = str(raw.get('id', ''))
         verified_id = bool(re.fullmatch(r'[a-f0-9-]{36}', chunk_id))
         if not verified_id:
@@ -131,6 +211,9 @@ def pack_recall(result):  # NOSONAR (S3776)
             chunk['provenance'] = record
         score = item.get('score')
         entry = {'rank': rank, 'id': chunk_id, 'chars': len(text), 'decision': 'selected', 'warnings': []}
+        if warning and isinstance(chunk, dict):
+            entry['warnings'].append(warning)
+            chunk['source_warning'] = warning
         if item.get('retrieval') in ('chunks', 'graph', 'both', 'lexical', 'chunks+lexical', 'graph+lexical', 'all'):
             entry['retrieval'] = item['retrieval']
         _review_flags(text, record, entry, assignments)
@@ -144,15 +227,21 @@ def pack_recall(result):  # NOSONAR (S3776)
             if isinstance(refs, list) and refs:
                 entry['source'] = str(refs[0])[:512]
         results.append(entry)
-        if text in seen:
+        if _unrelated_check(record, revision):
+            entry['decision'] = 'revision_mismatch'
+        elif text.strip() in seen:
             entry['decision'] = 'duplicate'
         elif len(json.dumps(chunk, ensure_ascii=False)) > MEMORY['chunk_chars']:
             entry['decision'] = 'record_limit'
-        elif len(json.dumps([*chunks, chunk], ensure_ascii=False)) > MEMORY['context_chars']:
+        elif len(json.dumps([*chunks, chunk], ensure_ascii=False)) > char_limit:
             entry['decision'] = 'context_limit'
         else:
-            seen.add(text)
+            seen.add(text.strip())
             chunks.append(chunk)
+            if symbols and warning and isinstance(chunk, dict):
+                pending.append((chunk, entry, previous))
+    if pending:
+        _add_symbol_hints(chunks, pending, symbols, char_limit)
     for key, values in assignments.items():
         if len(values) > 1:
             for entries in values.values():
@@ -219,6 +308,8 @@ def _canonical_path(path):
 
 
 class TurnMemory:
+    directory: str | None = None
+
     def __init__(self, role: dict, messages: list[dict], *, client=None, session_request_limit=float('inf')):
         env = safe_tool_env()
         self.dataset = project_dataset(messages, default=role.get('memory_project'))
@@ -236,6 +327,10 @@ class TurnMemory:
         if not isinstance(self.role, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', self.role):
             self.role = 'agent'
         self.tools = []
+        self.started_at = time.perf_counter()
+        self.resumed = False
+        self.first_action_ms = None
+        self.reused_checks = self.corrections = self.correction_attempts = 0
         self.tokens_in = self.tokens_out = 0
         self.cost_usd = 0.0
         self.cost_reported = False
@@ -341,7 +436,9 @@ class TurnMemory:
             matched = sum(bool(r.get('action_match')) for r in info.get('results', []))
             if info.get('with_memory'):
                 trace('memory_action_matches', matched=matched, selected=self.progress['chunks'])
-            if info.get('attempts', 0) > 1 or matched:
+            if self.progress['write'] == 'pending':
+                self.memory_progress(write='skipped')
+            elif info.get('attempts', 0) > 1 or matched:
                 self.memory_progress()
             outcome = self.outcome or {}
             errors = [] if self.scope_changed else [scrub(value)[:500] for value in outcome.get('errors', [])[:8]]
@@ -359,6 +456,9 @@ class TurnMemory:
                 'model': os.getenv('HARNESS_MODEL', '')[:200],
                 'tokens_in': self.tokens_in, 'tokens_out': self.tokens_out,
                 'cost_usd': self.cost_usd, 'cost_reported': self.cost_reported,
+                'resumed': self.resumed, 'first_action_ms': self.first_action_ms,
+                'reused_checks': self.reused_checks, 'corrections': self.corrections,
+                'correction_attempts': self.correction_attempts,
                 'memories_saved': self.saved_count})
             trace('memory_session_recorded', session_id=self.session_id)
         except Exception as exc:
@@ -373,7 +473,22 @@ class TurnMemory:
         self.tools.append({'name': 'memory.capture', 'status': 'error', 'output_chars': 0,
                            'error_type': type(exc).__name__, 'phase': phase})
 
-    def context(self, seconds: float) -> str:  # NOSONAR (S3776)
+    def _budget(self, requirements):
+        limits = MEMORY['recall_top_k'], MEMORY['context_chars']
+        if self.role == 'planner' and requirements:
+            count, chars = 2, 3000
+        elif self.role == 'qa_engineer':
+            count, chars = 4, 6000
+        elif self.role in {'code_reviewer', 'security_engineer'}:
+            count, chars = 5, 10000
+        elif self.role in {'backend_engineer', 'frontend_engineer'}:
+            count, chars = (4, 6000) if requirements else (6, 12000)
+        else:
+            return limits
+        return min(count, limits[0]), min(chars, limits[1])
+
+    def context(self, seconds: float, *, requirements=None, revision=None, directory=None) -> str:  # NOSONAR (S3776)
+        self.directory = directory
         if not self.enabled or seconds < MEMORY["timeouts"]["memory_recall_min_seconds"]:
             return ''
         try:
@@ -385,14 +500,21 @@ class TurnMemory:
             started = time.monotonic()
             # Login, dataset lookup and search share the actual remaining budget.
             self.client.timeout = seconds
+            top_k, chars = self._budget(requirements)
             result = self.client.recall(query, self.dataset,
-                                       top_k=MEMORY["recall_top_k"], timeout_seconds=seconds,
+                                       top_k=top_k, timeout_seconds=seconds,
                                        mode=inspection['mode'], details=True, role=self.role)
             if isinstance(result, dict) and 'hits' in result:
                 inspection['fallback'] = result.get('fallback')
                 result = result['hits']
             inspection['elapsed_ms'] = round((time.monotonic() - started) * 1000)
-            chunks, results, warming_up = pack_recall(result)
+            prefix = render_prompt('memory/context') + '\n'
+            hits = result[:top_k] if isinstance(result, list) else []
+            texts = [h['text'] for h in hits if isinstance(h, dict) and isinstance(h.get('text'), str)]
+            objects, symbols = _source_evidence(directory, revision or 'HEAD', texts,
+                                                seconds - (time.monotonic() - started))
+            chunks, results, warming_up = pack_recall(hits, char_limit=chars, revision=revision,
+                                                      objects=objects, symbols=symbols)
             inspection['results'] = results
             self.recalled_paths.clear()
             selected = (r for r in results if r['decision'] == 'selected')
@@ -403,7 +525,7 @@ class TurnMemory:
                     # Ambiguous and flagged references cannot identify a reliable source.
                     self.recalled_paths[path] = None if entry['warnings'] or path in self.recalled_paths else entry
             if chunks:
-                self.recall_context = render_prompt('memory/context') + '\n' + json.dumps(chunks, ensure_ascii=False)
+                self.recall_context = prefix + json.dumps(chunks, ensure_ascii=False)
                 inspection['context_chars'] = len(self.recall_context)
             if chunks:
                 outcome = 'retrieved'
@@ -472,6 +594,11 @@ class TurnMemory:
         if name == 'bash' and (failed := re.match(r'exit_code=(-?[1-9]\d{0,3})(?:\n|$)', output)):
             is_error = True
             error_code = 'exit_code_' + failed[1].replace('-', 'signal_')
+        if name == 'run_checks' and isinstance(parsed, dict) and parsed.get('reused') is True:
+            self.reused_checks += 1
+        elif not is_error and self.first_action_ms is None and name in {'read_file', 'run_checks', 'bash', 'write_file'}:
+            if not (isinstance(parsed, dict) and parsed.get('executed') is False):
+                self.first_action_ms = round((time.perf_counter() - self.started_at) * 1000)
         if len(self.tools) < MEMORY["trace_tool_limit"]:
             self.tools.append({'name': name[:200], 'status': 'error' if is_error else 'success',
                                'output_chars': len(output)})
@@ -495,6 +622,11 @@ class TurnMemory:
             'tool': name[:200], 'observed_at': datetime.now(timezone.utc).isoformat(),
             'source_type': source_type,
         }
+        if (name == 'run_checks' and isinstance(parsed, dict) and not parsed.get('reused')
+                and re.fullmatch('[a-f0-9]{40}', str(parsed.get('revision')))
+                and parsed.get('revision_after') == parsed['revision']
+                and parsed.get('dirty') == parsed.get('dirty_after') == 0):
+            self.evidence_sources[call_id]['revision'] = parsed['revision']
         if isinstance(inspection, str):
             self.evidence_sources[call_id]['inspection_kind'] = inspection[:64]
         while len(self.evidence) > RUNTIME["limits"]["tool_evidence_count"] + 1:
@@ -551,6 +683,11 @@ class TurnMemory:
             record = {'project': self.dataset, 'task_status': task_status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                       'agent_role': self.role, 'agent_model': os.getenv('HARNESS_MODEL', ''), 'references': references,
                       'trust': 'agent-derived historical notes; verify current sources', 'memories': accepted}
+            objects, symbols = _source_evidence(self.directory, 'HEAD', [item['text'] for item in accepted], 2)
+            if objects:
+                record['source_blobs'] = {path: oid for path, oid in objects.items() if oid}
+            if symbols:
+                record['source_symbols'] = {key: value[0] for key, value in symbols.items()}
             self.memory_progress(write='saving', notes=[{'kind': item['kind'], 'text': item['text']}
                                                         for item in accepted])
             response = self.client.remember(json.dumps(record, ensure_ascii=False), self.dataset)

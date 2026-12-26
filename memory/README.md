@@ -44,11 +44,9 @@ Each skill, including its bundled Markdown references and source headings, is
 limited to 1 000 000 UTF-8 bytes. The importer validates every skill before
 uploading any of them and rejects oversized text without truncation. This budget
 is separate from the 100 000-byte limit for ordinary agent memory records.
-The local `cognee_app.py` entry point also adapts the pinned Fastembed long-input
-fallback: it uses non-overlapping halves and length-weighted vector pooling.
-Every character is embedded once instead of repeatedly embedding overlapping
-thirds. Stored skill text is unchanged; the pooled vectors of long inputs can
-differ. Small inputs and native batch/error handling retain the upstream path.
+Cognee's Fastembed engine splits long inputs into consecutive token windows
+and pools their vectors. Existing vectors remain in the index. Re-embedding
+a long document can produce a different vector with the same model.
 The adapter does not edit installed Cognee files. Recreate the service with
 `bash "$(git rev-parse --show-toplevel)/memory/up.sh"` after changing this entry point.
 Repeating `bash "$(git rev-parse --show-toplevel)/memory/up.sh"` updates the same skill nodes without duplicating
@@ -71,7 +69,7 @@ The API and UI versions are pinned in `[tool.popot.build]` in the root
 `pyproject.toml`: `COGNEE_VERSION`, `COGNEE_COMMIT` and `COGNEE_SOURCE_SHA256`.
 Update all three together. A release tag must resolve to the pinned source commit.
 For main snapshots the loader verifies the short commit prefix. The current images
-use [Cognee 1.6.12](https://github.com/topoteretes/cognee/releases/tag/v1.6.12).
+use [Cognee 1.6.17](https://github.com/topoteretes/cognee/releases/tag/v1.6.17).
 The project pins Fastembed with `BAAI/bge-small-en-v1.5` to preserve the existing
 index. Changing the embedding model is a separate reindexing operation.
 The UI image is built locally with the small React extension in `memory/ui`;
@@ -142,8 +140,29 @@ All conversational roles have these tools (the scheduled `cron_demo` does not):
   one project without asking a second LLM to generate an answer.
 - `mcp__cognee__memory_status(dataset_name)` checks ingestion/indexing progress.
 
-The HTTP runtime automatically recalls relevant sources before each task and
-injects them as untrusted historical context. When capture is eligible, the
+The worker sends automatic recall as untrusted history on the first working
+model request of a turn. Later requests use the live conversation and tool
+results. A resumed turn searches again. A native PR assessment that needs
+no planning request skips automatic recall.
+
+The global record and character limits remain upper bounds. For PR tasks
+the planner requests up to two records and 3,000 JSON characters. QA and PR
+implementation use four and 6,000. Other implementation tasks use six and
+12,000. Review and security use five and 10,000. With an assigned SHA, a
+record made entirely of checks needs matching revision evidence for every
+check. Mixed records remain historical hints. The inspector reports
+`revision_mismatch` for excluded checks and keeps the original data intact.
+
+When a PR checkout is available, AX stores Git object IDs for up to 40
+literal source paths mentioned in new notes. It records committed files at
+capture time. On automatic recall the worker compares the IDs against the
+assigned revision, falling back to the checkout HEAD. It flags changed or
+missing sources in the agent context and Memory Inspector. Earlier records
+without a baseline require verification. The worker reads Git tree metadata
+only. This check cannot establish that a statement is true or see uncommitted
+edits. Agents without a checkout still receive historical evidence.
+
+When capture is eligible, the
 existing summary request asks the configured model to select up to five
 decisions, constraints, facts, fixes, checks, reusable failures or project rules.
 User statements may support decisions and constraints only. Other kinds require
@@ -190,6 +209,14 @@ mode for one query. All modes keep the same project and review scope.
   ties unless the multilingual pass runs. The inspector retains the original
   passage score separately from the combined rank.
 
+Hybrid recall can combine two complete AX documents that share a project,
+nonempty references, the same source versions and at least one identical
+statement. It emits each statement once and maps the original document IDs
+and dates to their statement indexes in `sources`. It only combines facts,
+rules, fixes and failures. Check results, user decisions, constraints,
+partial passages and large combinations stay separate. This affects the
+returned context only. Both originals remain independently reviewable.
+
 Cognee applies its limit to raw passages or graph edges. AX requests 12 extra
 candidates plus one per held document, then filters and deduplicates before
 ranking. If too few remain and the channel can have more results, AX doubles
@@ -227,13 +254,18 @@ turn ends. **Helpful** and **Unhelpful** replace your rating for this turn.
 can be rated while the inspection is available. The local review database
 keeps ratings and observed outcomes keyed by owner, dataset, text hash and
 turn. Text changes start a new history. Counts of completed or blocked turns
-are observational. Only explicit ratings change the learned weight.
+are observational. When there is no net preference, a subsequent matching
+file read or successful check can add a bounded boost below 15 percent.
+At each search the boost uses completed turns from the last 30 days and
+equals `0.15 * matches / (exposures + 2)`. Older observations without a
+timestamp remain in history. Explicit votes do not expire. A failed or
+blocked turn does not penalize a passage. No vote is inferred.
 An ID in a response preview indicates a mention and cannot establish causality.
 
 With H positive and U negative ratings, the relevance multiplier is
 `2 ** ((H - U) / (H + U + 0.5))`. With no net preference, a verified or
-source-corrected full document gets a 1.6 multiplier. Other passages keep
-their original score. Ratings cannot restore excluded evidence. Grafana
+corrected full document gets a 1.6 multiplier. This replaces any smaller
+implicit boost. Ratings cannot restore excluded evidence. Grafana
 shows current votes under **Passage ratings in Sessions** and timing and
 fallback errors under the **multilingual** channel.
 
@@ -254,6 +286,11 @@ has no average. The exclusion ratio counts each candidate review, including
 repeated candidates during expansion. Request counts distinguish selected
 context actually sent to the model from requests without it. Neither metric
 establishes that a particular fact influenced the answer.
+The dashboard also counts reused checks and accepted path corrections.
+Resume latency ends at the first successful workspace action, excluding
+cache hits. Turns without a successful action contribute to the completion
+rate only. The cost average includes only turns with reported prices and
+can undercount when a provider omits some requests.
 For a controlled comparison see [synthetic evaluation](../evals/README.md#качество-поиска-в-памяти).
 
 The adapter sends statement text as the document and stores the original record
@@ -385,7 +422,7 @@ Use `bash "$(git rev-parse --show-toplevel)/memory/up.sh"` to start or update se
 selected consistently. Port `3001` is reserved for this service.
 
 Upstream: [Cognee](https://github.com/topoteretes/cognee),
-[UI and persistence setup](https://github.com/topoteretes/cognee/blob/ceca6179974e606842d07c1c8f3d09a676303f78/docker-compose.yml).
+[UI and persistence setup](https://github.com/topoteretes/cognee/blob/4a799a79a14c1d8ccc609993cd5174ca71bbf3e5/docker-compose.yml).
 
 ## Sessions
 
@@ -450,6 +487,22 @@ JavaScript and TypeScript symbols and imports. It examines up to 128 files,
 file summaries, cached for the current turn at that commit. No source files
 are uploaded for indexing. Verify pending edits and missing links locally.
 
+For AX memory notes that mention both a source file and a code identifier,
+the worker uses the Enola binary from the pinned Cognee image. At save time
+it records a body hash for an unambiguous declaration. On recall, a file
+warning can include the current line and whether that body changed. Older
+notes without a body hash can only get a location. An unchanged body does
+not verify its callers, dependencies or the note itself.
+
+The worker checks up to eight committed files of at most 160 KB each and
+24 identifiers per lookup. Enola runs as the workspace user on temporary
+copies, without the checkout's configuration, credentials or uncommitted
+edits. Ambiguous results, missing symbols, a short deadline or a failed lookup
+leave the file check in place. Hints use only spare context after note selection.
+They do not change review or deletion decisions. Cognee's server-side
+`DISTILLATION_MODE=coding` stays off because the server does not have the
+worker's checkout and AX notes are not native coding lessons.
+
 ### Feedback limits
 
 The background run has a 90-second timeout and one distillation batch.
@@ -473,7 +526,7 @@ record for the reason, original preview, proposed replacement and last 20 change
   text checks. **Active** means no matching rule, not proof of correctness.
 - For datasets listed in `x-local-source-datasets` in [config.json](config.json), a single fact explicitly
   citing `memory/config.json` or `.github/workflows/ci.yml` can be verified
-  or corrected. The supported facts are six allowlisted settings and a single
+  or corrected. The supported facts are ten allowlisted settings and a single
   CI Python version. The uploaded text must match the AX metadata. No file
   path comes from a model. Only list aliases of the project mounted in this
   service. An empty or missing list disables local source corrections.
@@ -492,22 +545,62 @@ Decisions, user constraints, manual reviews and mixed documents with useful
 findings are protected from age-based archival. Undo restores an archived
 version and prevents automated archival of that unchanged version.
 
-With an API key and `IMPROVE_REVIEW_CONFLICTS=true`, the scheduler can send
-AX turn notes to the configured model for semantic comparison. Each batch
-contains up to 24 documents of at most 2,500 characters from one dataset.
-It requires unreviewed content. A replacement must have matching references,
-be at least as recent and preserve every rule, fix and failure verbatim.
-The store checks both revisions before archiving. Native Cognee session
-lessons and manual imports remain outside this comparison.
+With an API key and `IMPROVE_REVIEW_CONFLICTS=true`, the scheduler compares
+AX notes within one dataset. Kept and restored records can serve as references
+for new duplicates without becoming automatic archive targets. Undo preserves
+existing copies. The local multilingual encoder compares new notes against
+eligible records in groups of 128. A score of 0.88 or higher supplies a hint
+to the reviewer. The reviewer receives at most 24 records of 2,500 characters
+each for duplicate detection. Archiving requires matching references, a
+surviving version at least as recent, and preservation of rules, fixes and
+failure conditions. The store checks both revisions. New session lessons
+must match a local Cognee file and its content hash. Other native uploads
+are excluded.
 
-Semantic review shares one prompt per rolling 24 hours across projects with
-native graph review of changed datasets or initial disputes, including
-failed attempts. Graph disputes take priority. Batches can remain incomplete.
-The limit excludes normal turn feedback and other model calls.
-The local service sets `COGNEE_SKIP_CONNECTION_TEST=true` to avoid a separate
-paid probe. First use tests the actual model and embedding requests.
-The review history and daily limit live in `popot-health.sqlite` on the
-Cognee system volume.
+#### Deletion review
+
+The scheduler sends up to 14 candidates and their nearest current project
+notes to the configured model. It can restore a useful note or return only
+selected original statements to AX. Corrections never replace the indexed
+source with model-generated text. The reviewer must preserve fixes, rules,
+failure conditions, decisions and constraints when selecting statements.
+
+Every proposed deletion enters **Memory Health** with a reason and a deadline.
+**Keep in memory** restores the original. **Approve deletion** schedules the
+specific revision for backup and removal at the next scan. The seven-day
+window starts when the proposal is created, independent of the age of the
+document. After 168 hours the scheduler prioritizes a fresh model assessment.
+The choices are deletion, restoration or a corrected selection. Missing
+credentials, an exhausted quota, a model failure or an invalid answer leave
+the decision pending. No response alone authorizes deletion. Review runs
+on startup and every six hours, so completion can follow the deadline.
+
+`AX_MEMORY_REVIEW_CALLS` limits document review to four requests per rolling
+24 hours across projects, including failures. Set it to zero to pause model
+decisions. Native conflict review has a separate allowance of one request per
+rolling day. Turn feedback and normal task calls have separate budgets.
+The daily counters, versioned decisions and deadlines survive restarts in
+`popot-health.sqlite` on the Cognee system volume. Manual archives created
+after the initial review stay archived until explicitly reconsidered.
+
+Before removing a document the scheduler rechecks ownership, revision and
+content, writes a private JSON backup, verifies its contents and uses Cognee's
+single-document deletion API. A verified receipt is required to count a
+deletion. The backups stay in `/cognee-storage/system/memory-backups`.
+They contain private project knowledge. Restore one backup from the repository
+root with the following command, substituting the original project and filename.
+
+```bash
+docker exec -w /app/popot-sync popot-memory-cognee-1 python reindex.py \
+  --dataset PROJECT --backup /cognee-storage/system/memory-backups/FILE.json --apply
+```
+
+Restoration reindexes the saved content and links the old document ID.
+A native session lesson returns as a project note. The original raw lesson
+and metadata are preserved in its backup. This does not restore session
+history or original graph IDs. The internal metrics include pending,
+waiting and approved counts in `popot_health_cleanup` and confirmed
+removals in `popot_health_purged_total`.
 
 [Agent Memory Quality](http://127.0.0.1:3002/d/popot-memory/agent-memory-quality)
 shows current counts, transitions per hour including reversals, excluded hits,
@@ -557,7 +650,7 @@ minutes. Refresh the turn to check again later.
   The worker serializes complete JSON records and can still fit a shorter
   lower-ranked result. Resuming a checkpoint refreshes the memory block.
   Warnings flag competing literal `KEY=value` settings in this result set and
-  checks recorded at least 30 days ago. They require review and never delete data.
+  checks recorded at least 30 days ago. These warnings alone never delete data.
 - **Model requests** lists the first and most recent attempts (up to 20),
   duration, a redacted response preview of up to 500 characters, requested
   tool names and errors. The counters cover all observed main model attempts.
