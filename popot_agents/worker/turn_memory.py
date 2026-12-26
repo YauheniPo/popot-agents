@@ -114,7 +114,7 @@ def _unrelated_check(record, revision):
                or note['provenance'].get('revision') != revision for note in notes)
 
 
-_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:py|js|mjs|ts|tsx|go|sh|md|txt|toml|json|ya?ml|properties)\b')
+_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:py|m?js|tsx?|go|sh|md|txt|toml|json|ya?ml|properties)\b')  # NOSONAR (S8786)
 
 
 _CODE_NAME = re.compile(r'\b(?:[a-zA-Z_]\w{1,79}(?=\()|[a-zA-Z_]\w{0,39}_\w{1,40}|[A-Z][a-z]+[A-Z]\w{1,60})\b', re.ASCII)

@@ -1,4 +1,5 @@
 """Small, explicit tool registry for the AX worker."""
+_EXIT_ZERO = 'exit_code=0\n'
 
 import ast
 import json
@@ -280,7 +281,7 @@ def _checkout_head(destination: Path, url: str, deadline: float) -> str:
         if remaining <= 0:
             raise ToolExecutionError('git_clone timed out; checkout is unverified')
         result = _run_command(['git', '-C', str(destination), *args], timeout=remaining)
-        return result.partition('\n')[2].strip() if result.startswith('exit_code=0\n') else ''
+        return result.partition('\n')[2].strip() if result.startswith(_EXIT_ZERO) else ''
 
     use_another_directory = ' Choose a different directory name or inspect the existing checkout.'
     if not destination.is_dir() or read_git('rev-parse', '--show-toplevel') != str(destination):
@@ -317,7 +318,7 @@ def source_blobs(directory, revision, paths, remaining):
                               timeout=min(remaining, 2), cwd=workspace_path(directory))
     except (OSError, ToolExecutionError, ToolInputError):
         return None
-    if not result.startswith('exit_code=0\n') or '[output truncated]' in result:
+    if not result.startswith(_EXIT_ZERO) or '[output truncated]' in result:
         return None
     objects = dict.fromkeys(names)
     for line in result.partition('\n')[2].split('\0'):
@@ -714,7 +715,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 result = _run_command(command, timeout=remaining)
             except RuntimeError as exc:
                 raise ToolExecutionError('git_clone failed; checkout is unverified: ' + str(exc)) from exc
-            if not result.startswith('exit_code=0\n'):
+            if not result.startswith(_EXIT_ZERO):
                 raise ToolExecutionError('git_clone failed during ' + command[1 if command[1] != '-C' else 3]
                                          + '; checkout is unverified. Inspect the destination before retrying.\n'
                                          + result)

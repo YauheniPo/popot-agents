@@ -732,8 +732,9 @@ def test_cleanup_rechecks_version_backs_up_before_purge_and_restores(health_api,
     remove.assert_not_awaited()
     row.content_hash = digest
     with patch.object(reindex, 'save_archive', side_effect=OSError('full')):
+        awaitable = module.purge(user, dataset, job)
         with pytest.raises(OSError):
-            asyncio.run(module.purge(user, dataset, job))
+            asyncio.run(awaitable)
     remove.assert_not_awaited()
     report = asyncio.run(module.scan_dataset(user, dataset, batches={}))
     asyncio.run(module.maintain_memory(user, [report], {}, 102))
@@ -771,8 +772,9 @@ def test_expired_review_precedes_pending_and_model_errors_do_not_delete(health_a
     monkeypatch.setitem(sys.modules, 'cognee.infrastructure.llm.LLMGateway',
                         _module('LLMGateway', LLMGateway=gateway))
     for exc in (TimeoutError, ValueError):
+        awaitable = module.maintain_memory(user, reports, {}, 700000)
         with pytest.raises(exc):
-            asyncio.run(module.maintain_memory(user, reports, {}, 700000))
+            asyncio.run(awaitable)
         assert module.store.queue_status('u', 'ds')['x']['state'] == 'waiting'
     asyncio.run(module.maintain_memory(user, reports, {}, 700000))
     assert json.loads(generate.await_args.kwargs['text_input'])['x']['final'] is True
@@ -823,3 +825,180 @@ def test_expired_decisions_are_batched_per_project_before_new_work(health_api):
         ('one', 14), ('one', 14), ('one', 12), ('two', 3)]
     assert [job['revision'] for call in review.await_args_list for job in call.args[2]] == list(range(43))
     assert all(call.args[3] == [call.args[1].id] for call in review.await_args_list)
+
+
+def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
+    import sys
+    import types
+    from unittest.mock import AsyncMock
+    import hashlib
+
+    module, deps = health_api
+    row_base = SimpleNamespace
+
+    row = row_base(external_metadata={}, raw_data_location='', content_hash='')
+    assert module.archived_lesson(row) is None
+    row.external_metadata = {'node_set': ['session_learnings']}
+    row.raw_data_location = 'http://example/x'
+    assert module.archived_lesson(row) is None
+    root = tmp_path / 'root'
+    root.mkdir()
+    monkeypatch.setenv('DATA_ROOT_DIRECTORY', str(root))
+    outside = tmp_path / 'outside.txt'
+    outside.write_bytes(b'x')
+    row.raw_data_location = outside.as_uri()
+    assert module.archived_lesson(row) is None
+    bad = root / 'bad.txt'
+    bad.write_bytes(b'\xff')
+    row.raw_data_location = bad.as_uri()
+    row.content_hash = hashlib.md5(b'\xff', usedforsecurity=False).hexdigest()
+    assert module.archived_lesson(row) is None
+
+    async def no_conflicts(*args, **kwargs):
+        return []
+    async def load_lessons(rows, docs):
+        docs[0]['lesson'] = {'raw': 'secret'}
+    raw_row = row_base(id='d1')
+    monkeypatch.setattr(module, 'get_dataset_data', AsyncMock(return_value=[raw_row]))
+    monkeypatch.setattr(module, 'list_conflicts', no_conflicts)
+    monkeypatch.setattr(module, 'load_lessons', load_lessons)
+    monkeypatch.setattr(module, 'document', lambda r, n: {'id': 'd1', 'attributable': False, 'text': 'orig', 'record': {}})
+    monkeypatch.setattr(module, 'source_settings', lambda: {})
+    monkeypatch.setattr(module.store, 'scan', lambda *a: {'items': [{'id': 'd1', 'text': 'orig'}]})
+    monkeypatch.setattr(module.store, 'enqueue', lambda *a: [])
+    monkeypatch.setattr(module.store, 'curate', lambda *a, **k: {'batch': 1})
+    monkeypatch.setattr(module, 'redact_text', lambda text: '<redacted>')
+    user = row_base(id='u')
+    dataset = row_base(id='ds', name='proj')
+    batches = {}
+    asyncio.run(module.scan_dataset(user, dataset, sources={}, batches=batches))
+    assert batches == {'ds': {'batch': 1}}
+    report = asyncio.run(module.scan_dataset(user, dataset))
+    assert report['items'][0]['text'] == '<redacted>'
+
+    monkeypatch.setenv('AX_MULTILINGUAL_MODEL', '1')
+    pool = {'a': {'text': 'a'}, 'b': {'text': 'b'}}
+    def fail_pairs(_):
+        raise RuntimeError('model')
+    monkeypatch.setattr(module.ranker, 'similar_pairs', fail_pairs, raising=False)
+    assert asyncio.run(module.semantic_batch(pool)) == pool
+    monkeypatch.setattr(module.ranker, 'similar_pairs', lambda p: {'a': 'b'}, raising=False)
+    result = asyncio.run(module.semantic_batch(pool))
+    assert result['a']['similar_to'] == 'b'
+
+    reindex = types.ModuleType('reindex')
+    monkeypatch.setitem(sys.modules, 'reindex', reindex)
+    monkeypatch.setattr(module, 'storage', tmp_path, raising=False)
+    job = {'revision': 'r', 'digest': 'd'}
+    ds = row_base(id='ds', name='proj')
+    doc = {'id': 'd1', 'text': 'orig', 'record': {}}
+    reindex.memory_document = lambda data, name: ('wrong', None)
+    reindex.save_archive = lambda path, archive: None
+    with pytest.raises(ValueError):
+        module.backup_document(job, ds, doc)
+    reindex.memory_document = lambda data, name: ('orig', None)
+    def bad_archive(path, archive):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{}')
+    reindex.save_archive = bad_archive
+    with pytest.raises(ValueError):
+        module.backup_document(job, ds, doc)
+
+    fake_cognee = types.ModuleType('cognee')
+    delete_data = AsyncMock(return_value={'status': 'bad'})
+    fake_cognee.datasets = SimpleNamespace(delete_data=delete_data)
+    monkeypatch.setitem(sys.modules, 'cognee', fake_cognee)
+    monkeypatch.setattr(module, 'get_dataset_data', AsyncMock(return_value=[]))
+    asyncio.run(module.purge(user, ds, {'revision': 'r', 'digest': 'd', 'doc': {'id': 'd1'}}))
+    loaded = []
+    async def track_lessons(rows, docs):
+        loaded.append(True)
+    monkeypatch.setattr(module, 'load_lessons', track_lessons)
+    monkeypatch.setattr(module, 'get_dataset_data', AsyncMock(return_value=[row_base(id='d1')]))
+    monkeypatch.setattr(module, 'document', lambda r, n: {'id': 'd1', 'text': 'x', 'record': {}})
+    monkeypatch.setattr(module.store, 'authorized', lambda *a: False)
+    asyncio.run(module.purge(user, ds, {'revision': 'r', 'digest': 'd', 'doc': {'id': 'd1', 'lesson': {'raw': 'x'}}}))
+    assert loaded
+    monkeypatch.setattr(module.store, 'authorized', lambda *a: True)
+    monkeypatch.setattr(module, 'backup_document', lambda *a: 'backup')
+    with pytest.raises(RuntimeError):
+        asyncio.run(module.purge(user, ds, {'revision': 'r', 'digest': 'd', 'doc': {'id': 'd1'}}))
+
+    _pkg = types.ModuleType('cognee')
+    _pkg.__path__ = []
+    _infra = types.ModuleType('cognee.infrastructure')
+    _infra.__path__ = []
+    _llm = types.ModuleType('cognee.infrastructure.llm')
+    _llm.__path__ = []
+    _gw = types.ModuleType('cognee.infrastructure.llm.LLMGateway')
+    class _Gateway:
+        pass
+    _gw.LLMGateway = _Gateway
+    _pkg.infrastructure = _infra
+    _infra.llm = _llm
+    _llm.LLMGateway = _gw
+    for _name, _mod in (('cognee', _pkg), ('cognee.infrastructure', _infra),
+                        ('cognee.infrastructure.llm', _llm),
+                        ('cognee.infrastructure.llm.LLMGateway', _gw)):
+        monkeypatch.setitem(sys.modules, _name, _mod)
+    monkeypatch.setattr(module, 'reserve_memory', lambda: False)
+    assert asyncio.run(module.review_candidates(user, ds, [], [])) is False
+    monkeypatch.setattr(module, 'reserve_memory', lambda: True)
+
+    class FakeGateway:
+        response = []
+        @staticmethod
+        async def acreate_structured_output(**kwargs):
+            return FakeGateway.response
+    pkg = types.ModuleType('cognee')
+    pkg.__path__ = []
+    infra = types.ModuleType('cognee.infrastructure')
+    infra.__path__ = []
+    llm = types.ModuleType('cognee.infrastructure.llm')
+    llm.__path__ = []
+    gateway = types.ModuleType('cognee.infrastructure.llm.LLMGateway')
+    gateway.LLMGateway = FakeGateway
+    pkg.infrastructure = infra
+    infra.llm = llm
+    llm.LLMGateway = gateway
+    for name, mod in (('cognee', pkg), ('cognee.infrastructure', infra),
+                      ('cognee.infrastructure.llm', llm), ('cognee.infrastructure.llm.LLMGateway', gateway)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class FakeReview:
+        @staticmethod
+        def model_validate(response, strict=True):
+            return SimpleNamespace(decisions=response)
+    monkeypatch.setattr(module, 'CleanupReview', FakeReview)
+    async def candidates(batch, active):
+        return {'d1': {'final': True}}
+    monkeypatch.setattr(module, 'comparison_input', candidates)
+    cjob = {'doc': {'id': 'd1'}, 'revision': 'r'}
+    FakeGateway.response = [SimpleNamespace(id='d1', keep=True, action='delete', reason='r')]
+    with pytest.raises(ValueError):
+        asyncio.run(module.review_candidates(user, ds, [cjob], []))
+    FakeGateway.response = [SimpleNamespace(id='d1', keep=False, action='ask', reason='r')]
+    with pytest.raises(ValueError):
+        asyncio.run(module.review_candidates(user, ds, [cjob], []))
+    FakeGateway.response = [SimpleNamespace(id='d1', keep=False, action='delete', reason='r')]
+    monkeypatch.setattr(module.store, 'resolve', lambda *a: True)
+    monkeypatch.setattr(module.store, 'authorized', lambda *a: True)
+    purge_mock = AsyncMock()
+    monkeypatch.setattr(module, 'purge', purge_mock)
+    assert asyncio.run(module.review_candidates(user, ds, [cjob], [])) is True
+    assert purge_mock.await_count == 1
+
+    monkeypatch.delenv('LLM_API_KEY', raising=False)
+    monkeypatch.setattr(module, 'purge', AsyncMock(side_effect=RuntimeError('fail')))
+    asyncio.run(module.maintain_memory(user, [{'jobs': [{'state': 'approved'}], 'source_dataset': ds}], {}, 0))
+
+    monkeypatch.setenv('IMPROVE_AUTO_ENABLED', 'true')
+    monkeypatch.setenv('LLM_API_KEY', 'k')
+    monkeypatch.delenv('IMPROVE_REVIEW_CONFLICTS', raising=False)
+    monkeypatch.setattr(module, 'get_default_user', AsyncMock(return_value=user))
+    monkeypatch.setattr(module, 'scan_all', AsyncMock(return_value=[{
+        'dataset': '00000000-0000-0000-0000-000000000000', 'items': [], 'jobs': [{'state': 'pending'}]}]))
+    monkeypatch.setattr(module, 'maintain_memory', AsyncMock(side_effect=RuntimeError('fail')))
+    monkeypatch.setattr(module, 'refresh_indexes', AsyncMock())
+    monkeypatch.setattr(module.store, 'pending', lambda *a: None)
+    asyncio.run(module.scheduled_scan())

@@ -83,4 +83,5 @@ def test_exclusive_registry_maintenance_rechecks_state_and_preserves_other_repos
     else:
         request.assert_called_once_with('DELETE', 'manifests/old', 123)
         assert len(gc) == 1
-        assert '--delete-untagged' not in gc[0] and '-m' not in gc[0]
+        assert '--delete-untagged' not in gc[0]
+        assert '-m' not in gc[0]

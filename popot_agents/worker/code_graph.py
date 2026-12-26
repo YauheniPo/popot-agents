@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+_SYMBOL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,79}\Z')
 
 _SCRIPT_IMPORT = re.compile(r"""\b(?:from\s+|import\s*|require\s*\(\s*)['"]([.\w/@-]{1,140})['"]""")
 _SCRIPT_SYMBOL = re.compile(r'\b(?:class|function|const|interface|type)\s+(\w{1,100})')
@@ -51,6 +52,8 @@ def _git_runner(repository, deadline):
 
 def locate_symbols(repository, files, names):
     """Run Cognee's Enola on a private copy of committed blobs, without repository config."""
+    if any(not isinstance(name, str) or not _SYMBOL_NAME.fullmatch(name) for name in names):
+        raise ValueError('Invalid symbol name')
     git = _git_runner(repository, time.monotonic() + 0.5)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / 'source'
@@ -65,7 +68,7 @@ def locate_symbols(repository, files, names):
         if not paths:
             return {}
         output = subprocess.check_output(
-            ['/usr/local/bin/enola', 'locate', '--json', '--names', ','.join(names), '.'],
+            ['/usr/local/bin/enola', 'locate', '--json', '--names', ','.join(names), '.'],  # NOSONAR (S6350)
             cwd=root, env={'HOME': tmp, 'ENOLA_NO_UPDATE_CHECK': '1'}, timeout=0.8,
             stderr=subprocess.DEVNULL)
         result = {}

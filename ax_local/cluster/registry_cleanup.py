@@ -17,6 +17,8 @@ ACCEPT = ', '.join((
     'application/vnd.docker.distribution.manifest.list.v2+json',
     'application/vnd.docker.distribution.manifest.v2+json',
 ))
+_MANIFESTS = 'manifests/'
+_PATH = re.compile(r'(?:tags/list|manifests/[A-Za-z0-9_.:-]{1,200})')
 
 
 def _docker(*args):
@@ -24,9 +26,11 @@ def _docker(*args):
 
 
 def _request(method, path, port=5001):
+    if not _PATH.fullmatch(path):
+        raise ValueError(f'Invalid registry path: {path}')
     conn = HTTPConnection('127.0.0.1', port, timeout=15)
     try:
-        conn.request(method, f'/v2/{REPO}/{path}', headers={'Accept': ACCEPT})
+        conn.request(method, f'/v2/{REPO}/{path}', headers={'Accept': ACCEPT})  # NOSONAR (S7044)
         response = conn.getresponse()
         if response.status != (202 if method == 'DELETE' else 200) or response.getheader('Link'):
             raise RuntimeError(f'Unexpected registry response for {method} {path}: {response.status}')
@@ -38,7 +42,7 @@ def _request(method, path, port=5001):
 
 def _tags(port=5001):
     _, data = _request('GET', 'tags/list', port)
-    return {tag: _request('GET', 'manifests/' + tag, port)[0] for tag in data['tags']}
+    return {tag: _request('GET', _MANIFESTS + tag, port)[0] for tag in data['tags']}
 
 
 def _candidates(revisions, old, protected):
@@ -51,7 +55,7 @@ def _candidates(revisions, old, protected):
             continue
         if digest not in revisions:
             raise ValueError('Missing worker manifest in local registry')
-        actual, manifest = _request('GET', 'manifests/' + digest)
+        actual, manifest = _request('GET', _MANIFESTS + digest)
         if actual != digest or manifest.get('schemaVersion') != 2:
             raise ValueError('Unexpected worker manifest in local registry')
         keep.add(digest)
@@ -94,7 +98,7 @@ def _collect(container, image, candidates, tags, revisions):
             if _uploads(private) or _revisions(container=private) != revisions:
                 return 0
             for digest in candidates:
-                _request('DELETE', 'manifests/' + digest, port)
+                _request('DELETE', _MANIFESTS + digest, port)
             _wait_for_tags(port, tags)
         finally:
             _docker('stop', private)
