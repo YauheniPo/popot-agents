@@ -277,7 +277,8 @@ class PiSession:
         self.repeated_results = 0
         self.output_read_loop = None
         self.rejected_final_formats = set()
-        self.check_cache = self._initial_checks()
+        self.check_cache = self._resumed_checks() if self.resuming else {}
+        self._load_dependency_checks()
         self.git_checks = GitChecks(self.role_config)
         if self.resuming and self.git_checks.profiles:
             self.git_checks.pending.update(self.state.get('pending_git_checks', []))
@@ -285,13 +286,9 @@ class PiSession:
         self.max_tool_rounds = self.role_config.get('max_tool_rounds', math.inf)
         self.submission_budget = 10 if self.run_context is not None else 60
 
-    def _initial_checks(self):
+    def _resumed_checks(self):
         if not self.run_id:
             return {}
-        if not self.resuming:
-            target = self.run_context.get('target_revision')
-            return {r['suiteKey']: r for r in self.run_context.get('dependency_checks', [])
-                    if target and r['runId'] == self.run_id and r['revision'] == target}
         key = self.state.get('last_passed_suite')
         source = self.run_context.get('session_id')
         if not key or not source or self.state.get('run_id') != self.run_id:
@@ -300,6 +297,15 @@ class PiSession:
             if receipt.get('suiteKey') == key and receipt.get('runId') == self.run_id:
                 return {key: dict(receipt, sourceSessionId=source)}
         return {}
+
+    def _load_dependency_checks(self):
+        context = self.run_context or {}
+        revision = context.get('target_revision')
+        if self.resuming or not self.run_id or not revision:
+            return
+        for receipt in context.get('dependency_checks', []):
+            if receipt['runId'] == self.run_id and receipt['revision'] == revision:
+                self.check_cache[receipt['suiteKey']] = receipt
 
     def _restore(self, task):  # NOSONAR (S3776)
         self.messages = [{"role": "user", "content": task}] if isinstance(task, str) else list(task)

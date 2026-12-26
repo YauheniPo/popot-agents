@@ -340,6 +340,7 @@ class ToolBatch:
             if call.name == 'run_checks':
                 session.git_checks.bind_receipt(receipt, call.arguments)
             session.record_receipt(receipt)
+        session.memory.checkout_directory = (getattr(session, 'checkout', None) or {}).get('directory')
         session.memory.observe(call.call_id, call.name, call.arguments, model_output)
         if call.name == 'utc_time':
             # Reading the clock neither advances nor repeats an inspection.
