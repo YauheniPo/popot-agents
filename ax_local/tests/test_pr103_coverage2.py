@@ -196,3 +196,27 @@ def test_cache_cleanup_install_guards_and_launchctl(tmp_path, monkeypatch):
         plist.write_bytes(plistlib.dumps({'WorkingDirectory': '/elsewhere'}))
         with pytest.raises(SystemExit, match='another checkout'):
             cache_cleanup.install()
+
+
+def test_ax_chat_restore_rejects_invalid_checkpoint():
+    from ax_local.api import ax_runner
+    from popot_agents.runtime_config import RUNTIME
+    runner = SimpleNamespace(remote=Mock(), snapshot_mode='messages')
+    chat = ax_runner.AxChat(runner=runner, container_name='popot-chat-session', timeout_seconds=5)
+    oversized = {'messages': ['x' * (RUNTIME['limits']['history_bytes'] + 1)]}
+    for checkpoint in (['not-a-dict'], oversized):
+        with pytest.raises(ax_runner.AgentRunError, match='invalid workflow checkpoint'):
+            chat.restore([], checkpoint=checkpoint)
+    runner.remote.assert_not_called()
+
+
+def test_ax_chat_retains_setup_checkpoint_only_for_same_run():
+    from ax_local.api import ax_runner
+    runner = SimpleNamespace(remote=Mock(), snapshot_mode='messages')
+    chat = ax_runner.AxChat(runner=runner, container_name='popot-chat-session', timeout_seconds=5)
+    checkpoint = {'run_id': 'run-1', 'messages': [{'role': 'tool', 'content': 'receipt'}]}
+    chat._checkpoint = dict(checkpoint)
+    chat._retain_setup_checkpoint(SimpleNamespace(metadata={'run_id': 'run-1'}))
+    assert chat._checkpoint == checkpoint
+    chat._retain_setup_checkpoint(SimpleNamespace(metadata={'run_id': 'run-2'}))
+    assert chat._checkpoint == {}

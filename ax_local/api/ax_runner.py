@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import json
 import os
 import re
@@ -40,6 +40,22 @@ class AxCommandError(AgentRunError):
         stderr = stderr[-2000:]
         self.diagnostic = {'command': command, 'exit_code': result.returncode, 'stderr': stderr}
         super().__init__(stderr.splitlines()[-1] if stderr.strip() else 'AX command failed: ' + command)
+
+
+STREAM_RESPONSE_TOO_LARGE = 'AX worker response is too large'
+
+
+@dataclass
+class _StreamPump:
+    process: subprocess.Popen
+    deadline: float
+    timeout: float
+    line_limit: int
+    on_progress: object
+    request: memoryview
+    pending: bytes = b''
+    answer: str | None = None
+    stderr: bytes = b''
 
 
 class AxAgentRunner:
@@ -134,20 +150,9 @@ class AxAgentRunner:
 
     def worker_launch(self, chat_id: str, role_config: dict | None = None) -> dict:
         role_config = role_config or {}
-        if self.tool_mode is False and not role_config.get('_ax_harness2_probe'):
-            role_config = {**role_config, 'tools': expand_local_tools(role_config)}
-        # Server bookkeeping can exceed AX's 32 KiB per-env-value limit. The
-        # worker receives its task/checkpoint over the control socket instead.
-        worker_role = {key: value for key, value in role_config.items()
-                       if key not in {'_ax_delegation', '_workflow', '_work_evidence', '_workflow_runs',
-                                      '_ax_metrics_call_id'}}
+        worker_role = self._worker_role(role_config)
         delegation = role_config.get('_ax_delegation', {})
-        root_session_id = delegation.get('root_session_id', chat_id)
-        if not isinstance(root_session_id, str) or not re.fullmatch(SESSION_ID_RE, root_session_id):
-            root_session_id = chat_id
-        call_id = delegation.get('root_call_id') or role_config.get('_ax_metrics_call_id', '')
-        if not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', call_id):
-            call_id = ''
+        root_session_id, call_id = self._delegation_ids(chat_id, role_config, delegation)
         env = {
             "HARNESS_BASE_URL": self.base_url,
             "HARNESS_MODEL": self.model,
@@ -170,6 +175,30 @@ class AxAgentRunner:
             "HARNESS_TURN_TIMEOUT_SECONDS": str(worker_turn_seconds(
                 role_config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"]))),
         }
+        self._apply_worker_options(env, chat_id, role_config)
+        self._apply_role_env(env, role_config)
+        return {"command": ["python", "-u", "-m", "ax_local.worker.entrypoint"], "env": env}
+
+    def _worker_role(self, role_config: dict) -> dict:
+        if self.tool_mode is False and not role_config.get('_ax_harness2_probe'):
+            role_config = {**role_config, 'tools': expand_local_tools(role_config)}
+        # Server bookkeeping can exceed AX's 32 KiB per-env-value limit. The
+        # worker receives its task/checkpoint over the control socket instead.
+        return {key: value for key, value in role_config.items()
+                if key not in {'_ax_delegation', '_workflow', '_work_evidence', '_workflow_runs',
+                               '_ax_metrics_call_id'}}
+
+    @staticmethod
+    def _delegation_ids(chat_id: str, role_config: dict, delegation: dict) -> tuple[str, str]:
+        root_session_id = delegation.get('root_session_id', chat_id)
+        if not isinstance(root_session_id, str) or not re.fullmatch(SESSION_ID_RE, root_session_id):
+            root_session_id = chat_id
+        call_id = delegation.get('root_call_id') or role_config.get('_ax_metrics_call_id', '')
+        if not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', call_id):
+            call_id = ''
+        return root_session_id, call_id
+
+    def _apply_worker_options(self, env: dict, chat_id: str, role_config: dict) -> None:
         if self.model_provider:
             env['HARNESS_MODEL_PROVIDER'] = self.model_provider
         if self.upstream_host:
@@ -187,6 +216,9 @@ class AxAgentRunner:
         if self.proxy_token:
             env["HARNESS_API_KEY_ENV"] = "AX_PROXY_TOKEN"
             env["AX_PROXY_TOKEN"] = self.proxy_token
+
+    @staticmethod
+    def _apply_role_env(env: dict, role_config: dict) -> None:
         try:
             names = [name for name in role_config.get("env_names", [])
                      if name in RUNTIME["role_env_names"]]
@@ -196,7 +228,6 @@ class AxAgentRunner:
                 env['AX_HARNESS2_GITHUB_TOKEN'] = os.environ['GITHUB_PERSONAL_ACCESS_TOKEN']
         except ValueError as exc:
             raise AgentConfigurationError(str(exc)) from exc
-        return {"command": ["python", "-u", "-m", "ax_local.worker.entrypoint"], "env": env}
 
     def task_manifest(self, chat_id: str, role_config: dict | None = None) -> dict:
         if not re.fullmatch(SESSION_ID_RE, chat_id):
@@ -295,73 +326,108 @@ class AxAgentRunner:
                                        stderr=subprocess.PIPE, start_new_session=True)
         except FileNotFoundError as exc:
             raise AgentConfigurationError('AX CLI is not installed') from exc
-        deadline = time.monotonic() + timeout
-        pending, answer, stderr = b'', None, b''
-        line_limit = RUNTIME['limits']['socket_message_bytes']
         try:
-            with selectors.DefaultSelector() as selector:
-                request = memoryview(data.encode('utf-8'))
-                selector.register(process.stdin, selectors.EVENT_WRITE, 'in')
-                selector.register(process.stdout, selectors.EVENT_READ, 'out')
-                selector.register(process.stderr, selectors.EVENT_READ, 'err')
-                while selector.get_map():
-                    if isinstance(on_progress, RouteStream):
-                        on_progress.flush()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(['ax', 'ssh'], timeout)
-                    for key, _ in selector.select(min(remaining, .2)):
-                        if key.data == 'in':
-                            try:
-                                sent = os.write(process.stdin.fileno(), request[:4096])
-                                request = request[sent:]
-                            except BrokenPipeError:
-                                # Drain stderr and collect the CLI failure below.
-                                request = b''
-                            if not request:
-                                selector.unregister(process.stdin)
-                                process.stdin.close()
-                            continue
-                        chunk = os.read(key.fileobj.fileno(), 65536)
-                        if not chunk:
-                            selector.unregister(key.fileobj)
-                            continue
-                        if key.data == 'err':
-                            # Keep a bounded tail; _command_error redacts capabilities
-                            # before any diagnostic leaves the adapter.
-                            stderr = (stderr + chunk)[-8192:]
-                            continue
-                        pending += chunk
-                        while b'\n' in pending:
-                            line, pending = pending.split(b'\n', 1)
-                            if len(line) >= line_limit:
-                                raise AgentRunError('AX worker response is too large')
-                            if line.startswith(PROGRESS_PREFIX.encode()):
-                                try:
-                                    message = json.loads(line[len(PROGRESS_PREFIX):])
-                                except (ValueError, UnicodeDecodeError):
-                                    continue
-                                if is_progress_message(message):
-                                    on_progress(message)
-                            elif line.startswith(RESPONSE_PREFIX.encode()):
-                                answer = line.decode('utf-8')
-                        if len(pending) >= line_limit:
-                            raise AgentRunError('AX worker response is too large')
-                code = process.wait(timeout=max(.001, deadline - time.monotonic()))
-                if code:
-                    raise self._command_error(args[0], subprocess.CompletedProcess(
-                        command, code, '', stderr.decode('utf-8', errors='replace')))
-                return subprocess.CompletedProcess(command, code, answer or '', '')
+            pump = _StreamPump(
+                process=process, deadline=time.monotonic() + timeout, timeout=timeout,
+                line_limit=RUNTIME['limits']['socket_message_bytes'], on_progress=on_progress,
+                request=memoryview(data.encode('utf-8')))
+            answer, stderr = self._pump_stream(pump)
+            code = process.wait(timeout=max(.001, pump.deadline - time.monotonic()))
+            if code:
+                raise self._command_error(args[0], subprocess.CompletedProcess(
+                    command, code, '', stderr.decode('utf-8', errors='replace')))
+            return subprocess.CompletedProcess(command, code, answer or '', '')
         finally:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=3)
-            process.stdin.close()
-            process.stdout.close()
-            process.stderr.close()
+            self._close_stream_process(process)
+
+    def _pump_stream(self, pump):
+        with selectors.DefaultSelector() as selector:
+            self._register_stream(pump, selector)
+            while selector.get_map():
+                self._flush_stream_progress(pump)
+                for key, _ in self._select_stream_events(pump, selector):
+                    self._handle_stream_event(pump, selector, key)
+        return pump.answer, pump.stderr
+
+    @staticmethod
+    def _register_stream(pump, selector):
+        selector.register(pump.process.stdin, selectors.EVENT_WRITE, 'in')
+        selector.register(pump.process.stdout, selectors.EVENT_READ, 'out')
+        selector.register(pump.process.stderr, selectors.EVENT_READ, 'err')
+
+    @staticmethod
+    def _flush_stream_progress(pump):
+        if isinstance(pump.on_progress, RouteStream):
+            pump.on_progress.flush()
+
+    @staticmethod
+    def _select_stream_events(pump, selector):
+        remaining = pump.deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(['ax', 'ssh'], pump.timeout)
+        return selector.select(min(remaining, .2))
+
+    def _handle_stream_event(self, pump, selector, key):
+        if key.data == 'in':
+            self._write_stream_input(pump, selector)
+            return
+        chunk = os.read(key.fileobj.fileno(), 65536)
+        if not chunk:
+            selector.unregister(key.fileobj)
+            return
+        if key.data == 'err':
+            # Keep a bounded tail; _command_error redacts capabilities
+            # before any diagnostic leaves the adapter.
+            pump.stderr = (pump.stderr + chunk)[-8192:]
+            return
+        self._consume_stream_chunk(pump, chunk)
+
+    @staticmethod
+    def _write_stream_input(pump, selector):
+        try:
+            sent = os.write(pump.process.stdin.fileno(), pump.request[:4096])
+            pump.request = pump.request[sent:]
+        except BrokenPipeError:
+            # Drain stderr and collect the CLI failure below.
+            pump.request = b''
+        if not pump.request:
+            selector.unregister(pump.process.stdin)
+            pump.process.stdin.close()
+
+    def _consume_stream_chunk(self, pump, chunk):
+        pump.pending += chunk
+        while b'\n' in pump.pending:
+            line, pump.pending = pump.pending.split(b'\n', 1)
+            self._consume_stream_line(pump, line)
+        if len(pump.pending) >= pump.line_limit:
+            raise AgentRunError(STREAM_RESPONSE_TOO_LARGE)
+
+    def _consume_stream_line(self, pump, line):
+        if len(line) >= pump.line_limit:
+            raise AgentRunError(STREAM_RESPONSE_TOO_LARGE)
+        if line.startswith(PROGRESS_PREFIX.encode()):
+            self._forward_stream_progress(pump, line)
+        elif line.startswith(RESPONSE_PREFIX.encode()):
+            pump.answer = line.decode('utf-8')
+
+    @staticmethod
+    def _forward_stream_progress(pump, line):
+        try:
+            message = json.loads(line[len(PROGRESS_PREFIX):])
+        except (ValueError, UnicodeDecodeError):
+            return
+        if is_progress_message(message):
+            pump.on_progress(message)
+
+    @staticmethod
+    def _close_stream_process(process):
+        if process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=3)
+        process.stdin.close()
+        process.stdout.close()
+        process.stderr.close()
 
     def task_status(self, task_name: str, timeout: float = 15) -> tuple[str | None, str | None]:
         """Read only AX status fields; never expose Task environment values."""

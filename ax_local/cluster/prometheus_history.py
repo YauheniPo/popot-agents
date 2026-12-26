@@ -56,8 +56,8 @@ def _export(cluster, path, block, start, end, size):
     try:
         with temp.open('wb') as stream:
             _exec(cluster, 'deployment/prometheus', 'tar', '-C', '/prometheus', '-cf', '-', block, stdout=stream)
-        data = dict(start=int(start), end=int(end), size=int(size),
-                    bytes=temp.stat().st_size, sha256=_digest(temp))
+        data = {'start': int(start), 'end': int(end), 'size': int(size),
+                'bytes': temp.stat().st_size, 'sha256': _digest(temp)}
         _verify(temp, block, data)
         temp.replace(path)
         return data

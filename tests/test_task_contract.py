@@ -189,7 +189,8 @@ def test_clarified_pr_scopes_publication_evidence_without_extending_authorizatio
     session = run.call_args.args[0]
     receipt = {'kind': 'publication', 'callId': 'push', 'observedAt': '2026-01-01T00:00:00Z', 'status': 'observed'}
     session.record_receipt(receipt)
-    assert receipt['repository'] == 'app/engine' and receipt['pullRequest'] == 42
+    assert receipt['repository'] == 'app/engine'
+    assert receipt['pullRequest'] == 42
     assert [m['content'] for m in session.user_context if m['role'] == 'user'] == context['authorization']
 
 
@@ -215,7 +216,8 @@ def test_worker_contract_cooldown_only_retains_artifacts_from_same_run(monkeypat
         assert state['outcome']['artifacts'] == artifacts
         assert state['messages']
     else:
-        assert 'artifacts' not in state['outcome'] and 'messages' not in state
+        assert 'artifacts' not in state['outcome']
+        assert 'messages' not in state
 
 
 @pytest.mark.parametrize('body', [[], {'choices': [None]}, {'choices': [{'message': 'invalid'}]}])

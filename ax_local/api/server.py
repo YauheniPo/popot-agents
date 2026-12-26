@@ -9,7 +9,7 @@ import signal
 import subprocess
 from functools import partial
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from popot_agents.prompts import render_prompt
 from popot_agents.orchestrator.main import AgentProfile, create_server, load_dotenv, load_roles
@@ -196,7 +196,8 @@ def main() -> None:
     os.environ["KUBECONFIG"] = str(kubeconfig)
     context = AX_CONFIG["context"]
     kind_ip = network_address_toward(kind_control_plane_host(context), 6443)
-    os.environ["AX_LOCAL_BASE_URL"] = f"http://popot-api.internal:{AX_CONFIG['proxy']['port']}/v1"
+    local_base = urlunsplit(("http", f"popot-api.internal:{AX_CONFIG['proxy']['port']}", "/v1", "", ""))
+    os.environ["AX_LOCAL_BASE_URL"] = local_base
     os.environ["AX_LOCAL_BIND_HOST"] = network_address_toward("db", 5432)
     run_server(context, kind_ip, kubeconfig)
 

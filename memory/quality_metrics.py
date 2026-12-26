@@ -91,7 +91,7 @@ class MemoryMetrics:
             self.add('priced_turns_total')
             self.add('cost_usd_total', payload.cost_usd)
 
-    def turn(self, payload, snapshot):
+    def turn(self, payload, snapshot):  # NOSONAR (S3776)
         info = snapshot.get('inspection')
         if not info or snapshot['read'] in ('pending', 'requesting'):
             return

@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from popot_agents.worker.turn_memory import TurnMemory, project_dataset, scrub, parse_summary
+from popot_agents.worker.turn_memory import (
+    TurnMemory, _project_paths, parse_summary, project_dataset, scrub,
+)
 from popot_agents.worker.pi_session import run_session
 from popot_agents.runtime_config import MEMORY, RUNTIME
 
@@ -625,6 +627,24 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(memory.progress['read'], 'empty')
         self.assertEqual(memory.progress['inspection']['results'][0]['decision'], 'record_limit')
 
+    def test_project_paths_extracts_relative_paths_and_ignores_invalid_tokens(self):
+        text = (
+            'See src/real.py, ./src/other.py and src/a-b/c_d.py. '
+            'Ignore /src/abs.py, src//double.py, src/README, '
+            'src/.py and README.py; keep src/foo.py-extra and '
+            'src/foo.py/./bar.'
+        )
+        self.assertEqual(
+            list(_project_paths(text)),
+            [
+                'src/real.py',
+                './src/other.py',
+                'src/a-b/c_d.py',
+                'src/foo.py',
+                'src/foo.py',
+            ],
+        )
+
     def test_recall_matches_only_subsequent_successful_calls_with_new_paths(self):
         client = Mock()
         client.recall.return_value = [{'text': 'See ' + path} for path in
@@ -646,6 +666,37 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual([r.get('action_match') for r in records],
                          ['read_file', None, None, None, None])
         self.assertNotIn('src/real.py', str(snapshot))
+
+    def test_recall_matches_dot_slash_paths_in_both_directions(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'See ./src/other.py'}, {'text': 'Check ././src/alpha.py'}]
+        messages = [{'role': 'user', 'content': TASK}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, messages, client=client)
+            recalled = memory.context(60)
+            calls = [{'id': key, 'function': {'name': 'read_file'}} for key in ('from-memory', 'from-action')]
+            memory.record_request('a' * 32, [*messages, {'role': 'user', 'content': recalled}],
+                                  {'choices': [{'message': {'tool_calls': calls}}]}, None, 1)
+            memory.observe('from-memory', 'read_file', {'path': 'src/other.py'}, 'contents')
+            memory.observe('from-action', 'read_file', {'path': './src/alpha.py'}, 'contents')
+        records = memory.progress['inspection']['results']
+        self.assertEqual([r.get('action_match') for r in records], ['read_file', 'read_file'])
+        self.assertEqual(set(memory.recalled_paths), {'src/other.py', 'src/alpha.py'})
+
+    def test_recall_matches_checkout_fallback_action_path(self):
+        client = Mock()
+        client.recall.return_value = [{'text': 'See src/other.py'}]
+        messages = [{'role': 'user', 'content': TASK}]
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, messages, client=client)
+            memory.checkout_directory = '/workspace/checkout'
+            recalled = memory.context(60)
+            calls = [{'id': 'fallback', 'function': {'name': 'read_file'}}]
+            memory.record_request('a' * 32, [*messages, {'role': 'user', 'content': recalled}],
+                                  {'choices': [{'message': {'tool_calls': calls}}]}, None, 1)
+            memory.observe('fallback', 'read_file', {'path': '/workspace/checkout/src/other.py'}, 'contents')
+        records = memory.progress['inspection']['results']
+        self.assertEqual([r.get('action_match') for r in records], ['read_file'])
 
     def test_only_new_successful_checks_match_recalled_paths(self):
         client = Mock()
@@ -1282,3 +1333,11 @@ def test_nonzero_shell_exit_cannot_be_saved_as_a_fix():
                                          'quote': 'exit_code=2'}]}) == 0
         assert 'private diagnostic' not in str(memory.summary_messages('blocked'))
         assert memory.tools[-1]['status'] == 'error'
+
+
+def test_memory_save_skips_after_scope_change():
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+    memory.scope_changed = True
+    assert memory.save({'memories': [{'kind': 'fix', 'source': 'user', 'text': 'x', 'quote': 'x'}]}) == 0
+    memory.client.remember.assert_not_called()

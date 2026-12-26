@@ -198,10 +198,13 @@ test('MemoryActivity Inspector covers diagnostic branches and nested rating', as
     mode: 'hybrid', fallback: 'vector_only', query: 'what happened?', elapsed_ms: 14, context_chars: 900,
     attempts: 4, with_memory: 2,
     results: [
-      { rank: 1, id: 'id-1', retrieval: 'vector', decision: 'selected', text: 'long '.repeat(1100), chars: 5500,
+      {
+        action_match: 'read_file', rank: 1, id: 'id-1', retrieval: 'vector', decision: 'selected', text: 'long '.repeat(1100), chars: 5500,
         score: 0.123456, recorded_at: '2026-01-01', source: 'notes.md', warnings: ['stale'], mentioned: true, rating },
       { rank: 2, id: 'id-2', decision: 'duplicate', text: '', chars: 10 },
       { rank: 3, id: 'id-3', retrieval: '', decision: 'record_limit', text: 'short', chars: 5,
+        warnings: [] },
+      { rank: 4, id: 'id-4', retrieval: 'graph', decision: 'selected', text: 'plain recall', chars: 12,
         warnings: [] },
     ],
     requests: [
@@ -221,6 +224,7 @@ test('MemoryActivity Inspector covers diagnostic branches and nested rating', as
   assert.match(text(inspector.tree), /Search mode/);
   assert.match(text(inspector.tree), /Showing the first and latest attempts/);
   assert.match(text(inspector.tree), /Passage ID found in a model response preview/);
+  assert.match(text(inspector.tree), /Influence unknown/);
 
   const minimal = mount(inspectorElement.type, {
     sessionId: 'session-1',
