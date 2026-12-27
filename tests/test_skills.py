@@ -200,5 +200,16 @@ class SkillTests(unittest.TestCase):
             prepare_role_config(self.role)
 
 
+def test_skill_frontmatter_without_description_keeps_full_content(tmp_path, monkeypatch):
+    from popot_agents import skills
+
+    skill = tmp_path / 'sample'
+    skill.mkdir()
+    (skill / 'SKILL.md').write_text('---\nname: sample\nlicense: MIT\n---\nUnique body.\n')
+    monkeypatch.setattr(skills, 'SKILLS_ROOT', tmp_path)
+    text = skills.load_skill_instructions(['sample'], include_references=False)
+    assert 'Unique body.' in text
+
+
 if __name__ == "__main__":
     unittest.main()

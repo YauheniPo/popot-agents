@@ -1,6 +1,7 @@
 import io
 import socket
 import ssl
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -274,3 +275,25 @@ def test_api_restart_during_parked_turn_restores_worker_checkpoint(tmp_path, shu
     runner.start_chat.return_value.restore.assert_called_once_with(
         [], checkpoint={**CHECKPOINT, 'run_id': meta['run_id']})
     runner.delegation.wait_for_network.assert_called_once()
+
+
+def test_network_wait_breaks_when_remaining_reaches_zero(monkeypatch):
+    from ax_local.api import network_wait
+
+    run = SimpleNamespace(metadata={'networkWaitSeconds': 0}, network_waiters=set(),
+                          root_id='root', canceled=threading.Event(),
+                          lane_condition=threading.Condition(), network_tick=0.0,
+                          deadline=0, workflow=None)
+    job = SimpleNamespace(run=run, canceled=threading.Event(), session_id='session',
+                          waiting_for='none', deadline=0, workflow=None,
+                          config={'_ax_delegation': {'parent_session_id': 'root', 'deadline': 0}})
+    service = SimpleNamespace(lock=threading.Lock(),
+                              grants={'session': SimpleNamespace(run=run, config={'tools': [], 'mcpServers': {}})},
+                              jobs={'session': job}, closed=False,
+                              graph=SimpleNamespace(wait=lambda *args: None))
+    worker = SimpleNamespace(runner=SimpleNamespace(network_probe=lambda timeout: False),
+                             after_turn=lambda: None)
+    monkeypatch.setattr(network_wait, '_remaining', Mock(side_effect=[5, 0]))
+    monkeypatch.setattr(network_wait, 'emit_progress', lambda *args, **kwargs: None)
+    assert network_wait.wait_for_network(service, 'session', worker) is False
+    assert not run.network_waiters

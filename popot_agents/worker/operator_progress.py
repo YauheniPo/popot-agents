@@ -29,13 +29,13 @@ def _question_key(question):
 
 
 def holmes_request(session, arguments):
-    """A repeated start becomes a live lookup of the job we actually received."""
+    """Follow unfinished investigations and allow a fresh start after a terminal result."""
     params = arguments.get('parameters')
     if (arguments.get('kind') != 'holmes' or not isinstance(params, dict)
             or set(params) - {'question', 'wait_seconds'} or not isinstance(params.get('question'), str)):
         return arguments
     job = session.operator_progress.get('holmes', {}).get(_question_key(params['question']))
-    if not job or job['state'] == 'failed':
+    if not job or job['state'] not in {'pending', 'active'}:
         return arguments
     progress.trace_event('holmes_job_reused', job=job['job'])
     poll = {key: value for key, value in params.items() if key != 'question'}

@@ -32,7 +32,7 @@ def test_compact_tool_results_history_overflow_branch_edges():
 def test_pending_assignment_skips_child_with_different_revision():
     arguments = {'role': 'backend_engineer', 'task': 'fix', 'revision': 'abc'}
     children = {('backend_engineer', 'fix'): {'pending': True, 'target_revision': 'def'}}
-    assert delegation_policy.pending_assignment(arguments, (), children, {}) is None
+    assert delegation_policy.pending_assignment(arguments, (), children) is None
 
 
 def test_repository_context_code_graph_failures(monkeypatch, tmp_path):

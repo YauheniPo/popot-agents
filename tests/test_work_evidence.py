@@ -8,6 +8,21 @@ from popot_agents.tools import TOOL_SCHEMAS
 
 
 class WorkEvidenceTests(unittest.TestCase):
+    def test_coverage_as_a_test_selector_remains_part_of_the_check_scope(self):
+        from popot_agents.work_evidence import observe_tool_result
+
+        def scope(command):
+            return observe_tool_result('bash', {'command': command}, 'exit_code=0\n2 passed', 'test')['checkScope']
+        self.assertNotEqual(scope('pytest -k coverage'), scope('pytest'))
+        self.assertEqual(scope('pytest -k coverage'), scope('coverage run -m pytest -k coverage'))
+
+    def test_foreign_pr_link_cannot_create_a_publication_receipt(self):
+        from popot_agents.work_evidence import observe_tool_result
+
+        receipt = observe_tool_result('mcp__github__create_pull_request', {'owner': 'team', 'repo': 'project'},
+                                      json.dumps({'html_url': 'https://github.com/other/project/pull/42'}), 'publish')
+        self.assertIsNone(receipt)
+
     def test_sonar_issue_progress_ignores_order_and_tracks_replaced_issue_keys(self):
         from popot_agents.work_evidence import observe_tool_result, pr_progress_keys
 
@@ -665,3 +680,17 @@ class WorkEvidenceTests(unittest.TestCase):
             receipt = observe_tool_result('bash', {'command': command},
                 f'exit_code=0\n{sha}\n', 'runs')
             self.assertEqual(receipt and receipt['revision'], sha, command)
+
+
+def test_work_evidence_readiness_detail_and_retention_limit():
+    from popot_agents.work_evidence import MAX_RECEIPTS, _readiness_detail, retain_evidence
+
+    value = 'failure details ' * 30
+    assert _readiness_detail('ci', {'state': 'failed', 'value': value}) == value[:120]
+    old = [{'callId': str(i), 'observedAt': '2026-01-01T00:00:00Z',
+            'kind': 'revision', 'runId': 'run'} for i in range(MAX_RECEIPTS)]
+    new = {'callId': 'latest', 'observedAt': '2026-01-02T00:00:00Z',
+           'kind': 'revision', 'runId': 'run'}
+    kept = retain_evidence(old, new)
+    assert len(kept) == MAX_RECEIPTS
+    assert kept[-1] == new

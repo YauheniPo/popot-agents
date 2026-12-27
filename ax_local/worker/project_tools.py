@@ -14,6 +14,7 @@ def make_tools(environ=None):
     specs = {
         'project_inspect': ('inspect', 'Inspect local project services. For Kubernetes investigations start Holmes with '
             'kind=holmes, parameters={question:...}; then poll with parameters={job:...}. '
+            'Repeating a question follows an active investigation and starts a fresh one after completion. '
             'Check previous automatic investigations with kind=holmes, parameters={history:true}. '
             'Other kinds: overview, pods/events/logs (namespace, pod, container, previous), '
             'metrics (PromQL query; optional numeric start/end/step), models, memory (range), sessions.',

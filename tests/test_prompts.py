@@ -8,11 +8,48 @@ from unittest.mock import patch
 
 
 class PromptConfigTests(unittest.TestCase):
+    def test_pr_guidance_follows_the_contract_and_delegation_capabilities(self):
+        from unittest.mock import Mock
+        from tests.test_agent_reliability import AgentReliabilityTests
+        helper = AgentReliabilityTests()
+        target = {'repository': 'team/repo', 'pullRequest': 7, 'coverage_scope': 'patch',
+                  'minimum_coverage': 99, 'issues': True, 'repair': True}
+        for requirements in (None, target):
+            for coordinator in (True, False):
+                with self.subTest(requirements=requirements, coordinator=coordinator):
+                    _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Check evidence'])],
+                        role={'_ax_role': 'planner' if coordinator else 'backend_engineer',
+                              '_workflow_coordinator': coordinator, 'tools': [] if coordinator else ['pr_readiness']},
+                        delegate=Mock() if coordinator else None,
+                        run_context={'run_id': 'r', 'authorization': ['Analyze the task'], 'pr_requirements': requirements})
+                    messages = json.dumps(bodies[0]['messages'])
+                    self.assertEqual('include_gaps=true' in messages, bool(requirements))
+                    self.assertEqual('monitors pending CI' in messages, bool(requirements and coordinator))
+
+    def test_branch_publication_keeps_ci_duty_without_pr_coverage_instructions(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        helper = AgentReliabilityTests()
+        _, _, bodies = helper.run_sequence([helper.result()], role={'tools': []},
+            run_context={'run_id': 'r', 'session_id': 'owner', 'publication_owner': 'owner',
+                         'publication_journal': True, 'authorization': ['Publish the change']})
+        messages = json.dumps(bodies[0]['messages'])
+        self.assertIn('pushed SHA', messages)
+        self.assertNotIn('include_gaps=true', messages)
+
     def test_coordinator_routes_explicit_thread_resolution_and_verifies_pr_coverage(self):
         from popot_agents.prompts import render_prompt
         coordinator = render_prompt('workflow/coordinator')
-        self.assertIn('security checks', render_prompt('workflow/task_contract'))
-        for fact in ('resolve_thread', 'code_reviewer', 'read_child_artifact', 'Security Hotspots',
+        contract = render_prompt('workflow/task_contract')
+        for fact in ('security checks', 'can_clarify', 'clarification_required', 'questions'):
+            self.assertIn(fact, contract)
+        scope = render_prompt('workflow/scope', scope='{}')
+        pr_scope = render_prompt('workflow/pr_scope')
+        coordinator += render_prompt('workflow/pr_coordinator')
+        for option in ('wait_for_ci=true', 'background=true', 'include_gaps=true', 'read_file files='):
+            self.assertNotIn(option, scope)
+            self.assertIn(option, pr_scope)
+        for fact in ('stage=consultation', 'wait_for="none"', 'monitors pending CI', 'resolve_thread',
+                     'code_reviewer', 'read_child_artifact', 'Security Hotspots',
                      'new vulnerabilities', 'Quality Gate', 'Sonar new_coverage', 'Codecov patch coverage'):
             self.assertIn(fact, coordinator)
         review = render_prompt('review/source_and_publication')
@@ -318,7 +355,7 @@ class PromptConfigTests(unittest.TestCase):
 
     def test_publication_freshness_and_readiness_have_explicit_owners(self):
         from popot_agents.prompts import render_prompt
-        coordinator = render_prompt('workflow/coordinator')
+        coordinator = render_prompt('workflow/pr_coordinator')
         contract = render_prompt('reporting/result_contract', artifact_count_limit=16,
                                  artifact_byte_limit=24000, artifact_total_byte_limit=1000000)
         self.assertIn('existing PR', coordinator)

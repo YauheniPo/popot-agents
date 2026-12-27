@@ -19,7 +19,7 @@ TEST_FINAL_RESERVE_SECONDS = 120
 
 
 class AgentReliabilityTests(unittest.TestCase):
-    def test_github_pr_read_retries_repository_typo_against_explicit_target(self):
+    def test_model_selects_the_corrected_repository_after_observing_the_error(self):
         name = 'mcp__github__pull_request_read'
         schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {
             'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
@@ -32,14 +32,19 @@ class AgentReliabilityTests(unittest.TestCase):
              patch('popot_agents.worker.mcp_client.call_tool', side_effect=[
                  mcp_client.MCPToolError('failed to get pull request: 404 Not Found'),
                  json.dumps({'number': 63, 'head': {'sha': head}})]) as github:
-            _, state, _ = self.run_sequence([call, self.result()], role={
+            corrected = {'tool_calls': [{'id': 'corrected', 'function': {
+                'name': name, 'arguments': json.dumps(correct)}}]}
+            _, state, bodies = self.run_sequence([call, corrected, self.result()], role={
                 'tools': [], 'mcpServers': {'github': {}}}, run_context={
                     'authorization': ['Review https://github.com/YauheniPo/popot-agents/pull/63']})
+        error = json.loads(next(m['content'] for m in bodies[1]['messages'] if m.get('tool_call_id') == 'pr'))
+        self.assertIn('404', error['error'])
+        self.assertEqual(error['requested_pull_request'], {'repository': 'yauhenipo/popot-agents', 'pullRequest': 63})
         self.assertEqual([attempt.args[2] for attempt in github.call_args_list], [typo, correct])
         receipt = next(item for item in state['tool_evidence'] if item.get('revision') == head)
         self.assertEqual(receipt['repository'], 'yauhenipo/popot-agents')
 
-    def test_pr_investigation_retries_read_only_github_tools_with_canonical_repository(self):
+    def test_github_reads_do_not_retry_another_repository_after_not_found(self):
         for native, fields in (
             ('get_commit', {'sha': '7' * 40}),
             ('actions_list', {'method': 'list_workflow_runs', 'workflow_runs_filter': {'branch': 'fix/issue'}}),
@@ -58,54 +63,21 @@ class AgentReliabilityTests(unittest.TestCase):
                          mcp_client.MCPToolError('404 Not Found'), '{}']) as github:
                     self.run_sequence([call, self.result()], role={'mcpServers': {'github': {}}},
                         run_context={'authorization': ['Review https://github.com/YauheniPo/popot-agents/pull/84']})
-                self.assertEqual([attempt.args[2] for attempt in github.call_args_list],
-                                 [typo, {**typo, 'repo': 'popot-agents'}])
+                github.assert_called_once()
+                self.assertEqual(github.call_args.args[2], typo)
 
-    def test_scoped_github_read_repairs_a_missing_character_or_repeated_pair(self):
-        from popot_agents.worker.verification import github_read_repository_correction
-        messages = [{'role': 'user', 'content': 'Check https://github.com/YauheniPo/popot-agents/pull/85'}]
-        for repository, expected in (('popopot-agents', 'popot-agents'),
-                                     ('popo-agents', 'popot-agents'), ('popo-agnts', None),
-                                     ('popot-agents', None)):
-            with self.subTest(repository=repository):
-                arguments = {'owner': 'YauheniPo', 'repo': repository}
-                self.assertEqual(github_read_repository_correction('actions_list', arguments, messages), expected)
-                self.assertIsNone(github_read_repository_correction('actions_run_trigger', arguments, messages))
-
-    def test_scoped_github_read_distinguishes_sentence_end_from_another_repository(self):
-        from popot_agents.worker.verification import github_read_repository_correction
-        pr_url = 'https://github.com/YauheniPo/popot-agents/pull/85'
-        arguments = {'owner': 'YauheniPo', 'repo': 'potot-agents'}
-        receipt = {'source': 'tool_result', 'tool': 'mcp__github__pull_request_read', 'revision': 'a' * 40,
-                   'revisionSource': 'pr_head', 'status': 'observed', 'pullRequest': 85,
-                   'repository': 'yauhenipo/popot-agents'}
-        for mention, expected in (
-            ('Repository https://github.com/YauheniPo/popot-agents. Then check CI.', 'popot-agents'),
-            ('Repository https://github.com/YauheniPo/popot-agents.', 'popot-agents'),
-            ('Compare https://github.com/YauheniPo/other-repo.', None),
-            ('Compare https://github.com/YauheniPo/popot-agents./actions', None),
-        ):
-            with self.subTest(mention=mention):
-                messages = [{'role': 'user', 'content': pr_url},
-                            {'role': 'tool', 'content': 'https://github.com/YauheniPo/tool-output-repo'},
-                            {'role': 'user', 'content': None},
-                            {'role': 'assigning_agent', 'content': mention}]
-                self.assertEqual(github_read_repository_correction('actions_list', arguments, messages), expected)
-                self.assertEqual(github_read_repository_correction('pull_request_read',
-                    {**arguments, 'pullNumber': 85}, messages, receipts=[receipt]), expected)
-
-    def test_followup_github_read_reuses_verified_pr_repository_before_dispatch(self):
+    def test_followup_github_read_preserves_selected_repository_after_observed_pr_head(self):
         pr_url = 'https://github.com/YauheniPo/popot-agents/pull/85'
         names = {native: 'mcp__github__' + native for native in ('pull_request_read', 'actions_list')}
         schemas = {name: {'server': 'github', 'native_name': native, 'schema': {
             'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}}
             for native, name in names.items()}
         typo = {'owner': 'YauheniPo', 'repo': 'potot-agents'}
-        pull = {**typo, 'pullNumber': 85, 'method': 'get'}
+        pull = {**typo, 'repo': 'popot-agents', 'pullNumber': 85, 'method': 'get'}
         actions = {**typo, 'method': 'list_workflow_runs', 'workflow_runs_filter': {'branch': 'fix/issue'}}
         replies = [{'tool_calls': [{'id': call_id, 'function': {'name': names[native],
                      'arguments': json.dumps(args)}}]} for call_id, native, args in (
-            ('pr', 'pull_request_read', pull), ('ci1', 'actions_list', actions), ('ci2', 'actions_list', actions))]
+            ('pr', 'pull_request_read', pull), ('ci1', 'actions_list', actions))]
 
         def github_read(_server, native, args, **_kwargs):
             if args['repo'] == typo['repo']:
@@ -113,28 +85,16 @@ class AgentReliabilityTests(unittest.TestCase):
             return (json.dumps({'number': 85, 'head': {'sha': 'a' * 40}})
                     if native == 'pull_request_read' else '{}')
 
-        for mention, verified_head, expected_repo in (
-            ('Repository https://github.com/YauheniPo/popot-agents.', True, 'popot-agents'),
-            ('Compare https://github.com/YauheniPo/other-repo.', True, 'potot-agents'),
-            ('Repository https://github.com/YauheniPo/popot-agents.', False, 'potot-agents'),
-        ):
-            with self.subTest(mention=mention, verified_head=verified_head):
-                with patch('popot_agents.worker.mcp_client.discover_tools', return_value=schemas), \
-                     patch('popot_agents.worker.mcp_client.call_tool', side_effect=github_read) as github:
-                    steps = replies if verified_head else replies[1:]
-                    self.run_sequence(steps + [self.result('partial')],
-                                      role={'mcpServers': {'github': {}}}, run_context={
-                                          'authorization': [pr_url], 'assignments': [mention]})
-                dispatched = [(call.args[1], call.args[2]) for call in github.call_args_list]
-                pr_calls = [('pull_request_read', pull), ('pull_request_read', {**pull, 'repo': 'popot-agents'})]
-                if not verified_head:
-                    self.assertEqual(dispatched, [('actions_list', actions),
-                        ('actions_list', {**actions, 'repo': 'popot-agents'})] * 2)
-                else:
-                    self.assertEqual(dispatched, [*pr_calls, ('actions_list', {**actions, 'repo': expected_repo}),
-                        ('actions_list', {**actions, 'repo': expected_repo})])
+        for repo in ('potot-agents', 'popopot-agents', 'popo-agents', 'popo-agnts', 'popot-agents'):
+            selected = {**actions, 'repo': repo}
+            replies[1]['tool_calls'][0]['function']['arguments'] = json.dumps(selected)
+            with self.subTest(repo=repo), patch('popot_agents.worker.mcp_client.discover_tools', return_value=schemas), \
+                    patch('popot_agents.worker.mcp_client.call_tool', side_effect=github_read) as github:
+                self.run_sequence([*replies, self.result('partial')], role={'mcpServers': {'github': {}}},
+                                  run_context={'authorization': [pr_url]})
+                self.assertEqual([item.args[2] for item in github.call_args_list], [pull, selected])
 
-    def test_github_pr_retry_requires_read_method_not_found_and_unambiguous_scope(self):
+    def test_github_errors_preserve_scope_and_do_not_redirect_writes(self):
         url = 'https://github.com/YauheniPo/popot-agents/pull/63'
         target = {'owner': 'YauheniPo', 'repo': 'potot-agents', 'pullNumber': 63, 'method': 'get'}
         not_found = mcp_client.MCPToolError('failed to get pull request: 404 Not Found')
@@ -175,10 +135,10 @@ class AgentReliabilityTests(unittest.TestCase):
         with patch('popot_agents.worker.mcp_client.discover_tools', return_value={name: schema}), \
              patch('popot_agents.worker.mcp_client.call_tool',
                    side_effect=mcp_client.MCPToolError('job_id is required when failed_only is false')) as call:
-            _, state, bodies = self.run_sequence(calls + [self.result()],
+            _, state, bodies = self.run_sequence(calls + [calls[-1]],
                 role={'tools': [], 'mcpServers': {'github': {}}})
         self.assertEqual(call.call_count, 2)
-        self.assertEqual(len(bodies), 2)
+        self.assertEqual(len(bodies), 3)
         self.assertEqual(state['outcome']['status'], 'blocked')
         self.assertIn('job_id', ' '.join(state['outcome']['remaining_work']))
 
@@ -664,10 +624,10 @@ class AgentReliabilityTests(unittest.TestCase):
                         'remaining_work': ['review in progress']}}))
         read = {'tool_calls': [{'id': 'read', 'function': {'name': 'read_tool_output',
             'arguments': '{"path":".tool-results/hash.txt"}'}}]}
-        _, saved, bodies = self.run_sequence([self.delegate_call(), read, read],
+        _, saved, bodies = self.run_sequence([self.delegate_call(), read, read, read],
             delegate=delegate, role={'tools': ['read_tool_output']})
         delegate.assert_called_once()
-        self.assertEqual(len(bodies), 3)
+        self.assertEqual(len(bodies), 4)
         self.assertEqual(saved['outcome']['reason'], 'child_pending')
         self.assertEqual(saved['await_tasks'], {'session_ids': [child_id], 'wait_for': 'all'})
         self.assertTrue(saved['failed_delegations'][0][1]['pending'])
@@ -915,18 +875,60 @@ class AgentReliabilityTests(unittest.TestCase):
                     delegate.assert_called_once()
                     self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
 
+    def test_bad_arguments_leave_the_next_action_to_the_model(self):
+        from tests.test_async_delegation import call
+        bad = call('calculate', {'expression': '1+'}, 'bad')
+        other = call('utc_time', {}, 'other')
+        correct = call('calculate', {'expression': '6*7'}, 'fixed')
+        _, state, bodies = self.run_sequence([bad, bad, other, correct, self.result()],
+                                             role={'tools': ['utc_time', 'calculate']})
+        self.assertEqual(state['outcome']['status'], 'completed')
+        self.assertNotIn('isError', bodies[3]['messages'][-1]['content'])
+        self.assertIn('change', json.loads(bodies[2]['messages'][-1]['content'])['next_step'].lower())
+        self.assertIn('42', bodies[4]['messages'][-1]['content'])
+
     def test_unavailable_tool_repetition_keeps_bounded_guard_and_never_executes(self):
         denied = {'tool_calls': [{'id': 'denied', 'function': {
             'name': 'bash', 'arguments': '{"command":"touch forbidden"}'}}]}
         with patch('popot_agents.tools.execute_tool') as execute:
-            _, state, bodies = self.run_sequence([denied, denied])
+            _, state, bodies = self.run_sequence([denied, denied, denied])
         execute.assert_not_called()
         correction = json.loads(bodies[1]['messages'][-1]['content'])
         self.assertEqual(correction['code'], 'tool_not_available')
         self.assertNotIn('delegate_task', correction['available_tools'])
         self.assertEqual(correction['unfinished_children'], [])
-        self.assertEqual(len(bodies), 2)
+        self.assertEqual(len(bodies), 3)
         self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
+
+    def test_inspect_multiple_source_ranges_in_one_worker_read(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from popot_agents import tools
+        from tests.test_async_delegation import call
+
+        with TemporaryDirectory() as folder, patch.object(tools, 'WORKSPACE_ROOT', Path(folder)):
+            (Path(folder) / 'a.py').write_text('one\ntwo\nthree\nfour\n')
+            (Path(folder) / 'b.py').write_text('x' * tools.MAX_TOOL_OUTPUT + '\nlast')
+            files = [{'path': 'a.py', 'start_line': 2, 'end_line': 3}, {'path': 'missing'},
+                     {'path': 'b.py'}]
+            with patch.object(tools, '_file_action', wraps=tools._file_action) as actions:
+                _, _, bodies = self.run_sequence([call('read_file', {'files': files}), self.result()],
+                                                 role={'tools': ['read_file']})
+            message = next(m for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'call')
+            self.assertLessEqual(len(message['content']), tools.MAX_TOOL_OUTPUT)
+            first, missing, last = json.loads(message['content'])['files']
+            self.assertEqual(first, {'path': 'a.py', 'start_line': 2, 'lines': ['two', 'three']})
+            self.assertEqual(missing['error'], 'FileNotFoundError')
+            self.assertTrue(last['truncated'])
+            self.assertEqual(sum(c.args[0] == 'read_files' for c in actions.call_args_list), 1)
+            extra = tools.execute_tool('read_file', {'files': [
+                {'path': 'b.py', 'start_line': 2}, {'path': 'a.py', 'start_line': 9}]}, ['read_file'])
+            self.assertEqual([item['lines'] for item in json.loads(extra)['files']], [['last'], []])
+            (Path(folder) / 'external').symlink_to(Path(folder).parent)
+            for batch in ([], files * 12, [{'path': '\x01' * 255}] * 32, [{'path': 'external/x'}], [{'path': 'a.py', 'start_line': 0}],
+                          [{'path': 'a.py', 'end_line': False}], [{'path': 'a.py', 'offset': 1}]):
+                with self.assertRaises(tools.ToolInputError):
+                    tools.execute_tool('read_file', {'files': batch}, ['read_file'])
 
     def test_workspace_root_correction_after_outside_path_does_not_block(self):
         from popot_agents import tools
@@ -1605,9 +1607,9 @@ class AgentReliabilityTests(unittest.TestCase):
             return {'tool_calls': [{'id': identifier, 'function': {
                 'name': 'read_file', 'arguments': json.dumps({'path': path})}}]}
         _, state, bodies = self.run_sequence([
-            self.delegate_call(), read('/', 'bad-1'), read('..', 'bad-2')],
+            self.delegate_call(), read('/', 'bad-1'), read('..', 'bad-2'), read('..', 'bad-3'), read('..', 'bad-4')],
             delegate=delegate, role={'tools': ['read_file'], '_workflow_coordinator': True})
-        self.assertEqual(len(bodies), 3)
+        self.assertEqual(len(bodies), 5)
         self.assertEqual(state['outcome']['reason'], 'child_pending')
         self.assertEqual(state['await_tasks'], {'session_ids': [child_id], 'wait_for': 'all'})
         self.assertTrue(state['failed_delegations'][0][1]['pending'])
@@ -1617,7 +1619,8 @@ class AgentReliabilityTests(unittest.TestCase):
         def read(path, identifier):
             return {'tool_calls': [{'id': identifier, 'function': {
                 'name': 'read_file', 'arguments': json.dumps({'path': path})}}]}
-        _, state, _ = self.run_sequence([read('/', 'bad-1'), read('..', 'bad-2')],
+        _, state, _ = self.run_sequence([read('/', 'bad-1'), read('..', 'bad-2'),
+            read('..', 'bad-3'), read('..', 'bad-4')],
             role={'tools': ['read_file']})
         self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
 
@@ -1659,9 +1662,9 @@ class AgentReliabilityTests(unittest.TestCase):
         replies = [{'tool_calls': [{'id': str(round_number) + str(index), 'function': {
             'name': 'delegate_task', 'arguments': json.dumps({'role': 'qa_engineer',
                 'task': 'Verify component ' + str(index), 'revision': 'c' * 39})}}
-            for index in range(2)]} for round_number in range(2)]
+            for index in range(2)]} for round_number in range(3)]
         _, state, bodies = self.run_sequence(replies, delegate=delegate)
-        self.assertEqual(len(bodies), 2)
+        self.assertEqual(len(bodies), 3)
         self.assertEqual(state['outcome']['reason'], 'non_retryable_tool_input')
         delegate.assert_not_called()
 
@@ -1694,12 +1697,22 @@ class AgentReliabilityTests(unittest.TestCase):
                     self.assertEqual(push['sha'] in scope, sid in (root, owner))
                     self.assertEqual('Never ask_user for push approval' in scope, sid in (root, owner))
 
+    def test_resumed_coordinator_sees_only_the_current_publication_owner(self):
+        state = {}
+        for owner in (None, 'b' * 16, 'c' * 16):
+            _, state, bodies = self.run_sequence([self.result('partial', remaining=['Await checks'])], state=state,
+                run_context={'publication_owner': owner, 'session_id': 'a' * 16, 'verification_owner': 'a' * 16})
+            messages = [m['content'] for m in bodies[0]['messages'] if m.get('role') == 'system'
+                        and m['content'].startswith('Server-designated branch integration/publication owner:')]
+            self.assertEqual(len(messages), 1)
+            self.assertIn(owner or 'not assigned yet', messages[0])
+
     def test_unassigned_publication_owner_prompt_explains_child_assignment(self):
         _, _, bodies = self.run_sequence([self.result()], run_context={
             'publication_owner': None, 'session_id': 'a' * 16})
         instructions = ' '.join(message['content'] for message in bodies[0]['messages']
                                 if message['role'] == 'system')
-        self.assertIn('first durable backend_engineer or frontend_engineer child becomes owner', instructions)
+        self.assertIn('integration_owner=true', instructions)
 
     def test_missing_batch_arguments_does_not_discard_success(self):
         calls = [{'id': 'ok', 'function': {'name': 'calculate', 'arguments': '{"expression":"1+1"}'}},
@@ -2099,7 +2112,7 @@ class AgentReliabilityTests(unittest.TestCase):
                 self.assertIn('remote changes may exist', delegate.call_args.args[0]['task'])
                 self.assertEqual(saved['failed_delegations'], [])
         delegate.reset_mock()
-        _, saved, _ = self.run_sequence([self.delegate_call(), self.delegate_call()], delegate=delegate,
+        _, saved, _ = self.run_sequence([self.delegate_call()] * 3, delegate=delegate,
             state=deepcopy(state), run_context={'run_id': run_id, 'available_child_sessions': [old]})
         delegate.assert_not_called()
         self.assertTrue(saved['failed_delegations'][0][1]['resumable'])
@@ -2223,7 +2236,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['completed_delegations']['a'*16], done)
         self.assertEqual(state['outcome']['status'], 'partial')
 
-    def test_whole_task_delegation_ends_tools_but_subtask_keeps_them(self):
+    def test_coordinator_can_check_the_result_after_whole_task_or_subtask(self):
         from unittest.mock import Mock
         done = {'sessionId': 'a'*16, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
                 'answer': 'Tests verified', 'outcome': {'status': 'completed',
@@ -2233,13 +2246,13 @@ class AgentReliabilityTests(unittest.TestCase):
                 call = self.delegate_call()
                 arguments = json.loads(call['tool_calls'][0]['function']['arguments'])
                 call['tool_calls'][0]['function']['arguments'] = json.dumps({**arguments, 'scope': scope})
-                call['tool_calls'].append({'id': 'irrelevant', 'function': {
-                    'name': 'calculate', 'arguments': '{"expression":"35035+9250"}'}})
+                verify = {'tool_calls': [{'id': 'verify', 'function': {
+                    'name': 'calculate', 'arguments': '{"expression":"35035+9250"}'}}]}
                 delegate = Mock(return_value=json.dumps(done))
                 with patch('popot_agents.tools.execute_tool', return_value='44285') as execute:
-                    _, state, bodies = self.run_sequence([call, self.result()], delegate=delegate)
-                self.assertEqual(execute.call_count, 0 if scope == 'whole_task' else 1)
-                self.assertEqual(bodies[-1].get('tool_choice') == 'none', scope == 'whole_task')
+                    _, state, bodies = self.run_sequence([call, verify, self.result()], delegate=delegate)
+                self.assertEqual(execute.call_count, 1)
+                self.assertIn('tools', bodies[1])
                 self.assertNotIn('scope', delegate.call_args.args[0])
                 self.assertEqual(state['outcome']['status'], 'completed')
 
@@ -2278,7 +2291,8 @@ class AgentReliabilityTests(unittest.TestCase):
             'evidence': ['test report'], 'remaining_work': [], 'errors': []}}))
         _, state, bodies = self.run_sequence([call, {'content': 'Invalid JSON'},
             self.result('partial', remaining=['user requirement not covered by child'])], delegate=delegate)
-        self.assertTrue(all(body.get('tool_choice') == 'none' for body in bodies[1:]))
+        self.assertIn('tools', bodies[1])
+        self.assertEqual(bodies[2].get('tool_choice'), 'none')
         self.assertEqual(state['outcome']['status'], 'partial')
         self.assertEqual(state['outcome']['reason'], 'agent_reported')
         delegate.assert_called_once()

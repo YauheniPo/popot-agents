@@ -1,10 +1,16 @@
 import json
 import os
+import plistlib
+import runpy
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
 
 from ax_local.cluster import cache_cleanup
 
@@ -74,3 +80,65 @@ class CacheCleanupTests(unittest.TestCase):
             self.assertEqual(cache_cleanup.prune_test_images(), 1)
         self.assertIn('label=com.popot.project=popot-agents', read.call_args_list[0].args[0])
         self.assertEqual(remove.call_args.args[0], [*cache_cleanup.DOCKER, 'image', 'rm', 'old'])
+
+
+def test_cleanup_skips_missing_and_locked_targets_and_dispatches_cli_actions(tmp_path, monkeypatch):
+    from ax_local.cluster import cache_cleanup
+
+    cache_cleanup.clean_files(tmp_path)
+    (tmp_path / 'gvisor').mkdir()
+    with patch.object(cache_cleanup.fcntl, 'flock', side_effect=BlockingIOError):
+        cache_cleanup.clean_files(tmp_path)
+    with patch.object(cache_cleanup, 'install') as install:
+        cache_cleanup.main(['--install'])
+    install.assert_called_once()
+    monkeypatch.setattr(cache_cleanup, 'LOCAL', tmp_path)
+    with patch.object(cache_cleanup, 'clean_files') as clean, \
+         patch.object(cache_cleanup, 'prune') as prune, \
+         patch.object(cache_cleanup, 'report') as report:
+        cache_cleanup.main([])
+    clean.assert_called_once_with(cache_cleanup.LOCAL)
+    prune.assert_called_once()
+    report.assert_called_once_with(cache_cleanup.LOCAL, prune.return_value)
+
+
+def test_cache_cleanup_install_guards_and_launchctl(tmp_path, monkeypatch):
+    from ax_local.cluster import cache_cleanup
+
+    with patch.object(cache_cleanup.sys, 'platform', 'linux'), \
+         patch.object(cache_cleanup.shutil, 'which', return_value=None):
+        with pytest.raises(SystemExit, match='Requires macOS'):
+            cache_cleanup.install()
+
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setattr(cache_cleanup, 'LOCAL', tmp_path / 'local')
+    monkeypatch.setattr(cache_cleanup, 'ROOT', tmp_path / 'root')
+    plist = home / 'Library/LaunchAgents' / (cache_cleanup.LABEL + '.plist')
+    run = Mock(return_value=SimpleNamespace(returncode=0))
+    with patch.object(cache_cleanup.sys, 'platform', 'darwin'), \
+         patch.object(cache_cleanup.shutil, 'which', return_value='/usr/local/bin/docker'), \
+         patch.object(cache_cleanup.Path, 'home', return_value=home), \
+         patch.object(cache_cleanup.subprocess, 'run', run):
+        cache_cleanup.install()
+        assert plist.exists()
+        assert any('bootstrap' in call.args[0] for call in run.call_args_list)
+        run.reset_mock()
+        cache_cleanup.install()
+        assert any('bootout' in call.args[0] for call in run.call_args_list)
+        run.reset_mock()
+        run.return_value = SimpleNamespace(returncode=1)
+        cache_cleanup.install()
+        assert not any('bootout' in call.args[0] for call in run.call_args_list)
+        plist.write_bytes(plistlib.dumps({'WorkingDirectory': '/elsewhere'}))
+        with pytest.raises(SystemExit, match='another checkout'):
+            cache_cleanup.install()
+
+
+def test_cleanup_cli_help_exits_successfully(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['cache_cleanup', '--help'])
+    monkeypatch.delitem(sys.modules, 'ax_local.cluster.cache_cleanup', raising=False)
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_module('ax_local.cluster.cache_cleanup', run_name='__main__', alter_sys=True)
+    assert stopped.value.code == 0
+    assert '--install' in capsys.readouterr().out

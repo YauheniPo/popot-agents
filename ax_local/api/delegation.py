@@ -68,7 +68,8 @@ def _publication_observation_fields(r, fields):
     scoped = (isinstance(r.get('repository'), str)
               and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', r.get('repository', ''))
               and type(r.get('pullRequest')) is int and r['pullRequest'] > 0)
-    if push or scoped and checks:
+    if push or scoped and (checks or r.get('kind') == 'publication' and
+                           r.get('tool') == 'mcp__github__create_pull_request' and r.get('status') == 'observed'):
         return fields | {'exitCode', 'summary'}
     if scoped and (head or readiness):
         return fields
@@ -80,7 +81,7 @@ def _revision_observations(saved):
     run_id = config.get('_ax_delegation', {}).get('run_id')
     fields = {'kind', 'source', 'status', 'revision', 'baseRevision', 'revisionSource', 'repository',
               'pullRequest', 'observedAt', 'runId', 'callId', 'outputSha256', 'tool', 'coverageScope',
-              'minimumCoverage', 'issuesChecked', 'pullRequestState', 'mergedChecksPassed', 'summary'}
+              'minimumCoverage', 'issuesChecked', 'gitGuardianState', 'pullRequestState', 'mergedChecksPassed', 'summary', 'ciState'}
     observations = []
     for r in config.get('_work_evidence', []):
         if not run_id or r.get('runId') != run_id or r.get('source') != 'tool_result' or not isinstance(r.get('observedAt'), str):
@@ -90,7 +91,7 @@ def _revision_observations(saved):
             check_fields = {'kind', 'source', 'status', 'revision', 'runId', 'callId', 'observedAt', 'tool',
                             'command', 'commandSha256', 'commandTruncated', 'outputSha256', 'exitCode', 'summary',
                             'workingTreeClean', 'skipCount', 'skippedTests', 'skipsTruncated',
-                            'unknownSkipReasons', 'outcomeUnknown', 'suiteKey'}
+                            'unknownSkipReasons', 'outcomeUnknown', 'suiteKey', 'checkScope'}
             observations.append({**{key: r[key] for key in check_fields if key in r}, 'sourceSessionId': saved['sessionId']})
             continue
         selected = _publication_observation_fields(r, fields)
@@ -254,6 +255,8 @@ class Run:
     metadata: dict = field(default_factory=dict, repr=False)
     max_turns: int = 0
     root_id: str = ''
+    clarification_context: dict | None = None
+    assessment_roles: tuple[str, ...] = ()
     pool: object = field(default=None, repr=False)
     reservation: str | None = None
     reserved_slots: int = 0
@@ -387,6 +390,9 @@ class DelegationService:
         self.jobs: dict[str, Job] = {}
         self.retained: dict[str, tuple[object, float]] = {}
 
+    def _interactive(self, grant):
+        return not self.grants[grant.root_id].config.get('_ax_cron') and not grant.config.get('_ax_harness2_probe')
+
     @contextmanager
     def workflow(self, session_id, deadline, *, max_turns, metadata=None):
         with self.lock:
@@ -402,6 +408,12 @@ class DelegationService:
                 yield_run = Run(deadline, persistent=True, calls=metadata.get('delegationCalls', 0),
                                 metadata=metadata, max_turns=max_turns, root_id=session_id,
                                 call_limit=self.policy['max_calls_per_turn'] * max_turns)
+                if grant.role == 'planner' and not grant.config.get('_disable_delegation'):
+                    yield_run.assessment_roles = tuple(
+                        role for role in grant.config.get('allowed_roles', [])
+                        if 'pr_readiness' in self.roles.get(role, {}).get('tools', []))
+                if self._interactive(grant) and not metadata.get('github'):
+                    yield_run.clarification_context = {'session_id': session_id, 'role': grant.role}
                 if metadata.get('turns') and metadata.get('run_id') and not metadata.get('discoveryBlock'):
                     self._restore_discovery_streaks(yield_run)
                 pool = getattr(self.runners[grant.config['agent']], 'worker_queue', None)
@@ -433,6 +445,26 @@ class DelegationService:
                     if not chat.closed and sid in self.grants
                     and self.grants[sid].config.get('_ax_delegation', {}).get('parent_session_id') == parent_id
                     and now - touched < getattr(chat, 'idle_timeout_seconds', RUNTIME['sessions']['default_idle_seconds'])}
+
+    @staticmethod
+    def _assessment_authority(metadata):
+        authority = [metadata.get('authorization', [metadata.get('original_task', '')]),
+                     metadata.get('user_answers', [])]
+        return hashlib.sha256(json.dumps(authority, sort_keys=True).encode()).hexdigest()
+
+    def _pr_context(self, metadata, child):
+        assigned = child.get('pr_assessment')
+        if not assigned:
+            return {'pr_requirements': metadata['pr_requirements']} if 'pr_requirements' in metadata else {}
+        requirements = {key: value for key, value in assigned.items() if key != 'revision'}
+        # A saved assessment is read-only and bound to this assignment, even during recovery.
+        if (not child.get('run_id') or child['run_id'] != metadata.get('run_id')
+                or assigned.get('revision') != child.get('revision')
+                or metadata.get('pr_requirements', requirements) != requirements
+                or ('pr_requirements' not in metadata
+                    and child.get('assessment_authority') != self._assessment_authority(metadata))):
+            return {'pr_requirements': None}
+        return {'pr_requirements': requirements}
 
     def turn_context(self, session_id):  # NOSONAR (S3776)
         with self.lock:
@@ -475,7 +507,7 @@ class DelegationService:
                 'session_id':session_id,'role':grant.role,
                 'delegations_remaining': max(0, min(self.policy['max_calls_per_turn'] - run.turn_calls,
                                                     run.call_limit - run.calls)),
-                'interactive': not self.grants[run.root_id].config.get('_ax_cron') and not grant.config.get('_ax_harness2_probe'),
+                'interactive': self._interactive(grant),
                 'input_resumed_from': run.metadata.get('input_resumed_from'),
                 'user_answers': [item for item in run.metadata.get('user_answers', [])
                                  if session_id in (run.root_id, item['requester'])],
@@ -486,10 +518,11 @@ class DelegationService:
                 'publication_owner':owner_id,
                 'verification_owner':run.metadata.get('verification_owner'),
                 'authorization':run.metadata.get('authorization', [run.metadata.get('original_task','')]),
-                **({'pr_requirements': run.metadata['pr_requirements']} if 'pr_requirements' in run.metadata else {}),
+                **self._pr_context(run.metadata, meta),
                 **({'artifact_requirements': run.metadata.get('artifact_requirements', {})}
                    if session_id == run.root_id else {}),
                 **({'stage': 'pr_readiness'} if meta.get('pr_assessment') else {}),
+                **({'stage': 'consultation'} if meta.get('consultation') else {}),
                 'assignments':meta.get('scope_assignments', []),
                 'target_revision':meta.get('revision'),
                 'can_delegate':not grant.config.get('_disable_delegation') and turns <= limit,
@@ -678,6 +711,8 @@ class DelegationService:
                        'answer':meta.get('answer',''), 'truncated':False}
             if meta.get('pr_assessment'):
                 receipt['stage'] = 'pr_readiness'
+            elif meta.get('consultation'):
+                receipt['stage'] = 'consultation'
             receipt['observations'] = _revision_observations(saved)
             if meta.get('outcomeRecordedAt'):
                 receipt['reportedAt'] = meta['outcomeRecordedAt']
@@ -1128,15 +1163,25 @@ class DelegationService:
             raise A2AError('depends_on must contain unique direct child session IDs')
         if dependencies and (not grant.run.persistent or is_probe):
             raise A2AError('dependencies require a durable workflow')
+        consultation = extra.get('stage') == 'consultation'
+        if consultation and (is_probe or role not in {'backend_engineer', 'frontend_engineer'}):
+            raise A2AError('Consultation requires an implementation specialist')
         assessment = None
         if extra.get('stage') == 'pr_readiness':
             requirements = grant.run.metadata.get('pr_requirements')
             if not requirements or is_probe or 'pr_readiness' not in self.roles[role].get('tools', []):
                 raise A2AError('Select a role with pr_readiness for the requested PR assessment')
             assessment = {**requirements, 'revision': revision}
+        claim_owner = extra.get('integration_owner', False)
+        if not isinstance(claim_owner, bool) or claim_owner and (
+                not grant.run.persistent or is_probe or extra.get('stage', 'subtask') != 'subtask'
+                or role not in {'backend_engineer', 'frontend_engineer'}):
+            raise A2AError('integration_owner requires a durable backend or frontend subtask')
         fingerprint = hashlib.sha256((role + '\n' + (session_id or '') + '\n' + task +
             (json.dumps(probe, sort_keys=True) if is_probe else '') + assignment + (revision or '') +
-            (repository_bundle['sha256'] if repository_bundle else '') + json.dumps(sorted(dependencies)) + ('pr_readiness' if assessment else '')).encode()).hexdigest()
+            (repository_bundle['sha256'] if repository_bundle else '') + json.dumps(sorted(dependencies)) +
+            ('pr_readiness' if assessment else 'consultation' if consultation else '') +
+            ('integration_owner' if claim_owner else '')).encode()).hexdigest()
         with self.lock:
             self._authorized(token, role)
             existing = self._existing_submission(grant.session_id, message_id, fingerprint)
@@ -1156,6 +1201,13 @@ class DelegationService:
                         f'(session {previous}); fix the server endpoint/allowlist before creating another worker')
             self._authorized(token, role)
             verification_owner = (grant.config.get('_ax_delegation') or {}).get('verification_owner') or grant.run.metadata.get('verification_owner')
+            if claim_owner:
+                if grant.session_id != (verification_owner or grant.run.root_id):
+                    raise A2AError('Only the verification owner can select integration_owner')
+                owner = grant.run.metadata.get('publication_owner')
+                if owner and owner != session_id and (
+                        owner == grant.run.root_id or owner in self.jobs or owner in self.retained):
+                    raise A2AError('integration_owner already assigned to ' + owner)
             if role in {'code_reviewer', 'qa_engineer'} and verification_owner and verification_owner != grant.session_id:
                 raise A2AError('Review and QA belong to verification owner ' + verification_owner)
             if assessment and grant.run.persistent and not session_id and not dependencies and not repository_bundle:
@@ -1191,6 +1243,8 @@ class DelegationService:
                 if not saved or saved['role'] != role or meta.get('parent_session_id') != grant.session_id \
                         or meta.get('root_session_id') != grant.root_id:
                     raise A2AError('continuation task not found', -32001)
+                if consultation != bool(meta.get('consultation')):
+                    raise A2AError('A continuation must preserve the consultation stage')
                 outcome = meta.get('outcome', {})
                 if meta.get('state') == 'TASK_STATE_COMPLETED' and outcome.get('status') == 'completed':
                     if revision and outcome.get('revision') != revision:
@@ -1220,6 +1274,8 @@ class DelegationService:
                     "parent_session_id": grant.session_id, "root_session_id": grant.root_id,
                     "lineage": [*grant.lineage, role], "message_id": message_id,
                     "fingerprint": fingerprint, "input": task, "state": "TASK_STATE_SUBMITTED"}}
+                if consultation:
+                    self._restrict_consultation(config)
             config['_ax_delegation'].setdefault('attempts', {})[message_id] = fingerprint
             config['_ax_delegation'].pop('outcome', None)
             config['_ax_delegation']['resumable'] = False
@@ -1229,8 +1285,10 @@ class DelegationService:
                 config['_ax_delegation']['root_call_id'] = grant.run.metadata['request_id']
             if assessment:
                 config['_ax_delegation']['pr_assessment'] = assessment
+                config['_ax_delegation']['assessment_authority'] = self._assessment_authority(grant.run.metadata)
             else:
                 config['_ax_delegation'].pop('pr_assessment', None)
+                config['_ax_delegation'].pop('assessment_authority', None)
             config['_ax_delegation']['depends_on'] = dependencies
             config['_ax_delegation'].pop('dependency_results',None)
             parent_job = self.jobs.get(grant.session_id)
@@ -1246,7 +1304,8 @@ class DelegationService:
                 if cutoff is None and role not in {'code_reviewer', 'qa_engineer'} \
                         and self.implementation_remaining(grant.session_id) is not None:
                     cutoff = grant.run.metadata.get('implementationDeadlineAt')
-                if cutoff is None and role in {'backend_engineer', 'frontend_engineer'} \
+                if cutoff is None and grant.run.metadata.get('implementationDeadlineAt') is not None \
+                        and not consultation and role in {'backend_engineer', 'frontend_engineer'} \
                         and not self.verification_completed(grant.run):
                     cutoff = grant.run.metadata.get('implementationDeadlineAt')
                 if cutoff is not None:
@@ -1287,7 +1346,7 @@ class DelegationService:
                 estimate = self.setup_estimate(config)
                 if remaining <= estimate + final_answer_reserve(remaining):
                     raise A2AError('Insufficient workflow budget for measured MCP setup and final answer')
-                if role in {'backend_engineer', 'frontend_engineer'} and not assessment and not is_probe:
+                if role in {'backend_engineer', 'frontend_engineer'} and not assessment and not is_probe and not consultation:
                     turn = worker_turn_seconds(min(remaining, role_policy(config)['turn_seconds']))
                     available = turn - self.setup_estimate(config, measured_only=True)
                     if 'bash' in config.get('tools', ()) and config.get('permissions', {}).get('shell') is True:
@@ -1311,10 +1370,8 @@ class DelegationService:
             try:
                 self._save(job, "TASK_STATE_SUBMITTED")
                 self.jobs[session_id] = job
-                owner=grant.run.metadata.get('publication_owner')
-                if durable and not assessment and role in {'backend_engineer','frontend_engineer'} and (
-                        owner is None or owner != grant.run.root_id and owner not in self.jobs and owner not in self.retained):
-                    grant.run.metadata['publication_owner']=session_id
+                if claim_owner:
+                    grant.run.metadata['publication_owner'] = session_id
                 if chat:
                     if durable and grant.run.pool is not None:
                         grant.run.pool.adopt_reservation(chat.container_name, grant.run.reservation)
@@ -1340,6 +1397,19 @@ class DelegationService:
                 self.jobs.pop(session_id, None)
                 raise
             return self._task(self.store.get(session_id))
+
+    @staticmethod
+    def _restrict_consultation(config):
+        """Only server-restricted sessions can return an engineering consultation."""
+        reads = {'get_file_contents', 'get_commit', 'pull_request_read', 'issue_read', 'list_branches',
+                 'search_repositories', 'list_pull_requests', 'actions_list', 'actions_get', 'get_job_logs'}
+        github = config.get('mcpServers', {}).get('github', {})
+        allowed = [name for name in github.get('tools', []) if name in reads]
+        config.update(tools=[t for t in config.get('tools', []) if t in {'read_file', 'calculate', 'pr_readiness'}],
+                      permissions={**config.get('permissions', {}), 'shell': False}, git_checks=[],
+                      mcpServers={'github': {**github, 'tools': allowed}} if allowed else {},
+                      _disable_delegation=True, allowed_roles=[], harness2={'enabled': False})
+        config['_ax_delegation']['consultation'] = True
 
     @staticmethod
     def _probe_config(config, probe, current):
@@ -1798,6 +1868,8 @@ class DelegationService:
         task['metadata']['durable'] = meta.get('durable', False)
         if meta.get('pr_assessment'):
             task['metadata']['stage'] = 'pr_readiness'
+        elif meta.get('consultation'):
+            task['metadata']['stage'] = 'consultation'
         task['metadata']['observations'] = _revision_observations(saved)
         if meta.get('outcomeRecordedAt'):
             task['metadata']['reportedAt'] = meta['outcomeRecordedAt']

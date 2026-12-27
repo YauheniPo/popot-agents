@@ -5,6 +5,7 @@ from typing_extensions import Required, TypedDict
 
 
 class AgentOutcome(TypedDict, total=False):
+    implementation_possible: bool
     answer: str
     status: Literal['completed', 'blocked', 'failed', 'partial']
     reason: str
@@ -28,6 +29,7 @@ class VerificationEvidence(TypedDict, total=False):
 
 class DelegationResult(TypedDict, total=False):
     sessionId: str
+    work_key: str
     role: str
     stage: str
     reportedAt: str
@@ -36,6 +38,7 @@ class DelegationResult(TypedDict, total=False):
 
 
 class WorkflowCheckpoint(TypedDict, total=False):
+    implementation_possible: bool
     messages: list[dict]
     run_id: str
     outcome: AgentOutcome | None
@@ -95,6 +98,7 @@ class PRReadiness(TypedDict, total=False):
     repository: str
     pull_request: int
     criteria: dict[str, dict]
+    gaps: dict[str, dict]
 
 
 class ToolResult(TypedDict, total=False):

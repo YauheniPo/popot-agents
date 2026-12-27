@@ -371,6 +371,31 @@ class GitRevisionTests(unittest.TestCase):
         self.assertIn('second', results['second'])
         self.assertGreater(len(results['second']), 9000)
 
+    def test_checkout_failure_allows_diagnosis_without_writes_or_false_completion(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash', 'read_file', 'write_file', 'pr_readiness'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 90, 'repair': True, 'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
+        (self.root / 'notes.txt').write_text('Saved diagnosis')
+        with patch('popot_agents.worker.pi_session.prepare_pr_checkout', side_effect=tools.ToolExecutionError('Fetch timed out')):
+            _, state, bodies = helper.run_sequence([
+                call('read_file', {'path': 'notes.txt'}, 'inspect'),
+                call('write_file', {'path': 'unsafe', 'content': 'bad'}, 'write'), helper.result()],
+                role=role, run_context=context)
+        self.assertTrue(bodies)
+        offered = {t['function']['name'] for t in bodies[0]['tools']}
+        self.assertTrue({'pr_readiness', 'read_file'} <= offered)
+        self.assertFalse({'git_clone', 'bash', 'write_file'} & offered)
+        self.assertIn('Fetch timed out', str(bodies[0]['messages']))
+        self.assertIn('Saved diagnosis', str(bodies[1]['messages']))
+        self.assertFalse((self.root / 'unsafe').exists())
+        self.assertEqual(state['outcome']['status'], 'partial')
+        self.assertTrue(state['auto_pr_checkout'])
+
     def test_stale_assigned_pr_revision_stops_before_model_or_checkout(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 

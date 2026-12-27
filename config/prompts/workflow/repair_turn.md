@@ -1,1 +1,1 @@
-The previous repair turn ran out of budget. Use the saved findings to address one remaining item within your authorization, then run its focused check. Avoid repeating the baseline on unchanged code. If unable to proceed, report the specific blocker.
+The previous repair turn ran out of budget. Choose the most useful next steps using the saved findings, remaining time and original authorization. Verify the result. Avoid repeating the baseline on unchanged code. If unable to proceed, report the specific blocker.

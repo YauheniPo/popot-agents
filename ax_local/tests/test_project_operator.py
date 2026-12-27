@@ -49,10 +49,12 @@ class OperatorBoundaryTests(unittest.TestCase):
         with patch.dict('os.environ', {'HARNESS_BASE_URL': 'http://fake', 'HARNESS_MODEL': 'fake'}, clear=True), \
                 patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
             for replies in ([question('one', 'Check pods'), end('partial')],
-                            [question('two', 'Check pods'), question('three', 'Other issue'), end('completed')]):
+                            [question('two', 'Check pods'), question('three', 'Other issue'),
+                             question('fresh', 'Check pods'), end('completed')]):
                 run_session('Inspect pods', self.roles['project_operator'], extra_tools=extra, state=state,
                             run_context={'run_id': 'same'})
-        self.assertEqual(history, [{'question': 'Check pods'}, {'job': 'holmes-ax-saved'}, {'question': 'Other issue'}])
+        self.assertEqual(history, [{'question': 'Check pods'}, {'job': 'holmes-ax-saved'},
+                                   {'question': 'Other issue'}, {'question': 'Check pods'}])
         self.assertIn('holmes-ax-saved', json.dumps(requests[2]['messages']))
         self.assertIn('succeeded', json.dumps(requests[3]['messages']))
 

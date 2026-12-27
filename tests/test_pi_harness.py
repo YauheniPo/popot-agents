@@ -2,9 +2,12 @@ import io
 import json
 import os
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
+
+import pytest
 
 from popot_agents.worker import pi_harness
 from popot_agents.worker.pi_session import run_session
@@ -243,3 +246,32 @@ class PiHarnessTests(unittest.TestCase):
         self.assertEqual([item['tool_call_id'] for item in results], ['first', 'second'])
         self.assertEqual(results[0]['content'], '4')
         self.assertFalse(json.loads(results[1]['content'])['executed'])
+
+
+def test_pi_harness_rejects_invalid_command_and_missing_messages():
+    from popot_agents.worker import pi_harness
+
+    stream = io.BytesIO(b'[]\n')
+    with pytest.raises(pi_harness._BridgeError, match='Invalid Pi command'):
+        pi_harness._read(stream)
+
+    class Connection:
+        def __init__(self):
+            self.sent = []
+
+        def makefile(self, mode):
+            return io.BytesIO(b'{"action":"prepare"}\n{"action":"model"}\n')
+
+        def settimeout(self, timeout):
+            pass
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+    def turn(number):
+        yield pi_harness.ModelRequest('model', [], [], [], False, False, False)
+
+    connection = Connection()
+    deadline = time.monotonic() + 10
+    with pytest.raises(pi_harness._BridgeError, match='model context'):
+        pi_harness._drive(turn, connection, deadline)

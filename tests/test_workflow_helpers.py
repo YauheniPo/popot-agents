@@ -79,6 +79,47 @@ class ToolMessageReceiptTests(unittest.TestCase):
 
 
 class PRProgressTests(unittest.TestCase):
+    def test_pr_diagnosis_counts_new_evidence_instead_of_new_child_ids(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        from tests.test_workflow import POLICY, result
+
+        workflow = WorkflowRun({**POLICY, 'max_turns': 10}, 'Diagnose the failing integration')
+        messages, completed = [], {}
+        for i, path in enumerate(('setup', 'api', 'db', 'db', 'db')):
+            messages.extend([{'role': 'assistant', 'tool_calls': [{'id': str(i), 'function': {
+                'name': 'read_file', 'arguments': json.dumps({'path': path})}}]},
+                {'role': 'tool', 'tool_call_id': str(i), 'content': path + ' diagnostics'}])
+            completed[str(i)] = {'sessionId': str(i), 'role': 'qa_engineer',
+                                 'outcome': {'status': 'completed', 'evidence': ['same check']}}
+            workflow.begin()
+            terminal = workflow.record(result('partial', remaining=['Inspect logs']),
+                {'pr_repair': True, 'messages': messages, 'completed_delegations': completed})
+            if i < 4:
+                self.assertIsNone(terminal)
+            if i == 3:
+                self.assertIn('unchanged', workflow.continuation(compact=True))
+        self.assertEqual(terminal['outcome']['reason'], 'workflow_no_progress')
+
+    def test_pr_repair_advances_on_new_shell_file_reads_but_not_archive_paths_or_timestamps(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        from tests.test_workflow import POLICY, result
+        workflow = WorkflowRun({**POLICY, 'max_turns': 10}, 'Investigate the checks')
+        messages = []
+        for i, path in enumerate(('setup', 'api', 'db', 'db', 'db')):
+            archive = f'.tool-results/{i:032x}.txt'
+            for command, output in [('cat ' + path, path + ' diagnostics'), ('date', str(i))]:
+                call_id = command + str(i)
+                messages.extend([{'role': 'assistant', 'tool_calls': [{'id': call_id, 'function': {
+                    'name': 'bash', 'arguments': json.dumps({'command': command})}}]},
+                    {'role': 'tool', 'tool_call_id': call_id, 'content':
+                        f'exit_code=0\n{output}\nFull output: {archive}\nRead with read_tool_output path={archive} offset=0 limit=8000.'}])
+            workflow.begin()
+            terminal = workflow.record(result('partial', remaining=['Inspect logs']),
+                {'pr_repair': True, 'messages': messages, 'pr_tree': 'same'})
+            if i < 4:
+                self.assertIsNone(terminal)
+        self.assertEqual(terminal['outcome']['reason'], 'workflow_no_progress')
+
     def test_pr_repair_stops_on_repeated_reads_but_advances_on_changes(self):
         from popot_agents.orchestrator.workflow import WorkflowRun
         from tests.test_workflow import POLICY, result
@@ -98,6 +139,24 @@ class PRProgressTests(unittest.TestCase):
 
 class ProgressMaterialTests(unittest.TestCase):
     """A rewritten summary cannot replace observed tool work."""
+
+    def test_changing_wait_receipts_and_clock_values_cannot_extend_a_stalled_task(self):
+        from popot_agents.orchestrator.workflow import WorkflowRun
+        from tests.test_workflow import POLICY, result
+
+        for tool in ('delegate_task', 'delegate_plan', 'await_tasks', 'utc_time'):
+            with self.subTest(tool=tool):
+                workflow = WorkflowRun({**POLICY, 'max_turns': 5, 'max_no_progress': 2}, 'Compare reports')
+                for i in range(3):
+                    value = f'10:00:0{i}Z' if tool == 'utc_time' else json.dumps({'sessionId': f'{i:016x}'})
+                    messages = [{'role': 'assistant', 'tool_calls': [{'id': str(i), 'function': {
+                                    'name': tool, 'arguments': '{}'}}]},
+                                {'role': 'tool', 'tool_call_id': str(i), 'content': value}]
+                    workflow.begin()
+                    stop = workflow.record(result('partial', remaining=['Review reports']), {'messages': messages})
+                    if i < 2:
+                        self.assertIsNone(stop)
+                self.assertEqual(stop['outcome']['reason'], 'workflow_no_progress')
 
     def test_pending_tool_messages_are_skipped(self):
         checkpoint = {'messages': [
@@ -141,9 +200,11 @@ class ProgressMaterialTests(unittest.TestCase):
         checkpoint = {'completed_delegations': {'s1': {'role': 'backend_engineer'}}}
         outcome = {'evidence': ['checked'], 'remaining_work': [], 'errors': []}
         material = _progress_material(checkpoint, outcome, 'authorized task')
-        self.assertEqual(material, {'completed_delegations': {'s1': {'role': 'backend_engineer'}},
-                                    'tool_receipts': [], 'failed_observations': [],
-                                    'authorization': 'authorized task'})
+        self.assertEqual(len(material['completed_delegations']), 1)
+        self.assertNotIn('evidence', material)
+        self.assertEqual(material['authorization'], 'authorized task')
+        self.assertEqual(material['tool_receipts'], [])
+        self.assertEqual(material['failed_observations'], [])
 
 
 class PendingChildTests(unittest.TestCase):
@@ -195,6 +256,33 @@ def test_repeated_failed_suite_with_different_timings_cannot_renew_repair_budget
             assert terminal is None
     assert terminal
     assert terminal['outcome']['reason'] == 'workflow_no_progress'
+
+
+def test_different_suites_with_identical_counts_advance_the_repair():
+    from popot_agents.orchestrator.workflow import WorkflowRun
+    from popot_agents.work_evidence import observe_tool_result
+    from tests.test_workflow import POLICY, result
+
+    workflow = WorkflowRun({**POLICY, 'max_turns': 10}, 'Verify all three suites')
+    for suite in ('auth', 'billing', 'reports'):
+        output = json.dumps({'exit_code': 0, 'dirty': 0, 'dirty_after': 0,
+            'revision': 'a' * 40, 'revision_after': 'a' * 40, 'summary': '10 passed in 1.33s'})
+        receipt = observe_tool_result('run_checks', {'command': ['pytest', f'tests/test_{suite}.py']},
+                                      output, suite)
+        workflow.begin()
+        assert workflow.record(result('partial', remaining=['Inspect uncovered code']),
+            {'messages': [], 'pr_repair': True, 'pr_tree': 'same', 'tool_evidence': [receipt]}) is None
+        assert workflow.meta['no_progress'] == 0
+
+
+def test_empty_check_command_does_not_mask_a_real_suite_with_the_same_summary():
+    from popot_agents.work_evidence import observe_tool_result, pr_progress_keys
+
+    output = json.dumps({'exit_code': 0, 'summary': '10 passed in 1.33s'})
+    receipts = [observe_tool_result('run_checks', {'command': command}, output, str(i))
+                for i, command in enumerate(([], [], ['pytest', 'tests/test_auth.py']))]
+    assert len(pr_progress_keys(receipts[:2])) == 1
+    assert len(pr_progress_keys(receipts)) == 2
 
 
 def test_repeated_passing_suite_on_same_tree_does_not_renew_repair_budget():

@@ -16,6 +16,14 @@ _SHELL_OUTPUT_TRAILER = re.compile(
     r'\nFull output: (\.tool-results/[a-f0-9]{32}\.txt)\nRead with read_tool_output path=\1 offset=0 limit=\d+\.\Z')
 
 
+def file_read_command(arguments):
+    """Recognize only a single literal file reader, without shell expansion or redirection."""
+    command = arguments.get('command') if isinstance(arguments, dict) else None
+    if isinstance(command, str) and re.fullmatch(r'[ \t]*(cat|head|tail|wc)(?:[ \t]+[A-Za-z0-9._/+-]+)+[ \t]*', command):
+        return command.split()[0]
+    return None
+
+
 def comparable_tool_output(name, content):
     """Ignore the per-call archive path only when the complete shell output is visible."""
     if name == 'bash' and isinstance(content, str) and content.startswith('exit_code='):
@@ -38,6 +46,14 @@ def tool_progress_receipt(content, operation=None):
     if failed:
         # A new failure can advance diagnosis; retrying the same failure cannot.
         return 'failure', hashlib.sha256(str(content).encode()).hexdigest()
+    if (operation and operation.get('name') == 'bash' and isinstance(content, str)
+            and content.startswith('exit_code=0\n') and '[output truncated]' not in content):
+        try:
+            arguments = json.loads(operation.get('arguments', ''))
+        except (ValueError, TypeError):
+            arguments = None
+        if file_read_command(arguments):
+            return 'inspection', hashlib.sha256(content.encode()).hexdigest()
     digest = hashlib.sha256(json.dumps([operation, content], sort_keys=True).encode()).hexdigest()
     return 'receipt', digest
 
@@ -56,9 +72,11 @@ def _progress_value(receipt):
                          '<duration>', summary)
     value = [kind, revision, receipt.get('repository'), receipt.get('pullRequest'),
              receipt.get('status'), summary, receipt.get('exitCode')]
-    # Wrapper flags do not change a recognized test result.
-    if kind == 'checks' and not _check_summary(summary):
-        value.append(receipt.get('commandSha256'))
+    if kind == 'checks':
+        if receipt.get('checkScope'):
+            value.append(receipt['checkScope'])
+        elif not _check_summary(summary):
+            value.append(receipt.get('commandSha256'))
     if kind in {'commit', 'publication'}:
         value.append(receipt.get('outputSha256'))
     return value
@@ -917,6 +935,21 @@ def _runs_checks(command):
     return False
 
 
+def _check_scope(directory, commands):
+    """Keep distinct test selectors while ignoring coverage instrumentation switches."""
+    suites = []
+    for words in commands:
+        if not words:
+            continue
+        args = list(words)
+        if 'coverage' in args:
+            start = args.index('coverage') + 1
+            if _coverage_check(args[start:]):
+                args = args[args.index('-m', start) + 1:]
+        suites.append(args)
+    return hashlib.sha256(json.dumps([directory, suites]).encode()).hexdigest()
+
+
 _PYTHON_FLAGS = {'-u', '-B', '-I', '-E', '-s', '-S', '-O', '-OO', '-q'}
 _COVERAGE_FLAGS = {'--branch', '--parallel-mode', '-p', '--timid'}
 _PYTHON_NAME = re.compile(r'python(?:\d+(?:\.\d+)*)?')
@@ -1144,6 +1177,14 @@ def observe_tool_result(name, arguments, output, call_id):
                 total = len(issues)
             digest = hashlib.sha256(json.dumps(issues).encode()).hexdigest()
             kind, summary = 'sonar_issues', f'Sonar issues: total={total}, page={digest}'
+    if name == 'mcp__github__create_pull_request' and not error:
+        target = _pull_reference(data, {**arguments, 'pullNumber': data.get('number')})
+        if target and target[0] == f"{arguments.get('owner')}/{arguments.get('repo')}".lower():
+            return {'callId': str(call_id)[:128], 'tool': name, 'kind': 'publication', 'source': 'tool_result',
+                    'status': 'observed', 'observedAt': datetime.now(timezone.utc).isoformat(),
+                    'outputSha256': hashlib.sha256(output.encode()).hexdigest(),
+                    'repository': target[0], 'pullRequest': target[1],
+                    'summary': 'GitHub returned a PR. Verify its current head and CI.'}
     if name == 'pr_readiness' and not error:
         criteria = data.get('criteria', {})
         scope = arguments.get('coverage_scope')
@@ -1157,9 +1198,13 @@ def observe_tool_result(name, arguments, output, call_id):
         security = SONAR_CRITERIA | {'code_scanning_alerts', 'gitguardian'}
         if arguments.get('sonar_project') or arguments.get('discover_sonar_project') or SONAR_CRITERIA & criteria.keys():
             required.update(security)
+        if arguments.get('require_gitguardian'):
+            required.add('gitguardian')
         states = {k: criteria.get(k, {}).get('state') for k in sorted(required | criteria.keys())}
+        optional_guardian = states.get('gitguardian') == 'not_configured' and not arguments.get('require_gitguardian')
         passed = data.get('current') is True and data.get('ready') is True and all(
-            v == 'passed' or (k == 'ci' and scope == 'none' and v == 'not_configured') for k, v in states.items())
+            v == 'passed' or (k == 'gitguardian' and optional_guardian)
+            or (k == 'ci' and scope == 'none' and v == 'not_configured') for k, v in states.items())
         lifecycle = (criteria.get('mergeable') or {}).get('value')
         closed = isinstance(lifecycle, dict) and lifecycle.get('state') == 'closed'
         lifecycle_fields = {}
@@ -1169,7 +1214,8 @@ def observe_tool_result(name, arguments, output, call_id):
             # A merged PR is never a candidate for another merge or publication.
             # Verify its quality criteria separately, retaining unknown and missing checks.
             states.pop('mergeable')
-            if pr_state == 'merged' and data.get('current') is True and all(v == 'passed' for v in states.values()):
+            if pr_state == 'merged' and data.get('current') is True and all(
+                    v == 'passed' or (k == 'gitguardian' and optional_guardian) for k, v in states.items()):
                 lifecycle_fields['mergedChecksPassed'] = True
         summary = _readiness_summary(criteria, states)
         if closed:
@@ -1179,7 +1225,9 @@ def observe_tool_result(name, arguments, output, call_id):
                 'outputSha256': hashlib.sha256(output.encode()).hexdigest(), 'revision': data['revision'].lower(),
                 'repository': data['repository'].lower(), 'pullRequest': data['pull_request'],
                 'coverageScope': scope, 'minimumCoverage': data['minimum_coverage'],
+                'ciState': states.get('ci') or 'unknown',
                 'issuesChecked': security <= criteria.keys(),
+                **({'gitGuardianState': states['gitguardian']} if 'gitguardian' in states else {}),
                 **({'baseRevision': data['base_revision'].lower()}
                    if re.fullmatch(_SHA, str(data.get('base_revision', ''))) else {}),
                 **lifecycle_fields,
@@ -1306,8 +1354,12 @@ def observe_tool_result(name, arguments, output, call_id):
         argv = arguments.get('command')
         if isinstance(argv, list) and all(isinstance(item,str) for item in argv):
             command = shlex.join(argv)
+            if kind == 'checks':
+                receipt['checkScope'] = _check_scope(arguments.get('directory'), [argv])
     if command:
         directory = arguments.get('directory', arguments.get('workdir')) if name == 'bash' else None
+        if kind == 'checks' and name == 'bash':
+            receipt['checkScope'] = _check_scope(directory, executed_commands(command))
         if isinstance(directory, str) and directory:
             command = f'cd -- {shlex.quote(directory)} && {command}'
         receipt['command'] = redact_text(command)[:512]
@@ -1358,7 +1410,7 @@ def evidence_event(message):
     result = {}
     for key, size in (('callId',128),('tool',160),('kind',32),('status',32),('source',32),
                       ('summary',320),('observedAt',64),('command',512),('commandSha256',64),('outputSha256',64),
-                      ('suiteKey',64),('runId',64)):
+                      ('suiteKey',64),('checkScope',64),('runId',64)):
         if isinstance(value.get(key), str):
             result[key] = redact_text(value[key])[:size]
     if not all(result.get(k) for k in ('callId','tool','observedAt','summary')):
@@ -1370,6 +1422,10 @@ def evidence_event(message):
         if isinstance(value.get('baseRevision'), str) and re.fullmatch(_SHA, value['baseRevision']):
             result['baseRevision'] = value['baseRevision'].lower()
     if result['kind'] == 'pr_readiness' and result['tool'] == 'pr_readiness':
+        if value.get('gitGuardianState') in ('passed', 'failed', 'unknown', 'not_configured'):
+            result['gitGuardianState'] = value['gitGuardianState']
+        if value.get('ciState') in ('passed', 'failed', 'unknown', 'not_configured'):
+            result['ciState'] = value['ciState']
         if value.get('pullRequestState') in ('merged', 'closed'):
             result['pullRequestState'] = value['pullRequestState']
             if value['pullRequestState'] == 'merged' and value.get('mergedChecksPassed') is True:

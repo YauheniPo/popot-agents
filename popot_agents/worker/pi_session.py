@@ -176,6 +176,9 @@ def _run_session_turn(session, memory, state, run_context):
         if exc.rate_limited:
             return turn_result.contract_rate_limit(session), False
         raise
+    finally:
+        if session.ci_watch:
+            session.release_ci()
     return answer, memory.run_complete
 
 
@@ -230,6 +233,8 @@ class PiSession:
                        or (self.upstream_host == 'omniroute' and self.model == 'ax-free'))
         self.allowed = self.role_config.get("tools", [])
         self.export_deadline = self.deadline
+        self.ci_watch = None
+        self.ci_updated = False
         self.assessment_stage = (self.run_context or {}).get('stage') == 'pr_readiness'
         self.repository_handoff = (not self.assessment_stage and self.role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
                               and 'bash' in self.allowed
@@ -256,7 +261,7 @@ class PiSession:
         self.recall_context = None
         turn_request.initialize(self)
         readback = self.network_pause or (self.run_context or {}).get('resumed_from')
-        self.recovery_target = requested_pull_request(self.user_context) if readback else None
+        self.recovery_target = self.pull_request() if readback else None
         self.needs_readback = self.recovery_target is not None
         self.refresh_attempted = set()
         if not self.schemas:
@@ -323,10 +328,12 @@ class PiSession:
         self.recovery_limit = role_policy(self.role_config, stored=True)['max_child_recoveries']
         self.resuming = bool(_checkpoint_matches_run(self.state, self.run_context) and
                         self.state.get('outcome', {}).get('status') in {'partial', 'blocked', 'failed'})
+        self.implementation_possible = self.resuming and self.state.get('implementation_possible') is not False
         # Older checkpoints may contain unpublished work in a manually chosen checkout.
         self.auto_checkout = self.resuming and self.state.get('auto_pr_checkout') is True
         self.network_pause = self.state.get('network_pause') if self.resuming else None
         self.checkout = None
+        self.checkout_error = None
         self.repository_context = ''
         self.repairing_checkpoint = bool(self.resuming and self.state.get('outcome', {}).get('reason') == 'invalid_final_result')
         self.included_intervention_ids = set(self.state.get('included_intervention_ids', [])) if self.resuming else set()
@@ -362,7 +369,9 @@ class PiSession:
             if not key:
                 raise ValueError(f"required environment variable is missing: {key_env}")
             self.headers["Authorization"] = f"Bearer {key}"
-        if self.network_pause:
+        if self.assessment_stage:
+            self.requirements, self.artifact_requirements = self.infer_contract()
+        elif self.network_pause:
             self.requirements = self.network_pause['requirements']
             self.artifact_requirements = self.network_pause['artifact_requirements']
         elif self.run_context is not None and not self.user_updates and not self.run_context.get('assignments'):
@@ -375,7 +384,8 @@ class PiSession:
             # block from this turn's project, even when the new search is empty.
             prefix = render_prompt('memory/context') + '\n['
             saved = [m for m in without_format_repairs(self.state['messages'])
-                     if not (m.get('role') == 'user' and str(m.get('content')).startswith(prefix))]
+                     if not (m.get('role') == 'user' and str(m.get('content')).startswith(prefix))
+                     and not (m.get('role') == 'system' and str(m.get('content')).startswith('Post-push PR observation:'))]
             self.messages = saved if self.network_pause else [*saved, self.messages[-1]]
             refresh_repository_handoff(self.messages, self.role_config.get('instructions', ''))
         # Pass only bounded identifiers to the unprivileged repository reader.
@@ -392,7 +402,7 @@ class PiSession:
         if (self.run_context or {}).get('interactive'):
             self.extra_tools['ask_user'] = question_tool(self.run_context, self.questions)
         if 'delegate_task' in self.extra_tools:
-            # This scope controls the parent's lifecycle, not the child's task API.
+            # Scope is local to the parent assignment.
             delegation = dict(self.extra_tools['delegate_task'])
             delegation['schema'] = deepcopy(delegation['schema'])
             delegation['schema']['function']['parameters']['properties']['scope'] = {
@@ -407,8 +417,9 @@ class PiSession:
                 'type':'string', 'pattern':'^[a-fA-F0-9]{40}$',
                 'description':'Exact target commit SHA. The runtime shares matching tool-observed check receipts; verify scope, provenance and working-tree changes before reusing them.'}
             delegation['schema']['function']['parameters']['properties']['stage'] = {
-                'type': 'string', 'enum': ['pr_readiness', 'subtask'],
-                'description': 'Use pr_readiness for the read-only assessment of the requested PR, subtask for other work.'}
+                'type': 'string', 'enum': ['pr_readiness', 'subtask', 'consultation'],
+                'description': 'Use pr_readiness for a PR assessment, consultation for read-only backend/frontend '
+                               'advice without changes, shell or delegation, and subtask for other work.'}
             if self.requirements:
                 parameters = delegation['schema']['function']['parameters']
                 parameters['required'] = [*parameters.get('required', []), 'stage']
@@ -471,7 +482,6 @@ class PiSession:
         self.eval_summary = saved_evals.get('eval_summary', [])
         self.operator_progress = deepcopy(saved_evals.get('operator_progress', {}))
         self.saved_artifacts = {a['name']: a for a in self.state.get('outcome', {}).get('artifacts', [])} if self.resuming else {}
-        self.delegated_work_finished = False
         self.schemas.extend(item["schema"] for item in self.extra_tools.values())
 
     def remaining_seconds(self) -> float:
@@ -487,6 +497,8 @@ class PiSession:
 
     def infer_contract(self):
         context = self.run_context or {}
+        if self.assessment_stage:
+            return context.get('pr_requirements'), {}
         child = bool(context.get('assignments')) or (
             context.get('root_session_id') and context['root_session_id'] != context.get('session_id'))
         if child:
@@ -583,14 +595,48 @@ class PiSession:
         coverage = (scope, self.requirements['minimum_coverage']) if scope != 'none' else None
         return readiness_observation(receipts, self.requirements, target, coverage, issues=self.requirements['issues'])
 
+    def pull_request(self):
+        return requested_pull_request(self.user_context, selected=self.requirements) or self.published_pr
+
     def current_revision(self):
         return acceptance_revision(list(self.child_results.completed.values()),
-            [*self.tool_evidence, *self.child_results.observations()], requested_pull_request(self.user_context))
+            [*self.tool_evidence, *self.child_results.observations()], self.pull_request())
 
     def child_checks(self):
         return [r for r in self.child_results.observations() if r.get('kind') == 'checks']
 
+    def release_ci(self, output=None):
+        watch = self.ci_watch
+        self.ci_watch = None
+        watch.close()
+        ended = json.dumps({'pending': False, 'watch_call_id': watch.call_id,
+                            'next_step': 'Use the finished assessment if available or recheck the current PR head.'})
+        for message in self.messages:
+            if message.get('role') == 'tool' and message.get('content') == watch.pending:
+                message['content'] = output if output and message.get('tool_call_id') == watch.call_id else ended
+                self.ci_updated = True
+        progress.trace_event('ci_watch_finished', call_id=watch.call_id)
+
+    def collect_ci(self, *, wait=False):
+        watch = self.ci_watch
+        if not watch or (not wait and watch.process.poll() is None):
+            return
+        try:
+            output = watch.collect(self.tool_seconds())
+        except tools.ReadinessOffline as exc:
+            self.release_ci()
+            return exc.args[0]
+        except ToolExecutionError as exc:
+            output = json.dumps({'isError': True, 'error': str(exc)})
+        else:
+            receipt = observe_tool_result('pr_readiness', watch.arguments, output, watch.call_id)
+            if receipt:
+                self.record_receipt(receipt)
+        self.release_ci(output)
+
     def record_receipt(self, receipt):
+        if receipt['kind'] == 'publication' and self.ci_watch:
+            self.release_ci()
         if (self.needs_readback and isinstance(self.recovery_target, dict)
                 and receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
                 and receipt.get('revision') and receipt.get('repository', '').lower() == self.recovery_target['repository']
@@ -602,8 +648,10 @@ class PiSession:
             self.record_receipt({**receipt, 'kind': 'publication', 'status': 'observed',
                             'callId': receipt['callId'][:120] + '/push',
                             'summary': 'Git push returned a remote-ref update; verify the remote head and CI.'})
-        if receipt['kind'] == 'publication':
-            scope = requested_pull_request(self.user_context)
+        if receipt['kind'] == 'publication' and receipt.get('tool') == 'mcp__github__create_pull_request':
+            self.published_pr = {key: receipt[key] for key in ('repository', 'pullRequest')}
+        elif receipt['kind'] == 'publication':
+            scope = self.pull_request()
             if isinstance(scope, dict):
                 receipt.update(scope)
         if self.requirements and self.requirements.get('repair'):
@@ -619,16 +667,14 @@ class PiSession:
         return publication
 
     def refresh_publication(self):  # NOSONAR (S3776)
-        target = requested_pull_request(self.user_context)
+        self.publication_guidance = None
+        target = self.pull_request()
         publication = self.publication_state(target)
         reconcile = self.needs_readback and isinstance(self.recovery_target, dict)
         if not publication and not reconcile:
             return
         push, head, checks = publication or ({}, None, None)
         key = (target['repository'], target['pullRequest'], push.get('observedAt'), push.get('callId'))
-        if key in self.refresh_attempted:
-            return
-        self.refresh_attempted.add(key)
         name = 'mcp__github__pull_request_read'
         owner, repo = target['repository'].split('/')
         args = {'owner': owner, 'repo': repo, 'pullNumber': target['pullRequest']}
@@ -648,7 +694,8 @@ class PiSession:
                 self.record_receipt(receipt)
             return receipt
 
-        if name in self.mcp_tools and (reconcile or not checks):
+        if key not in self.refresh_attempted and name in self.mcp_tools and (reconcile or not checks):
+            self.refresh_attempted.add(key)
             try:
                 head = read('get')
                 if publication and head and head.get('revisionSource') == 'pr_head' and head['status'] == 'observed':
@@ -670,9 +717,9 @@ class PiSession:
             # Recording the read-back can evict an earlier run's push from the bounded evidence.
             return
         _, head, checks = publication
-        upsert_context(self.messages, {'role': 'system', 'content': render_prompt('workflow/published_pr',
+        self.publication_guidance = render_prompt('workflow/published_pr',
             observation=json.dumps({**target, 'head': head and head['revision'],
-                                    'check_runs': checks and checks['status']}))})
+                                    'check_runs': checks and checks.get('ciState', checks['status'])}))
 
     def complete_tool_exchange(self):
         # Complete the assistant/tool exchange for providers that reject a
@@ -728,13 +775,17 @@ class PiSession:
                 self.included_intervention_ids.add(item['id'])
                 progress.trace_event('intervention_included', intervention_id=item['id'])
 
+    @property
+    def can_assess_pr(self):
+        return (self.requirements or {}).get('coverage_scope') in {'none', 'patch', 'project'}
+
     def readiness_only(self):
         context = self.run_context or {}
         return (self.role_config.get('_ax_role') == 'planner' and self.run_id and self.state is not None
                 and context.get('root_session_id')
                 and context.get('root_session_id') == context.get('session_id')
                 and (self.requirements or {}).get('readiness_only') is True
-                and self.requirements.get('coverage_scope') in {'none', 'patch', 'project'}
+                and self.can_assess_pr
                 and not (self.artifact_requirements or self.user_updates or self.published_pr
                          or self.network_pause or self.repairing_checkpoint or self.needs_readback
                          or context.get('approved_publications') or context.get('assignments')))
@@ -744,10 +795,8 @@ class PiSession:
                 or not self.run_context.get('can_delegate') or not self.run_context.get('delegations_remaining', 1)
                 or 'await_tasks' not in self.extra_tools or 'delegate_task' not in self.extra_tools):
             return None
-        roles = available_roles(self.extra_tools)
-        role = next((r for r in ('code_reviewer', 'qa_engineer') if r in roles
-                     and verification_allows_role(r, self.owns_verification)), None)
-        if not role:
+        role = self.requirements.get('assessment_role')
+        if role not in available_roles(self.extra_tools) or not verification_allows_role(role, self.owns_verification):
             return None
         self.include_interventions()
         if self.user_updates:
@@ -762,6 +811,18 @@ class PiSession:
         if any(child.get('pending') for child in self.child_results.failed.values()):
             return turn_result.wait_for_children(self)
         return batch.finish([call])
+
+    def _diagnose_checkout(self, detail):
+        """Allow existing read capabilities only until a subsequent turn verifies the checkout."""
+        self.checkout = None
+        self.checkout_error = detail
+        self.allowed = [t for t in self.allowed if t in {'read_file', 'pr_readiness', 'read_tool_output', 'calculate', 'utc_time'}]
+        self.mcp_tools = {name: tool for name, tool in self.mcp_tools.items() if mcp_client.resumable_read(tool)}
+        self.extra_tools = {name: tool for name, tool in self.extra_tools.items()
+                            if name in {'read_child_artifact', 'ask_user', 'await_tasks'}}
+        permitted = set(self.allowed) | self.extra_tools.keys() | self.mcp_tools.keys()
+        self.schemas = [schema for schema in self.schemas if schema['function']['name'] in permitted]
+        return bool(permitted & {'read_file', 'pr_readiness'} or self.mcp_tools)
 
     def run(self):  # NOSONAR (S3776)
         if self.network_pause and self.network_pause.get('directory'):
@@ -778,11 +839,21 @@ class PiSession:
         if self.assessment_stage:
             self.include_interventions()
             self.delivered_intervention_ids.update(self.included_intervention_ids)
-            detail = 'PR assessment requires an authorized PR and a known coverage scope.'
-            if self.requirements and self.requirements['coverage_scope'] != 'unspecified' and 'pr_readiness' in self.allowed:
+            status = 'blocked'
+            if not self.requirements:
+                detail = 'Missing PR authority for this assignment. Reconcile the current request before reassignment.'
+            elif not self.can_assess_pr:
+                detail = 'Missing coverage scope. Resolve it before assigning another assessment.'
+            elif 'pr_readiness' not in self.allowed:
+                detail = 'This role lacks the pr_readiness tool. Assign an authorized role.'
+            else:
+                status = 'partial'
                 args = {'repository': self.requirements['repository'], 'number': self.requirements['pullRequest'],
+                        'wait_for_ci': self.requirements.get('repair', False),
                         'coverage_scope': self.requirements['coverage_scope'], 'minimum_coverage': self.requirements['minimum_coverage'],
                         'sonar_project': '', 'discover_sonar_project': self.requirements['issues']}
+                if self.requirements.get('require_gitguardian'):
+                    args['require_gitguardian'] = True
                 try:
                     output = tools.execute_tool('pr_readiness', args, self.allowed,
                                                 network_recovery=bool(self.run_context.get('network_recovery')),
@@ -801,7 +872,7 @@ class PiSession:
                     return turn_result.wait_for_network(self, 1, exc.args[0])
                 except (ToolInputError, ToolExecutionError) as exc:
                     detail = redact_text(str(exc))
-            return turn_result.save_result(self, detail, 'partial', 'pr_assessment_unavailable', {
+            return turn_result.save_result(self, detail, status, 'pr_assessment_unavailable', {
                 'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
 
         if answer := self._start_assessment():
@@ -823,8 +894,9 @@ class PiSession:
             except (ToolInputError, ToolExecutionError, OSError) as exc:
                 detail = redact_text(str(exc))
                 progress.trace_event('pr_checkout_unavailable', error=detail)
-                return turn_result.save_result(self, detail, 'blocked', 'pr_checkout_unavailable', {
-                    'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
+                if not self._diagnose_checkout(detail):
+                    return turn_result.save_result(self, detail, 'blocked', 'pr_checkout_unavailable', {
+                        'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
         if self.remaining_or_none() is None:
             progress.trace_event('turn_partial', reason='turn_deadline_exhausted', round=1)
             return turn_result.partial_answer(self)
@@ -837,7 +909,7 @@ class PiSession:
         self.current_round = round_number
         if round_number > self.max_tool_rounds + 2:
             return turn_result.partial_answer(self)
-        if offline := self.refresh_publication():
+        if offline := self.collect_ci() or self.refresh_publication():
             return turn_result.wait_for_network(self, round_number, offline)
         self.include_interventions()
         if stopped := turn_result.closed_pr_repair(self):
@@ -864,8 +936,8 @@ class PiSession:
                                 'remaining_work': [('Resume corrective work from the saved checkout and evidence '
                                                    'with enough time to run tools.')]})
         self.forced_final = bool((self.network_pause or {}).get('forced_final')
-                                 or self.invalid_results or self.repairing_checkpoint or self.delegated_work_finished
-                            or self.output_read_loop or self.review_progress and self.review_progress.finished
+                                 or self.invalid_results or self.repairing_checkpoint
+                            or self.output_read_loop
                             or round_number > self.max_tool_rounds or budget_final)
         plan_roles = []
         plan_limit = 0
@@ -947,7 +1019,8 @@ class PiSession:
         if (plan_roles and len(calls) == 1 and isinstance(calls[0], dict) and calls[0].get('id')
                 and (calls[0].get('function') or {}).get('name') == 'delegate_plan'):
             try:
-                plan = DelegationPlan(calls[0], plan_roles, plan_limit)
+                plan = DelegationPlan(calls[0], plan_roles, plan_limit, can_assign=self.owns_verification,
+                                      can_assess=self.can_assess_pr)
                 calls = plan.calls
                 message = {**message, 'tool_calls': calls}
                 progress.trace_event('delegation_plan', steps=len(calls),
@@ -971,4 +1044,10 @@ class PiSession:
             batch = tool_calls.ToolBatch(self, round_number, plan, plan_error, reads)
             return (yield from batch.execute(reply, calls))
         yield reply
+        if self.ci_watch:
+            if offline := self.collect_ci(wait=True):
+                return turn_result.wait_for_network(self, round_number, offline)
+            if self.forced_final:
+                return turn_result.partial_answer(self)
+            return None
         return turn_result.finish_answer(self, message, result, round_number, remaining)

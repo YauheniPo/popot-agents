@@ -1,5 +1,6 @@
 """Session worker socket protocol: result_details surfaces the harness outcome."""
 
+import io
 import json
 import os
 import socket
@@ -9,10 +10,11 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from popot_agents.worker import session_worker
 from ax_local.worker import remote_client
+from popot_agents.worker import session_worker
 
 ROLE = {'agent': 'test', 'instructions': 'hi', 'tools': []}
 
@@ -248,6 +250,43 @@ class ResultDetailsProtocolTests(unittest.TestCase):
         self.assertEqual(result, {'answer': 'work completed'})
         self.assertEqual(actions, ['message', 'recover'])
         run.assert_called_once()
+
+
+def test_session_worker_network_pause_and_turn_trim():
+    from popot_agents.network import NetworkSetupUnavailable
+    from popot_agents.worker import session_worker
+
+    handler = session_worker._SessionHandler.__new__(session_worker._SessionHandler)
+    handler.rfile = io.BytesIO()
+    handler.wfile = io.BytesIO()
+    handler.session = SimpleNamespace(last_reply=None)
+    with patch.object(session_worker, '_read_payload', return_value={'action': 'message'}), \
+         patch.object(handler, '_dispatch', side_effect=NetworkSetupUnavailable('offline')):
+        handler.handle()
+    assert json.loads(handler.wfile.getvalue()) == {'network_setup_pause': 'offline'}
+
+    class Conversation:
+        def __init__(self):
+            self.messages = [{'role': 'user'}, {'role': 'assistant'},
+                             {'role': 'user'}, {'role': 'assistant'}]
+
+        def ask(self, message, **options):
+            return 'waiting'
+
+    conversation = Conversation()
+    session = SimpleNamespace(role_config={}, base_instructions='', conversation=conversation,
+                              harness_state={'outcome': {'reason': 'waiting_for_network',
+                                                        'status': 'partial'},
+                                             'intervention_ids': []},
+                              http_mode=True, last_reply=None)
+    handler = session_worker._SessionHandler.__new__(session_worker._SessionHandler)
+    handler.session = session
+    handler.wfile = io.BytesIO()
+    with patch.object(session_worker, '_prepare_bundle', return_value=None):
+        result = handler._message({'action': 'message', 'message': 'go',
+                                   'result_details': True}, {})
+    assert result['outcome']['reason'] == 'waiting_for_network'
+    assert conversation.messages == [{'role': 'user'}, {'role': 'assistant'}]
 
 
 if __name__ == '__main__':

@@ -3,6 +3,8 @@ import threading
 import time
 import unittest
 
+import pytest
+
 from ax_local.api.worker_pool import WorkerPoolController
 from ax_local.tests.test_worker_queue import wait_for
 
@@ -199,6 +201,21 @@ class WorkerPoolScalingTests(unittest.TestCase):
             self.acquire('same')
         self.now[0] = 3
         thread.join(2)
+
+
+def test_memory_worker_limit_requires_memavailable(monkeypatch):
+    from ax_local.api import worker_pool
+
+    class FakePath:
+        def __init__(self, *args):
+            pass
+
+        def read_text(self):
+            return 'MemTotal: 1024 kB\n'
+
+    monkeypatch.setattr(worker_pool, 'Path', FakePath)
+    with pytest.raises(ValueError, match='Missing MemAvailable'):
+        worker_pool.memory_worker_limit()
 
 
 if __name__ == '__main__':

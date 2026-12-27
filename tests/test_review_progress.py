@@ -1,7 +1,6 @@
-"""Reviewer checkpoints must stop tool execution once no work remains."""
+"""Reviewer checkpoints preserve progress independently of the final report."""
 import json
 import unittest
-from unittest.mock import Mock
 
 import pytest
 
@@ -31,7 +30,6 @@ class ReviewProgressTests(unittest.TestCase):
         progress.record(args, timeout_seconds=10, call_id='checkpoint')
         self.assertEqual(progress.snapshot['decisions'], ['Rejected stale main alert'])
         self.assertEqual(progress.snapshot['remaining_work'], ['Verify PR head'])
-        self.assertFalse(progress.finished)
         self.assertIsInstance(args['decisions'], str)
 
     def test_scalar_decision_compatibility_preserves_other_checkpoint_validation(self):
@@ -49,7 +47,6 @@ class ReviewProgressTests(unittest.TestCase):
                 with self.assertRaises(ToolInputError):
                     progress.record(args, timeout_seconds=10, call_id='invalid')
                 self.assertIsNone(progress.snapshot)
-                self.assertFalse(progress.finished)
 
     def test_remaining_work_error_explains_which_correction_to_make(self):
         from popot_agents.tools import ToolInputError
@@ -104,11 +101,10 @@ class ReviewProgressTests(unittest.TestCase):
             self.assertIn('new evidence', focus['content'])
             self.assertIn('Rejected timeout candidate', focus['content'])
 
-    def test_checkpoint_with_no_remaining_work_forces_tool_free_final(self):
+    def test_reviewer_can_finish_voluntarily_after_empty_checkpoint(self):
         _, state, bodies = self.run_sequence([
             {'tool_calls': [checkpoint()]}, self.result()], role=self.role)
-        self.assertEqual(bodies[-1].get('tool_choice'), 'none')
-        self.assertNotIn('tools', bodies[-1])
+        self.assertIn('tools', bodies[-1])
         self.assertEqual(state['review_progress']['covered_files'], ['app.py'])
         self.assertEqual(state['outcome']['status'], 'completed')
 
@@ -134,7 +130,7 @@ class ReviewProgressTests(unittest.TestCase):
     def test_final_summary_keeps_failure_comparison_rule(self):
         _, _, bodies = self.run_sequence([
             {'tool_calls': [checkpoint()]}, self.result()], role=self.role)
-        self.assertIn('test IDs and failure causes', bodies[-1]['messages'][0]['content'])
+        self.assertIn('test IDs and failure causes', json.dumps(bodies[-1]['messages']))
 
     def test_checkpoint_final_partial_does_not_claim_budget_exhaustion(self):
         answer, state, _ = self.run_sequence([
@@ -162,13 +158,16 @@ class ReviewProgressTests(unittest.TestCase):
                                  for message in body['messages'])], [6, 12])
         self.assertEqual(state['outcome']['status'], 'completed')
 
-    def test_same_batch_cannot_delegate_after_reporting_no_remaining_work(self):
-        delegate = Mock(return_value='must not execute')
-        _, _, bodies = self.run_sequence([{'tool_calls': [checkpoint(),
-            call('delegate_task', {'role': 'qa_engineer', 'task': 'Look harder'})]}, self.result()],
-            role=self.role, delegate=delegate)
-        delegate.assert_not_called()
-        self.assertNotIn('tools', bodies[-1])
+    def test_reviewer_can_follow_new_evidence_in_same_or_next_batch(self):
+        for same_batch in (True, False):
+            with self.subTest(same_batch=same_batch):
+                check = call('calculate', {'expression': '27+15'})
+                batches = [[checkpoint(), check]] if same_batch else [[checkpoint()], [check]]
+                _, state, bodies = self.run_sequence([
+                    *({'tool_calls': batch} for batch in batches), self.result()], role=self.role)
+                output = next(m['content'] for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'calculate')
+                self.assertIn('42', output)
+                self.assertEqual(state['outcome']['status'], 'completed')
 
     def test_invalid_checkpoint_does_not_mark_review_finished(self):
         _, state, bodies = self.run_sequence([{'tool_calls': [call('review_checkpoint',

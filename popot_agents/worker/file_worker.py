@@ -220,6 +220,35 @@ def _test_index(directory, content=None):
         target.write(data)
 
 
+def _source_range(item, budget):
+    start = item.get('start_line', 1)
+    result = {'path': item['path'], 'start_line': start, 'lines': []}
+    remaining = budget - len(json.dumps(result, ensure_ascii=False)) - 32
+    try:
+        path = workspace_path(item['path'])
+        with path.open(encoding='utf-8') as stream:
+            # A generated file can contain a single very large line.
+            for _ in range(start - 1):
+                while part := stream.readline(MAX_TOOL_OUTPUT):
+                    if part.endswith('\n'):
+                        break
+                else:
+                    return result
+            for _ in range(start, item.get('end_line', 2**31 - 1) + 1):
+                line = stream.readline(budget)
+                if not line:
+                    break
+                line = line.rstrip('\n')
+                remaining -= len(json.dumps(line, ensure_ascii=False)) + 2
+                if remaining < 0:
+                    result['truncated'] = True
+                    break
+                result['lines'].append(line)
+    except (OSError, UnicodeError) as exc:
+        result['error'] = type(exc).__name__
+    return result
+
+
 def main() -> None:
     action = sys.argv[1]
     if action == 'save_output':
@@ -231,6 +260,12 @@ def main() -> None:
         sys.stdout.write(str(path.relative_to(WORKSPACE_ROOT.resolve())))
         return
     arguments = json.load(sys.stdin)
+    if action == 'read_files':
+        files = arguments['files']
+        budget = (MAX_TOOL_OUTPUT - 16) // len(files)
+        result = [_source_range(item, budget) for item in files]
+        sys.stdout.write(json.dumps({'files': result}, ensure_ascii=False))
+        return
     if action == 'test_index':
         _test_index(**arguments)
         return

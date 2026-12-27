@@ -25,6 +25,7 @@ from popot_agents.work_evidence import (
 from popot_agents.workflow_config import INPUT_REASONS
 
 from . import child_tasks, model_transport
+from .context import upsert_context
 from .final_result import parse_result, retained_receipts
 from .contracts import AgentOutcome, WorkflowCheckpoint
 from .sonar_report import report_artifact
@@ -33,8 +34,8 @@ from .verification import (
     acceptance_revision,
     latest_verification,
     observed_revision,
+    requires_implementation_checks,
     reusable_assessment,
-    requested_pull_request,
     unresolved_findings,
     verification_failed,
     verified_roles,
@@ -234,6 +235,7 @@ def _checkpoint(session, answer: str, outcome: AgentOutcome, *, network_pause=No
         'child_recoveries': session.child_recoveries,
         'handoff_recoveries': sorted(session.handoff_recoveries),
         'tool_evidence': session.tool_evidence,
+        'implementation_possible': session.implementation_possible,
         'included_intervention_ids': sorted(session.included_intervention_ids),
         'intervention_ids': sorted(session.delivered_intervention_ids),
         'user_updates': session.user_updates,
@@ -322,9 +324,16 @@ def closed_pr_repair(session):
     if state not in ('merged', 'closed'):
         return None
     detail = f"{evidence['repository']}#{evidence['pullRequest']} at {evidence['revision']}: {evidence['summary']}"
-    if (state == 'merged' and evidence.get('mergedChecksPassed') is True
-            and not session.published_pr and not session.artifact_requirements and not session.child_results.failed
-            and all(child.get('stage') == 'pr_readiness' for child in session.child_results.completed.values())):
+    only_readiness = (session.requirements.get('readiness_only') and not session.user_updates
+                      and not session.artifact_requirements and not session.child_results.failed
+                      and all(c.get('stage') == 'pr_readiness' for c in session.child_results.completed.values()))
+    verified = state == 'merged' and evidence.get('mergedChecksPassed') is True and not session.published_pr
+    if session.run_id and not only_readiness:
+        guidance = (render_prompt('workflow/merged_pr', revision=evidence['revision']) if verified else
+                    render_prompt('workflow/closed_pr', state=state, revision=evidence['revision']))
+        upsert_context(session.messages, {'role': 'system', 'content': guidance})
+        return None
+    if verified and only_readiness:
         return save_result(session, detail, 'completed', 'pull_request_merged_verified', {
             'revision': evidence['revision'], 'evidence': [detail], 'verification_status': 'passed',
             'errors': [], 'remaining_work': []})
@@ -334,12 +343,14 @@ def closed_pr_repair(session):
         'revision': evidence['revision'], 'evidence': [detail], 'errors': [], 'remaining_work': [action]})
 
 
-def _assess_requirements(session, target, report, *, published, merged_verification=False):
+def _assess_requirements(session, target, report, *, published):
     receipts = [*session.tool_evidence, *session.child_results.observations()]
     scope = session.requirements['coverage_scope']
     evidence = session.scoped_assessment(receipts, target)
-    if merged_verification:
-        return bool(evidence and evidence.get('mergedChecksPassed') is True and not published)
+    if (evidence and evidence.get('revisionSource') == 'pr_assessment'
+            and evidence.get('pullRequestState') == 'merged' and evidence.get('mergedChecksPassed') is True
+            and evidence.get('runId') == session.run_id and not published):
+        return True
     # A failed verdict can finish a read-only assessment, never a published change.
     negative_assessment = (not published and not session.requirements['repair']
                            and report.get('verification_status') == 'failed'
@@ -371,15 +382,22 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
     else:
         report = dict(report)
     report['remaining_work'] = list(report.get('remaining_work', []))
+    if status == 'completed' and getattr(session, 'checkout_error', None):
+        status, reason = 'partial', 'pr_checkout_unavailable'
+        report['remaining_work'].append(session.checkout_error)
+        report.pop('verification_status', None)
     claimed_completed = status == 'completed'
     role_name = session.role_config.get('name', session.role_config.get('_ax_role'))
-    children = [child for child in session.child_results.completed.values() if child.get('stage') != 'pr_readiness']
-    implementation = role_name in {'backend_engineer', 'frontend_engineer'} or any(
-        child.get('role') in {'backend_engineer', 'frontend_engineer'} for child in children)
+    children = [child for child in session.child_results.completed.values()
+                if child.get('stage') not in ('pr_readiness', 'consultation')]
+    engineer = (role_name in {'backend_engineer', 'frontend_engineer'}
+                and (session.run_context or {}).get('stage') != 'consultation')
+    delegated_implementation = any(requires_implementation_checks(child) for child in children)
+    implementation = (engineer and session.implementation_possible) or delegated_implementation
     pinned_revision = ((session.run_context or {}).get('target_revision')
         if role_name in {'code_reviewer', 'qa_engineer'} and not implementation else None)
     revision = observed_revision(report, session.tool_evidence, pinned_revision)
-    pull_request = requested_pull_request(session.user_context)
+    pull_request = session.pull_request()
     # A scoped assessment stays bound to its assignment when the PR moves.
     # The verification owner still requires review and QA of the current head.
     target = pinned_revision or session.current_revision()
@@ -411,8 +429,7 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
     root_assessment = not owner or owner == (session.run_context or {}).get('session_id')
     published = bool(pull_request and session.published_pr == pull_request)
     if (session.requirements and root_assessment and not session.assessment_stage and claimed_completed
-            and not _assess_requirements(session, target, report, published=published,
-                                         merged_verification=reason == 'pull_request_merged_verified')):
+            and not _assess_requirements(session, target, report, published=published)):
         status, reason = 'partial', 'publication_checks_unverified'
     findings = list(report.get('findings', []))
     if session.owns_verification:
@@ -437,7 +454,7 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
                 'Justify out-of-scope exclusions; minor or non-blocking does not mean out of scope. '
                 'Classify the findings already collected; do not rerun completed checks.')
     if (status == 'completed' and session.state is not None and session.run_context is not None
-            and role_name in {'backend_engineer', 'frontend_engineer'}
+            and engineer
             and isinstance(pull_request, dict) and not (revision or target)):
         status, reason = 'partial', 'implementation_revision_missing'
         report['remaining_work'].append(
@@ -463,7 +480,7 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
             report['remaining_work'].append(
                           'Acknowledge the negative verification from ' + ', '.join(rejected) +
                           '; resolve its findings if implementation is in the assigned scope')
-        if any(child.get('role') in {'backend_engineer', 'frontend_engineer'} for child in children):
+        if delegated_implementation:
             verified = verified_roles(children, target, require_findings=bool(session.run_id))
             if (role_name == 'code_reviewer'
                     and target and revision == target and report.get('evidence')
@@ -491,6 +508,8 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
         report['remaining_work'].extend('Fix the check failure and retry ' + item
                                         for item in sorted(session.git_checks.pending))
     outcome = {'status': status, 'reason': reason}
+    if engineer:
+        outcome['implementation_possible'] = implementation
     for key in ('evidence', 'remaining_work', 'errors'):
         outcome[key] = list(dict.fromkeys(item.strip() for item in report.get(key, [])
                                           if isinstance(item, str) and item.strip()))
@@ -503,7 +522,8 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
         outcome['revision'] = target or revision
     if published_checks:
         outcome['evidence'].insert(0, f"Post-push PR head {published_checks['revision']}, "
-                                   f"check runs {published_checks['status']}. " + published_checks['summary'])
+                                   f"check runs {published_checks.get('ciState', published_checks['status'])}. "
+                                   + published_checks['summary'])
     if report.get('verification_status') in {'passed', 'failed'}:
         outcome['verification_status'] = report['verification_status']
     if 'findings' in report:
@@ -804,7 +824,7 @@ def finish_answer(session, message, result, round_number, remaining):  # NOSONAR
         progress.trace_event('turn_partial', reason='turn_deadline_exhausted',
                round=round_number)
         return partial_answer(session, answer, report)
-    if (session.repairing_checkpoint or session.delegated_work_finished or session.review_progress and session.review_progress.finished) and report and report['status'] == 'partial':
+    if (session.repairing_checkpoint or session.invalid_results) and report and report['status'] == 'partial':
         session.memory.run_complete = False
         return save_result(session, answer, 'partial', 'agent_reported', report)
     if session.forced_final and not (report and report['status'] == 'completed'

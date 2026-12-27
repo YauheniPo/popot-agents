@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib import request
 
@@ -677,3 +678,21 @@ def test_manual_resume_retries_only_a_transient_probe(tmp_path, monkeypatch, ope
             assert 'private diagnostic' not in str(card)
             assert worker.resume.call_count == 1
             assert not requests
+
+
+def test_publications_chain_and_repair_skip_paths():
+    from ax_local.api import publications
+
+    assert publications._confirmed_chain({}, 'actor', 'run', 'owner/repo', 'base', 'head', approval_revision='head') is False
+    records = {'push': {'action': 'push', 'actor': 'actor', 'claimedRun': 'run', 'repo': 'owner/repo',
+                        'updated': '2026-01-01', 'target': 'topic', 'state': 'confirmed',
+                        'sha': 'head', 'base': 'other'}}
+    assert publications._confirmed_chain(records, 'actor', 'run', 'owner/repo', 'base', 'head', approval_revision='head') is False
+
+    receipt = {'sessionId': 'worker', 'role': 'backend_engineer',
+               'outcome': {'status': 'completed'}, 'observations': []}
+    run = SimpleNamespace(metadata={'publication_owner': 'worker', 'run_id': 'run-1',
+                                    'pr_requirements': {'repair': True}}, root_id='root')
+    checkpoint = {'failed_delegations': [('key', {'session_id': 'other'})]}
+    assert publications.reconcile_repair(SimpleNamespace(), run, checkpoint, receipt,
+                                         {'run_id': 'run-1'}) is None

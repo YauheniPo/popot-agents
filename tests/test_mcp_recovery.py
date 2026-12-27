@@ -115,3 +115,11 @@ class MCPRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.requests[-1]['tool_choice'], 'none')
         self.assertNotIn('tools', self.requests[-1])
+
+
+def test_offline_service_ignores_non_resumable_and_maps_sonarqube():
+    from popot_agents.worker import mcp_client
+
+    assert mcp_client.offline_service('unknown', {}, RuntimeError('x')) is None
+    with patch.object(mcp_client, 'service_url', return_value=None):
+        assert mcp_client.offline_service('sonarqube', {}, mcp_client.MCPToolError('bad')) is None

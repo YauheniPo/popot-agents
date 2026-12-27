@@ -33,13 +33,16 @@ def _rejected_revisions(checkpoint):
 
 def can_continue(meta):
     checkpoint = meta.get('checkpoint')
-    reason = (meta.get('outcome') or {}).get('reason')
+    outcome = meta.get('outcome') or {}
+    reason = outcome.get('reason')
     if (reason == 'delegated_task_blocked' and meta.get('resumed_rejections') and isinstance(checkpoint, dict)
             and meta['resumed_rejections'] == _rejected_revisions(checkpoint)):
         return False
-    # A connection outage during initial setup can precede the first Pi exchange.
+    # A provider outage or clarification can precede the first Pi exchange.
     # An explicit continuation adds only bookkeeping until Pi records its first exchange.
-    setup_pause = (reason in {'network_wait_expired', 'model_rate_limited'}
+    clarification = (reason == 'user_input_required' and outcome.get('stage') == 'task_interpretation'
+                     and outcome.get('questions'))
+    setup_pause = ((reason in {'network_wait_expired', 'model_rate_limited'} or clarification)
                    and isinstance(checkpoint, dict) and checkpoint.keys() <= {'run_id', 'outcome'})
     return bool(meta.get('state') in {'blocked', 'failed'} and meta.get('run_id')
                 and meta.get('original_task') and reason in RECOVERABLE and isinstance(checkpoint, dict)

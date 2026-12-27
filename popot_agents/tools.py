@@ -89,7 +89,15 @@ TOOL_SCHEMAS.update({
         "Use scope none without a target. Detected SonarCloud checks trigger full assessment even with an empty sonar_project.",
         {"repository": {"type": "string"}, "number": {"type": "integer", "minimum": 1},
          "sonar_project": {"type": "string"}, "coverage_scope": {"type": "string", "enum": ["none", "patch", "project"]},
-         "minimum_coverage": {"type": "number", "minimum": 0, "maximum": 100}},
+         "minimum_coverage": {"type": "number", "minimum": 0, "maximum": 100},
+         "require_gitguardian": {"type": "boolean", "description": "Require an actual GitGuardian check for this PR head."},
+         "include_gaps": {"type": "boolean", "description": "Locate uncovered lines in the Codecov patch and "
+                          "missing lines and conditions in Sonar new code. Partial lists are diagnostic only."},
+         "background": {"type": "boolean", "description": "Start one CI watch for this turn. Continue independent "
+                        "work. The result replaces the pending response when ready. To join, repeat the same arguments "
+                        "with wait_for_ci=true and omit background."},
+         "wait_for_ci": {"type": "boolean", "description": "Wait for pending CI on the current head before assessment. "
+                         "Use instead of shell sleeps when independent work is finished."}},
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
@@ -111,10 +119,16 @@ TOOL_SCHEMAS.update({
                    "timeout_ms": _COMMAND_TIMEOUT}, ["command"]),
     "read_file": _tool("read_file", "Read a UTF-8 file or list a directory's immediate entries. "
                        "Use path='.' to inspect this worker's workspace; it is separate from other workers. "
-                       "Paths must stay inside the workspace. Offset and limit count characters from zero.",
+                       "Paths must stay inside the workspace. Offset and limit count characters from zero. "
+                       "For several source ranges use files instead of path. Lines are 1-based and inclusive.",
                        {"path": {"type": "string"},
+                        "files": {"type": "array", "minItems": 1, "maxItems": 32, "items": {
+                            "type": "object", "required": ["path"], "additionalProperties": False,
+                            "properties": {"path": {"type": "string"},
+                                           "start_line": {"type": "integer", "minimum": 1},
+                                           "end_line": {"type": "integer", "minimum": 1}}}},
                         "offset": {"type": "integer", "minimum": 0},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TOOL_OUTPUT}}, ["path"]),
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TOOL_OUTPUT}}, []),
     "write_file": _tool("write_file", "Write a UTF-8 file inside the workspace, creating parent directories.",
                         {"path": {"type": "string"}, "content": {"type": "string",
                             "description": "Exact text to write. Include the final newline in this JSON string "
@@ -145,7 +159,7 @@ TOOL_SCHEMAS['read_tool_output'] = _tool(
     'Child .tool-results paths are private to that child; session_id cannot make them readable here. '
     'Use read_child_artifact for a text artifact already exported by a child; '
     'if that tool is absent, use the received child report or request an explicit export.',
-    {**TOOL_SCHEMAS['read_file']['function']['parameters']['properties'],
+    {**{k: v for k, v in TOOL_SCHEMAS['read_file']['function']['parameters']['properties'].items() if k != 'files'},
      'path': {'type': 'string', 'pattern': r'^\.tool-results/[a-f0-9]{32}\.txt$'}}, ['path'])
 
 
@@ -592,6 +606,103 @@ def _validate_report(data, contract):
         raise ToolExecutionError(f"Invalid {contract.__name__} field {field} ({error['type']})") from None
 
 
+def _readiness_request(arguments, timeout_seconds, network_recovery):
+    for flag in ('include_gaps', 'wait_for_ci', 'background', 'require_gitguardian'):
+        if type(arguments.get(flag, False)) is not bool:
+            raise ToolInputError(f'{flag} must be boolean')
+    env = safe_tool_env()
+    token = env.get('GITHUB_PERSONAL_ACCESS_TOKEN')
+    if not token:
+        raise ToolInputError('PR readiness requires role-authorized GitHub read access')
+    if not {'repository', 'number', 'sonar_project', 'coverage_scope', 'minimum_coverage'} <= arguments.keys():
+        raise ToolInputError('PR readiness requires repository, number, sonar_project, coverage_scope and minimum_coverage')
+    # Leave time for the rest of the assessment and for the agent to act.
+    wait = arguments.get('wait_for_ci') or arguments.get('background')
+    seconds = max(0, int((timeout_seconds or 0) - 60)) if wait else 0
+    command = [sys.executable, '-m', 'popot_agents.pr_readiness',
+               arguments['repository'], str(arguments['number']), '--sonar-project', arguments['sonar_project'],
+               '--coverage-scope', arguments['coverage_scope'], '--minimum-coverage', str(arguments['minimum_coverage']),
+               *(['--require-gitguardian'] if arguments.get('require_gitguardian') else []),
+               *(['--include-gaps'] if arguments.get('include_gaps') else []),
+               *(['--wait-ci-seconds', str(seconds)] if seconds else []),
+               *(['--discover-sonar-project'] if arguments.get('discover_sonar_project') else [])]
+    options = {'cwd': Path(__file__).resolve().parents[1], 'env': {'GH_TOKEN': token,
+               **({'AX_NETWORK_WAIT': '1'} if network_recovery else {}),
+               **{k: env[k] for k in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'GITGUARDIAN_API_KEY') if k in env}}}
+    return command, options
+
+
+def _readiness_output(result, network_recovery):
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise ToolExecutionError(_readiness_error(result)) from None
+    if network_recovery and result.returncode == 3 and isinstance(data, dict) and data.get('offline'):
+        raise ReadinessOffline(data['offline'])
+    if result.returncode not in (0, 1) or not isinstance(data, dict) or 'ready' not in data:
+        raise ToolExecutionError('PR readiness could not read remote evidence')
+    from .worker.contracts import PRReadiness
+    _validate_report(data, PRReadiness)
+    return result.stdout.strip()
+
+
+class ReadinessWatch:
+    """One read-only subprocess owned by a worker turn. Never persist credentials or a PID."""
+
+    def __init__(self, call_id, arguments, allowed, timeout, network_recovery):
+        if 'pr_readiness' not in allowed:
+            raise ToolInputError('PR readiness is not allowed')
+        command, options = _readiness_request(arguments, timeout, network_recovery)
+        self.call_id = call_id
+        self.pending = json.dumps({'pending': True, 'watch_call_id': call_id,
+                                   'next_step': 'Continue independent work. Join with wait_for_ci=true and no background.'})
+        self.arguments = arguments
+        self.network_recovery = network_recovery
+        # A pipe can fill before the next model round collects the result.
+        self.output = tempfile.TemporaryFile(mode='w+', encoding='utf-8')
+        try:
+            self.process = subprocess.Popen(command, **options, stdout=self.output, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError, TypeError) as exc:
+            self.output.close()
+            raise ToolExecutionError('Cannot start CI watch: ' + type(exc).__name__) from exc
+
+    def matches(self, arguments):
+        def scope(args):
+            return {k: v for k, v in args.items() if k not in ('background', 'wait_for_ci')}
+        return scope(arguments) == scope(self.arguments)
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self.output.close()
+
+    def collect(self, timeout):
+        try:
+            code = self.process.wait(timeout=timeout)
+            self.output.seek(0)
+            result = subprocess.CompletedProcess(self.process.args, code, stdout=self.output.read())
+            return _readiness_output(result, self.network_recovery)
+        except subprocess.TimeoutExpired as exc:
+            raise ToolExecutionError('CI watch timed out. Recheck the current PR head.') from exc
+
+
+def _validate_ranges(arguments):
+    files = arguments['files']
+    if set(arguments) != {'files'} or not isinstance(files, list) or not 1 <= len(files) <= 32:
+        raise ToolInputError('Use files alone with 1 to 32 source ranges')
+    for item in files:
+        if not isinstance(item, dict) or set(item) - {'path', 'start_line', 'end_line'}:
+            raise ToolInputError('Each range requires path and optional start_line and end_line')
+        workspace_path(item.get('path'))
+        if len(json.dumps(item['path'], ensure_ascii=False)) + 128 > (MAX_TOOL_OUTPUT - 16) // len(files):
+            raise ToolInputError('Path too long for this batch. Request fewer files.')
+        start = item.get('start_line', 1)
+        end = item.get('end_line', start)
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= 2**31 - 1:
+            raise ToolInputError('Use positive inclusive line numbers in ascending order')
+
+
 def execute_tool(name: str, arguments: dict, allowed: list[str],
                  *, timeout_seconds: float | None = None, check_cache: dict | None = None,
                  network_recovery: bool = False) -> str:
@@ -600,31 +711,12 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
     if not isinstance(arguments, dict):
         raise ToolInputError("tool arguments must be an object")
     if name == 'pr_readiness':
-        env = safe_tool_env()
-        token = env.get('GITHUB_PERSONAL_ACCESS_TOKEN')
-        if not token:
-            raise ToolInputError('PR readiness requires role-authorized GitHub read access')
+        command, options = _readiness_request(arguments, timeout_seconds, network_recovery)
         try:
-            result = subprocess.run([sys.executable, '-m', 'popot_agents.pr_readiness',
-                arguments['repository'], str(arguments['number']), '--sonar-project', arguments['sonar_project'],
-                '--coverage-scope', arguments['coverage_scope'], '--minimum-coverage', str(arguments['minimum_coverage']),
-                *(['--discover-sonar-project'] if arguments.get('discover_sonar_project') else [])],
-                cwd=Path(__file__).resolve().parents[1], env={'GH_TOKEN': token,
-                    **({'AX_NETWORK_WAIT': '1'} if network_recovery else {}), **{
-                    k: env[k] for k in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'GITGUARDIAN_API_KEY') if k in env}},
-                capture_output=True, text=True, timeout=timeout_seconds)
-            data = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            raise ToolExecutionError(_readiness_error(result)) from None
-        except (subprocess.TimeoutExpired, KeyError, ValueError, TypeError, OSError) as exc:
+            result = subprocess.run(command, **options, capture_output=True, text=True, timeout=timeout_seconds)
+        except (subprocess.TimeoutExpired, ValueError, TypeError, OSError) as exc:
             raise ToolExecutionError('PR readiness unavailable: ' + type(exc).__name__) from exc
-        if network_recovery and result.returncode == 3 and isinstance(data, dict) and data.get('offline'):
-            raise ReadinessOffline(data['offline'])
-        if result.returncode not in (0, 1) or not isinstance(data, dict) or 'ready' not in data:
-            raise ToolExecutionError('PR readiness could not read remote evidence')
-        from .worker.contracts import PRReadiness
-        _validate_report(data, PRReadiness)
-        return result.stdout
+        return _readiness_output(result, network_recovery)
     if name == 'run_checks':
         if not {'directory', 'command'} <= set(arguments) or set(arguments) - {'directory', 'command', 'postgres', 'fresh', 'timeout_ms'} \
                 or not isinstance(arguments['command'], list) or not arguments['command'] \
@@ -689,6 +781,9 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         return _run_command(["bash", "--noprofile", "--norc", "-c", arguments["command"]],
                             timeout=_command_timeout(name, arguments, timeout_seconds),
                             save_output=True, **({'cwd': directories[0]} if directories else {}))
+    if name == 'read_file' and 'files' in arguments:
+        _validate_ranges(arguments)
+        return _file_action('read_files', arguments, timeout_seconds)
     if name in {"read_file", "read_tool_output"}:
         if name == 'read_tool_output' and 'session_id' in arguments:
             raise ToolInputError('.tool-results paths belong to the current worker only. '

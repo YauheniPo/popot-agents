@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { driveBridge } from './helpers/pi_bridge_driver.mjs';
 
-test('covers assistant length usage and failed tool output variants', async () => {
+test('preserves tool IDs and failure details when a response reaches its length limit', async () => {
   const history = [
     { role: 'assistant', content: '', tool_calls: [
       { id: 'known-call', function: { name: 'read_file', arguments: '{}' } }] },
@@ -24,6 +24,6 @@ test('covers assistant length usage and failed tool output variants', async () =
   assert.equal(result.destroyed, true);
   assert.equal(result.actions[0].action, 'prepare');
   assert.equal(result.actions[1].action, 'model');
-  assert.equal(result.actions[1].messages.length, 8);
+  assert.deepEqual(result.actions[1].messages, history);
   assert.equal(result.actions[2].action, 'finish');
 });

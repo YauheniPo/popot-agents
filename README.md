@@ -361,9 +361,9 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-bot-2.0/pull/123 ADO_USERNAME = "YauheniPo" задай чтобы брался из github аккаунта из env variables и по нему задавался как аналог YauheniPo если это безопасно
+https://github.com/YauheniPo/popot-agents/pull/112 подготовь к merge чтобы не было проблем и test coverage 100 и без issues
 TASK_TEXT
-)" ROLE='' SESSION_ID='70e3684b74a54637' DISABLE_DELEGATION=false \
+)" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
@@ -532,7 +532,9 @@ with `write_file` and invoke the saved file with a short command.
 outcomes without new tool receipts before stopping, and four concurrent workflows.
 Roles may override `max_turns`, `total_seconds`, `turn_seconds`, `max_no_progress`,
 `verification_reserve_seconds` and `max_child_recoveries`. The default verification
-reserve is 3600 seconds. A child can recover up to four times from its turn
+reserve of 3600 seconds guides scheduling within the overall deadline.
+New runs let the model choose when to start verification. Saved explicit
+implementation deadlines still apply. A child can recover up to four times from its turn
 limit. Each recovery after the first requires new check receipts.
 `max_concurrent` is always server-wide. `partial` resumes internally from the
 checkpoint; blockers and failures return immediately. Completion requires reported
@@ -598,11 +600,16 @@ represent coordinator turns.
 Each explicit user run has a stable `workflow.runId`; `get_chat.runs` retains
 up to 20 prior runs. Automatic continuation keeps its ID and receives original
 authorization from server scope, without nesting prior handoff wrappers. The
-last coordinator turn accepts results instead of starting children. Completed
-implementation requires reviewer and QA receipts for the same observed SHA;
+last coordinator turn can still delegate within the remaining budget.
+For integrated work the verification owner selects one backend or frontend
+subtask with `integration_owner=true` in `delegate_task` or `delegate_plan`.
+Read-only engineering research can finish without mandatory implementation
+checks. Delegated implementation requires reviewer and QA receipts for the same observed SHA and
 a newer PR-head read-back invalidates verification of an older revision.
-Repeated identical input errors across model responses stop with a blocker;
-duplicates within one response count once so the model can correct its arguments.
+Repeated errors for the same arguments count once per model response. At the
+limit the model can change the arguments or choose another action if time and
+rounds remain. Repeating only exhausted calls stops the loop. A rejected MCP
+request at its limit is suppressed before another external attempt.
 Explicitly non-retryable errors still block immediately. Failed tool receipts
 do not reset the no-progress guard. `delegate_task` returns immediately for
 durable children; the parent continues its own work until `await_tasks` joins
@@ -1013,11 +1020,11 @@ with `continuation_skipped=true` and an explicit notice that no new work ran.
 Fresh verification requires a new task, not continuation of a completed session.
 The AX worker exposes `delegate_task.scope`: `subtask` (default) keeps parent
 tools available; `whole_task` means the child owns every requested deliverable.
-After a valid completed child outcome with evidence and no unresolved delegated
-failures, `whole_task` blocks later calls in the same batch and switches the parent
-to a tool-free final report. Partial children remain resumable. Scope selection is
-the model's responsibility; compound tasks with remaining parent work use `subtask`.
-This control is local to the HTTP parent and is not passed to the child API.
+The parent inspects the child's evidence and can finish, verify further, or
+request corrections within the original authorization. Partial children remain
+resumable by explicit `session_id`. Use `depends_on` for prerequisites and
+`work_key` to identify independent assignments. A recheck can replace the
+verdict for the same role, key and revision. The parent retains these keys.
 
 `code_reviewer` has code-review, diagnosing-bugs, codebase-design, TDD and handoff
 skills, with GitHub tools for reading files, commits and PRs and publishing inline

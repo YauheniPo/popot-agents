@@ -1,7 +1,7 @@
 """AX delegation telemetry contains topology and elapsed time, never task text."""
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ax_local.cluster.resource_dashboard import dashboard
 
@@ -58,3 +58,27 @@ def test_graph_panels_use_same_root_and_call_filters():
         assert 'root_session_id=~"$root_session_id"' in target['expr']
         assert 'call_id=~"$call_id"' in target['expr']
         assert '[$__range]' in target['expr']
+
+
+def test_agent_graph_export_errors_other_roots_and_close():
+    from ax_local.api import agent_graph
+    from ax_local.api.agent_graph import AgentGraph
+
+    graph = AgentGraph()
+    graph.start(SimpleNamespace(root_id='root1', metadata={'run_id': 'r1'}), 'a', 'backend_engineer')
+    graph.start(SimpleNamespace(root_id='root2', metadata={'run_id': 'r2'}), 'b', 'backend_engineer')
+    graph.finish(SimpleNamespace(root_id='root1'))
+    assert 'a' not in graph.nodes
+    assert 'b' in graph.nodes
+
+    graph.stop = Mock()
+    graph.stop.wait.side_effect = [False, True]
+    graph.snapshot = Mock(side_effect=[{'resourceMetrics': []}, None])
+    with patch.object(agent_graph, '_post', side_effect=OSError('down')) as post:
+        graph._export()
+    post.assert_called_once()
+
+    graph.thread = Mock()
+    graph.thread.is_alive.return_value = True
+    graph.close()
+    graph.thread.join.assert_called_once_with(timeout=3)

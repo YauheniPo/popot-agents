@@ -27,6 +27,28 @@ class FileWorkerReadTests(unittest.TestCase):
             file_worker.main()
         return output.getvalue()
 
+    def test_batch_keeps_line_numbers_and_isolates_decode_errors_and_long_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'source').write_bytes('first\r\n\r\nпривет\nlast'.encode())
+            (root / 'long').write_text('x' * tools.MAX_TOOL_OUTPUT + '\nnext')
+            (root / 'binary').write_bytes(b'\xff')
+            files = [{'path': 'source', 'start_line': 2, 'end_line': 3},
+                     {'path': 'source', 'start_line': 7}, {'path': 'binary'},
+                     {'path': 'long'}, {'path': 'long', 'start_line': 2}]
+            output = io.StringIO()
+            with patch.object(tools, 'WORKSPACE_ROOT', root), \
+                    patch('sys.argv', ['file_worker.py', 'read_files']), \
+                    patch('sys.stdin', io.StringIO(json.dumps({'files': files}))), \
+                    patch('sys.stdout', output):
+                file_worker.main()
+            rows = json.loads(output.getvalue())['files']
+            self.assertEqual(rows[0]['lines'], ['', 'привет'])
+            self.assertEqual(rows[1]['lines'], [])
+            self.assertEqual(rows[2]['error'], 'UnicodeDecodeError')
+            self.assertTrue(rows[3]['truncated'])
+            self.assertEqual(rows[4]['lines'], ['next'])
+
     def test_read_workspace_root_lists_names_without_reading_file_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

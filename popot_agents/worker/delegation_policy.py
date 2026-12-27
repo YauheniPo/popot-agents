@@ -10,53 +10,57 @@ from popot_agents.runtime_config import RUNTIME
 from popot_agents.tools import ToolInputError
 from popot_agents.work_evidence import executed_commands
 from .turn_memory import scrub
-from .verification import requested_pull_request
 
 
 WORK_KEY_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 
 
+INTEGRATION_OWNER = {
+    'type': 'boolean',
+    'description': 'Set true on one backend or frontend subtask to integrate and own authorized publication. '
+                   'Omit for independent work. Only the verification owner can assign this responsibility.',
+}
+
+
+def validate_integration_owner(arguments):
+    claim = arguments.get('integration_owner', False)
+    if not isinstance(claim, bool) or claim and (arguments.get('stage', 'subtask') != 'subtask'
+            or arguments.get('role') not in ('backend_engineer', 'frontend_engineer')):
+        raise ToolInputError('Use integration_owner=true only on one backend or frontend subtask')
+
+
 def take_work_identity(arguments):  # NOSONAR (S8495)
     """Keep the caller's work key in the parent checkpoint, outside the child API."""
-    if 'work_key' not in arguments:
+    consultation = arguments.get('stage') == 'consultation'
+    if 'work_key' in arguments:
+        key = arguments.pop('work_key')
+        if not isinstance(key, str) or not re.fullmatch(WORK_KEY_PATTERN, key):
+            raise ToolInputError('work_key requires 1-64 letters, digits, underscores or hyphens')
+    elif consultation:
+        key = ''  # Match unkeyed advice only by the exact assignment.
+    else:
         return None
-    key = arguments.pop('work_key')
-    if not isinstance(key, str) or not re.fullmatch(WORK_KEY_PATTERN, key):
-        raise ToolInputError('work_key requires 1-64 letters, digits, underscores or hyphens')
     scope = [arguments.get('scope', 'subtask'), str(arguments.get('revision', '')).lower(),
              arguments.get('depends_on'), arguments.get('repository_path')]
+    if consultation:
+        scope.append('consultation')
     return key, json.dumps(scope)
 
 
-def _legacy_repair_target(arguments, requirements):
-    """Preserve single-owner routing for existing unkeyed PR repair callers."""
-    if (not requirements or not requirements.get('repair')
-            or arguments['role'] not in ('backend_engineer', 'frontend_engineer')):
-        return None
-    target = {key: requirements[key] for key in ('repository', 'pullRequest')}
-    if requested_pull_request([{'role': 'assigning_agent', 'content': arguments['task']}]) == target:
-        return target
-    return None
-
-
-def pending_assignment(arguments, identity, children, requirements):  # NOSONAR (S3776)
+def pending_assignment(arguments, identity, children):
     task = arguments.get('task')
     if ('session_id' in arguments or 'replaces_session_id' in arguments
             or not isinstance(task, str) or not task.strip()):
         return None
-    target = None
-    if not identity:
-        if arguments.get('scope', 'subtask') != 'subtask' or {'depends_on', 'repository_path'} & arguments.keys():
-            return None
-        target = _legacy_repair_target(arguments, requirements)
+    if not identity and (arguments.get('scope', 'subtask') != 'subtask'
+                         or {'depends_on', 'repository_path'} & arguments.keys()):
+        return None
     for key, child in children.items():
         if key[0] != arguments['role'] or not child.get('pending') or key[2:] != (identity or ()):
             continue
         if 'revision' in arguments and str(arguments['revision']).lower() != child.get('target_revision'):
             continue
-        if identity or key[1] == task.strip():
-            return child
-        if target and requested_pull_request([{'role': 'assigning_agent', 'content': key[1]}]) == target:
+        if (identity and identity[0]) or key[1] == task.strip():
             return child
     return None
 

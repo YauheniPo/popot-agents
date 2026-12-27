@@ -24,7 +24,51 @@ def test_model_selects_mode_without_language_routing(text):
     assert interpret_text(URL + ' ' + text)['pr_requirements'] is None
 
 
-def test_no_identifiable_target_needs_no_model_call():
+def test_interactive_task_without_bound_resources_starts_in_the_worker():
+    context = {'session_id': 'a' * 16, 'role': 'planner'}
+    result = interpret(['Prepare the release'], lambda _: pytest.fail('redundant interpretation'),
+                       clarification_context=context)
+    assert result == {'pr_requirements': None, 'artifact_requirements': {}}
+
+
+def test_interactive_task_can_request_model_questions_for_named_artifact():
+    questions = [{'question': 'Which environment?', 'options': ['Staging', 'Local']},
+                 {'question': 'Which version?'}]
+    decision = {'status': 'clarification_required', 'questions': questions}
+    context = {'session_id': 'a' * 16, 'role': 'planner'}
+    result = interpret(['Prepare artifacts/release.md'], lambda _: json.dumps(decision), clarification_context=context)
+    first, second = result['clarification_required']
+    assert first['question'] == questions[0]['question']
+    assert first['options'] == questions[0]['options']
+    assert second['options'] == []
+    assert first['id'] != second['id']
+    assert all(q['requester'] == context['session_id'] and q['role'] == 'planner' for q in (first, second))
+
+
+@pytest.mark.parametrize('questions', [
+    [], ['missing object'], [{'question': ''}], [{'question': 'Which?', 'options': ['A', 'A']}],
+    [{'question': 'Which?', 'requester': 'foreign'}], [{'question': 'Already answered?'}],
+    [{'question': str(i)} for i in range(6)],
+])
+def test_invalid_or_repeated_clarifications_do_not_issue_a_new_question(questions):
+    decision = {'status': 'clarification_required', 'questions': questions}
+    with pytest.raises(ContractError):
+        interpret(['Prepare artifacts/report.md'], lambda _: json.dumps(decision),
+                  clarification_context={'session_id': 'a' * 16, 'role': 'planner'},
+                  answers=[{'question': 'Already answered?', 'answer': 'Yes'}])
+
+
+def test_question_cannot_mix_work_with_clarification_or_grant_authority():
+    decision = {'status': 'clarification_required', 'questions': [{'question': 'Which branch?'}]}
+    context = {'session_id': 'a' * 16, 'role': 'planner'}
+    with pytest.raises(ContractError):
+        interpret([URL], lambda _: json.dumps(dict(decision, pr=REPAIR)), clarification_context=context)
+    with pytest.raises(ContractError):
+        interpret(['artifacts/a.txt'], lambda _: json.dumps(decision), artifacts_only=True,
+                  clarification_context=context)
+
+
+def test_noninteractive_task_without_identifiable_target_needs_no_model_call():
     model = Mock()
     for task in ('Analyze sales', URL + ' ' + URL + '1', 'prepare PR for merge 98%'):
         assert interpret([task], model)['pr_requirements'] is None
@@ -33,7 +77,9 @@ def test_no_identifiable_target_needs_no_model_call():
 
 @pytest.mark.parametrize('bad', [{'mode': 'publish'}, {'minimum_coverage': 101}, {'minimum_coverage': True},
                                  {'issues': 1}, {'mode': []}, {'repository': 'foreign/project'},
-                                 {'readiness_only': 'true'}])
+                                 {'readiness_only': 'true'}, {'coverage_scope': 'none'},
+                                 {'readiness_only': True, 'assessment_role': 'unavailable'},
+                                 {'coverage_scope': 'unspecified', 'minimum_coverage': 101}])
 def test_bad_model_output_cannot_change_target_or_claim_authority(bad):
     with pytest.raises(ContractError):
         interpret_text(URL, {**REPAIR, **bad})
@@ -229,3 +275,57 @@ def test_malformed_provider_envelope_cannot_start_work(body):
         model_contract([URL], base_url='https://route.invalid/v1', model='selected',
                        headers={}, timeout=90, parameters={})
     endpoint.assert_called_once()
+
+
+def test_model_selects_the_authorized_pr_after_clarification():
+    task = 'Compare https://github.com/app/engine/pull/41 with ' + URL
+    answers = [{'question': 'Which PR?', 'answer': URL}]
+    context = {'session_id': 'a' * 16, 'role': 'planner'}
+
+    def select(index):
+        def complete(messages):
+            data = json.loads(messages[1]['content'])
+            assert [pr['pullRequest'] for pr in data['pull_request_candidates']] == [41, 42]
+            return json.dumps({'pr': dict(REPAIR, target_index=index), 'artifacts': []})
+        return interpret([task], complete, answers=answers, clarification_context=context)
+
+    assert select(1)['pr_requirements']['pullRequest'] == 42
+    for invalid in (False, -1, 2, None):
+        with pytest.raises(ContractError):
+            select(invalid)
+
+
+def test_worker_binds_head_to_the_selected_pr_instead_of_context_links():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    helper = AgentReliabilityTests()
+    task = 'Fix ' + URL + ' using https://github.com/app/engine/pull/41 as reference'
+    head = {'revisionSource': 'pr_head', 'kind': 'revision', 'status': 'observed',
+            'repository': 'app/engine', 'source': 'tool_result', 'pullRequest': 42,
+            'observedAt': '2026-01-01T10:00:00Z', 'revision': 'a' * 40}
+    context = {'run_id': 'run', 'authorization': [task], 'root_session_id': 'root', 'session_id': 'child',
+               'pr_requirements': interpret_text(URL, REPAIR)['pr_requirements']}
+    state = {'run_id': 'run', 'outcome': {'status': 'partial'}, 'messages': [{'role': 'user', 'content': task}],
+             'tool_evidence': [head, dict(head, pullRequest=41, revision='b' * 40, observedAt='2026-01-02T10:00:00Z')]}
+    _, result, _ = helper.run_sequence([helper.result()], state=state, run_context=context,
+                                       role={'_ax_role': 'backend_engineer', 'tools': []})
+    assert result['outcome']['revision'] == 'a' * 40
+
+
+@pytest.mark.parametrize('artifacts,error', [
+    (None, 'Invalid artifact criteria'),
+    (['bad'], 'Invalid artifact criteria'),
+    ([{'name': 'a.txt'}], 'Missing artifact requirement'),
+])
+def test_interpret_rejects_malformed_artifact_requirements(artifacts, error):
+    with pytest.raises(ContractError, match=error):
+        interpret(['artifacts/a.txt'], lambda _: json.dumps({'pr': None, 'artifacts': artifacts}))
+
+
+def test_invalid_contract_and_expired_deadline_stop_interpretation():
+    from popot_agents.worker import task_contract
+
+    with pytest.raises(task_contract.ContractError, match='Invalid task criteria'):
+        task_contract.interpret(['artifacts/a.txt'], lambda _: json.dumps({'bad': 1}))
+    with pytest.raises(task_contract.ContractError, match='Task criteria unavailable'):
+        task_contract.model_contract(['artifacts/a.txt'], base_url='http://fixture/v1',
+                                     model='m', headers={}, timeout=0, parameters={})

@@ -37,6 +37,19 @@ def report(session=SESSION, *, role=ROLE):
                 'evidence': ['read-back verified'], 'remaining_work': [], 'errors': []}}
 
 
+@pytest.mark.parametrize('durable', [True, False])
+def test_parent_work_key_survives_verification_and_restore(durable):
+    key = (*KEY, 'billing', '[]')
+    child = dict(report(), work_key='unrelated')
+    children = ChildResults()
+    if durable:
+        children.record_response(key, json.dumps({'sessionId': SESSION, 'role': ROLE, 'pending': True}))
+        children.deliver_reports({SESSION: child})
+    else:
+        children.record_response(key, json.dumps(child))
+    assert ChildResults(children.snapshot()).completed[SESSION]['work_key'] == 'billing'
+
+
 def checkpoint(value=None):
     return {'failed_delegations': [[list(KEY), value if value is not None else failure()]],
             'completed_delegations': {}, 'resolved_delegations': []}

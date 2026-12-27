@@ -1,0 +1,1 @@
+The PR is {{state}} at {{revision}}. Repair is unverified. Stop work on that branch. Complete any independent authorized deliverables, including reports. State the unresolved criteria and the blocker for the repair. Do not reopen, publish or switch targets without authorization.
