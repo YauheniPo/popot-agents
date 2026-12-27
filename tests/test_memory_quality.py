@@ -47,6 +47,7 @@ def test_agent_metrics_are_bounded_and_do_not_infer_cost_or_first_action():
     payload = SimpleNamespace(outcome='completed', resumed=True, reused_checks=1, corrections=2,
                               correction_attempts=3, first_action_ms=250, cost_reported=True, cost_usd=0.01)
     metrics.agent(payload)
+    metrics.agent(SimpleNamespace(outcome='completed', resumed=False, reused_checks=0, corrections=0, correction_attempts=0, first_action_ms=None, cost_reported=False, cost_usd=0.0))
     metrics.agent(SimpleNamespace(outcome='partial', resumed=True, first_action_ms=None, cost_reported=False,
                                   cost_usd=999, reused_checks=0, corrections=0, correction_attempts=0))
     report = metrics.render()

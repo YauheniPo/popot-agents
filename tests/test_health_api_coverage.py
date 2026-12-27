@@ -556,8 +556,8 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
     assert exc.value.status_code == 404
 
     deps.session._local_dashboard.return_value = True
-    module.scan_all = AsyncMock(return_value=[{'dataset': 'ds', 'items': [{'id': 'doc'}]}])
-    module.store = SimpleNamespace(review=Mock(return_value={'status': 'ok'}), queue_status=Mock(return_value={}),
+    module.scan_all = AsyncMock(return_value=[{'dataset': 'ds', 'items': [{'id': 'doc'}, {'id': 'other'}]}])
+    module.store = SimpleNamespace(review=Mock(return_value={'status': 'ok'}), queue_status=Mock(return_value={'doc': {'state': 'waiting', 'deadline': 5}}),
                                    history=Mock(return_value=[{'action': 'verify'}]))
     response = asyncio.run(overview(None, user=user))
     assert response.headers == {'Cache-Control': 'no-store'}
@@ -805,10 +805,12 @@ def test_legacy_lesson_comparison_and_backup(health_api, monkeypatch, tmp_path):
     assert inputs['doc']['current'] == [{'text': 'New lesson'}]
     assert inputs['doc']['notes'][0]['text'] == path.read_text()
     name = module.backup_document(job, dataset, doc)
+    module.backup_document(job, dataset, doc)
     backup = json.loads((module.storage / 'memory-backups' / name).read_text())
     assert backup['original_lesson'] == {'metadata': meta, 'raw': path.read_text()}
     path.write_text('has changed')
     assert module.archived_lesson(row) is None
+    asyncio.run(module.load_lessons([row], [doc]))
 
 
 def test_expired_decisions_are_batched_per_project_before_new_work(health_api):
@@ -875,6 +877,8 @@ def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
     assert batches == {'ds': {'batch': 1}}
     report = asyncio.run(module.scan_dataset(user, dataset))
     assert report['items'][0]['text'] == '<redacted>'
+    monkeypatch.setattr(module, 'load_lessons', AsyncMock(return_value=None))
+    asyncio.run(module.scan_dataset(user, dataset))
 
     monkeypatch.setenv('AX_MULTILINGUAL_MODEL', '1')
     pool = {'a': {'text': 'a'}, 'b': {'text': 'b'}}
@@ -1005,3 +1009,10 @@ def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
     monkeypatch.setattr(module, 'refresh_indexes', AsyncMock())
     monkeypatch.setattr(module.store, 'pending', lambda *a: None)
     asyncio.run(module.scheduled_scan())
+
+
+def test_maintain_memory_waiting_without_deadline(health_api, monkeypatch):
+    module, _ = health_api
+    monkeypatch.delenv('LLM_API_KEY', raising=False)
+    dataset = SimpleNamespace(id='ds', name='proj')
+    asyncio.run(module.maintain_memory(SimpleNamespace(id='owner'), [{'jobs': [{'state': 'waiting', 'deadline': None}], 'source_dataset': dataset}], {}, 0))

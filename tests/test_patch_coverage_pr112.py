@@ -164,3 +164,24 @@ def test_turn_memory_and_turn_result_branches(monkeypatch):
     session.child_results = SimpleNamespace(failed={}, completed={'c': {'stage': 'pr_readiness'}})
     with patch.object(turn_result, 'reusable_assessment', return_value=None):
         assert turn_result.verified_readiness(session) is None
+
+
+def test_retrieval_selected_and_retrieve_duplicate_branches():
+    import asyncio
+    record = {'project': 'p', 'references': ['r'], 'memories': [{'kind': 'fact', 'text': 'a'}]}
+    record2 = {'project': 'p', 'references': ['r'], 'memories': [{'kind': 'fact', 'text': 'a'}, {'kind': 'fact', 'text': 'b'}]}
+    other = {**record, 'project': 'q'}
+    def src(doc, rec, text='Fact: a'):
+        return {'text': text, 'raw': {'document_id': doc, 'external_metadata': {'popot_memory': {'record': rec}}}}
+    def hit(text, doc):
+        return {'text': text, 'raw': {'document_id': doc}, 'retrieval': {}}
+    h1, h2, h3 = hit('Fact: a', 'd1'), hit('Fact: b', 'd2'), hit('Fact: a', 'd3')
+    ref = ('', (src('d1', record), src('d2', other), src('d3', record)))
+    retrieval._selected([h1, h3], 1, ref)
+    ref2 = ('', (src('d1', record2), src('d2', record2, 'Fact: b')))
+    retrieval._selected([h1, h2], 2, ref2)
+    retrieval._selected([h1, h2, {'text': 'nostmt', 'raw': {'document_id': 'x'}}], 1, ref2)
+    retrieval._selected([{'text': 'nostmt', 'raw': {'document_id': 'x'}}, h1], 2, ref2)
+    async def chunks(size):
+        return [{'text': ''}, {'text': 'same'}, {'text': 'same'}, {'text': 'ok'}]
+    asyncio.run(retrieval.retrieve('CHUNKS', 5, chunks, None, lambda hits: hits))

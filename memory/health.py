@@ -26,7 +26,7 @@ def _digest(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})')
+ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63}+)[ \t]{0,8}+=[ \t]{0,8}+([\w./-]{1,128}+)')
 
 
 def _recorded_at(record):
@@ -561,8 +561,7 @@ class HealthStore:
             for row in self._current(db, owner, dataset).values():
                 if row['status'] in ('verified', 'corrected'):
                     key = _digest(row['replacement']) if row['replacement'] else row['signature'].split('.')[0]
-                    if factors.get(key, 1) >= 1:
-                        factors[key] = max(factors.get(key, 1), 1.6)
+                    factors[key] = max(factors.get(key, 1), 1.6)
         return factors
 
     def filter(self, owner, dataset, hits):  # NOSONAR (S3776)
