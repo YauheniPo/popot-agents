@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
-_SYMBOL_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,79}\Z')
+_SYMBOL_NAME = re.compile(r'[A-Za-z_]\w{0,79}\Z', re.ASCII)
 
 _SCRIPT_IMPORT = re.compile(r"""\b(?:from\s+|import\s*|require\s*\(\s*)['"]([.\w/@-]{1,140})['"]""")
 _SCRIPT_SYMBOL = re.compile(r'\b(?:class|function|const|interface|type)\s+(\w{1,100})')
@@ -67,8 +67,8 @@ def locate_symbols(repository, files, names):
             paths[local] = path
         if not paths:
             return {}
-        output = subprocess.check_output(
-            ['/usr/local/bin/enola', 'locate', '--json', '--names', ','.join(names), '.'],  # NOSONAR (S6350)
+        output = subprocess.check_output(  # NOSONAR (S6350)
+            ['/usr/local/bin/enola', 'locate', '--json', '--names', ','.join(names), '.'],
             cwd=root, env={'HOME': tmp, 'ENOLA_NO_UPDATE_CHECK': '1'}, timeout=0.8,
             stderr=subprocess.DEVNULL)
         result = {}

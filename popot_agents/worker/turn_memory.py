@@ -114,7 +114,16 @@ def _unrelated_check(record, revision):
                or note['provenance'].get('revision') != revision for note in notes)
 
 
-_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:py|m?js|tsx?|go|sh|md|txt|toml|json|ya?ml|properties)\b')  # NOSONAR (S8786)
+_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.[A-Za-z0-9]+')
+_SOURCE_EXTENSIONS = frozenset({
+    'py', 'js', 'mjs', 'ts', 'tsx', 'go', 'sh', 'md', 'txt', 'toml',
+    'json', 'yml', 'yaml', 'properties',
+})
+
+
+def _source_paths(text):
+    return {path for path in _SOURCE_PATH.findall(text)
+            if path.rsplit('.', 1)[-1] in _SOURCE_EXTENSIONS}
 
 
 _CODE_NAME = re.compile(r'\b(?:[a-zA-Z_]\w{1,79}(?=\()|[a-zA-Z_]\w{0,39}_\w{1,40}|[A-Z][a-z]+[A-Z]\w{1,60})\b', re.ASCII)
@@ -122,15 +131,15 @@ _CODE_NAME = re.compile(r'\b(?:[a-zA-Z_]\w{1,79}(?=\()|[a-zA-Z_]\w{0,39}_\w{1,40
 
 def _source_evidence(directory, revision, texts, seconds):
     started = time.monotonic()
-    paths = {path for text in texts for path in _SOURCE_PATH.findall(text)}
+    paths = {path for text in texts for path in _source_paths(text)}
     objects = source_blobs(directory, revision, paths, seconds)
-    names = {name for text in texts if _SOURCE_PATH.search(text)
+    names = {name for text in texts if _source_paths(text)
              for name in _CODE_NAME.findall(_SOURCE_PATH.sub(' ', text))}
     return objects, source_symbols(directory, objects, names, seconds - (time.monotonic() - started))
 
 
 def _symbol_hint(previous, text, symbols):
-    paths = set(_SOURCE_PATH.findall(text))
+    paths = _source_paths(text)
     names = set(_CODE_NAME.findall(_SOURCE_PATH.sub(' ', text)))
     hints = []
     for key, (digest, line) in symbols.items():

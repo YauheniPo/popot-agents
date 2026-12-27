@@ -43,7 +43,7 @@ class FakeConnection:
         self.closed = True
 
 
-def test_registry_helpers_cover_request_validation_and_responses():
+def test_registry_helpers_cover_request_validation_and_responses(monkeypatch):
     with patch.object(registry, 'subprocess') as subprocess:
         subprocess.check_output.return_value = ' value \n'
         assert registry._docker('image', 'ls') == 'value'
@@ -52,21 +52,21 @@ def test_registry_helpers_cover_request_validation_and_responses():
     with pytest.raises(ValueError, match='Invalid registry path'):
         registry._request('GET', '../bad')
 
-    FakeConnection.response = FakeResponse(200, {'Docker-Content-Digest': 'digest'}, {'ok': True})
+    monkeypatch.setattr(FakeConnection, 'response', FakeResponse(200, {'Docker-Content-Digest': 'digest'}, {'ok': True}))
     with patch.object(registry, 'HTTPConnection', FakeConnection):
         assert registry._request('GET', 'tags/list', 5000) == ('digest', {'ok': True})
     assert FakeConnection.instances[-1].closed is True
 
-    FakeConnection.response = FakeResponse(202)
+    monkeypatch.setattr(FakeConnection, 'response', FakeResponse(202))
     with patch.object(registry, 'HTTPConnection', FakeConnection):
         assert registry._request('DELETE', 'manifests/digest', 5000) is None
 
-    FakeConnection.response = FakeResponse(500)
+    monkeypatch.setattr(FakeConnection, 'response', FakeResponse(500))
     with patch.object(registry, 'HTTPConnection', FakeConnection):
         with pytest.raises(RuntimeError, match='Unexpected registry response'):
             registry._request('GET', 'tags/list')
 
-    FakeConnection.response = FakeResponse(200, {'Link': 'next'})
+    monkeypatch.setattr(FakeConnection, 'response', FakeResponse(200, {'Link': 'next'}))
     with patch.object(registry, 'HTTPConnection', FakeConnection):
         with pytest.raises(RuntimeError, match='Unexpected registry response'):
             registry._request('DELETE', 'manifests/digest')

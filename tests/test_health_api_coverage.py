@@ -921,8 +921,9 @@ def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
     assert loaded
     monkeypatch.setattr(module.store, 'authorized', lambda *a: True)
     monkeypatch.setattr(module, 'backup_document', lambda *a: 'backup')
+    purge_coro = module.purge(user, ds, {'revision': 'r', 'digest': 'd', 'doc': {'id': 'd1'}})
     with pytest.raises(RuntimeError):
-        asyncio.run(module.purge(user, ds, {'revision': 'r', 'digest': 'd', 'doc': {'id': 'd1'}}))
+        asyncio.run(purge_coro)
 
     _pkg = types.ModuleType('cognee')
     _pkg.__path__ = []
@@ -975,11 +976,13 @@ def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
     monkeypatch.setattr(module, 'comparison_input', candidates)
     cjob = {'doc': {'id': 'd1'}, 'revision': 'r'}
     FakeGateway.response = [SimpleNamespace(id='d1', keep=True, action='delete', reason='r')]
+    review_coro_0 = module.review_candidates(user, ds, [cjob], [])
     with pytest.raises(ValueError):
-        asyncio.run(module.review_candidates(user, ds, [cjob], []))
+        asyncio.run(review_coro_0)
     FakeGateway.response = [SimpleNamespace(id='d1', keep=False, action='ask', reason='r')]
+    review_coro_1 = module.review_candidates(user, ds, [cjob], [])
     with pytest.raises(ValueError):
-        asyncio.run(module.review_candidates(user, ds, [cjob], []))
+        asyncio.run(review_coro_1)
     FakeGateway.response = [SimpleNamespace(id='d1', keep=False, action='delete', reason='r')]
     monkeypatch.setattr(module.store, 'resolve', lambda *a: True)
     monkeypatch.setattr(module.store, 'authorized', lambda *a: True)
