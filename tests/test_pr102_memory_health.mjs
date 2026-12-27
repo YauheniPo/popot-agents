@@ -229,3 +229,39 @@ test('MemoryHealth limits approval to the seven-day window and sends the display
     view.cleanup();
   }
 });
+
+test('MemoryHealth checks timer reads and counts approvals with absent deadlines', async () => {
+  const hidden = [];
+  let intervalCallback;
+  if (typeof globalThis.document === 'undefined') globalThis.document = { visibilityState: 'visible' };
+  const originalVisibility = document.visibilityState;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  document.visibilityState = 'hidden';
+  globalThis.setInterval = (fn) => { intervalCallback = fn; return 99; };
+  globalThis.clearInterval = () => {};
+  try {
+    const snapshot = report();
+    snapshot.projects[0].items[0].cleanup = { state: 'waiting', deadline: null, reason: 'No deadline' };
+    let reads = 0;
+    tenantRuntime.cogniInstance = {
+      fetch: async () => { reads += 1; return { ok: true, json: async () => snapshot }; },
+    };
+    const view = mount(MemoryHealth);
+    view.runEffects();
+    await flush();
+    intervalCallback();
+    assert.equal(reads, 1);
+    document.visibilityState = 'visible';
+    intervalCallback();
+    await flush();
+    assert.equal(reads, 2);
+    view.render();
+    assert.match(text(view.tree), /0 awaiting your decision/);
+    view.cleanup();
+  } finally {
+    document.visibilityState = originalVisibility;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});
