@@ -1,4 +1,5 @@
 """Small, explicit tool registry for the AX worker."""
+_EXIT_ZERO = 'exit_code=0\n'
 
 import ast
 import json
@@ -280,7 +281,7 @@ def _checkout_head(destination: Path, url: str, deadline: float) -> str:
         if remaining <= 0:
             raise ToolExecutionError('git_clone timed out; checkout is unverified')
         result = _run_command(['git', '-C', str(destination), *args], timeout=remaining)
-        return result.partition('\n')[2].strip() if result.startswith('exit_code=0\n') else ''
+        return result.partition('\n')[2].strip() if result.startswith(_EXIT_ZERO) else ''
 
     use_another_directory = ' Choose a different directory name or inspect the existing checkout.'
     if not destination.is_dir() or read_git('rev-parse', '--show-toplevel') != str(destination):
@@ -301,6 +302,47 @@ def _existing_checkout(destination: Path, url: str, commit: str | None, deadline
                              ' Choose a different directory name or inspect the existing checkout.')
     actual = f'verified_commit={head}' if commit else f'local_head={head} (not fetched)'
     return f'reused checkout at {destination}\n{actual}\nexit_code=0\n{head}\n'
+
+
+def source_blobs(directory, revision, paths, remaining):
+    """Read only Git object IDs for literal, repository-relative source paths."""
+    if not directory or not paths or remaining <= 0 or not re.fullmatch(r'HEAD|[0-9a-f]{40}', str(revision)):
+        return None
+    names = sorted({p for p in paths if isinstance(p, str) and len(p) <= 240
+                    and re.fullmatch(r'[\w.-]+(?:/[\w.-]+)*', p) and not {'.', '..'} & set(p.split('/'))})[:40]
+    if not names:
+        return None
+    try:
+        result = _run_command(['git', '--literal-pathspecs', '-c', 'core.quotePath=false',
+                               'ls-tree', '-z', revision, '--', *names],
+                              timeout=min(remaining, 2), cwd=workspace_path(directory))
+    except (OSError, ToolExecutionError, ToolInputError):
+        return None
+    if not result.startswith(_EXIT_ZERO) or '[output truncated]' in result:
+        return None
+    objects = dict.fromkeys(names)
+    for line in result.partition('\n')[2].split('\0'):
+        info, _, name = line.partition('\t')
+        if name in objects and info.startswith('100') and ' blob ' in info:
+            objects[name] = info.split()[-1]
+    return objects
+
+
+def source_symbols(directory, objects, names, remaining):
+    """Optional memory evidence. Never pass note text or workspace credentials to Enola."""
+    if not directory or not objects or not names or remaining < 1.5:
+        return {}
+    files = {path: oid for path, oid in objects.items()
+             if path.endswith(('.py', '.js', '.ts', '.tsx', '.mjs', '.go'))
+             and oid and re.fullmatch('[a-f0-9]{40}', oid)}
+    if not files or len(files) > 8:
+        return {}
+    try:
+        args = {'directory': str(directory), 'files': files, 'names': sorted(names)[:24]}
+        return json.loads(_file_action('source_symbols', args, min(2, remaining)))
+    except (OSError, ValueError, ToolExecutionError, subprocess.TimeoutExpired) as exc:
+        trace_event('memory_symbols_unavailable', error_type=type(exc).__name__)
+        return {}
 
 
 def pr_tree_digest(directory, remaining):
@@ -673,7 +715,7 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                 result = _run_command(command, timeout=remaining)
             except RuntimeError as exc:
                 raise ToolExecutionError('git_clone failed; checkout is unverified: ' + str(exc)) from exc
-            if not result.startswith('exit_code=0\n'):
+            if not result.startswith(_EXIT_ZERO):
                 raise ToolExecutionError('git_clone failed during ' + command[1 if command[1] != '-C' else 3]
                                          + '; checkout is unverified. Inspect the destination before retrying.\n'
                                          + result)

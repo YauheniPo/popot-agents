@@ -6,6 +6,17 @@ def note(doc, text, **fields):
     return {'id': doc, 'text': text, 'record': fields}
 
 
+def test_assignment_punctuation_is_not_part_of_the_setting(tmp_path):
+    from popot_agents.worker.turn_memory import pack_recall
+    store = HealthStore(tmp_path / 'health.db')
+    docs = [note('a', 'AGENT_TEST_POSTGRES=1, PY_VERSION=3.12'),
+            note('b', 'AGENT_TEST_POSTGRES=1. Try PY_VERSION=3.12.')]
+    assert store.scan('u', 'ds', 'project', docs)['counts'] == {'active': 2}
+    assert not any(r['warnings'] for r in pack_recall(docs)[1])
+    docs.append(note('c', 'PY_VERSION=3.13.'))
+    assert store.scan('u', 'ds', 'project', docs)['counts'] == {'disputed': 3}
+
+
 def test_quarantine_survives_restart_and_manual_decisions_are_reversible(tmp_path):
     path = tmp_path / 'health.db'
     data = [note('a', 'CACHE_MODE=slow'), note('b', 'CACHE_MODE=fast'), note('c', 'Unrelated')]
@@ -135,6 +146,18 @@ def test_isolated_cognee_blocks_disputes_and_returns_only_current_settings():
             assert hits[0]['raw']['external_metadata']['popot_memory']['record']['trust'] == 'source-corrected'
             if mode == 'HYBRID':
                 assert hits[0]['retrieval'] == 'all'
+
+        for detail in ('First remedy', 'Second remedy'):
+            client.remember(json.dumps({
+                'project': 'popot-agents', 'references': ['src/demo.py'],
+                'memories': [{'kind': 'rule', 'text': 'Shared build rule'},
+                             {'kind': 'fix', 'text': detail}],
+            }), run_in_background=False)
+        hits = client.recall('Shared build rule first second remedy', mode='HYBRID')
+        merged, = [h for h in hits if 'Shared build rule' in h['text']]
+        assert merged['text'].count('Shared build rule') == 1
+        assert all(t in merged['text'] for t in ('First remedy', 'Second remedy'))
+        assert len(merged['raw']['external_metadata']['popot_memory']['record']['sources']) == 2
 
 
 def test_inventory_distinguishes_replacements_from_unrelated_writes(tmp_path):

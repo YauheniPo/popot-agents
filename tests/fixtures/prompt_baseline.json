@@ -183,6 +183,9 @@
   "workflow/saved_results": {
     "sha256": "bba1dd04572b12196bd47f1dcc9505d1a05e1db5ea0dbd485d880e9fd20d9519"
   },
+  "memory/cleanup": {
+    "sha256": "38e53bca79b0cdf995336e533450448f46bce4e234a3b00f6995956c4256874d"
+  },
   "memory/curation": {
     "sha256": "c260f935b2c4d0580622e228e1da83c27fdf0341a626723d8fd0cd9097d2702a"
   },

@@ -32,7 +32,8 @@ def test_no_identifiable_target_needs_no_model_call():
 
 
 @pytest.mark.parametrize('bad', [{'mode': 'publish'}, {'minimum_coverage': 101}, {'minimum_coverage': True},
-                                 {'issues': 1}, {'mode': []}, {'repository': 'foreign/project'}])
+                                 {'issues': 1}, {'mode': []}, {'repository': 'foreign/project'},
+                                 {'readiness_only': 'true'}])
 def test_bad_model_output_cannot_change_target_or_claim_authority(bad):
     with pytest.raises(ContractError):
         interpret_text(URL, {**REPAIR, **bad})

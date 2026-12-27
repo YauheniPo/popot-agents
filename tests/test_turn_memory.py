@@ -46,6 +46,40 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertNotIn(old, messages)
         self.assertTrue(any('new evidence' in m for m in messages))
 
+    def test_planner_gets_bounded_pr_context_only_once_per_turn(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+        client = Mock()
+        client.recall.return_value = [{'text': 'prior guide ' + str(i) + 'x' * 1200} for i in range(8)]
+        helper = AgentReliabilityTests()
+        with patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value={}):
+            _, _, bodies = helper.run_sequence([call('calculate', {'expression':'2+2'}), helper.result(),
+                {'content':'{"memories":[]}'}], role={**ROLE, '_ax_role':'planner', 'tools':['calculate']},
+                env=ENV, run_context={'authorization':[TASK], 'pr_requirements':{
+                    'repository':'owner/repo', 'pullRequest':68, 'repair':True, 'coverage_scope':'patch',
+                    'minimum_coverage':100, 'issues':True}})
+        self.assertEqual(client.recall.call_args.kwargs['top_k'], 2)
+        self.assertEqual(str(bodies[0]['messages']).count('prior guide'), 2)
+        self.assertNotIn('prior guide', str(bodies[1]['messages']))
+        self.assertEqual(client.memory_progress.call_args.args[1]['inspection']['with_memory'], 1)
+
+    def test_pinned_work_only_recalls_checks_for_the_same_clean_revision(self):
+        client = Mock()
+        with patch.dict(os.environ, ENV, clear=True):
+            memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+        memory.observe('tests', 'run_checks', {}, json.dumps({'exit_code': 0, 'summary': '5 passed',
+            'revision': 'a'*40, 'revision_after': 'a'*40, 'dirty': 0, 'dirty_after': 0}))
+        memory.save({'memories': [{'kind':'check', 'text':'5 passed', 'source':'tests', 'quote':'5 passed'}]})
+        record = json.loads(client.remember.call_args.args[0])
+        client.recall.return_value = [{'text':'5 passed','raw':{'external_metadata':{'popot_memory':{'record':record}}}},
+                                      {'text':'Keep stable order'}]
+        self.assertIn('5 passed', memory.context(60, revision='a'*40))
+        other = memory.context(60, revision='b'*40)
+        self.assertNotIn('5 passed', other)
+        self.assertIn('Keep stable order', other)
+        self.assertEqual(memory.progress['inspection']['results'][0]['decision'], 'revision_mismatch')
+
     def test_conflicts_and_old_check_results_are_flagged_without_deletion(self):
         client = Mock()
         record = {'recorded_at': '2024-01-01T10:00:00Z', 'memories': [{'kind':'check'}]}
@@ -344,6 +378,7 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertEqual(state['outcome']['reason'], 'child_pending')
         self.assertEqual(event['status'], 'completed')
         self.assertEqual(event['reason'], 'child_pending')
+        self.assertEqual(client.memory_progress.call_args.args[1]['write'], 'skipped')
         self.assertEqual(event['errors'], [])
         client.remember.assert_not_called()
 
@@ -679,6 +714,8 @@ class TurnMemoryTests(unittest.TestCase):
                 memory.observe(key, 'run_checks', {'command': ['pytest', f'tests/{key}.py']}, json.dumps(report))
         records = memory.progress['inspection']['results']
         self.assertEqual([r.get('action_match') for r in records], ['run_checks', None, None, None])
+        self.assertEqual(memory.reused_checks, 1)
+        self.assertIsNotNone(memory.first_action_ms)
 
     def test_recall_distinguishes_retrieved_empty_and_warming_up(self):
         for result, outcome, count in [
@@ -1304,3 +1341,63 @@ def test_memory_save_skips_after_scope_change():
     memory.scope_changed = True
     assert memory.save({'memories': [{'kind': 'fix', 'source': 'user', 'text': 'x', 'quote': 'x'}]}) == 0
     memory.client.remember.assert_not_called()
+
+
+def test_project_dataset_ignores_empty_repo_and_invalid_role():
+    with patch.dict(os.environ, ENV, clear=True):
+        assert project_dataset([{'role': 'user', 'content': 'https://github.com/Owner/.git'}]) is None
+        for raw_role in (123, 'bad role!'):
+            memory = TurnMemory({**ROLE, '_ax_role': raw_role},
+                                [{'role': 'user', 'content': TASK}], client=Mock())
+            assert memory.role == 'agent'
+
+
+def test_record_usage_rejects_invalid_values_and_accumulates_valid():
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        for usage in ({'prompt_tokens': True, 'completion_tokens': -1, 'cost': 'bad'},
+                      {'cost': float('inf')},
+                      {'cost': -1}, {'cost': 10001}):
+            memory.record_usage({'usage': usage})
+        assert (memory.tokens_in, memory.tokens_out, memory.cost_usd, memory.cost_reported) == (0, 0, 0, False)
+        memory.record_usage({'usage': {'prompt_tokens': 2, 'completion_tokens': 3, 'cost': 1.5}})
+        assert (memory.tokens_in, memory.tokens_out, memory.cost_usd, memory.cost_reported) == (2, 3, 1.5, True)
+
+
+def test_observe_first_action_conditions_and_finish_session_error():
+    with patch.dict(os.environ, ENV, clear=True):
+        pending = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        pending.observe('call-1', 'read_file', {'path': 'src/app.py'}, '{"executed": false}')
+        assert pending.first_action_ms is None
+        executed = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        executed.observe('call-2', 'read_file', {'path': 'src/app.py'}, '{"executed": true}')
+        assert executed.first_action_ms is not None
+        malformed = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        malformed.observe('call-3', 'read_file', {'path': 'src/app.py'}, '[]')
+        assert malformed.first_action_ms is not None
+        client = Mock()
+        client.session_event.side_effect = RuntimeError('session event failed')
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+        memory.session_started = True
+        memory.finish_session(False)
+        client.session_event.assert_called_once()
+
+
+def test_save_rejects_malformed_and_redacted_items_and_respects_trace_limit():
+    with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, {'trace_tool_limit': 1}):
+        client = Mock()
+        client.remember.return_value = {'status': 'ok'}
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+        assert memory.save({'memories': 'bad'}) == 0
+        assert memory.save({'memories': [None]}) == 0
+        memory.evidence['user'] = TASK + ' private-password'
+        redacted = [
+            {'kind': 'decision', 'source': 'user', 'text': 'private-password', 'quote': 'Review'},
+            {'kind': 'decision', 'source': 'user', 'text': 'Review', 'quote': 'private-password'},
+        ]
+        assert memory.save({'memories': redacted}) == 0
+        memory.evidence['user'] = TASK
+        memory.tools = [{'name': 'existing', 'status': 'success', 'output_chars': 0}]
+        assert memory.save({'memories': [
+            {'kind': 'decision', 'source': 'user', 'text': 'Review URL', 'quote': TASK}]}) == 1
+        assert len(memory.tools) == 1

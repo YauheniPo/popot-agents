@@ -1,6 +1,7 @@
 """Read-only PR acceptance report. Run python -m popot_agents.pr_readiness --help."""
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPSConnection
 import json
 import os
@@ -313,18 +314,23 @@ def _assessment_criteria(repository, number, sha, project, scope, minimum, *,
     criteria = {}
     if guardian or full_assessment:
         criteria['gitguardian'] = criterion(lambda: security_result(guardian), lambda clean: clean is True)
-    if full_assessment:
-        criteria.update(_sonar_criteria(project, number, sha, minimum if scope == 'patch' else 0))
-    codecov = 'codecov' in apps
-    if scope != 'none':
-        fallback = criteria.get('sonar_new_coverage', {}).get('value') if not codecov else None
-        criteria['coverage_' + scope] = criterion(
-            lambda: coverage(repository, number, sha, scope, fallback), lambda v: v['percent'] >= minimum)
-    if codecov and scope != 'patch':
-        criteria['coverage_patch'] = criterion(lambda: coverage(repository, number, sha, 'patch'), bool)
-    criteria['open_review_threads'] = criterion(lambda: remaining_threads(repository, number), lambda n: n == 0)
-    if full_assessment or 'github-advanced-security' in apps:
-        criteria['code_scanning_alerts'] = criterion(lambda: scan_alerts(root, number, revisions, sha), lambda n: n == 0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        threads = pool.submit(criterion, lambda: remaining_threads(repository, number), lambda n: n == 0)
+        alerts = None
+        if full_assessment or 'github-advanced-security' in apps:
+            alerts = pool.submit(criterion, lambda: scan_alerts(root, number, revisions, sha), lambda n: n == 0)
+        if full_assessment:
+            criteria.update(_sonar_criteria(project, number, sha, minimum if scope == 'patch' else 0))
+        codecov = 'codecov' in apps
+        if scope != 'none':
+            fallback = criteria.get('sonar_new_coverage', {}).get('value') if not codecov else None
+            criteria['coverage_' + scope] = criterion(
+                lambda: coverage(repository, number, sha, scope, fallback), lambda v: v['percent'] >= minimum)
+        if codecov and scope != 'patch':
+            criteria['coverage_patch'] = criterion(lambda: coverage(repository, number, sha, 'patch'), bool)
+        criteria['open_review_threads'] = threads.result()
+        if alerts:
+            criteria['code_scanning_alerts'] = alerts.result()
     return criteria
 
 

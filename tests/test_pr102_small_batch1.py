@@ -81,9 +81,6 @@ def test_user_input_validation_and_duplicate_answer():
 
 
 def _load_cognee_app(env):
-    class Engine:
-        _embed_in_parts = staticmethod(lambda *a: None)
-
     class Adapter:
         MAX_RETRIES = 9
         acreate_structured_output = SimpleNamespace(retry=SimpleNamespace(stop=None))
@@ -92,12 +89,6 @@ def _load_cognee_app(env):
     modules = {
         'cognee': ModuleType('cognee'),
         'cognee.infrastructure': ModuleType('cognee.infrastructure'),
-        'cognee.infrastructure.databases': ModuleType('cognee.infrastructure.databases'),
-        'cognee.infrastructure.databases.vector': ModuleType('cognee.infrastructure.databases.vector'),
-        'cognee.infrastructure.databases.vector.embeddings': ModuleType(
-            'cognee.infrastructure.databases.vector.embeddings'),
-        'cognee.infrastructure.databases.vector.embeddings.FastembedEmbeddingEngine': ModuleType(
-            'cognee.infrastructure.databases.vector.embeddings.FastembedEmbeddingEngine'),
         'cognee.infrastructure.llm': ModuleType('cognee.infrastructure.llm'),
         'cognee.infrastructure.llm.structured_output_framework': ModuleType(
             'cognee.infrastructure.llm.structured_output_framework'),
@@ -110,16 +101,13 @@ def _load_cognee_app(env):
         'cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.openai.adapter': ModuleType(
             'cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.openai.adapter'),
         'tenacity': ModuleType('tenacity'),
-        'embedding_parts': ModuleType('embedding_parts'),
         'session_api': ModuleType('session_api'),
         'health_api': ModuleType('health_api'),
     }
     for module in modules.values():
         module.__path__ = []
-    modules['cognee.infrastructure.databases.vector.embeddings.FastembedEmbeddingEngine'].FastembedEmbeddingEngine = Engine
     modules['cognee.infrastructure.llm.structured_output_framework.litellm_instructor.llm.openai.adapter'].OpenAIAdapter = Adapter
     modules['tenacity'].stop_after_attempt = Mock(return_value='stop')
-    modules['embedding_parts'].balanced_split = lambda fn: fn
     modules['session_api'].app = object()
     modules['health_api'].install = install
     path = Path(__file__).resolve().parents[1] / 'memory' / 'cognee_app.py'

@@ -32,6 +32,7 @@ from .verification import (
     acceptance_revision,
     latest_verification,
     observed_revision,
+    reusable_assessment,
     requested_pull_request,
     unresolved_findings,
     verification_failed,
@@ -264,6 +265,13 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):  # NOSONAR (S3
         checkpoint['sonar_report'] = session.sonar_report
     if session.run_id:
         checkpoint['run_id'] = session.run_id
+        if status != 'completed':
+            for report in session.check_cache.values():
+                if report.get('suite_key') and report.get('exit_code') == 0:
+                    checkpoint['last_passed_suite'] = report['suite_key']
+                elif (report.get('suiteKey') and report.get('status') == 'passed'
+                      and report.get('sourceSessionId') == session.run_context.get('session_id')):
+                    checkpoint['last_passed_suite'] = report['suiteKey']
     if session.requested_wait:
         checkpoint['await_tasks'] = session.requested_wait
     if session.review_progress and session.review_progress.snapshot is not None:
@@ -272,6 +280,19 @@ def _checkpoint(session, answer, outcome, *, network_pause=None):  # NOSONAR (S3
         raise RuntimeError('Harness checkpoint exceeds the history limit; sandbox must not restart with empty context')
     session.state.clear()
     session.state.update(checkpoint)
+
+
+def verified_readiness(session):
+    children = session.child_results
+    if children.failed or any(c.get('stage') != 'pr_readiness' for c in children.completed.values()):
+        return None
+    evidence = reusable_assessment(session, session.current_revision())
+    if not evidence or evidence.get('sourceSessionId') not in children.completed:
+        return None
+    detail = f"{evidence['repository']}#{evidence['pullRequest']} at {evidence['revision']}: {evidence['summary']}"
+    return save_result(session, detail, 'completed', 'pr_readiness_verified', {
+        'revision': evidence['revision'], 'evidence': [detail], 'verification_status': 'passed',
+        'errors': [], 'remaining_work': []})
 
 
 def closed_pr_repair(session):
@@ -493,7 +514,7 @@ def save_result(session, answer, status, reason, report=None):
                   '\n'.join(outcome['remaining_work']))
     if session.state is not None:
         _checkpoint(session, answer, outcome)
-    if not session.assessment_stage and reason not in {'child_pending', 'user_input_required'}:
+    if not session.assessment_stage and reason not in {'child_pending', 'user_input_required', 'pr_readiness_verified'}:
         capture_memory(session, answer, status)
     session.memory.outcome = outcome
     if session.memory.warnings:

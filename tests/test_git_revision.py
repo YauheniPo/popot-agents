@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from popot_agents import tools
 
@@ -38,6 +38,86 @@ class GitRevisionTests(unittest.TestCase):
     def git(self, *arguments):
         return subprocess.check_output(['git', '-C', str(self.source), *arguments],
                                        stderr=subprocess.STDOUT, text=True)
+
+    def test_recalled_rule_is_flagged_only_when_its_source_changes(self):
+        from popot_agents.worker.turn_memory import TurnMemory
+
+        role = {'mcpServers': {'cognee': {'tools': ['recall', 'remember']}}}
+        with patch.dict(os.environ, {'COGNEE_PASSWORD': 'fixture',
+                                    'HARNESS_TOOL_ENV_NAMES_JSON': '["COGNEE_PASSWORD"]'}):
+            memory = TurnMemory(role, [{'role': 'user', 'content': 'https://github.com/acme/demo'}], client=Mock())
+        memory.client.recall.return_value = []
+        memory.context(10, directory='source')
+        memory.observe('read', 'read_file', {'path': 'source/version.txt'}, 'main')
+        note = {'kind': 'rule', 'source': 'read', 'quote': 'main', 'text': 'version.txt specifies main'}
+        self.assertEqual(memory.save({'memories': [note]}), 1)
+        record = json.loads(memory.client.remember.call_args.args[0])
+        memory.client.recall.return_value = [{'text': 'Rule: ' + note['text'],
+            'raw': {'external_metadata': {'popot_memory': {'record': record}}}}]
+        self.assertNotIn('Source changed', memory.context(10, directory='source'))
+        self.git('checkout', 'review')
+        self.assertIn('Source changed', memory.context(10, directory='source'))
+        self.assertIn('version.txt', memory.recall_context)
+        self.assertNotIn('Source changed', memory.context(10, directory='source', revision=self.git('rev-parse', 'main').strip()))
+
+    def test_memory_symbol_hints_follow_the_committed_source(self):
+        from popot_agents.worker.turn_memory import TurnMemory
+
+        role = {'mcpServers': {'cognee': {'tools': ['recall', 'remember']}}}
+        with patch.dict(os.environ, {'COGNEE_PASSWORD': 'fixture',
+                                    'HARNESS_TOOL_ENV_NAMES_JSON': '["COGNEE_PASSWORD"]'}):
+            memory = TurnMemory(role, [{'role': 'user', 'content': 'https://github.com/acme/demo'}], client=Mock())
+        path = self.source / 'cache.py'
+        path.write_text('def cache_key(): return 42\n')
+        self.git('add', 'cache.py')
+        self.git('commit', '-m', 'Cache key')
+        memory.client.recall.return_value = []
+        memory.context(10, directory='source')
+        memory.observe('read', 'read_file', {'path': 'source/cache.py'}, path.read_text())
+        note = {'kind': 'fact', 'source': 'read', 'quote': 'return 42', 'text': 'cache.py uses cache_key()'}
+        live = os.getenv('AX_TEST_ENOLA') == '1'
+        if not live:
+            lookup = self.enterContext(patch.object(tools, '_file_action'))
+            lookup.return_value = json.dumps({'cache.py#cache_key': ['a'*16, 1]})
+        self.assertEqual(memory.save({'memories': [note]}), 1)
+        record = json.loads(memory.client.remember.call_args.args[0])
+        self.assertIn('cache.py#cache_key', record['source_symbols'])
+        memory.client.recall.return_value = [{'text': note['text'],
+            'raw': {'external_metadata': {'popot_memory': {'record': record}}}}]
+        path.write_text('# header\ndef cache_key(): return 42\n')
+        self.git('commit', '-am', 'Move down one line')
+        pinned = self.git('rev-parse', 'HEAD').strip()
+        path.write_text('def cache_key(): return 0\n')
+        if not live:
+            lookup.return_value = json.dumps({'cache.py#cache_key': ['a'*16, 2]})
+        context = memory.context(10, directory='source')
+        self.assertIn('cache_key unchanged at cache.py:2', context)
+        self.assertNotIn('source_symbols', context)
+        self.git('commit', '-am', 'New cache key')
+        if not live:
+            lookup.return_value = json.dumps({'cache.py#cache_key': ['b'*16, 1]})
+        self.assertIn('cache_key changed at cache.py:1', memory.context(10, directory='source'))
+        if live:
+            self.assertIn('cache_key unchanged', memory.context(10, directory='source', revision=pinned))
+        else:
+            lookup.side_effect = subprocess.TimeoutExpired('enola', 1)
+            self.assertIn('Source changed', memory.context(10, directory='source'))
+            self.assertTrue(memory.enabled)
+
+    def test_symbol_hints_never_displace_recalled_notes(self):
+        from popot_agents.worker.turn_memory import pack_recall
+
+        note = {'text': 'Use cache_key() in cache.py', 'raw': {'external_metadata': {
+            'popot_memory': {'record': {'project': 'demo'}}}}}
+        hits = [note, {'text': 'Another fact'}]
+        objects = {'cache.py': 'a' * 40}
+        baseline = pack_recall(hits, objects=objects)[0]
+        symbols = {'cache.py#cache_key': ['b'*16, 8], 'other.py#cache_key': ['a'*16, 1]}
+        limited = pack_recall(hits, objects=objects, symbols=symbols, char_limit=len(json.dumps(baseline)))
+        self.assertEqual(limited[0], baseline)
+        full = pack_recall(hits, objects=objects, symbols=symbols)[0]
+        self.assertIn('cache_key located at cache.py:8', full[0]['source_warning'])
+        self.assertNotIn('other.py', full[0]['source_warning'])
 
     def test_pr_tree_changes_only_with_checkout_content(self):
         def digest():
@@ -97,6 +177,26 @@ class GitRevisionTests(unittest.TestCase):
         _, resumed = invoke(state)
         self.assertIn(local_head, str(resumed[0]['messages']))
         self.assertEqual((checkout / 'version.txt').read_text(), 'unfinished edit')
+
+    def test_check_root_resolves_only_to_prepared_pr(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        self.git('update-ref', 'refs/pull/90/head', self.sha)
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash', 'run_checks'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 90, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+        checks = [tool_call(tag, 'run_checks', {'command': ['git', 'rev-parse', 'HEAD'], 'directory': path})
+                  for tag, path in [('check', '.'), ('outside', '..')]]
+        _, _, bodies = helper.run_sequence([*({'tool_calls': [call]} for call in checks),
+            helper.result('partial', remaining=['Review'])], role=role, run_context=context,
+            env={'PATH': os.environ['PATH']})
+        outputs = {m['tool_call_id']: json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
+        self.assertEqual(outputs['check']['revision'], self.sha)
+        self.assertTrue(outputs['outside']['isError'])
 
     def test_missing_report_recovers_from_checkout_without_shadowing_workspace_files(self):
         from tests.test_agent_reliability import AgentReliabilityTests
@@ -240,7 +340,7 @@ class GitRevisionTests(unittest.TestCase):
         self.assertEqual(check['dirty'], 1)
         self.assertIn('reviewrepaired', check['output_tail'])
 
-    def test_repair_keeps_prior_inspection_visible_when_memory_leaves_little_history_space(self):
+    def test_repair_keeps_prior_inspection_visible_after_one_shot_recall(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 
         self.git('update-ref', 'refs/pull/90/head', self.sha)
@@ -256,11 +356,12 @@ class GitRevisionTests(unittest.TestCase):
         memory = 'project evidence ' * 1000
         # Leave space for one full result and the compacted preview of its predecessor.
         with patch('popot_agents.worker.pi_session.TurnMemory.context', return_value=memory), \
-             patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', len(memory) + 14000):
+             patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', 14000):
             _, _, requests = helper.run_sequence([*calls, helper.result('partial', remaining=['Run tests'])],
                 role=role, run_context=context, env={'PATH': os.environ['PATH']})
         sent = requests[-1]['messages']
-        self.assertIn(memory, [msg.get('content') for msg in sent])
+        self.assertIn(memory, [msg.get('content') for msg in requests[0]['messages']])
+        self.assertNotIn(memory, [msg.get('content') for msg in sent])
         results = {m['tool_call_id']: m['content'] for m in sent if m['role'] == 'tool'}
         self.assertEqual(list(results), ['first', 'second'])
         prior = json.loads(results['first'])

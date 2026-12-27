@@ -28,6 +28,7 @@ python3 "$ROOT/ax_local/cluster/worker_health.py"
       --build-context "python-base=docker-image://$PYTHON_IMAGE" \
       --build-context "go-base=docker-image://$GO_IMAGE" \
       --build-context "node-worker=docker-image://$WORKER_NODE_IMAGE" \
+      --build-context "cognee-base=docker-image://cognee/cognee:$COGNEE_VERSION" \
       -f "$ROOT/ax_local/docker/worker.Dockerfile" -t "$IMAGE" "$ROOT" 2>&1 | tee "$build_log" >&2; then
       break
     else

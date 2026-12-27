@@ -56,6 +56,11 @@ class SessionEvent(BaseModel):
     tokens_out: int = Field(default=0, ge=0, le=100000000)
     cost_usd: float = Field(default=0, ge=0, le=100000)
     cost_reported: bool = False
+    resumed: bool = False
+    first_action_ms: int | None = Field(default=None, ge=0)
+    reused_checks: int = Field(default=0, ge=0)
+    correction_attempts: int = Field(default=0, ge=0)
+    corrections: int = Field(default=0, ge=0)
     memories_saved: int = Field(default=0, ge=0, le=5)
     outcome: Literal['completed', 'partial', 'blocked', 'failed'] | None = None
     reason: str = Field(default='', max_length=200)
@@ -137,6 +142,7 @@ async def _finish_session(payload, tasks, user, dataset_id, sm):
     if not is_turn:
         return
     try:
+        metrics.agent(payload)
         from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
         key = f'popot-memory:{user.id}:{dataset_id}:{payload.session_id}'
         raw = await get_cache_engine().get_value(key)
@@ -272,7 +278,7 @@ class RecallResult(BaseModel):
     retrieval: Literal['graph', 'chunks', 'both', 'lexical', 'chunks+lexical', 'graph+lexical', 'all'] | None = None
     chars: int = Field(ge=0)
     score: float | None = None
-    decision: Literal['selected', 'record_limit', 'context_limit', 'duplicate']
+    decision: Literal['selected', 'record_limit', 'context_limit', 'duplicate', 'revision_mismatch']
     text: str = Field(default='', max_length=4000)
     source: str = Field(default='', max_length=512)
     recorded_at: str = Field(default='', max_length=64)

@@ -5,7 +5,7 @@ import { useCogniInstance } from "@/modules/tenant/TenantProvider";
 import { feedbackLabel, loopLabel, memoryActivity, type MemorySnapshot, type PassageRating, type sessionDiagnostics } from "./sessionDiagnostics";
 
 const decisions = { selected:"Selected", duplicate:"Duplicate", record_limit:"Record too large",
-  context_limit:"Context budget exceeded" };
+  context_limit:"Context budget exceeded", revision_mismatch:"Check lacks a matching revision" };
 
 function Rating({ sessionId, rank, id, initial }: {
   sessionId: string; rank: number; id: string; initial: PassageRating;

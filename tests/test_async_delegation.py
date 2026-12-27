@@ -119,6 +119,34 @@ class AsyncServiceTests(unittest.TestCase):
     send=delegation.DelegationTests.send
     wait_task=delegation.DelegationTests.wait_task
 
+    def test_sibling_receives_only_matching_run_suite_without_private_output(self):
+        revision = 'a' * 40
+        contexts = {}
+        self.roles['backend_engineer']['tools'] = ['run_checks']
+        def callback(chat, task):
+            contexts[task] = self.service.turn_context(chat.session_id)
+            if task == 'first':
+                chat.config['_work_evidence'] = [{'kind':'checks','tool':'run_checks','source':'tool_result',
+                    'workingTreeClean':True, 'exitCode':0,'status':'passed', 'revision':revision, 'runId':'run',
+                    'observedAt':'2026-12-20T08:00:00Z','suiteKey':'b'*64,'summary':'1 passed',
+                    'command':'private','outputArtifact':'private'}]
+            return {'answer':'done','outcome':{'status':'completed','revision':revision,'evidence':['tested']}}
+
+        self.runner.callback = callback
+        with self.service.workflow(self.parent, time.monotonic()+10, max_turns=4, metadata={'run_id':'run'}), \
+                self.service.turn(self.parent, 8):
+            source = self.send(task='first')['id']
+            self.wait_task(source)
+            for name, sha in [('same',revision), ('different','c'*40)]:
+                task = self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': {
+                    'messageId':name, 'role':'ROLE_USER', 'parts':[{'text':name}],
+                    'metadata':{'revision':sha}}})['task']
+                self.wait_task(task['id'])
+        receipts = contexts['same']['dependency_checks']
+        self.assertEqual([r['sourceSessionId'] for r in receipts], [source])
+        self.assertNotIn('private', str(receipts))
+        self.assertNotIn('dependency_checks', contexts['different'])
+
     def test_dependency_export_rejects_wrong_revision_and_corrupt_content(self):
         source = 'a' * 16
         job = Mock(config={'_ax_delegation': {'revision': 'b' * 40}}, dependency_artifacts={})

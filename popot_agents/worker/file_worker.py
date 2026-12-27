@@ -217,6 +217,11 @@ def main() -> None:
     if action == 'repository_context':
         sys.stdout.write(json.dumps(repository_context(**arguments), ensure_ascii=False))
         return
+    if action == 'source_symbols':
+        from popot_agents.worker.code_graph import locate_symbols
+        repository = workspace_path(arguments['directory'])
+        sys.stdout.write(json.dumps(locate_symbols(repository, arguments['files'], arguments['names'])))
+        return
     if action in {'export_artifacts', 'export_repository'}:
         from popot_agents.artifacts import ArtifactError
         try:

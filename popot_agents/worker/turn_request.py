@@ -95,19 +95,6 @@ def initialize(session):  # NOSONAR (S3776)
             render_prompt('memory/lifecycle') +
             (session.memory.dataset if session.memory.dataset else
              render_prompt('memory/unknown_project'))}, index=0)
-    if session.assessment_stage or session.repairing_checkpoint:
-        recall_budget = 0.0
-    else:
-        recall_budget_arg = session.deadline - time.monotonic()
-        if session.schemas:
-            recall_budget_arg -= session.final_reserve
-        recall_budget = max(0.0, recall_budget_arg)
-    session.recall_context = (session.memory.context(min(MEMORY["timeouts"]["memory_recall_seconds"], recall_budget))
-                      if recall_budget else '')
-    if session.recall_context:
-        first_user = next((index for index, item in enumerate(session.messages)
-                           if item['role'] != 'system'), len(session.messages))
-        upsert_context(session.messages, {"role": "user", "content": session.recall_context}, index=first_user)
     if session.reviewer:
         review_instructions = render_prompt('review/source_and_publication') + '\n' + render_prompt('review/verification')
         progress_instructions = render_prompt('review/checkpoint_instructions')
@@ -187,6 +174,19 @@ def _sanitize_saved_delegations(session):
             message['content'] = model_tool_output(message.get('content', ''), save_tool_output)
 
 
+def recall(session):
+    if session.assessment_stage or session.repairing_checkpoint:
+        return ''
+    budget = session.deadline - time.monotonic() - (session.final_reserve if session.schemas else 0)
+    if budget <= 0:
+        return ''
+    return session.memory.context(min(MEMORY["timeouts"]["memory_recall_seconds"], budget),
+                                  requirements=session.requirements,
+                                  directory=(session.checkout or {}).get('directory'),
+                                  revision=((session.run_context or {}).get('target_revision')
+                                            or (session.checkout or {}).get('pr_head_at_setup')))
+
+
 def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
     # Keep Pi exchanges intact on the verified 1M-token route. Bound the
@@ -194,7 +194,6 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
     direct_ollama = session.upstream_host == 'ollama.com'
     wide_context = direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
     history_budget = 512_000 if wide_context else HISTORY_BUDGET_CHARS
-    history_budget += min(len(session.recall_context), MEMORY['context_chars'])
     changed = 0
     if not wide_context:
         changed = compact_tool_results(session.messages, save_tool_output,
@@ -289,6 +288,12 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
     executable = [] if final else session.schemas
     wire_messages = yield ModelRequest(session.model, executable, session.messages, request_messages,
                                        final, session.sophea_qwen, bool(changed or archived))
+    # Historical hints are request-local. Never replay them from the Pi transcript.
+    if session.recall_context and not final:
+        wire_messages = list(wire_messages)
+        first_user = next((i for i, item in enumerate(wire_messages) if item['role'] != 'system'), len(wire_messages))
+        wire_messages.insert(first_user, {'role': 'user', 'content': session.recall_context})
+        session.recall_context = ''
     body['messages'] = wire_messages
     fallback_formats = []
     if final:

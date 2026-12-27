@@ -145,7 +145,7 @@ def test_delegation_await_children_credits_network_wait_and_progress_phases():
             assert job.waiting_for == waiting
 
 
-def test_cache_cleanup_skips_missing_locked_and_cli_paths(tmp_path):
+def test_cache_cleanup_skips_missing_locked_and_cli_paths(tmp_path, monkeypatch):
     from ax_local.cluster import cache_cleanup
 
     cache_cleanup.clean_files(tmp_path)
@@ -155,13 +155,14 @@ def test_cache_cleanup_skips_missing_locked_and_cli_paths(tmp_path):
     with patch.object(cache_cleanup, 'install') as install:
         cache_cleanup.main(['--install'])
     install.assert_called_once()
+    monkeypatch.setattr(cache_cleanup, 'LOCAL', tmp_path)
     with patch.object(cache_cleanup, 'clean_files') as clean, \
          patch.object(cache_cleanup, 'prune') as prune, \
          patch.object(cache_cleanup, 'report') as report:
         cache_cleanup.main([])
     clean.assert_called_once_with(cache_cleanup.LOCAL)
     prune.assert_called_once()
-    report.assert_called_once_with(cache_cleanup.LOCAL)
+    report.assert_called_once_with(cache_cleanup.LOCAL, prune.return_value)
 
 
 def test_cache_cleanup_install_guards_and_launchctl(tmp_path, monkeypatch):

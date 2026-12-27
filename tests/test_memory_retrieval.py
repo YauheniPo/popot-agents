@@ -162,6 +162,36 @@ def test_lexical_recovers_after_outages_and_uses_same_filter_and_deduplication()
     assert result['hits'][0]['retrieval'] == 'chunks+lexical'
 
 
+def test_action_matches_give_a_small_bounded_boost_without_inventing_votes(tmp_path):
+    from memory.health import HealthStore, _digest
+    store = HealthStore(tmp_path / 'ledger')
+    info = {'with_memory': 1, 'results': [{'decision':'selected', 'text':'hint', 'chars':4,
+                                         'action_match':'read_file'}]}
+    for turn in range(10):
+        store.observe_turn('u', 'ds', str(turn), info, 'completed')
+    assert 1 < store.weights('u', 'ds')[_digest('hint')] <= 1.15
+    assert not store.weights('u', 'other')
+    store.rate('u', 'ds', '1', 'hint', 'unhelpful')
+    assert store.weights('u', 'ds')[_digest('hint')] < 1
+
+
+def test_old_matches_expire_but_manual_feedback_survives(tmp_path, monkeypatch):
+    from memory.health import HealthStore, _digest
+    store = HealthStore(tmp_path / 'ledger')
+    info = {'with_memory': 1, 'results': [{'decision':'selected', 'text':'hint', 'chars':4,
+                                         'action_match':'run_checks'}]}
+    monkeypatch.setattr('memory.health.time.time', lambda: 100)
+    store.observe_turn('u', 'ds', 'blocked', info, 'blocked')
+    assert _digest('hint') not in store.weights('u', 'ds')
+    store.observe_turn('u', 'ds', 'first', info, 'completed')
+    assert store.weights('u', 'ds')[_digest('hint')] > 1
+    store.rate('u', 'ds', 'first', 'manual', 'helpful')
+    monkeypatch.setattr('memory.health.time.time', lambda: 100 + 31 * 86400)
+    weights = store.weights('u', 'ds')
+    assert _digest('hint') not in weights
+    assert weights[_digest('manual')] > 1
+
+
 def test_context_weights_respect_role_time_and_shared_rules():
     from datetime import datetime, timezone
 
@@ -262,6 +292,26 @@ def test_duplicate_text_cannot_crowd_out_distinct_passages():
     fetch = AsyncMock(side_effect=lambda size: hits[:size])
     result = asyncio.run(retrieve('CHUNKS', 2, fetch, None, list))
     assert [h['text'] for h in result['hits']] == ['repeated', 'distinct']
+
+
+def test_hybrid_combines_overlapping_statements_only_within_the_same_scope():
+    def source(key, detail, ref='pr1'):
+        hit = chunk(key, 'Rule: Shared rule\n\nFix: ' + detail)
+        record = {'project': 'p', 'references': [ref], 'memories': [
+            {'kind': 'rule', 'text': 'Shared rule'}, {'kind': 'fix', 'text': detail}]}
+        hit['raw']['external_metadata'] = {'popot_memory': {'record': record}}
+        return hit
+
+    docs = [source('a', 'First'), source('b', 'Second'), source('c', 'Other', 'pr2')]
+    result = asyncio.run(retrieve('HYBRID', 2, AsyncMock(return_value=docs), AsyncMock(return_value=[]),
+                                  list, reference=('query', docs)))
+    merged, separate = result['hits']
+    assert merged['text'] == 'Rule: Shared rule\n\nFix: First\n\nFix: Second'
+    assert separate['text'] == docs[2]['text']
+    record = merged['raw']['external_metadata']['popot_memory']['record']
+    assert [s['document'] for s in record['sources']] == ['a', 'b']
+    assert [s['statements'] for s in record['sources']] == [[0, 1], [0, 2]]
+    assert 'Second' not in str(docs[0])
 
 
 def test_graph_replenishes_after_multiple_edges_resolve_to_one_active_document():
