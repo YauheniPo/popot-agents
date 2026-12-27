@@ -94,3 +94,17 @@ def test_verified_readiness_source_session_conditions():
             patch.object(turn_result, 'save_result', return_value='saved') as save:
         assert turn_result.verified_readiness(session) == 'saved'
         assert save.called
+
+
+def test_checkpoint_skips_unsuccessful_cached_suite():
+    session = SimpleNamespace(
+        messages=[], child_results=SimpleNamespace(snapshot=lambda: {}),
+        child_recoveries={}, handoff_recoveries=set(), tool_evidence=[],
+        included_intervention_ids=set(), delivered_intervention_ids=set(), user_updates={},
+        requirements=None, published_pr=None, auto_checkout=False, sonar_report={},
+        run_id='run-1', check_cache={'failed': {'suiteKey': 'suite', 'status': 'failed'}},
+        run_context={'session_id': 'session-1'}, requested_wait=None, review_progress=None,
+        state={}, memory=SimpleNamespace(scope_changed=False))
+    turn_result._checkpoint(session, 'partial', {'status': 'partial'})
+    assert session.state['run_id'] == 'run-1'
+    assert 'last_passed_suite' not in session.state
