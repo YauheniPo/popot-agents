@@ -44,7 +44,28 @@ export default function MemoryHealth() {
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") void read();
     }, 300000);
-    const cleanupPanel = (p, item) => {
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [cogniInstance, nonce]);
+
+  async function decide(dataset:string, item:Item, action:string) {
+    if (!cogniInstance || busy) return;
+    setBusy(true);
+    try {
+      const response = await cogniInstance.fetch(endpoint, {method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({dataset, document:item.id, revision:item.revision, action})});
+      if (!response.ok) throw new Error("Decision unavailable");
+      refresh(n => n+1);
+    } catch {
+      setError("Decision unconfirmed. Refresh before trying again.");
+      setBusy(false);
+    }
+  }
+
+  const totals = healthTotals(data?.projects ?? []);
+  const approvals = data?.projects.flatMap(p => p.items).filter(i =>
+    i.cleanup?.state === "waiting" && (i.cleanup.deadline ?? 0) > data.checked).length ?? 0;
+  const cleanupPanel = (p, item) => {
     const cleanup = item.cleanup;
     if (cleanup?.state === "waiting" && cleanup.deadline) {
       if (cleanup.deadline > data.checked) {
@@ -71,27 +92,7 @@ export default function MemoryHealth() {
     </div>;
   };
 
-  return () => { controller.abort(); clearInterval(timer); };
-  }, [cogniInstance, nonce]);
 
-  async function decide(dataset:string, item:Item, action:string) {
-    if (!cogniInstance || busy) return;
-    setBusy(true);
-    try {
-      const response = await cogniInstance.fetch(endpoint, {method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({dataset, document:item.id, revision:item.revision, action})});
-      if (!response.ok) throw new Error("Decision unavailable");
-      refresh(n => n+1);
-    } catch {
-      setError("Decision unconfirmed. Refresh before trying again.");
-      setBusy(false);
-    }
-  }
-
-  const totals = healthTotals(data?.projects ?? []);
-  const approvals = data?.projects.flatMap(p => p.items).filter(i =>
-    i.cleanup?.state === "waiting" && (i.cleanup.deadline ?? 0) > data.checked).length ?? 0;
   return <section className={styles.diagnostics} style={{padding:"10px 32px", flexShrink:0,
     maxHeight:"42vh", overflowY:"auto", background:"#201d2b", borderBottom:"1px solid #494356"}}>
     {error && <div role="alert">{error} <button disabled={busy} onClick={() => refresh(n => n+1)}>Refresh</button></div>}
