@@ -114,7 +114,7 @@ def _unrelated_check(record, revision):
                or note['provenance'].get('revision') != revision for note in notes)
 
 
-_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:\.?[\w-]+/)*\.?[\w-]+(?:\.[\w-]+)+')
+_SOURCE_PATH = re.compile(r'(?<![\w./-])[\w.-][\w./-]*\.[A-Za-z0-9]+')
 _SOURCE_EXTENSIONS = frozenset({
     'py', 'js', 'mjs', 'ts', 'tsx', 'go', 'sh', 'md', 'txt', 'toml',
     'json', 'yml', 'yaml', 'properties',

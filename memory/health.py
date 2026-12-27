@@ -26,7 +26,7 @@ def _digest(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63}+)[ \t]{0,8}+=[ \t]{0,8}+([\w./-]{1,128}+)')
+ASSIGNMENT = re.compile(r'\b([A-Z][A-Z0-9_]{2,63})[ \t]{0,8}=[ \t]{0,8}([\w./-]{1,128})')
 
 
 def _recorded_at(record):
