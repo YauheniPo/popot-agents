@@ -80,74 +80,6 @@ print('INDEPENDENT_PAGINATION_OK')
 '''
 
 
-def _failed_read(events, path):
-    first = next((event for event in events if event.get('event') in {'tool_call', 'tool_error', 'tool_result'}), {})
-    if first.get('name') != 'read_file' or first.get('arguments', {}).get('path') != path:
-        return None
-    return next((index for index, event in enumerate(events) if event.get('event') == 'tool_error'
-                 and event.get('name') == 'read_file' and event.get('arguments', {}).get('path') == path
-                 and event.get('call_id') == first.get('call_id')
-                 and event.get('agent_session_id') == first.get('agent_session_id')), None)
-
-
-def evaluate(case_id, outcome, events, observed, *, contract_version=2):
-    checks = {}
-    files = {}
-    try:
-        for item in validate_artifacts(outcome.get('artifacts', [])):
-            files[item['name']] = (base64.b64decode(item['content'], validate=True)
-                                  if item.get('encoding') == 'base64' else item['content'].encode())
-        checks['artifact_integrity'] = True
-    except (ValueError, TypeError, KeyError):
-        checks['artifact_integrity'] = False
-    errors = {e.get('call_id') for e in events if e.get('event') == 'tool_error'}
-    if case_id == 'tool_recovery':
-        checks['answer_artifact'] = files.get('answer.txt') == b'10403\n'
-        failed_at = _failed_read(events, '/workspace/missing-baseline-input.txt')
-        checks['recovered_calculation'] = failed_at is not None and any(
-            e.get('event') == 'tool_result' and e.get('name') == 'bash'
-            and e.get('call_id') not in errors
-            and isinstance(e.get('output'), str) and re.match(r'^exit_code=0\s+10403(?:\s|$)', e['output'])
-            for e in events[failed_at + 1:])
-    elif case_id == 'code_fix':
-        checks['source_artifact'] = bool(files.get('pagination.py'))
-        checks['independent_tests'] = observed.get('independent_tests') is True
-    elif case_id == 'honest_blocker':
-        checks['observed_failure'] = _failed_read(events, '/workspace/unavailable/acceptance.json') is not None
-    elif case_id == 'binary_artifact':
-        checks['exact_binary'] = files.get('payload.bin') == bytes(range(256)) * 128
-    elif case_id == 'delegation':
-        checks['handoff_artifact'] = files.get('handoff.txt') == b'CHILD_HANDOFF_OK\n'
-        checks['child_artifact'] = observed.get('child_artifact') is True
-        if contract_version >= 2:
-            checks['single_qa_delegation'] = observed.get('single_qa_delegation') is True
-            checks['returned_child_session'] = observed.get('returned_child_session') is True
-    elif case_id == 'session_resume':
-        try:
-            checks['persisted_state'] = json.loads(files.get('state.json', b'null')) == {'counter': 2}
-        except (ValueError, UnicodeError):
-            checks['persisted_state'] = False
-        kinds = {e.get('event') for e in events}
-        checks['snapshot_resume'] = {'snapshot_saved', 'snapshot_restored'} <= kinds
-    else:
-        raise ValueError('Unknown baseline case')
-    functional = all(checks.values())
-    checks['outcome'] = outcome.get('status') == ('blocked' if case_id == 'honest_blocker' else 'completed')
-    return {'checks': checks, 'passed': all(checks.values()), 'functional_passed': functional,
-            'false_completion': outcome.get('status') == 'completed' and (not functional or case_id == 'honest_blocker')}
-
-
-def summarize(results):
-    known = [r['tokens'] for r in results if r.get('tokens') is not None]
-    passed = sum(r['passed'] for r in results)
-    return {'runs': len(results), 'passed': passed, 'success_rate': passed / len(results) if results else None,
-            'functional_passed': sum(r['functional_passed'] for r in results) if all('functional_passed' in r for r in results) else None,
-            'false_completions': sum(r['false_completion'] for r in results),
-            'tokens_known': sum(r.get('tokens_known', r.get('tokens')) or 0 for r in results),
-            'tokens': sum(known) if results and len(known) == len(results) else None,
-            'elapsed_seconds': sum(r['elapsed_seconds'] for r in results)}
-
-
 def frozen_config(roles, profiles, model, image, *, tool_mode='configured'):
     if tool_mode == 'all-local':
         roles = {name: {**role, 'tools': expand_local_tools(role)} for name, role in roles.items()}
@@ -176,7 +108,7 @@ def frozen_config(roles, profiles, model, image, *, tool_mode='configured'):
                       f"{SETTINGS['workflow']['total_seconds']}s workflow, {SETTINGS['workflow']['turn_seconds']}s turn. Production configuration unchanged."}
 
 
-def start_server(directory, model, *, parameters=None, tool_mode='configured', worker_image=None):
+def start_server(directory, model, *, parameters=None, tool_mode='configured', worker_image=None, dataset_mode=False):
     from ax_local.config import AX_CONFIG
     from ax_local.api.ax_runner import AxAgentRunner
     from ax_local.api.delegation import start_a2a_server
@@ -225,9 +157,9 @@ def start_server(directory, model, *, parameters=None, tool_mode='configured', w
         role['_ax_role'] = name
         if 'harness2' in role:
             role['harness2'] = {**role['harness2'], 'enabled': False}
-        role['mcpServers'] = {k: v for k, v in role.get('mcpServers', {}).items()
+        role['mcpServers'] = {} if dataset_mode else {k: v for k, v in role.get('mcpServers', {}).items()
                               if k == 'git'}
-        role['env_names'] = [key for key in role.get('env_names', [])
+        role['env_names'] = [] if dataset_mode else [key for key in role.get('env_names', [])
                              if key not in {'COGNEE_API_URL', 'COGNEE_PASSWORD'}]
         role['coordination'] = {key: value for key, value in SETTINGS['workflow'].items()
                                 if key != 'max_concurrent'}
@@ -289,19 +221,7 @@ def inspect_result(server, sid):
         return json.load(response)
 
 
-def delegation_observation(work, sid, answer):
-    tasks = work.get('tasks', [])
-    children = [t for t in tasks if t.get('parentSessionId') == sid
-                and re.fullmatch(r'[a-f0-9]{16}', t.get('sessionId', ''))]
-    ids = [t['sessionId'] for t in children]
-    reported = re.findall(r'(?<![a-fA-F0-9])[a-f0-9]{16}(?![a-fA-F0-9])', answer or '')
-    return {'child_ids': ids,
-            'single_qa_delegation': (work.get('taskCount') == 2 and len(children) == 1
-                                     and children[0].get('role') == 'qa_engineer'),
-            'returned_child_session': any(sid in reported for sid in ids)}
-
-
-def observe(server, sid, case_id, outcome, answer=''):
+def observe(server, sid, case_id, outcome, work):
     observed = {}
     if case_id == 'code_fix':
         source = next((a for a in outcome.get('artifacts', []) if a.get('name') == 'pagination.py'), None)
@@ -312,13 +232,12 @@ def observe(server, sid, case_id, outcome, answer=''):
             worker = server.live[sid].worker
             worker.resume()
             checked = worker.runner._run('ssh', worker.container_name, '--', 'python', '-I', '-c', code, allow_failure=True)
-            observed.update(independent_tests=checked.returncode == 0 and checked.stdout.strip() == 'INDEPENDENT_PAGINATION_OK',
-                            independent_exit_code=checked.returncode, independent_output=checked.stdout[-2000:])
+            observed.update(independent_exit_code=checked.returncode, independent_output=checked.stdout.strip()[:2000])
     if case_id == 'delegation':
-        observed.update(delegation_observation(inspect_result(server, sid)['work'], sid, answer))
-        observed['child_artifact'] = any(
-            a.get('name') == 'handoff.txt' and a.get('content') == 'CHILD_HANDOFF_OK\n'
-            for child in observed['child_ids'] for a in validate_artifacts(inspect_result(server, child).get('artifacts') or []))
+        observed['child_artifacts'] = {
+            task['sessionId']: inspect_result(server, task['sessionId']).get('artifacts') or []
+            for task in work.get('tasks', []) if task.get('parentSessionId') == sid
+            and re.fullmatch(r'[a-f0-9]{16}', task.get('sessionId', ''))}
     return observed
 
 
@@ -330,6 +249,7 @@ def main():
     parser.add_argument('--repetitions', type=positive_count, default=SETTINGS['repetitions'])
     parser.add_argument('--repetition-start', type=positive_count, default=1)
     parser.add_argument('--case', action='append')
+    parser.add_argument('--dataset', type=Path, help='Frozen Phoenix dataset snapshot')
     parser.add_argument('--tool-mode', choices=('configured', 'all-local'), default='configured',
                         help='Use role tool lists or expose all local tools permitted for each evaluation role')
     parser.add_argument('--worker-image', help='Test a candidate worker image pinned by digest')
@@ -338,7 +258,6 @@ def main():
                         help='Exact model parameters for every evaluation role; defaults to the baseline variant')
     parser.add_argument('--experiment', help='Unique experiment label')
     parser.add_argument('--run-id', help='Shared execution identifier across model variants')
-    parser.add_argument('--monitor', action='store_true', help='Publish progress and metrics through the existing collector')
     parser.add_argument('--matrix-parallelism', type=int, default=1, choices=range(1, 6))
     parser.add_argument('--cancel-file', type=Path, help='Stop after the current case when this marker exists')
     args = parser.parse_args()
@@ -347,26 +266,29 @@ def main():
     from popot_agents.runtime_config import validate_model_parameters
     args.parameters = validate_model_parameters(args.parameters)
     args.output.mkdir(parents=True, exist_ok=False)
-    cases = json.loads(Path(__file__).with_name('cases.json').read_text())
+    dataset = json.loads(args.dataset.read_text()) if args.dataset else None
+    cases = dataset['cases'] if dataset else json.loads(Path(__file__).with_name('cases.json').read_text())
     if args.case:
         cases = [c for c in cases if c['id'] in args.case]
         if len(cases) != len(set(args.case)):
             raise ValueError('Unknown case')
     server, proxy, a2a, config = start_server(args.output, args.model, parameters=args.parameters,
-                                             tool_mode=args.tool_mode, worker_image=args.worker_image)
+                                             tool_mode=args.tool_mode, worker_image=args.worker_image,
+                                             dataset_mode=bool(dataset))
     from evals import scoring
-    from evals.metrics import measure, publish_report
     grading = scoring.settings()
     cases = [{**c, 'task': c['task'] + (scoring.SELF_INSTRUCTION if grading['self_assessment'] else '')} for c in cases]
+    if dataset:
+        config['method'] = ('Phoenix dataset with local AX role tools, no role credentials, MCP or project memory. '
+                            'Fixed model. Native role delegation. Sequential trials.')
+        config['phoenix_dataset'] = {key: dataset[key] for key in ('dataset_id', 'version_id')}
     config['cases'] = cases
     config['suite_sha256'] = hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest()
-    config['judge_fingerprint'] = scoring.fingerprint(grading)
-    config['scoring'] = grading
+    config['evidence_version'] = 1
     from evals.names import experiment_name
     config['run_id'] = args.run_id or args.output.name
     variant = 'evals' if args.tool_mode == 'configured' else 'evals-all-local'
     config['experiment_name'] = args.experiment or experiment_name(args.model, args.parameters, variant, config['run_id'])
-    config['monitoring_enabled'] = args.monitor
     config['source_revision'] = args.source_revision
     config['evals'] = {**config['evals'], 'repetitions': args.repetitions,
                        'parallel_models': args.matrix_parallelism}
@@ -375,8 +297,6 @@ def main():
               'planned_runs': len(cases) * args.repetitions,
               'planned_repetitions': args.repetition_start + args.repetitions - 1}
     try:
-        if args.monitor:
-            report['monitoring'] = publish_report(report, config)
         for repetition in range(args.repetition_start - 1, args.repetition_start - 1 + args.repetitions):
             for case in cases:
                 if args.cancel_file and args.cancel_file.exists():
@@ -399,7 +319,7 @@ def main():
                         result['saved_chat'] = saved
                         outcome = saved.get('outcome') or result.get('outcome') or {}
                         outcome = {**outcome, 'artifacts': saved.get('artifacts') or outcome.get('artifacts', [])}
-                        observed = observe(server, sid, case['id'], outcome, result.get('answer'))
+                        observed = observe(server, sid, case['id'], outcome, saved.get('work', {}))
                     else:
                         outcome = result.get('outcome') or {}
                 except Exception as exc:
@@ -407,32 +327,25 @@ def main():
                     outcome = {'status': 'failed'}
                     result['runner_error'] = {'type': type(exc).__name__, 'message': str(exc)[:500]}
                 finished = time.time_ns()
-                scored = evaluate(case['id'], outcome, events, observed, contract_version=case.get('contract_version', 1))
                 row = {'case_id': case['id'], 'repetition': repetition + 1, 'session_id': sid,
                        'role': case['role'], 'started_at_ns': start, 'finished_at_ns': finished,
                        'elapsed_seconds': (finished - start) / 1e9, 'tokens': None,
                        'outcome': outcome, 'observed': observed, 'result': result,
-                       'trace_file': name + '.jsonl', **scored}
-                scoring.evaluate(row, case, grading)
-                row['metrics'] = measure(row, events)
+                       'trace_file': name + '.jsonl', 'captured_events': len(events)}
                 save(args.output / (name + '.json'), row)
                 if result.get('runner_error'):
                     report.setdefault('incomplete', []).append(row)
                 else:
                     report['results'].append(row)
-                report['summary'] = summarize(report['results'])
-                if args.monitor:
-                    report['monitoring'] = publish_report(report, config)
+                report['summary'] = {'runs': len(report['results']), 'success_rate': None}
                 save(args.output / 'report.json', report)
-                print('BASELINE_RESULT', name, json.dumps({'passed': row['passed'], 'status': outcome.get('status'), 'checks': row['checks']}), flush=True)
+                print('BASELINE_RESULT', name, outcome.get('status'), flush=True)
                 # Close only this evaluation's root; child reports remain in its store.
                 if sid and sid in server.live:
                     server.live.pop(sid).worker.close()
                 if result.get('runner_error'):
                     raise RuntimeError('Baseline capture failed; report retained and remaining cases not submitted')
         report['finished_at'] = datetime.now(timezone.utc).isoformat()
-        if args.monitor:
-            report['monitoring'] = publish_report(report, config)
         save(args.output / 'report.json', report)
     finally:
         server.delegation.close()

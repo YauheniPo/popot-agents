@@ -1,13 +1,17 @@
 """Bounded in-process delegation telemetry. The exporter never blocks worker admission."""
+import json
 import logging
+import os
 import re
+import select
+import subprocess
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from itertools import chain
-
-from evals.metrics import _post
+from pathlib import Path
+from urllib import request
 
 
 @dataclass
@@ -108,3 +112,40 @@ class AgentGraph:
         self.stop.set()
         if self.thread.is_alive():
             self.thread.join(timeout=3)
+
+
+def _post(body):
+    """Let kubectl own credentials; expose only this OTLP path on loopback."""
+    from ax_local.config import AX_CONFIG
+
+    path = '/api/v1/namespaces/otel-system/services/http:prometheus:9090/proxy/api/v1/otlp/v1/metrics'
+    command = ['kubectl', '--context=' + AX_CONFIG['context'], 'proxy', '--address=127.0.0.1',
+               '--port=0', '--accept-paths=^' + path + '$']
+    if not AX_CONFIG['context'].startswith('kind-'):
+        raise ValueError('Agent graph monitoring requires the local kind cluster')
+    env = dict(os.environ)
+    kubeconfig = Path(__file__).resolve().parents[1] / '.local/ax04/kubeconfig'
+    if 'KUBECONFIG' not in env and kubeconfig.is_file():
+        env['KUBECONFIG'] = str(kubeconfig)
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+    try:
+        if not select.select([child.stdout], [], [], 8)[0]:
+            raise TimeoutError('OTLP proxy startup timeout')
+        match = re.search(r'127\.0\.0\.1:(\d+)', child.stdout.readline())
+        if not match:
+            raise RuntimeError('OTLP proxy did not report its port')
+        call = request.Request('http://127.0.0.1:' + match[1] + path,
+                               data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+        with request.build_opener(request.ProxyHandler({})).open(call, timeout=8) as response:
+            content = response.read()
+            result = json.loads(content) if content else {}
+        if result.get('partialSuccess', {}).get('rejectedDataPoints', 0):
+            raise RuntimeError('Prometheus rejected agent graph points')
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        try:
+            child.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()

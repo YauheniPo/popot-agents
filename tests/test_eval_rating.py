@@ -208,17 +208,19 @@ class EvalRatingTests(unittest.TestCase):
         result = rate(candidate, freeze_reference(capture(repetitions=5)))
         self.assertEqual(result['cases']['code_fix']['quality']['score'], 0)
 
-    def test_publication_exposes_explanation_without_changing_raw_report(self):
-        from evals.rating import freeze_reference, rate, publish
-        original = capture()
-        snapshot = deepcopy(original)
-        result = rate(original, freeze_reference(original))
-        with patch('evals.metrics.emit', return_value={'ok': True}) as emit:
-            self.assertTrue(publish(result, original['config'], phoenix_url='http://phoenix/experiment')['ok'])
-        self.assertEqual(original, snapshot)
-        calls = emit.call_args_list
-        self.assertTrue(any(c.kwargs.get('kind') == 'rating' and 'lower' in c.args[1] for c in calls))
-        self.assertTrue(any(c.kwargs.get('kind') == 'rating_info' and 'summary' in c.args[0] for c in calls))
+    def test_local_rating_explains_the_score_without_changing_the_capture(self):
+        from evals import save
+        from evals.rating import write_ratings
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for key, value in capture().items():
+                save(directory / (key + '.json'), value)
+            original = (directory / 'report.json').read_bytes()
+            result = write_ratings(directory)['run']
+            self.assertEqual((directory / 'report.json').read_bytes(), original)
+            self.assertEqual(json.loads((directory / 'rating.json').read_text()), result)
+            self.assertTrue(result['explanation'])
+            self.assertNotIn('monitoring', result)
 
     def test_unknown_cost_of_failed_case_is_explicit_even_when_its_score_is_fixed_zero(self):
         from evals.rating import freeze_reference, rate

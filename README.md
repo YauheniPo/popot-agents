@@ -68,14 +68,19 @@ Python suites a separate tool workspace for each test.
 
 ## CI and code quality
 
-Ручной запуск всех текущих evals на работающем локальном AX/Phoenix:
+Для [запуска из Phoenix](evals/README.md#запуск-ax-из-phoenix) откройте
+**Datasets → Popot AX → Run AX** под администратором. Выберите задачи, модель
+агента, судью, оценщики и число повторов. Правила хранятся на вкладке
+**Evaluators** датасета. Результаты появятся в **Experiments**.
+
+Ручной запуск всех текущих evals на работающем локальном AX/Phoenix
 
 ```bash
 bash "$(git rev-parse --show-toplevel)/evals/run-all.sh"
 ```
 
-Команда собирает runtime-оценки накопленных трейсов, выполняет все шесть
-контролируемых сценариев с числом повторов и моделью из `evals/config.json`,
+Команда собирает runtime-оценки накопленных трейсов, выполняет задачи
+из последней версии датасета `Popot AX` с числом повторов и моделью из `evals/config.json`,
 присоединяет usage шлюза и публикует результаты в Phoenix. Сценарии запускают
 настоящих агентов и расходуют квоту провайдера. Отчёты сохраняются в
 `reports/evals/full-<UTC>/`. Требования, границы измерений и запуск только
@@ -91,15 +96,14 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output report
 результатов и ещё не запущенные варианты. Завершённые измерения не повторяются;
 незавершённый capture требует отдельного решения. Причина сбоя — в `matrix.json`.
 
-Варианты, baseline, повторы и бюджеты заданы в `evals/config.json → x-evals`.
-По умолчанию параллельно выполняются 3 варианта модели; предел задаёт
+Матрица по умолчанию делает пять повторов (120 выполнений для четырёх моделей
+и шести сценариев). Для одного повтора укажите `--quick`. Судья выбирается
+независимо через `--judge`. Варианты, baseline и бюджеты задаёт `evals/config.json → x-evals`.
+Сейчас параллельно выполняются до четырёх вариантов. Предел задаёт
 `x-evals.parallel_models` или флаг `--parallel-models`. Результаты
-публикуются в Phoenix Experiments и в [Grafana Evals](http://127.0.0.1:3002/d/popot-evals):
-зелёное Δ означает улучшение с учётом направления метрики, красное — ухудшение.
-Проверенный успех, фиксированный judge и самооценка агента показаны отдельно.
-Дашборд устанавливается при развёртывании мониторинга; для существующей установки:
-`cd "$(git rev-parse --show-toplevel)" && python3 ax_local/cluster/resource_monitoring.py install-evals`.
-
+публикуются в Phoenix Experiments. [В Phoenix](evals/README.md#как-проверить-агента-в-phoenix)
+проверенный успех, качество ответа по мнению судьи и самооценка агента показаны
+отдельно. Рейтинг и парное сравнение сохраняются в локальных отчётах.
 
 [GitHub Actions CI](.github/workflows/ci.yml) runs on branch pushes, pull requests,
 and manual dispatch. It runs the Python and AX suites on Python 3.12, including

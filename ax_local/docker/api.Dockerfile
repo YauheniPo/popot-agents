@@ -74,7 +74,7 @@ COPY ax_local/holmes /app/ax_local/holmes
 COPY pyproject.toml /app/pyproject.toml
 COPY config /app/config
 COPY memory/config.json /app/memory/config.json
-COPY evals/config.json evals/metrics.py /app/evals/
+COPY evals/config.json /app/evals/
 ENV PYTHONPATH=/app
 EXPOSE 8002
 CMD ["python", "-u", "-m", "ax_local.api.server"]

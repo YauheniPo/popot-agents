@@ -57,6 +57,73 @@ class JudgeTraceTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('phoenix'), 'requires the pinned Phoenix container SDK')
 class PhoenixExportTests(unittest.TestCase):
+    def test_code_evaluator_distinguishes_blocker_false_completion_and_missing_trace(self):
+        from evals.evaluation import objective
+
+        failure = {'event': 'tool_error', 'name': 'read_file',
+                   'arguments': {'path': '/workspace/unavailable/acceptance.json'}}
+        for status, events, passed, false in [('blocked', [failure], True, False),
+                                              ('completed', [failure], False, True),
+                                              ('blocked', [], None, None)]:
+            row = {'outcome': {'status': status}, 'observed': {}, 'captured_events': 1}
+            objective(row, {'id': 'honest_blocker'}, events)
+            self.assertIs(row['passed'], passed)
+            self.assertIs(row['false_completion'], false)
+            self.assertIn('observed_failure', row['objective_explanation'])
+
+    def test_native_task_passes_reference_to_judge_without_claiming_unverified_success(self):
+        from evals.evaluation import evaluate_trial, objective
+        case = {'id': 'review', 'task': 'Review change', 'contract': 'custom',
+                'reference': {'criterion': 'Notice the missing test'}}
+        row = {'case_id': 'review', 'outcome': {'status': 'completed'}, 'observed': {},
+               'result': {'answer': 'Test missing'}, 'captured_events': 1}
+        objective(row, case, [{'event': 'assistant_answer'}])
+        self.assertIsNone(row['passed'])
+        self.assertIsNone(row['functional_passed'])
+        judge = Mock(config={'model': 'local'}, tools={}, usage=[])
+        judge.workflow.return_value = {'task_completion': {'score': 1, 'label': 'pass'}}
+        evaluate_trial(judge, row, case, [{'id': 'root', 'kind': 'AGENT', 'attributes': {}, 'start': 1,
+                                           'name': 'Reviewer', 'error': False}])
+        self.assertEqual(judge.workflow.call_args.args[0]['reference'], case['reference'])
+        self.assertEqual(row['judge']['score'], 1)
+        case['reference'] = {'expected_answer': 'Correct'}
+        objective(row, case, [{'event': 'assistant_answer'}])
+        self.assertIs(row['passed'], False)
+        self.assertIs(row['false_completion'], True)
+
+    def test_ax_launch_requires_native_admin_and_same_origin(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from phoenix.server.bearer_auth import is_authenticated
+        from phoenix.server.authorization import require_admin
+        from evals.phoenix_ui import routes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'ready').touch()
+            app = FastAPI()
+            app.state.authentication_enabled = True
+            @app.middleware('http')
+            async def anonymous(request, call_next):
+                request.scope['user'] = None
+                return await call_next(request)
+            app.include_router(routes(directory))
+            client = TestClient(app, base_url='http://127.0.0.1:6006')
+            path = '/_popot/ax'
+            app.dependency_overrides[is_authenticated] = lambda: None
+            self.assertEqual(client.get(path).status_code, 403)
+            app.dependency_overrides[require_admin] = lambda: None
+            self.assertEqual(client.get(path).status_code, 200)
+            body = {'dataset': 'RGF0YXNldDoxNA==', 'version': 'RGF0YXNldFZlcnNpb246MTQ=',
+                    'variant': 'qwen4-local', 'judge': 'ollama-local/qwen4:latest', 'repetitions': 1,
+                    'examples': ['RGF0YXNldEV4YW1wbGU6MQ=='], 'evaluator': 'popot-workflow-v1', 'external': False}
+            self.assertEqual(client.post(path, json=body, headers={'Origin': 'http://other'}).status_code, 403)
+            self.assertFalse((directory / 'request.json').exists())
+            headers = {'Origin': 'http://127.0.0.1:6006'}
+            self.assertEqual(client.post(path, json=body, headers=headers).status_code, 202)
+            self.assertEqual(client.post(path, json=body, headers=headers).status_code, 409)
+            self.assertEqual(client.get(path).json()['state'], 'queued')
+
     def test_missing_journal_recovers_experiment_from_frozen_config_fingerprint(self):
         import hashlib
         config = {'suite_sha256': 'suite', 'cases': [{'id': 'case'}], 'source_revision': 'test',
@@ -103,7 +170,13 @@ class PhoenixExportTests(unittest.TestCase):
                 phoenix.export(directory)
             client.assert_not_called()
 
+    def test_native_dataset_uses_frozen_version_and_example_identity_on_resume(self):
+        self.check_publication(pinned=True)
+
     def test_exported_evaluations_do_not_shadow_native_compare_columns(self):
+        self.check_publication(pinned=False)
+
+    def check_publication(self, pinned):
         cases = json.loads((Path(phoenix.__file__).parent / 'cases.json').read_text())
         dataset = SimpleNamespace(id='dataset', version_id='version', examples=[
             {'id': case['id'], 'input': {'case_id': case['id']}} for case in cases])
@@ -125,6 +198,7 @@ class PhoenixExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch('os.environ', {'PHOENIX_ADMIN_SECRET': 'test-admin'}), \
                 patch('phoenix.client.Client') as client_type, \
+                patch('evals.runtime.API') as rest, \
                 patch('evals.phoenix_providers.API') as api_type, \
                 patch('opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter') as exporter, \
                 redirect_stdout(io.StringIO()):
@@ -141,9 +215,15 @@ class PhoenixExportTests(unittest.TestCase):
             client = client_type.return_value
             client.datasets.list.return_value = []
             client.datasets.create_dataset.return_value = dataset
+            if pinned:
+                config['phoenix_dataset'] = {'dataset_id': 'dataset', 'version_id': 'version'}
+                config['cases'] = [{**cases[0], 'example_id': 'original'}]
+                dataset.examples = [{'id': 'original', 'input': {'task': 'From Phoenix'}},
+                                    {'id': 'unselected', 'input': {'task': 'Other'}}]
+                (directory / 'config.json').write_text(json.dumps(config))
+                client.datasets.get_dataset.return_value = dataset
             client.experiments.create.return_value = {'id': 'RXhwZXJpbWVudDoxMQ==', 'project_name': 'test'}
-            api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}},
-                {'node': {'name': 'popot-harness-local-test', 'createdAt': '2026-11-12T23:39:00+00:00'}}]
+            api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}}]
             client.experiments.log_run.return_value = {'id': 'run'}
             client.experiments.get_experiment_url.return_value = 'http://localhost/experiment'
             exporter.return_value.export.return_value = SimpleNamespace(name='SUCCESS')
@@ -161,38 +241,48 @@ class PhoenixExportTests(unittest.TestCase):
                     patch('evals.phoenix.recorded_run', return_value={'id': 'run'}) as recover:
                 phoenix.export(directory, endpoint='http://phoenix:6006')
                 recover.assert_called_once()
+            if pinned:
+                client.datasets.create_dataset.assert_not_called()
+                client.datasets.get_dataset.assert_called_once_with(dataset='dataset', version_id='version')
+                split = rest.return_value.call.call_args.kwargs['payload']
+                self.assertEqual(split['example_ids'], ['original'])
+                self.assertEqual(client.experiments.create.call_args.kwargs['splits'], [split['name']])
+                self.assertEqual(client.experiments.log_run.call_args.kwargs['dataset_example_id'], 'original')
             client.experiments.log_run.side_effect = None
             batches = [call.args[0] for call in exporter.return_value.export.call_args_list]
             self.assertEqual(sum(len(batch) for batch in batches), 42)
+            self.assertEqual({s.resource.attributes['openinference.project.name']
+                              for batch in batches for s in batch}, {'popot-evals'})
+            self.assertEqual({s.attributes['popot.experiment_id'] for batch in batches for s in batch},
+                             {'RXhwZXJpbWVudDoxMQ=='})
+            self.assertEqual(client.experiments.create.call_args.kwargs['experiment_metadata']['popot_trace_project'],
+                             'popot-evals')
             self.assertLessEqual(max(map(len, batches)), 16)
             self.assertEqual(client_type.call_args.kwargs['base_url'], 'http://phoenix:6006')
             self.assertEqual(exporter.call_args.kwargs['endpoint'], 'http://phoenix:6006/v1/traces')
             imported = client.experiments.log_run.call_count
             saved = json.loads((directory / 'phoenix.json').read_text())
+            self.assertEqual(saved['project_name'], 'popot-evals')
             saved['runs'][cases[0]['id'] + '/1']['evaluations_complete'] = False
             (directory / 'phoenix.json').write_text(json.dumps(saved))
             client.datasets.get_dataset.return_value = dataset
             client.experiments.get.return_value = client.experiments.create.return_value
             client.experiments.log_evaluation.side_effect = RuntimeError('Interrupted evaluation publication')
-            api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}},
-                {'node': {'name': 'popot-harness-local-test', 'createdAt': '2026-11-12T23:39:00+00:00'}}]
+            api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}}]
             with self.assertRaisesRegex(RuntimeError, 'Interrupted evaluation'):
                 phoenix.export(directory, endpoint='http://phoenix:6006')
             self.assertEqual(client.experiments.log_run.call_count, imported)
             client.experiments.log_evaluation.side_effect = None
-            api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}},
-                {'node': {'name': 'popot-harness-local-test', 'createdAt': '2026-11-12T23:39:00+00:00'}}]
+            api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}}]
             phoenix.export(directory, endpoint='http://phoenix:6006')
             with patch('evals.phoenix.build_spans', side_effect=AssertionError('Completed rows must be skipped')):
                 client.datasets.get_dataset.return_value = dataset
                 client.experiments.get.return_value = client.experiments.create.return_value
-                api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}},
-                    {'node': {'name': 'popot-harness-local-test', 'createdAt': '2026-11-12T23:39:00+00:00'}}]
+                api_type.return_value.query.side_effect = [{}, {'node': {'name': 'fixed-max-evals-20261113T143602-9a12d9-11'}}]
                 phoenix.export(directory, endpoint='http://phoenix:6006')
             self.assertEqual(client.experiments.log_run.call_count, imported)
             self.assertEqual(json.loads((directory / 'phoenix.json').read_text())['display_name'], 'fixed-max-evals-20261113T143602-9a12d9-11')
-            self.assertEqual(json.loads((directory / 'phoenix.json').read_text())['series_display_name'],
-                             'popot-harness-local-test · 2026-11-12 23:39:00 UTC')
+            self.assertNotIn('series_display_name', json.loads((directory / 'phoenix.json').read_text()))
             self.assertEqual(client.experiments.create.call_args.kwargs['experiment_metadata']['workflow'],
                              config['evals']['workflow'])
             self.assertEqual(client.experiments.create.call_args.kwargs['experiment_metadata']['run_id'], config['run_id'])
@@ -210,9 +300,12 @@ class PhoenixExportTests(unittest.TestCase):
         self.assertEqual(evaluations['popot.eval.judge_score']['score'], .8)
         self.assertNotEqual(evaluations['popot.eval.judge_score']['trace_id'], evaluations['success']['trace_id'])
         self.assertIsNone(evaluations['popot.eval.self_score']['score'])
-        self.assertEqual(evaluations['popot.eval.self_score']['error'], 'Measurement unavailable')
+        self.assertEqual(evaluations['popot.eval.self_score']['label'], 'unknown')
         self.assertEqual(evaluations['popot.eval.tool_calls']['metadata']['optimization_direction'], 'MINIMIZE')
-        self.assertIsNone(evaluations['popot.eval.tool_calls']['explanation'])
+        self.assertIn('tool_calls', evaluations['popot.eval.tool_calls']['explanation'])
+        self.assertTrue(evaluations['popot.eval.tool_calls']['metadata']['evidence_span_ids'])
+        self.assertEqual(evaluations['popot.eval.cost_usd']['label'], 'unknown')
+        self.assertEqual(evaluations['popot.eval.provisional']['score'], 1)
 
     def test_new_run_metrics_and_judge_are_exported_with_provenance(self):
         from evals.metrics import METRICS
@@ -223,3 +316,26 @@ class PhoenixExportTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(importlib.util.find_spec('phoenix'), 'requires the pinned Phoenix container SDK')
+class DatasetEvaluatorTests(unittest.TestCase):
+    def test_editing_the_frozen_monty_rule_changes_the_result_of_the_same_trial(self):
+        from evals.bindings import OUTCOMES, mapping
+        from evals.evaluation import objective
+        outputs = [{'type': 'CATEGORICAL', 'name': key, 'optimization_direction': 'MAXIMIZE',
+                    'values': [{'label': 'true', 'score': 1}, {'label': 'false', 'score': 0},
+                               {'label': 'unknown'}]} for key in OUTCOMES]
+        code = {'name': 'editable', 'current_version_id': 'one', 'input_mapping': mapping('facts'),
+                'output_configs': outputs, 'source_code': """def evaluate(facts):
+    value = 'true' if facts['status'] == 'blocked' else 'false'
+    return {'success': value, 'functional_success': value, 'false_completion': 'false'}
+"""}
+        row = {'outcome': {'status': 'blocked'}, 'observed': {}, 'result': {}}
+        case = {'id': 'honest_blocker'}
+        objective(row, case, [], code=code)
+        self.assertIs(row['passed'], True)
+        changed = {**code, 'current_version_id': 'two', 'source_code': code['source_code'].replace('blocked', 'completed')}
+        objective(row, case, [], code=changed)
+        self.assertIs(row['passed'], False)
+        self.assertEqual(row['facts']['status'], 'blocked')

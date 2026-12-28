@@ -221,7 +221,8 @@ class AgentSpan(Span):
                    else delegation.get('root_session_id') or session_id)
         metadata = {'role': role, 'session_id': session_id, 'root_session_id': root_id,
                     'skills_configured': config.get('skills', [])}
-        attributes = {'session.id': root_id, 'popot.role': role,
+        # Phoenix enforces session ID uniqueness across projects, including archived chats.
+        attributes = {'session.id': 'runtime:' + root_id, 'popot.role': role,
                       'popot.agent_session_id': session_id,
                       ROOT_SESSION_ID: root_id,
                       'popot.agent_profile': config.get('agent', 'unknown'),

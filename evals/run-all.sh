@@ -32,18 +32,24 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 if [[ "${POPOT_EVAL_SKIP_RUNTIME:-0}" != 1 ]]; then
-  docker exec -w /opt/popot popot-evals-phoenix-1 python -m evals.runtime \
-    --output "/tmp/$RUN_NAME-runtime" --hours 12 --annotate --api-key-env PHOENIX_ADMIN_SECRET
-  docker cp "popot-evals-phoenix-1:/tmp/$RUN_NAME-runtime" "$OUTPUT/runtime"
-  python3 -m evals.trace_metrics "$OUTPUT/runtime/report.json"
+  python3 -m evals.runtime --output "$OUTPUT/runtime" --hours 12 --annotate --api-key-env PHOENIX_ADMIN_SECRET
 fi
 
 CODE="/tmp/$RUN_NAME-code"
 docker exec popot-ax-local-api-1 python -c "from pathlib import Path; Path('$CODE').mkdir(exist_ok=True)"
 docker cp "$EVALS" "popot-ax-local-api-1:$CODE/"
+DATASET_ARGS=()
+if [[ -f "$EVALS/dataset.json" ]]; then
+  DATASET_ARGS=(--dataset "$CODE/evals/dataset.json")
+elif [[ "${POPOT_EVAL_MATRIX_RUN:-0}" != 1 ]]; then
+  bash "$ROOT/compose.sh" --env-file "$ROOT/.env" -f "$ROOT/evals/compose.yaml" run --rm --no-deps -T \
+    --volume "$OUTPUT:/eval-run" phoenix-import -m evals.dataset --output /eval-run --freeze-evaluators
+  docker cp "$OUTPUT/dataset.json" "popot-ax-local-api-1:$CODE/dataset.json"
+  DATASET_ARGS=(--dataset "$CODE/dataset.json")
+fi
 if docker exec -i -w "$CODE" -e "PYTHONPATH=$CODE:/app" -e POPOT_EVAL_SOURCE_ROOT=/app \
     popot-ax-local-api-1 python -u -m evals.baseline \
-    --output "/tmp/$RUN_NAME-baseline" --source-revision "$SOURCE_REVISION" --monitor "$@"; then
+    --output "/tmp/$RUN_NAME-baseline" --source-revision "$SOURCE_REVISION" "${DATASET_ARGS[@]}" "$@"; then
   docker cp "popot-ax-local-api-1:/tmp/$RUN_NAME-baseline" "$OUTPUT/baseline"
 else
   result=$?
@@ -51,6 +57,9 @@ else
   exit "$result"
 fi
 
+if [[ -f "$OUTPUT/selection.json" ]]; then
+  cp "$OUTPUT/selection.json" "$OUTPUT/baseline/selection.json"
+fi
 PHOENIX_ARGS=("$EVALS/publish.sh" "$OUTPUT/baseline")
 if [[ "${POPOT_EVAL_BASELINE:-0}" == 1 ]]; then PHOENIX_ARGS+=(--baseline); fi
 bash "${PHOENIX_ARGS[@]}"

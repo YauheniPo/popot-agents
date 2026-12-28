@@ -77,16 +77,15 @@ class RunAllEvalTests(unittest.TestCase):
         self.assertIn('phoenix-import', log)
         self.assertIn('/eval-run', log)
 
-    def test_matrix_variant_publishes_imported_trace_analysis_after_phoenix(self):
+    def test_matrix_reads_back_phoenix_without_a_monitoring_export(self):
         result, log = self.run_launcher(matrix=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        trace = next(line for line in log.splitlines()
-                     if '-m evals.trace_metrics' in line and '/baseline/trace-analysis/report.json' in line)
-        self.assertGreater(log.index(trace), log.index('-m evals.phoenix'))
+        self.assertNotIn('--monitor', log)
+        self.assertNotIn('-m evals.metrics ', log)
+        self.assertNotIn('--publish', log)
         capture = next(line for line in log.splitlines() if '--capture-experiment /eval-run' in line)
         self.assertIn('phoenix-import', capture)
         self.assertGreater(log.index(capture), log.index('-m evals.phoenix'))
-        self.assertLess(log.index(capture), log.index(trace))
 
     def test_each_variant_uses_its_own_code_directory_in_api(self):
         result, log = self.run_launcher()
@@ -106,7 +105,7 @@ class RunAllEvalTests(unittest.TestCase):
         result, log = self.run_launcher(extra=['--model', 'p/model', '--case', 'tool_recovery'], matrix=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('-m evals.runtime', log)
-        self.assertIn('--monitor --model p/model --case tool_recovery', log)
+        self.assertIn('--model p/model --case tool_recovery', log)
         self.assertIn('-m evals.phoenix /eval-run --endpoint http://phoenix:6006 --baseline', log)
 
 

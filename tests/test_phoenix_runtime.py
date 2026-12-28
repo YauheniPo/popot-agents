@@ -29,6 +29,7 @@ def receiver():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            state['path'] = self.path
             state['requests'] += 1
             state['authorization'] = self.headers.get('Authorization')
             if state['fail']:
@@ -174,7 +175,8 @@ class PhoenixRuntimeTests(unittest.TestCase):
                 parent = next(s for s in spans if s['name'] == 'planner')
                 child_span = next(s for s in spans if s['name'] == 'qa_engineer')
                 self.assertEqual(child_span['parent_id'], parent['context']['span_id'])
-                self.assertEqual({s['attributes']['session.id'] for s in spans}, {'a' * 16})
+                self.assertEqual(state['path'], '/v1/projects/popot-runtime/spans')
+                self.assertEqual({s['attributes']['session.id'] for s in spans}, {'runtime:' + 'a' * 16})
                 self.assertEqual(parent['attributes']['popot.agent_session_id'], 'a' * 16)
                 self.assertEqual({s['attributes']['popot.agent_session_id'] for s in spans
                                   if s['name'] != 'planner'}, {'b' * 16})
@@ -221,7 +223,7 @@ class PhoenixRuntimeTests(unittest.TestCase):
                                           _record_progress=Mock())
                 DelegationService._execute(service, job)
                 wait_for(lambda: len(state['spans']) == 4)
-                self.assertEqual({s['attributes']['session.id'] for s in state['spans']}, {'a' * 16})
+                self.assertEqual({s['attributes']['session.id'] for s in state['spans']}, {'runtime:' + 'a' * 16})
                 self.assertEqual(len({s['context']['trace_id'] for s in state['spans']}), 2)
                 child = next(s for s in state['spans'] if s['name'] == 'qa_engineer')
                 self.assertIsNone(child['parent_id'])

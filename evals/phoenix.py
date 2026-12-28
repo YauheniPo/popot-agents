@@ -3,14 +3,15 @@
 Uses Phoenix's installed SDK in its container. No model calls or task replay.
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+from statistics import mean, pstdev
 
-from evals import exclusive
+from evals import EVAL_PROJECT, exclusive
 from popot_agents.workflow_config import INPUT_REASONS
 from popot_agents.telemetry import VERSION, payload_attributes, safe_value, sensitive_values
 
@@ -20,6 +21,7 @@ def identifier(value, width=16):
 
 
 def build_spans(row, events, experiment, *, model_records=(), config=None):
+    experiment = (config or {}).get('trace_namespace', experiment)
     root_key = f"{experiment}/{row['case_id']}/{row['repetition']}"
     trace_id, root_id = identifier(root_key, 32), identifier(root_key)
     root_sid = row.get('session_id') or 'root'
@@ -34,9 +36,10 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
     start, end = row['started_at_ns'], row['finished_at_ns']
     spans = [{'id': root_id, 'trace': trace_id, 'parent': None,
               'name': row['case_id'] + '/' + str(row['repetition']), 'kind': 'CHAIN',
-              'start': start, 'end': end, 'events': [], 'error': not row['passed'],
+              'start': start, 'end': end, 'events': [], 'error': row['passed'] is False,
               'attributes': {'baseline.time_source': 'API observer timestamps; post-hoc import',
-                             'baseline.case_id': row['case_id'], 'baseline.passed': row['passed'],
+                             'baseline.case_id': row['case_id'],
+                             **({'baseline.passed': row['passed']} if row['passed'] is not None else {}),
                              **ownership(root_sid), 'baseline.outcome': row.get('outcome', {}).get('status', 'unknown')}}]
     requests = [(e.get('agent_session_id') or root_sid, e.get('request_id'))
                 for e in events if e.get('event') == 'model_request']
@@ -52,12 +55,16 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
             return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
         fixed = {k: config.get(k) for k in ('suite_sha256', 'memory_mode', 'harness', 'worker_image', 'source_sha256', 'roles')}
+        if config.get('objective_fingerprint'):
+            fixed['objective_fingerprint'] = config['objective_fingerprint']
         settings = config.get('evals', config.get('baseline', {}))
-        fixed.update(workflow=settings.get('workflow'), parallel_models=settings.get('parallel_models', 1))
+        fixed.update(tool_mode=config.get('tool_mode', 'configured'),
+                     workflow=settings.get('workflow'), parallel_models=settings.get('parallel_models', 1))
         spans[0]['attributes'].update({
             'baseline.task_sha256': fingerprint({'suite': config.get('suite_sha256'), 'case': row['case_id']}),
             'baseline.parameters_sha256': fingerprint(config.get('profiles')),
             'baseline.observed': json.dumps({'metrics': row.get('metrics', {}),
+                'checks': {k: safe_value(v) for k, v in row.get('observed', {}).items() if k != 'child_artifacts'},
                 'usage_complete': row.get('usage_complete'), 'model_pin_verified': row.get('model_pin_verified')})})
         if all(fixed[k] for k in ('suite_sha256', 'memory_mode', 'harness', 'worker_image', 'source_sha256', 'roles', 'workflow')):
             spans[0]['attributes']['baseline.environment_sha256'] = fingerprint(fixed)
@@ -103,7 +110,9 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
         state = task.get('executionState')
         span['attributes']['popot.execution_state'] = state or 'unknown'
         span['attributes']['popot.outcome'] = outcome.get('status', 'unknown')
-        span['attributes'].update(payload_attributes('output', outcome))
+        span['attributes']['popot.role'] = task.get('role') or span['name']
+        if 'output.value' not in span['attributes']:
+            span['attributes'].update(payload_attributes('output', outcome))
         waiting = outcome.get('reason') in INPUT_REASONS
         if waiting:
             span['attributes']['popot.outcome_reason'] = outcome['reason']
@@ -118,6 +127,8 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
 
     def finish(key, when, *, incomplete=False):
         span = pending.pop(key)
+        if key[1] == 'tool' and key[2]:
+            span['attributes']['popot.call_id'] = key[2]
         span['end'] = max(span['start'], when)
         if incomplete:
             span['error'] = True
@@ -153,6 +164,10 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
                 pending[key]['attributes']['popot.request_id'] = event['request_id']
             if category == 'mcp':
                 pending[key]['attributes']['popot.phase'] = 'mcp_discovery'
+            if category == 'tool':
+                pending[key]['attributes']['tool.name'] = event.get('name') or 'unknown'
+                if 'input' not in event and 'arguments' in event:
+                    pending[key]['attributes'].update(payload_attributes('input', event['arguments']))
             if category == 'tool' and 'input' in event:
                 pending[key]['attributes'].update(payload_attributes('input', event['input']))
                 for suffix in ('truncated', 'bytes', 'sha256'):
@@ -253,7 +268,23 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
     return spans
 
 
-def configure_metrics(key, *, endpoint='http://127.0.0.1:6006'):
+def tool_columns(rows, configs=()):
+    """Include zero-use trials in Phoenix means, preserving incomplete captures."""
+    from evals.metrics import TOOL_PREFIX
+
+    names = {k for row in rows for k in row.get('metrics', {}) if k.startswith(TOOL_PREFIX)}
+    names.update(c['name'].removeprefix('popot.eval.') for c in configs
+                 if c['name'].startswith('popot.eval.' + TOOL_PREFIX)
+                 and (c.get('description') or '').startswith('Managed Popot metric:'))
+    for row in rows:
+        metrics = row.get('metrics', {})
+        for name in names:
+            metrics.setdefault(name, 0 if metrics.get('shell_commands') is not None else None)
+    return sorted(names)
+
+
+def configure_metrics(key, *, endpoint='http://127.0.0.1:6006', rows=()):
+    from evals.judges import DIMENSIONS
     from evals.metrics import METRICS
     from evals.runtime import API
 
@@ -270,11 +301,25 @@ def configure_metrics(key, *, endpoint='http://127.0.0.1:6006'):
             raise ValueError('Phoenix annotation configuration cursor repeated')
         cursors.add(cursor)
         params['cursor'] = cursor
-    for name, (direction, label, _) in METRICS.items():
-        name = 'popot.eval.' + name
+    metrics = {'popot.eval.' + name: details for name, details in METRICS.items()}
+    for name in tool_columns(rows, configs.values()):
+        metrics['popot.eval.' + name] = ('NONE', 'Calls per trial · ' + name, 'short')
+    metrics.update({
+        'popot.eval.cost_usd': ('MINIMIZE', 'Reported model charges', 'usd'),
+        'popot.eval.success_rate': ('MAXIMIZE', 'Success rate across repetitions', 'percentunit'),
+        'popot.eval.success_stddev': ('NONE', 'Standard deviation of binary outcomes', 'percentunit'),
+        'popot.eval.repetitions': ('NONE', 'Trials for this task', 'short'),
+        'popot.eval.minimum_critical_samples': ('NONE', 'Fewest trials across critical tasks', 'short'),
+        'popot.eval.provisional': ('NONE', 'Insufficient trials or incomplete telemetry', 'percentunit'),
+        'popot.eval.telemetry_coverage': ('MAXIMIZE', 'Verified trials with complete usage', 'percentunit'),
+        'popot.eval.judge_coverage': ('MAXIMIZE', 'Trials with a task grade', 'percentunit')})
+    for metric in (*DIMENSIONS, 'agent_task_completion', 'tool_selection', 'tool_invocation', 'tool_response_handling'):
+        direction = 'MINIMIZE' if metric == 'false_completion' else 'MAXIMIZE'
+        metrics['popot.judge.' + metric] = (direction, metric.replace('_', ' '), 'percentunit')
+    for name, (direction, label, unit) in metrics.items():
         data = {'name': name, 'type': 'CONTINUOUS', 'optimization_direction': direction,
                 'description': 'Managed Popot metric: ' + label, 'lower_bound': 0}
-        if name.endswith(('score', 'success', 'completion')):
+        if unit == 'percentunit':
             data['upper_bound'] = 1
         if name not in configs:
             api.call('/v1/annotation_configs', payload=data)
@@ -314,6 +359,107 @@ def recorded_run(endpoint, key, experiment, example, repetition, trace):
         params['cursor'] = cursor
 
 
+def experiment_summary(report):
+    """Repeat-level reliability is separate from task quality and the transitional rating."""
+    from evals.rating_policy import policy
+    from evals.metrics import numeric
+
+    rules = policy()
+    grouped = defaultdict(list)
+    for row in report['results']:
+        grouped[row['case_id']].append(row)
+    samples = min(len(grouped.get(name, [])) for name in rules['critical_cases'])
+    complete = bool(report.get('finished_at')) and len(report['results']) == report.get('planned_runs')
+    known = sum(row.get('model_pin_verified') is True and row.get('usage_complete') is True
+                and row.get('passed') is not None for row in report['results'])
+    coverage = known / len(report['results'])
+    provisional = not complete or coverage < 1 or samples < rules['minimum_samples']
+    summary = {}
+    for case, rows in grouped.items():
+        values = [int(r['passed']) for r in rows if type(r.get('passed')) is bool]
+        summary[case] = {'repetitions': len(rows), 'minimum_critical_samples': samples,
+                         'provisional': int(provisional), 'telemetry_coverage': coverage,
+                         'judge_coverage': mean(int(numeric(r.get('metrics', {}).get('judge_score'))) for r in rows),
+                         'success_rate': mean(values) if len(values) == len(rows) else None,
+                         'success_stddev': pstdev(values) if len(values) == len(rows) > 1 else None}
+    return summary
+
+
+def _publish_grades(client, api, run_id, row, records, config, summary):
+    from evals.judges import provenance
+    from evals.metrics import METRICS, TOOL_PREFIX, numeric
+    from evals.runtime import grade_annotations, write_annotations
+
+    root = records[0]
+    actions = [s['id'] for s in records if s['kind'] in {'AGENT', 'TOOL'}]
+    metadata = {'judge_fingerprint': config.get('judge_fingerprint'),
+                'evidence_span_ids': [root['id']], 'trace_id': root['trace']}
+    if row.get('evaluations'):
+        metadata.update(provenance(config['scoring']['judge']))
+        annotations = grade_annotations(row['evaluations'], metadata, root['trace'])
+        write_annotations(api, list(annotations), newly_exported=True)
+
+    def log(name, value, explanation, *, source=None, kind='CODE', extra=None, trace=None, label=None):
+        client.experiments.log_evaluation(experiment_run_id=run_id, name=name, annotator_kind=kind,
+            score=float(value) if value is not None else None,
+            label=label or ('unknown' if value is None else str(value).lower() if isinstance(value, bool) else None),
+            explanation=safe_value(explanation), metadata={**metadata, **(extra or {}),
+                'evidence_span_ids': (source or {}).get('evidence_span_ids') or metadata['evidence_span_ids']},
+            trace_id=trace or root['trace'])
+
+    selected = config.get('scoring', {}).get('judge', {})
+    for key, grade in row.get('objective_grades', {}).items():
+        if grade['label'] == 'skip':
+            continue
+        binding = selected['objective']
+        log(binding['name'] + '.' + key, grade['score'], grade['explanation'] or row['objective_explanation'],
+            label=grade['label'], source={'evidence_span_ids': [root['id'], *actions]},
+            extra={'dataset_evaluator_id': binding['binding_id'], 'evaluator_id': binding['id']})
+    for name, value in {'success': row['passed'], 'functional_success': row['functional_passed'],
+                        'false_completion': row['false_completion'], **row['checks']}.items():
+        log(name, value, row.get('objective_explanation') or f"{name}: {row['checks']}",
+            source={'evidence_span_ids': [root['id'], *actions]})
+    for name, value in {'latency_seconds': row['elapsed_seconds'], 'total_tokens': row.get('tokens'),
+                        'tokens_known': row.get('tokens_known')}.items():
+        if value is not None:
+            log(name, value, f'{name} = {value} for the recorded trial')
+    sources = {'judge_score': row.get('judge', {}), 'self_score': row.get('self_assessment', {})}
+    judge_trace = next((s['trace'] for s in records if s['attributes'].get('popot.evaluation') == 'judge_score'), None)
+    for name, value in row.get('metrics', {}).items():
+        if name not in METRICS and not name.startswith(TOOL_PREFIX):
+            continue
+        source = sources.get(name, {})
+        explanation = source.get('explanation') or (f'{name} = {value} for the recorded trial'
+                                                   if value is not None else 'Measurement unavailable')
+        log('popot.eval.' + name, value, explanation, source=source,
+            kind='LLM' if name in sources else 'CODE', trace=judge_trace if name == 'judge_score' else None,
+            extra={'optimization_direction': METRICS[name][0] if name in METRICS else 'NONE', 'source': name,
+                   'measurement_status': source.get('status'), 'error_type': source.get('error_type'),
+                   **({'raw_score': source.get('raw_score'), 'constraints': source.get('constraints', [])}
+                      if name == 'judge_score' else {})})
+    for name, value in summary.items():
+        log('popot.eval.' + name, value, f"{row['case_id']} across {summary['repetitions']} trials. "
+            f"{name} = {value if value is not None else 'unknown'}")
+    costs = [c.get('cost_usd') for c in row.get('gateway_calls', [])]
+    priced = row.get('usage_complete') and costs and all(numeric(v) and v >= 0 for v in costs)
+    log('popot.eval.cost_usd', sum(costs) if priced else None,
+        'Sum of reported USD charges' if priced else 'Missing price or incomplete usage')
+    grouped = defaultdict(list)
+    for grade in row.get('evaluations', []):
+        grouped[grade['name']].append(grade)
+    for name, grades in grouped.items():
+        values = [g['score'] for g in grades if numeric(g['score'])]
+        ids = list(dict.fromkeys(i for g in grades for i in g['evidence_span_ids']))
+        workflow = selected.get('evaluator', {})
+        if workflow.get('binding_id') and name in workflow['outputs']:
+            key = workflow['name'] + ('.' + name if len(workflow['outputs']) > 1 else '')
+            g = grades[0]
+            log(key, g['score'], g['explanation'], label=g['label'], source=g, kind='LLM', trace=judge_trace)
+        log('popot.judge.' + name, mean(values) if len(values) == len(grades) else None,
+            ' '.join(g['explanation'] for g in grades)[:4000], kind='LLM',
+            source={'evidence_span_ids': ids}, extra={'graded': len(values), 'observed': len(grades)})
+
+
 def export(directory, *, baseline=False, endpoint='http://127.0.0.1:6006'):
     with exclusive(directory / '.phoenix.lock'):
         return _export(directory, baseline=baseline, endpoint=endpoint)
@@ -329,6 +475,9 @@ def _export(directory, *, baseline, endpoint):
     from phoenix.client import Client
     from httpx import HTTPStatusError
     from evals import save
+    from evals.compare import environment_hash
+    from evals.dataset import experiment_splits
+    from evals.runtime import API as RestAPI
 
     report = json.loads((directory / 'report.json').read_text())
     if not report['results']:
@@ -337,9 +486,14 @@ def _export(directory, *, baseline, endpoint):
     cases = config.get('cases') or json.loads((Path(__file__).parent / 'cases.json').read_text())
     fingerprint = hashlib.sha256((directory / 'config.json').read_bytes()).hexdigest()
     key = os.environ['PHOENIX_ADMIN_SECRET']
+    if json.loads(Path(__file__).with_name('config.json').read_text())['x-tracing']['project'] == EVAL_PROJECT:
+        raise ValueError('AX runtime and evaluation traces require separate Phoenix projects')
+    rest = RestAPI(endpoint, key)
     client = Client(base_url=endpoint, api_key=key)
     if config.get('suite_sha256'):
-        configure_metrics(key, endpoint=endpoint)
+        configure_metrics(key, endpoint=endpoint, rows=report['results'])
+    else:
+        tool_columns(report['results'])
     journal_path = directory / 'phoenix.json'
     if journal_path.exists():
         journal = json.loads(journal_path.read_text())
@@ -348,26 +502,42 @@ def _export(directory, *, baseline, endpoint):
         dataset = client.datasets.get_dataset(dataset=journal['dataset_id'], version_id=journal['dataset_version_id'])
         experiment = client.experiments.get(experiment_id=journal['experiment_id'])
     else:
-        case_hash = config.get('suite_sha256') or hashlib.sha256((Path(__file__).parent / 'cases.json').read_bytes()).hexdigest()
-        dataset_name = 'popot-harness-local-' + case_hash[:12]
-        existing = next((d for d in client.datasets.list() if d['name'] == dataset_name), None)
-        dataset = client.datasets.get_dataset(dataset=existing['id']) if existing else client.datasets.create_dataset(
-            name=dataset_name, inputs=[{'case_id': c['id'], 'role': c['role'], 'task': c['task'],
-                                       'followup': c.get('followup')} for c in cases],
-            outputs=[{'criterion': 'Objective artifact and runtime checks in evals.baseline.evaluate'} for c in cases],
-            metadata=[{'case_id': c['id'], 'cases_sha256': case_hash} for c in cases])
+        source = config.get('phoenix_dataset')
+        if source:
+            dataset = client.datasets.get_dataset(dataset=source['dataset_id'], version_id=source['version_id'])
+            if (dataset.id != source['dataset_id'] or dataset.version_id != source['version_id']
+                    or not {c['example_id'] for c in cases} <= {e['id'] for e in dataset.examples}):
+                raise ValueError('The selected Phoenix dataset revision is unavailable')
+        else:
+            # Pre-dataset captures still need their original import path.
+            case_hash = config.get('suite_sha256') or hashlib.sha256((Path(__file__).parent / 'cases.json').read_bytes()).hexdigest()
+            dataset_name = 'popot-harness-local-' + case_hash[:12]
+            existing = next((d for d in client.datasets.list() if d['name'] == dataset_name), None)
+            dataset = client.datasets.get_dataset(dataset=existing['id']) if existing else client.datasets.create_dataset(
+                name=dataset_name, inputs=[{'case_id': c['id'], 'role': c['role'], 'task': c['task'],
+                                           'followup': c.get('followup')} for c in cases],
+                outputs=[{'criterion': 'Objective artifact and runtime checks in evals.contracts.evaluate'} for c in cases],
+                metadata=[{'case_id': c['id'], 'cases_sha256': case_hash} for c in cases])
         experiment = next((item for item in client.experiments.list(dataset_id=dataset.id)
                            if (item.get('metadata') or {}).get('config_sha256') == fingerprint), None)
         if experiment:
+            project = (EVAL_PROJECT if experiment['metadata'].get('popot_trace_project') == EVAL_PROJECT
+                       else experiment['project_name'])
+            if source and experiment['dataset_version_id'] != source['version_id']:
+                raise ValueError('Recovered experiment belongs to another dataset version')
             dataset = client.datasets.get_dataset(dataset=dataset.id,
                                                    version_id=experiment['dataset_version_id'])
         else:
+            project = EVAL_PROJECT
             experiment = client.experiments.create(dataset_id=dataset.id, dataset_version_id=dataset.version_id,
+                splits=experiment_splits(rest, dataset, cases) if source else None,
                 experiment_name=config.get('experiment_name', directory.name), repetitions=report.get('planned_repetitions', max(r['repetition'] for r in report['results'])),
                 experiment_description=('Judge v2 re-evaluation of saved AX outputs; original execution preserved, no agent replay.'
                                         if config.get('evaluation') else
                                         'Real AX execution with objective checks, fixed independent judge and separate agent self-assessment.'),
-                experiment_metadata={'source_revision': config['source_revision'], 'worker_image': config['worker_image'],
+                experiment_metadata={'popot_trace_project': EVAL_PROJECT,
+                                     'source_revision': config['source_revision'], 'worker_image': config['worker_image'],
+                                     'environment_sha256': environment_hash(config),
                                      'run_id': config.get('run_id'),
                                      'parallel_models': config.get('evals', {}).get('parallel_models', 1),
                                      'model': config['primary_model'], 'harness': config['harness'],
@@ -377,16 +547,22 @@ def _export(directory, *, baseline, endpoint):
                                      'model_parameters': config.get('profiles'),
                                      'workflow': config.get('evals', config.get('baseline', {})).get('workflow'),
                                      'suite_sha256': config.get('suite_sha256'),
+                                     'selected_example_ids': [c['example_id'] for c in cases if 'example_id' in c],
                                      'judge_fingerprint': config.get('judge_fingerprint'),
+                                     'objective_fingerprint': config.get('objective_fingerprint'),
                                      'scoring': config.get('scoring'), 'evaluation': config.get('evaluation'),
                                      'telemetry_version': config.get('telemetry_version', 'legacy'),
                                      'payload_limit_bytes': config.get('payload_limit_bytes')})
         journal = {'config_sha256': fingerprint, 'dataset_id': dataset.id, 'dataset_version_id': dataset.version_id,
-                   'experiment_id': experiment['id'], 'runs': {}}
+                   'experiment_id': experiment['id'], 'project_name': project, 'runs': {}}
         save(journal_path, journal)
-    resource = Resource({'openinference.project.name': experiment['project_name'], 'service.name': 'popot-baseline'})
+    # Keep pre-migration imports in their original project, including resumed partial runs.
+    journal.setdefault('project_name', experiment['project_name'])
+    resource = Resource({'openinference.project.name': journal['project_name'], 'service.name': 'popot-baseline'})
     exporter = OTLPSpanExporter(endpoint=endpoint + '/v1/traces', headers={'Authorization': 'Bearer ' + key})
-    examples = {e['input']['case_id']: e['id'] for e in dataset.examples}
+    summaries = experiment_summary(report)
+    examples = ({c['id']: c['example_id'] for c in cases} if config.get('phoenix_dataset')
+                else {e['input']['case_id']: e['id'] for e in dataset.examples})
     capture_path = directory / 'model-spans.jsonl'
     try:
         for row in report['results']:
@@ -394,14 +570,15 @@ def _export(directory, *, baseline, endpoint):
             checkpoint = journal['runs'].get(row_key)
             if checkpoint and checkpoint.get('evaluations_complete', True):
                 continue
-            with (directory / row['trace_file']).open() as source:
-                events = [json.loads(line) for line in source]
+            trace_file = directory / row['trace_file']
+            events = [json.loads(line) for line in trace_file.read_text().splitlines()] if trace_file.exists() else []
             sessions = {row.get('session_id'), *(e.get('agent_session_id') for e in events)}
             records = build_spans(row, events, experiment['id'], config=config,
                                   model_records=model_records(capture_path, sessions))
             contexts = {s['id']: SpanContext(int(s['trace'], 16), int(s['id'], 16), False, TraceFlags(1)) for s in records}
             spans = [ReadableSpan(name=s['name'], context=contexts[s['id']], parent=contexts.get(s['parent']),
-                      resource=resource, attributes={**s['attributes'], 'openinference.span.kind': s['kind']},
+                      resource=resource, attributes={**s['attributes'], 'openinference.span.kind': s['kind'],
+                                                     'popot.experiment_id': experiment['id']},
                       events=[Event(e['name'], e['attributes'], e['time']) for e in s['events']],
                       start_time=s['start'], end_time=s['end'], status=Status(StatusCode.ERROR if s['error'] else StatusCode.OK),
                       instrumentation_scope=InstrumentationScope('popot.baseline', '1')) for s in records]
@@ -415,6 +592,7 @@ def _export(directory, *, baseline, endpoint):
                     run = client.experiments.log_run(experiment_id=experiment['id'], dataset_example_id=examples[row['case_id']],
                         output=safe_value({'session_id': row['session_id'], 'status': row['outcome'].get('status'),
                                 'checks': row['checks'], 'answer': row['result'].get('answer'),
+                                **{k: row[k] for k in ('facts', 'evidence') if k in row},
                                 'tokens': row.get('tokens'), 'tokens_known': row.get('tokens_known'),
                                 'usage_complete': row.get('usage_complete'), 'gateway_calls': row.get('gateway_calls', []),
                                 'observed': row['observed'], 'runner_error': row['result'].get('runner_error')}),
@@ -430,43 +608,16 @@ def _export(directory, *, baseline, endpoint):
                                             'spans': len(spans), 'trace_spans': dict(Counter(s['trace'] for s in records)),
                                             'evaluations_complete': False}
                 save(journal_path, journal)
-            for name, value in {'success': row['passed'], 'functional_success': row['functional_passed'],
-                                'false_completion': row['false_completion'], **row['checks']}.items():
-                client.experiments.log_evaluation(experiment_run_id=run['id'], name=name, score=float(value),
-                                                 label=str(value).lower(), trace_id=records[0]['trace'])
-            for name, value in {'latency_seconds': row['elapsed_seconds'], 'total_tokens': row.get('tokens'),
-                                'tokens_known': row.get('tokens_known')}.items():
-                if value is not None:
-                    client.experiments.log_evaluation(experiment_run_id=run['id'], name=name, score=float(value), trace_id=records[0]['trace'])
-            from evals.metrics import METRICS
-            sources = {'judge_score': row.get('judge', {}), 'self_score': row.get('self_assessment', {})}
-            for name, value in row.get('metrics', {}).items():
-                if name not in METRICS:
-                    continue
-                source = sources.get(name, {})
-                judge_trace = next((s['trace'] for s in records if s['attributes'].get('popot.evaluation') == 'judge_score'), records[0]['trace'])
-                client.experiments.log_evaluation(experiment_run_id=run['id'], name='popot.eval.' + name,
-                    annotator_kind='LLM' if name in {'judge_score', 'self_score'} else 'CODE',
-                    score=float(value) if value is not None else None,
-                    error='Measurement unavailable' if value is None else None,
-                    explanation=safe_value(source.get('explanation')),
-                    metadata={'optimization_direction': METRICS[name][0], 'source': name,
-                              'judge_fingerprint': config.get('judge_fingerprint'),
-                              'measurement_status': source.get('status'), 'error_type': source.get('error_type'),
-                              **({'raw_score': source.get('raw_score'), 'constraints': source.get('constraints', [])}
-                                 if name == 'judge_score' else {})},
-                    trace_id=judge_trace if name == 'judge_score' else records[0]['trace'])
+            _publish_grades(client, rest, run['id'], row, records, config, summaries[row['case_id']])
             journal['runs'][row_key]['evaluations_complete'] = True
             save(journal_path, journal)
             print('PHOENIX_IMPORTED', row_key, 'spans', len(spans), flush=True)
     finally:
         exporter.shutdown()
-    from evals.names import rename, dataset_label
+    from evals.names import rename
     from evals.phoenix_providers import API
     api = API(endpoint, key)
     journal['display_name'] = rename(api, config, experiment['id'])
-    journal['project_name'] = experiment['project_name']
-    journal['series_display_name'] = dataset_label(api, dataset.id)
     if baseline:
         api.query(
             'mutation($id:ID!){setExperimentBaseline(experimentId:$id,baseline:true){experiment{id}}}',

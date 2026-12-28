@@ -2,12 +2,14 @@
 import argparse
 from collections import Counter
 import json
+import os
+import secrets
 from pathlib import Path
 from statistics import median
 
-from evals import save
-from evals.baseline import delegation_observation, evaluate, summarize
-from evals.metrics import measure, publish_report
+from evals import exclusive, save
+from evals.contracts import delegation_observation, evaluate, summarize
+from evals.metrics import measure
 from popot_agents.artifacts import validate_artifacts
 
 
@@ -37,7 +39,7 @@ def proxy_receipts(directory):
                           'model': attrs.get('llm.model_name') if status < 400 else None,
                           'started_at': span['start_time'], 'status': status,
                           'error': status >= 400, 'tokens': tokens, 'usage': usage, 'source': 'proxy',
-                          'finish_reason': attrs.get('llm.finish_reason')})
+                          'cost_usd': attrs.get('llm.cost.total'), 'finish_reason': attrs.get('llm.finish_reason')})
     return calls
 
 
@@ -62,11 +64,13 @@ def merge_receipts(gateway, proxy):
             existing = matches[0]
             if existing.get('tokens') is None:
                 existing['tokens'] = call.get('tokens')
+            if existing.get('cost_usd') is None:
+                existing['cost_usd'] = call.get('cost_usd')
             existing['usage'] = {**(call.get('usage') or {}), **(existing.get('usage') or {})}
     return merged
 
 
-def enrich(report, calls, directory, config):
+def enrich(report, calls, directory, config, *, judge=None):
     proxy = proxy_receipts(directory)
     versions = {case['id']: case.get('contract_version', 1) for case in config.get('cases', [])}
 
@@ -77,20 +81,31 @@ def enrich(report, calls, directory, config):
             report.setdefault('incomplete', []).append(row)
             continue
         measured.append(row)
-        if row['case_id'] == 'delegation':
+        if judge and 'evaluations' in row:
+            continue
+        if row['case_id'] == 'delegation' and ('checks' not in row or not config.get('cases')):
             result = row['result']
             row['observed'].update(delegation_observation(result.get('saved_chat', {}).get('work', {}),
                                                          row['session_id'], result.get('answer')))
             delivered = False
             for child in row['observed']['child_ids']:
-                saved = json.loads((directory / 'sessions' / (child + '.json')).read_text())
-                meta = saved.get('roleConfig', {}).get('_ax_delegation', {})
-                if meta.get('parent_session_id') != row['session_id']:
-                    continue
-                artifacts = validate_artifacts(meta.get('outcome', {}).get('artifacts', []))
+                if 'child_artifacts' in row['observed']:
+                    artifacts = validate_artifacts(row['observed']['child_artifacts'].get(child, []))
+                else:
+                    # Historical captures kept the evidence in the durable child session.
+                    path = directory / 'sessions' / (child + '.json')
+                    if not path.exists():
+                        delivered = row['observed'].get('child_artifact')
+                        break
+                    saved = json.loads(path.read_text())
+                    meta = saved.get('roleConfig', {}).get('_ax_delegation', {})
+                    if meta.get('parent_session_id') != row['session_id']:
+                        continue
+                    artifacts = validate_artifacts(meta.get('outcome', {}).get('artifacts', []))
                 delivered |= any(a.get('name') == 'handoff.txt' and a.get('content') == 'CHILD_HANDOFF_OK\n' for a in artifacts)
             row['observed']['child_artifact'] = delivered
-        events = [json.loads(x) for x in (directory / row['trace_file']).read_text().splitlines()]
+        trace = directory / row['trace_file']
+        events = [json.loads(x) for x in trace.read_text().splitlines()] if trace.exists() else []
         sessions = {row['session_id'], *(e.get('agent_session_id') for e in events)}
         route_responses = [c for c in proxy if c['session_id'] in sessions]
         own = merge_receipts([c for c in calls if c.get('root_session_id') == row['session_id']],
@@ -119,10 +134,18 @@ def enrich(report, calls, directory, config):
         row['model_pin_verified'] = bool(own) and requests_matched and all(
             c.get('requested_model') == model and c.get('provider') == provider and
             (c.get('model') == short_model or c.get('error')) for c in own)
-        row.update(evaluate(row['case_id'], row['outcome'], events, row['observed'],
-                            contract_version=versions.get(row['case_id'], 1)))
+        if judge:
+            from evals.evaluation import objective
+            case = next(c for c in config['cases'] if c['id'] == row['case_id'])
+            objective(row, case, events, code=judge.config.get('objective'))
+            grade_trial(directory, config, judge, row, case, events)
+        elif 'checks' not in row or not config.get('cases'):
+            row.update(evaluate(row['case_id'], row['outcome'], events, row['observed'],
+                                contract_version=versions.get(row['case_id'], 1)))
         row['metrics'] = measure(row, events, finish_reasons=(c['finish_reason'] for c in route_responses))
         save(directory / (Path(row['trace_file']).stem + '.json'), row)
+        if judge:
+            save(directory / 'report.json', report)
     report['results'] = measured
     report['summary'] = summarize(measured)
     report['summary']['model_pin_verified'] = all(r['model_pin_verified'] for r in measured) if measured else None
@@ -132,8 +155,50 @@ def enrich(report, calls, directory, config):
     return report
 
 
+def grade_trial(directory, config, judge, row, case, events):
+    from evals.evaluation import evaluate_trial
+    from evals.phoenix import build_spans, model_records
+
+    sessions = {row.get('session_id'), *(e.get('agent_session_id') for e in events)}
+    records = build_spans(row, events, config['trace_namespace'], config=config,
+                          model_records=model_records(directory / 'model-spans.jsonl', sessions))
+    evaluate_trial(judge, row, case, records)
+
+
+def prepare(directory, config, api, *, route=None, evaluator=None, objective=None):
+    from evals.judges import configuration, PhoenixJudge
+    from evals.scoring import settings
+    from evals.trace_analysis import digest
+
+    if 'trace_namespace' not in config:
+        frozen = Path(__file__).with_name('judging') / 'selection.json'
+        if (directory / 'selection.json').exists():
+            frozen = directory / 'selection.json'
+        defaults = settings()['judge']
+        dataset_id = config.get('phoenix_dataset', {}).get('dataset_id')
+        selected = (json.loads(frozen.read_text()) if frozen.exists() and not route else
+                    configuration(api, route or defaults['model'], evaluator or defaults['evaluator'],
+                                  dataset_id=dataset_id, objective=objective))
+        if dataset_id and selected['evaluator'].get('dataset_id') != dataset_id:
+            raise ValueError('The frozen evaluators belong to another dataset')
+        if selected.get('objective'):
+            config['objective_fingerprint'] = digest(selected['objective'])
+        config.update(scoring={'judge': selected}, judge_fingerprint=digest(selected),
+                      trace_namespace=secrets.token_hex(16))
+        if 'evaluation' in config:
+            config['evaluation']['evaluator_sha256'] = selected['code_sha256']
+            config['experiment_name'] += '-' + config['judge_fingerprint'][:12]
+        save(directory / 'config.json', config)
+    return PhoenixJudge(api, config['scoring']['judge'])
+
+
 def render(report, config):
-    summary = report['summary']
+    def ratio(rows, key):
+        if any(row[key] is None for row in rows):
+            return 'unknown'
+        return f"{sum(row[key] is True for row in rows)}/{len(rows)}"
+
+    summary = {k: v if v is not None else 'unknown' for k, v in report['summary'].items()}
     memory_enabled = config.get('memory_mode', 'enabled') != 'disabled'
     lines = ['# Baseline воркера AX', '',
              f"Исходная ревизия: `{config['source_revision']}`.",
@@ -157,14 +222,13 @@ def render(report, config):
         tokens = str(sum(r['tokens_known'] for r in rows))
         if not all(r['usage_complete'] for r in rows):
             tokens = '≥' + tokens
-        lines.append(f"| {case_id} | {sum(r['passed'] for r in rows)}/{len(rows)} | "
-                     f"{sum(r['functional_passed'] for r in rows)}/{len(rows)} | "
+        lines.append(f"| {case_id} | {ratio(rows, 'passed')} | {ratio(rows, 'functional_passed')} | "
                      f"{median(r['elapsed_seconds'] for r in rows):.1f} | {tokens} |")
-    lines += ['', '## Непрошедшие проверки', '']
+    lines += ['', '## Проваленные проверки и недостающие данные', '']
     for row in report['results']:
         if row['passed']:
             continue
-        failed = ', '.join(k for k, v in row['checks'].items() if not v)
+        failed = ', '.join(k + (' (unknown)' if v is None else '') for k, v in row['checks'].items() if not v)
         lines.append(f"- `{row['case_id']}/{row['repetition']}`: {failed}; "
                      f"outcome `{row['outcome'].get('status')}`, reason `{row['outcome'].get('reason', '')}`; "
                      f"session `{row['session_id']}`.")
@@ -174,7 +238,7 @@ def render(report, config):
               '- Ожидаемые ошибки чтения включены в число tool_error; их нельзя считать регрессиями по одному счётчику.',
               '- Spans импортированы после выполнения. Их время — наблюдение оценщика; исходные JSONL сохранены.',
               '- Нет измерений переключения моделей, внешнего GitHub, настоящего падения процесса API и публикации PR.',
-              '- Стоимость неизвестна: провайдерские токены не являются подтверждённым денежным счётом.', '']
+              '- Стоимость в Phoenix известна только при наличии цены каждого запроса и полном учёте токенов.', '']
     if report.get('measurement_note'):
         lines += ['## Сбор данных', '', report['measurement_note'], '',
                   'Оригинальные отчёты, конфигурации и версии runner сохранены в `provenance/`. ',
@@ -182,16 +246,28 @@ def render(report, config):
     return '\n'.join(lines)
 
 
+def finalize(directory, gateway):
+    config = json.loads((directory / 'config.json').read_text())
+    report = json.loads((directory / 'report.json').read_text())
+    if not report.get('finished_at'):
+        raise ValueError('Only a finished capture can be evaluated')
+    if config.get('evidence_version') and not report.get('evaluated_at'):
+        from evals.runtime import API
+        judge = prepare(directory, config, API('http://phoenix:6006', os.environ['PHOENIX_ADMIN_SECRET']))
+        with judge.http:
+            enrich(report, json.loads(gateway.read_text()), directory, config, judge=judge)
+        from datetime import datetime, timezone
+        report['evaluated_at'] = datetime.now(timezone.utc).isoformat()
+    elif not config.get('evaluation') and not config.get('evidence_version'):
+        enrich(report, json.loads(gateway.read_text()), directory, config)
+    save(directory / 'report.json', report)
+    (directory / 'summary.md').write_text(render(report, config))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('gateway', type=Path)
     args = parser.parse_args()
-    config = json.loads((args.directory / 'config.json').read_text())
-    report = enrich(json.loads((args.directory / 'report.json').read_text()),
-                    json.loads(args.gateway.read_text()), args.directory, config)
-    save(args.directory / 'report.json', report)
-    (args.directory / 'summary.md').write_text(render(report, config))
-    if config.get('monitoring_enabled'):
-        report['monitoring'] = publish_report(report, config)
-        save(args.directory / 'report.json', report)
+    with exclusive(args.directory / '.phoenix.lock'):
+        finalize(args.directory, args.gateway)

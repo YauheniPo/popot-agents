@@ -6,6 +6,8 @@ import unittest
 def experiment(*, score=1, tokens=100, elapsed=10, model='provider/model', repetitions=1):
     return {'config': {'primary_model': model, 'harness': 'popot-http', 'memory_mode': 'disabled',
                        'suite_sha256': 'suite-v1', 'judge_fingerprint': 'judge-v1',
+                       'roles': {'engineer': {'tools': ['bash']}}, 'source_sha256': {'worker.py': 'original'},
+                       'worker_image': 'worker', 'evals': {'workflow': {'total_seconds': 600}},
                        'profiles': {'engineer': {'model_parameters': {'max_tokens': 1000}}}},
             'report': {'planned_runs': repetitions, 'finished_at': 'done', 'results': [
                 {'case_id': 'case', 'repetition': n + 1, 'model_pin_verified': True,
@@ -15,6 +17,45 @@ def experiment(*, score=1, tokens=100, elapsed=10, model='provider/model', repet
 
 
 class EvalComparisonTests(unittest.TestCase):
+    def test_tool_metrics_link_failures_to_their_own_judgments_across_sessions(self):
+        from evals.metrics import measure
+
+        def action(session, name, key, output, error=False):
+            fields = {'agent_session_id': session, 'call_id': key, 'name': name}
+            return [{'event': 'tool_call', **fields},
+                    *([{'event': 'tool_error', **fields}] if error else []),
+                    {'event': 'tool_result', **fields, 'output': output}]
+
+        events = [*action('a', 'bash', 'x', 'exit_code=1\nfailed'),
+                  *action('b', 'bash', 'x', 'exit_code=0\nexit_code=4'),
+                  *action('b', 'read_file', 'y', '{"isError":true}', error=True),
+                  *action('a', 'bash', 'z', {'exitCode': -9}, error=True),
+                  *action('a', 'read_file', 't', 'exit_code=3\nfile contents')]
+        grades = [{'name': 'tool_response_handling', 'agent': 'a', 'call_id': 'x', 'score': 1},
+                  {'name': 'tool_response_handling', 'agent': 'b', 'call_id': 'x', 'score': 0},
+                  {'name': 'tool_response_handling', 'agent': 'b', 'call_id': 'y', 'score': 0},
+                  {'name': 'tool_selection', 'agent': 'a', 'call_id': 'z', 'score': 1}]
+        result = measure({'elapsed_seconds': 1, 'evaluations': grades}, [events[0], *events])
+        self.assertEqual(result['tool_calls.bash'], 3)
+        self.assertEqual(result['tool_calls.read_file'], 2)
+        self.assertEqual(result['shell_commands'], 3)
+        self.assertEqual(result['failed_commands'], 2)
+        self.assertEqual(result['tool_errors'], 2)
+        self.assertEqual(result['recovered_errors'], 1)
+        self.assertEqual(result['unrecovered_errors'], 1)
+        self.assertEqual(result['ungraded_errors'], 1)
+
+    def test_missing_provenance_cannot_support_a_model_winner(self):
+        from evals.compare import compare
+        for field in ('worker_image', 'roles', 'source_sha256', 'profiles', 'evals', 'judge_fingerprint'):
+            a, b = experiment(), experiment(tokens=80, model='provider/new')
+            for capture in (a, b):
+                capture['config'].pop(field)
+            with self.subTest(field=field):
+                result = compare(a, b)
+                self.assertEqual(result['verdict'], 'configuration_only')
+                self.assertEqual(result['metrics']['total_tokens']['delta'], -20)
+
     def test_new_snapshots_and_legacy_reports_preserve_workflow_comparisons(self):
         from evals.compare import parameters
         workflow = {'total_seconds': 600}
@@ -146,3 +187,13 @@ class EvalComparisonTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_changed_objective_criterion_cannot_be_a_model_win():
+    from evals.compare import compare
+    baseline, candidate = experiment(score=0), experiment(score=1)
+    baseline['config']['objective_fingerprint'] = 'old'
+    candidate['config']['objective_fingerprint'] = 'new'
+    result = compare(baseline, candidate)
+    assert not result['comparable']
+    assert 'different_objective_evaluator' in result['reasons']

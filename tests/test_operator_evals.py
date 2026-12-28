@@ -540,23 +540,21 @@ class OperatorEvalTests(unittest.TestCase):
         self.assertFalse({'read_file', 'write_file', 'run_checks'} & set(operator['tools']))
         prepared = prepare_role_config(operator)
         self.assertIn('operations/runtime-evals', prepared['instructions'])
-        self.assertNotIn('popot_eval_comparison', prepared['instructions'])
+        self.assertNotIn('popot.tool_selection', prepared['instructions'])
         instructions = self.operator_instructions(operator)
         for text in ('run_runtime_evals', 'read_eval_report', 'functional_success',
                      'cases.json', 'VIEWER', '64', 'PHOENIX_API_KEY', 'publish=false',
                      'uncovered period', 'continue independent diagnostics'):
             self.assertIn(text, instructions)
 
-    def test_operator_can_locate_dashboards_and_query_comparable_metric_evidence(self):
+    def test_operator_uses_phoenix_for_experiments_and_tool_evidence(self):
         operator = json.loads((ROOT / 'config/roles/project_operator.json').read_text())
         instructions = self.operator_instructions(operator)
-        for text in ('http://127.0.0.1:3002/d/popot-evals', 'kind=metrics',
-                     'popot_eval_info', 'popot_eval_progress', 'popot_eval_comparison',
-                     'popot_eval_value', 'popot_eval_improvement', 'last_over_time',
-                     'series', 'baseline', 'baseline − experiment', 'experiment − baseline',
-                     'judge_fingerprint', 'self_score', 'display_name', 'Phoenix experiment number'):
+        for text in ('Datasets', 'Experiments', 'Compare', 'environment_sha256', 'judge_fingerprint',
+                     'self_score', 'popot.tool_selection', 'popot.tool_invocation', 'popot.tool_response_handling'):
             with self.subTest(text=text):
                 self.assertIn(text, instructions)
+        self.assertNotIn('popot_eval_', instructions)
 
     def test_operator_guidance_covers_current_comparison_limits(self):
         operator = json.loads((ROOT / 'config/roles/project_operator.json').read_text())
@@ -567,7 +565,7 @@ class OperatorEvalTests(unittest.TestCase):
                      'different matrix runs', 'judge_score', 'other independently measured metrics',
                      'MCP discovery', 'independent judge', 'telemetry_verification',
                      'Phoenix experiments and saved reports', 'separate retention',
-                     'Качество результата', 'Ошибки и повторы'):
+                     'false_completion', 'tool_errors'):
             with self.subTest(text=text):
                 self.assertIn(text, instructions, 'Runbook must cover: ' + text)
 

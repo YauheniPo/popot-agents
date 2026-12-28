@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from evals.baseline import evaluate, summarize
+from evals.contracts import evaluate, summarize
 from tests.test_eval_settings import unified_settings
 
 
@@ -83,7 +83,7 @@ class BaselineTests(unittest.TestCase):
                     main()
                 parameters = {'max_tokens': 2000} if '--parameters' in flags else settings['variants'][0]['parameters']
                 start.assert_called_once_with(output, model, parameters=parameters, tool_mode='configured',
-                                              worker_image=None)
+                                              worker_image=None, dataset_mode=False)
                 frozen = json.loads((output / 'config.json').read_text())
                 self.assertEqual(frozen['evals']['repetitions'], repetitions)
 
@@ -136,6 +136,10 @@ class BaselineTests(unittest.TestCase):
                 'popot_agents.orchestrator.main.create_server',
             ):
                 stack.enter_context(patch(target))
+            _, _, _, sandbox = start_server(Path(tmp), 'ollama-cloud/fixed', dataset_mode=True)
+            for role in sandbox['roles'].values():
+                self.assertEqual(role['env_names'], [])
+                self.assertEqual(role['mcpServers'], {})
             _, _, _, config = start_server(Path(tmp), 'ollama-cloud/fixed')
             memory_client = Mock()
             stack.enter_context(patch('popot_agents.worker.turn_memory.safe_tool_env',
@@ -428,7 +432,7 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(evaluate('session_resume', output, events, {})['passed'])
         delegated = {'status': 'completed', 'artifacts': [artifact('handoff.txt', b'CHILD_HANDOFF_OK\n')]}
         self.assertFalse(evaluate('delegation', delegated, [], {})['passed'])
-        from evals.baseline import delegation_observation
+        from evals.contracts import delegation_observation
         root, sid = 'a' * 16, 'b' * 16
         child = {'role': 'qa_engineer', 'sessionId': sid, 'parentSessionId': root}
         for tasks, count, answer, expected in (([child], 2, sid, True), ([child], 2, '', False),

@@ -1,6 +1,6 @@
 """Capture Phoenix traces and explain recorded workflow evidence without replay.
 
-No agent execution or model judge. Unknown quality, cost and incomplete usage
+A local judge grades historical workflows. Unknown quality, cost and incomplete usage
 stay unknown. Functional checks require runner-owned evidence in the trace.
 """
 import argparse
@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from urllib import error, parse, request
 
 from evals import save
@@ -157,7 +158,7 @@ def _pages(api, path, params, limit=32):
 
 def _session_span_ids(api, path, spans):
     # Phoenix indexes session identifiers. A JSON attribute filter scans the entire project.
-    roots = sorted({s['attributes']['popot.root_session_id'] for s in spans.values()
+    roots = sorted({s['attributes'].get('session.id') or s['attributes']['popot.root_session_id'] for s in spans.values()
                     if s['attributes'].get('popot.root_session_id')})
     for offset in range(0, len(roots), 50):
         params = {'session_identifier': roots[offset:offset + 50], 'include_spans': 'true'}
@@ -165,12 +166,21 @@ def _session_span_ids(api, path, spans):
             yield trace['trace_id'], {row['span_id'] for row in trace['spans']}
 
 
-def fetch_spans(api, project, start, end, *, complete=False):
+def fetch_spans(api, project, start=None, end=None, *, complete=False, selected_runs_only=False, trace_ids=None):
     path = '/v1/projects/' + parse.quote(project, safe='')
+    if trace_ids is not None:
+        return [sanitize_span(s) for offset in range(0, len(trace_ids), 100)
+                for s in _pages(api, path + '/spans', {'trace_id': trace_ids[offset:offset + 100],
+                                                       'sort': 'id', 'order': 'asc'})]
     params = {'start_time': start, 'end_time': end, 'sort': 'id', 'order': 'asc'}
     spans = {s['context']['span_id']: sanitize_span(s) for s in _pages(api, path + '/spans', params)}
     if complete:
+        selected = set(spans)
         _complete_sessions(api, path, spans, start, end)
+        if selected_runs_only:
+            from evals.trace_analysis import workflow_groups
+            return [s for rows in workflow_groups(spans.values()).values()
+                    if any(s['context']['span_id'] in selected for s in rows) for s in rows]
     return list(spans.values())
 
 
@@ -238,7 +248,7 @@ def _runtime_status(span):
 def evaluate_span(span):
     attrs, kind = span.get('attributes', {}), span['span_kind']
     root = attrs.get('popot.root_session_id')
-    scores = {'harness.session_link_ok': int(bool(root) and attrs.get('session.id') == root),
+    scores = {'harness.session_link_ok': int(bool(root) and attrs.get('session.id') in (root, f'runtime:{root}')),
               'harness.agent_identity_present': int(bool(agent_id(span)))}
     status = _runtime_status(span)
     if status in {'OK', 'ERROR'}:
@@ -435,16 +445,29 @@ def build_report(spans, provenance, *, baseline=None):
 
 def annotate(api, spans, report=None):
     annotations = [{'span_id': s['context']['span_id'], 'name': name, 'annotator_kind': 'CODE',
-                    'identifier': VERSION, 'result': {'score': value},
-                    'metadata': {'evaluator_version': VERSION, 'scope': 'runtime observation; not task correctness'}}
+                    'identifier': VERSION, 'result': {'score': value, 'explanation': f'{name} = {value} on the recorded span.'},
+                    'metadata': {'evaluator_version': VERSION, 'evidence_span_ids': [s['context']['span_id']], 'scope': 'runtime observation; not task correctness'}}
                    for s in spans for name, value in evaluate_span(s).items()]
     report = build_report(spans, {}) if report is None else report
     analysis = report['trace_analysis']
     for row in report['workflows']:
+        usage = row['usage']
+        complete = row['structural_complete'] and row['events_complete']
+        costs_known = usage['requests'] and not usage['unpriced_requests'] and not usage['unknown_token_requests']
+        observations = {k: row['metrics'][k] for k in ('latency_seconds', 'llm_requests', 'tool_calls', 'tool_errors')}
+        observations['total_tokens'] = usage['tokens_known'] if usage['requests'] and not usage['unknown_token_requests'] else None
+        observations['cost_usd'] = usage['cost_usd_known'] if costs_known else None
         values = {'quality': row['quality'], 'false_completion': row['false_completion'],
                   'score': row['score'], 'score_lower': row['lower'], 'score_upper': row['upper'],
                   'telemetry_complete': int(row['telemetry_complete'])}
         for span_id in row['root_span_ids']:
+            for name, value in observations.items():
+                result = ({'score': value, 'explanation': f'{name} = {value} across the recorded workflow and its children'}
+                          if complete and value is not None else
+                          {'label': 'unknown', 'explanation': f'Incomplete workflow or missing receipts for {name}'})
+                annotations.append({'span_id': span_id, 'name': 'workflow.' + name, 'annotator_kind': 'CODE',
+                    'identifier': VERSION, 'result': result, 'metadata': {'workflow_id': row['id'],
+                    'evaluator_version': VERSION, 'evidence_span_ids': row['span_ids']}})
             for name, value in values.items():
                 if value is None:
                     continue
@@ -453,12 +476,37 @@ def annotate(api, spans, report=None):
                                   (analysis['reference_sha256'] or 'unanchored')[:12],
                     'result': {'score': float(value), 'explanation': ' '.join(row['explanation'])},
                     'metadata': {'policy': analysis['policy'], 'policy_sha256': analysis['policy_sha256'],
-                                 'workflow_id': row['id'], 'evidence_span_ids': row['evidence_span_ids'],
+                                 'workflow_id': row['id'], 'evidence_span_ids': row['evidence_span_ids'] or [span_id],
                                  'reference_sha256': analysis['reference_sha256'],
                                  'scope': 'Recorded evidence; score range is not a statistical confidence interval'}})
+        if row.get('evaluations'):
+            annotations.extend(grade_annotations(row['evaluations'], report['provenance']['judge'], row['id']))
+    return write_annotations(api, annotations)
+
+
+def grade_annotations(grades, judge, workflow_id):
+    for grade in grades:
+        ids = grade['evidence_span_ids']
+        if ids:
+            yield {'span_id': ids[0], 'name': 'popot.' + grade['name'],
+                   'annotator_kind': grade['kind'], 'identifier': judge['judge_fingerprint'],
+                   'result': {k: grade[k] for k in ('label', 'score', 'explanation') if grade[k] is not None},
+                   'metadata': {**judge, 'workflow_id': workflow_id, 'evidence_span_ids': ids,
+                                **{k: grade[k] for k in ('role', 'agent', 'tool') if grade.get(k)}}}
+
+
+def write_annotations(api, annotations, *, newly_exported=False):
     for offset in range(0, len(annotations), 200):
         batch = annotations[offset:offset + 200]
-        result = api.call('/v1/span_annotations', params={'sync': 'true'}, payload={'data': batch})
+        # Phoenix accepts OTLP before the corresponding spans are visible to REST.
+        for attempt in range(6):
+            try:
+                result = api.call('/v1/span_annotations', params={'sync': 'true'}, payload={'data': batch})
+                break
+            except RuntimeError as exc:
+                if not newly_exported or str(exc) != 'Phoenix HTTP 404' or attempt == 5:
+                    raise
+                time.sleep(.25 * 2 ** attempt)
         if len(result.get('data', [])) != len(batch):
             raise ValueError('Phoenix did not confirm all annotations')
     return len(annotations)
@@ -491,6 +539,13 @@ def render(report):
                      f'{row["lower"]:.2f}–{row["upper"]:.2f} | {row["recommendation"]} | '
                      f'[Phoenix]({row["phoenix_url"]}) |')
         lines += ['', *['- ' + item for item in row['explanation']], '']
+    if 'judge' in report['provenance']:
+        lines += ['', '## Оценки Phoenix', '', 'Судья `' + report['provenance']['judge']['judge_model'] + '`', '']
+        for row in report['workflows']:
+            lines.append(f"### [Workflow {row['id']}]({row['phoenix_url']})")
+            for grade in row['evaluations']:
+                lines.append(f"- {grade['name']} · {grade['label']} · {grade['explanation']} "
+                             f"({', '.join(grade['evidence_span_ids'])})")
     lines += ['', '## Расход по задачам и ролям', '',
               '| Workflow | Роль | Запросы | Известные токены | Без токенов | Известно, USD | Без цены |',
               '|---|---|---:|---:|---:|---:|---:|']
@@ -516,15 +571,38 @@ def main():
     parser.add_argument('--hours', type=float, default=12)
     parser.add_argument('--end', help='Timezone-aware ISO timestamp; defaults to now')
     parser.add_argument('--input', type=Path, help='Re-score a saved snapshot without fetching spans')
-    parser.add_argument('--annotate', action='store_true', help='Write idempotent CODE scores to Phoenix')
+    parser.add_argument('--annotate', action='store_true', help='Write versioned annotations to Phoenix')
+    judges = parser.add_mutually_exclusive_group()
+    judges.add_argument('--judge', help='Explicit provider/model for this run. Online default is local Ollama')
+    judges.add_argument('--no-judge', action='store_true', help='Only recorded observations')
+    parser.add_argument('--evaluator', default='popot-workflow-v1', help='Phoenix LLM evaluator name')
     parser.add_argument('--baseline', type=Path, help='Saved runtime report.json for matched evidence comparisons')
-    parser.add_argument('--publish-metrics', action='store_true', help='Publish analysis gauges to local Grafana monitoring')
     parser.add_argument('--api-key-env', default='PHOENIX_API_KEY')
     args = parser.parse_args()
     if not math.isfinite(args.hours) or args.hours <= 0:
         parser.error('--hours must be positive and finite')
+    use_judge = not args.no_judge and (not args.input or bool(args.judge))
+    worker = os.getenv('POPOT_PHOENIX_WORKER') == '1'
+    if use_judge and not worker:
+        from evals.worker import launch
+        if args.endpoint not in {'http://127.0.0.1:6006', 'http://localhost:6006'}:
+            parser.error('Use the local Phoenix worker for judged captures')
+        arguments = ['--hours', str(args.hours), '--project', args.project, '--evaluator', args.evaluator]
+        for flag, value in (('--judge', args.judge), ('--end', args.end)):
+            if value:
+                arguments += [flag, value]
+        inputs = {}
+        for flag, source in (('--input', args.input), ('--baseline', args.baseline)):
+            if source:
+                target = '/' + flag[2:] + '.json'
+                inputs[source] = target
+                arguments += [flag, target]
+        if args.annotate:
+            arguments.append('--annotate')
+        launch('evals.runtime', args.output, arguments, inputs=inputs, api_key_env=args.api_key_env)
+        return
     api = None
-    if not args.input or args.annotate:
+    if not args.input or args.annotate or use_judge:
         key = os.environ.get(args.api_key_env)
         if not key:
             parser.error(f'Set {args.api_key_env}; do not put tokens in command arguments')
@@ -540,8 +618,9 @@ def main():
                                   'start_time': start.isoformat(), 'end_time': end.isoformat(),
                                   'captured_at': datetime.now(timezone.utc).isoformat(),
                                   'evaluator_sha256': evaluator_fingerprint()},
-                    'spans': fetch_spans(api, args.project, start.isoformat(), end.isoformat(), complete=True)}
-    args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
+                    'spans': fetch_spans(api, args.project, start.isoformat(), end.isoformat(), complete=True, selected_runs_only=True)}
+    if not (worker and args.output == Path('/eval-run') and not any(args.output.iterdir())):
+        args.output.mkdir(parents=True, mode=0o700, exist_ok=False)
     save(args.output / 'snapshot.json', snapshot)
     (args.output / 'snapshot.json').chmod(0o600)
     provenance = {**snapshot['provenance'],
@@ -549,19 +628,18 @@ def main():
                   'snapshot_sha256': hashlib.sha256((args.output / 'snapshot.json').read_bytes()).hexdigest()}
     baseline = json.loads(args.baseline.read_text()) if args.baseline else None
     report = build_report(snapshot['spans'], provenance, baseline=baseline)
+    if use_judge:
+        from evals.evaluation import evaluate_workflows
+        from evals.judges import PhoenixJudge, configuration
+        judge = PhoenixJudge(api, configuration(api, args.judge, args.evaluator))
+        with judge.http:
+            evaluate_workflows(report, snapshot['spans'], judge)
     save(args.output / 'report.json', report)
     (args.output / 'summary.md').write_text(render(report))
     if args.annotate:
         count = annotate(api, snapshot['spans'], report)
         save(args.output / 'annotations.json', {'evaluator_version': VERSION, 'annotations': count,
                                                'snapshot_sha256': provenance['snapshot_sha256']})
-    if args.publish_metrics:
-        from evals.trace_metrics import publish
-
-        receipt = publish(report)
-        save(args.output / 'monitoring.json', receipt)
-        if not receipt['ok']:
-            raise RuntimeError('Trace metrics publication failed: ' + receipt['error_type'])
     print(json.dumps({'output': str(args.output), 'spans': report['summary']['spans'], 'audit': report['audit']}))
 
 

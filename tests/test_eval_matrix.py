@@ -56,12 +56,11 @@ class EvalMatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'matrix'
             with patch('evals.matrix.subprocess.run', side_effect=launch), \
-                    patch('evals.metrics.publish_comparison', return_value={'ok': False}):
+                    patch('evals.matrix.compare', side_effect=RuntimeError('comparison failed')):
                 with self.assertRaisesRegex(RuntimeError, 'comparison'):
                     run(output, config)
             self.assertEqual(json.loads((output / 'matrix.json').read_text())['status'], 'failed')
-            with patch('evals.matrix.subprocess.run') as launcher, \
-                    patch('evals.metrics.publish_comparison', return_value={'ok': True}):
+            with patch('evals.matrix.subprocess.run') as launcher:
                 result = run(output, config, resume=True)
                 launcher.assert_not_called()
             self.assertEqual(result['status'], 'completed')
@@ -137,15 +136,6 @@ class EvalMatrixTests(unittest.TestCase):
                 self.assertEqual(run(output, config, resume=True)['run_id'], 'saved')
                 launch.assert_not_called()
 
-    def test_dataset_label_uses_native_creation_datetime_in_utc(self):
-        from evals.names import dataset_label
-        api = Mock()
-        api.query.return_value = {'node': {'name': 'popot-harness-local-782a0561684e',
-                                          'createdAt': '2026-11-13T00:39:00+01:00'}}
-        self.assertEqual(dataset_label(api, 'RGF0YXNldDo2'),
-                         'popot-harness-local-782a0561684e · 2026-11-12 23:39:00 UTC')
-        self.assertEqual(api.query.call_args.args[1], {'id': 'RGF0YXNldDo2'})
-
     def test_phoenix_number_is_the_shared_visual_name_and_is_read_back(self):
         from evals.names import rename
         config = {'primary_model': 'ollama-cloud/deepseek-v4.1-flash:1017',
@@ -196,8 +186,7 @@ class EvalMatrixTests(unittest.TestCase):
             for key, value in data.items():
                 save(directory / (key + '.json'), value)
 
-        with tempfile.TemporaryDirectory() as tmp, patch('evals.matrix.subprocess.run', side_effect=launch), \
-                patch('evals.metrics.publish_comparison', return_value={'ok': True}):
+        with tempfile.TemporaryDirectory() as tmp, patch('evals.matrix.subprocess.run', side_effect=launch):
             output = Path(tmp) / 'matrix'
             result = run(output, config, cases=['tool_recovery'])
             self.assertTrue((output / 'b/baseline/comparison.md').exists())
@@ -210,6 +199,7 @@ class EvalMatrixTests(unittest.TestCase):
         self.assertIn('--case', commands[1])
         self.assertEqual(commands[1][commands[1].index('--repetitions') + 1], '3')
         self.assertEqual(result['comparisons']['b']['verdict'], 'better')
+        self.assertNotIn('monitoring', result['comparisons']['b'])
 
     def test_bad_baseline_or_duplicate_names_fail_before_launch(self):
         from evals.matrix import run

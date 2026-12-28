@@ -131,9 +131,10 @@ class ParallelEvalTests(unittest.TestCase):
         lock = threading.Lock()
         active, peak, finished = set(), [], set()
         coordinator = threading.get_ident()
-        comparisons = []
 
         def record(path, value):
+            if path.name == 'comparison.json':
+                self.assertIn('a', finished)
             if path.name == 'matrix.json':
                 self.assertEqual(threading.get_ident(), coordinator)
             save(path, value)
@@ -156,20 +157,14 @@ class ParallelEvalTests(unittest.TestCase):
                 active.remove(name)
                 finished.add(name)
 
-        def compare(*args):
-            self.assertIn('a', finished)
-            comparisons.append(True)
-            return {'ok': True}
-
         with tempfile.TemporaryDirectory() as tmp, \
                 patch('evals.matrix.subprocess.run', side_effect=launch), \
-                patch('evals.matrix.save', side_effect=record), \
-                patch('evals.metrics.publish_comparison', side_effect=compare):
+                patch('evals.matrix.save', side_effect=record):
             result = run(Path(tmp) / 'matrix', configuration())
         self.assertEqual(max(peak), 2)
         self.assertEqual(result['status'], 'completed')
         self.assertEqual(set(result['runs']), {'a', 'b', 'c'})
-        self.assertEqual(len(comparisons), 2)
+        self.assertEqual(set(result['comparisons']), {'b', 'c'})
 
     def test_one_failed_variant_keeps_other_completed_measurements(self):
         def launch(command, **kwargs):
@@ -180,8 +175,7 @@ class ParallelEvalTests(unittest.TestCase):
                 save(Path(kwargs['env']['POPOT_EVAL_OUTPUT']) / 'baseline' / (key + '.json'), value)
 
         with tempfile.TemporaryDirectory() as tmp, \
-                patch('evals.matrix.subprocess.run', side_effect=launch), \
-                patch('evals.metrics.publish_comparison', return_value={'ok': True}):
+                patch('evals.matrix.subprocess.run', side_effect=launch):
             output = Path(tmp) / 'matrix'
             settings = configuration()
             with self.assertRaises(subprocess.CalledProcessError):

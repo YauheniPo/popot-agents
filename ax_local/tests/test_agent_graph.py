@@ -82,3 +82,28 @@ def test_agent_graph_export_errors_other_roots_and_close():
     graph.thread.is_alive.return_value = True
     graph.close()
     graph.thread.join.assert_called_once_with(timeout=3)
+
+
+def test_agent_graph_uses_only_the_local_prometheus_otlp_endpoint():
+    from unittest.mock import MagicMock, patch
+    import pytest
+    from ax_local.api.agent_graph import _post
+    from ax_local.config import AX_CONFIG
+    child = MagicMock()
+    child.stdout.readline.return_value = 'Starting to serve on 127.0.0.1:12345\n'
+    child.poll.return_value = 0
+    client = MagicMock()
+    client.open.return_value.__enter__.return_value.read.return_value = b'{}'
+    with patch.dict(AX_CONFIG, context='kind-test'), \
+            patch('ax_local.api.agent_graph.subprocess.Popen', return_value=child) as process, \
+            patch('ax_local.api.agent_graph.select.select', return_value=([child.stdout], [], [])), \
+            patch('ax_local.api.agent_graph.request.build_opener', return_value=client):
+        _post({'resourceMetrics': []})
+        client.open.return_value.__enter__.return_value.read.return_value = b''
+        _post({'resourceMetrics': []})
+        client.open.return_value.__enter__.return_value.read.return_value = b'{"partialSuccess":{"rejectedDataPoints":1}}'
+        with pytest.raises(RuntimeError, match='Prometheus rejected'):
+            _post({'resourceMetrics': []})
+    url = client.open.call_args.args[0].full_url
+    assert '/services/http:prometheus:9090/proxy/api/v1/otlp/v1/metrics' in url
+    assert '--accept-paths=^' + url.removeprefix('http://127.0.0.1:12345') + '$' in process.call_args.args[0]

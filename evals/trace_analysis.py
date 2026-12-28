@@ -63,7 +63,7 @@ def wilson(successes, trials, level=.95):
             'level': level, 'method': 'Wilson; repeated fixed task, not task-population coverage'}
 
 
-def _groups(spans):
+def workflow_groups(spans):
     traces = defaultdict(list)
     for span in spans:
         traces[trace_id(span)].append(span)
@@ -134,17 +134,24 @@ def _observations(spans):
             'events_complete': complete_events, 'format_errors': repairs if complete_events else None}
 
 
+def command_exit_code(output):
+    if isinstance(output, dict):
+        return next((output[k] for k in ('exit_code', 'exitCode', 'returncode')
+                     if type(output.get(k)) is int), None)
+    if isinstance(output, str):
+        match = re.match(r'^exit_code=(-?\d+)(?:\n|$)', output)
+        if match:
+            return int(match[1])
+    return None
+
+
 def _findings(spans):
     findings = []
     for s in spans:
         if s['span_kind'] != 'TOOL' or attributes(s).get('popot.output.truncated'):
             continue
         output = decoded(attributes(s).get('output.value'))
-        code = next((output[k] for k in ('exit_code', 'exitCode', 'returncode')
-                     if isinstance(output, dict) and type(output.get(k)) is int), None)
-        if code is None and isinstance(output, str):
-            match = re.match(r'^exit_code=(-?\d+)(?:\n|$)', output)
-            code = int(match[1]) if match else None
+        code = command_exit_code(output)
         if code is not None and code != 0:
             findings.append({'kind': 'failed_command', 'span_id': s['context']['span_id'],
                              'exit_code': code, 'explanation': 'Команда завершилась с ошибкой; это может быть ожидаемая проверка или восстановленный сбой.'})
@@ -306,7 +313,7 @@ def _workflow(key, spans, provenance, rules):
         parameters = [next(iter(stable['baseline.parameters_sha256']))]
     complete_payloads = all(_complete_payloads(s, provenance) for s in spans
                             if s['span_kind'] in {'LLM', 'TOOL'} and attributes(s).get('popot.phase') != 'mcp_discovery')
-    row = {'id': digest(key)[:16], 'root_session_id': next((attributes(s).get('popot.root_session_id') for s in spans
+    row = {'id': digest(key)[:16], 'span_ids': [s['context']['span_id'] for s in spans], 'root_session_id': next((attributes(s).get('popot.root_session_id') for s in spans
                  if attributes(s).get('popot.root_session_id')), None),
            'run_id': key[1] if key[0] != 'trace' else None,
            'trace_ids': sorted({trace_id(s) for s in spans}),
@@ -421,7 +428,7 @@ def analyze(spans, provenance, *, rules=None, baseline=None):
                 pending.append(child)
     evaluator = [s for sid, s in unique.items() if sid in excluded and s['span_kind'] == 'LLM']
     rows = [s for s in unique.values() if s['context']['span_id'] not in excluded]
-    workflows = [_workflow(key, group, provenance, rules) for key, group in _groups(rows).items()]
+    workflows = [_workflow(key, group, provenance, rules) for key, group in workflow_groups(rows).items()]
     for row in workflows:
         _score(row, rules)
     comparisons = [_comparison(row, baseline, rules) for row in workflows] if baseline else []
