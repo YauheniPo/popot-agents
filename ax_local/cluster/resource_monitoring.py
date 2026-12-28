@@ -101,7 +101,7 @@ def without_collector_debug(original: str) -> str:
     updated = re.sub(r'(?m)^(?P<key> +exporters:) *(?:\[(?P<inline>[^\]\n]*)\]|'
                      r'(?P<block>(?:\n +- +\S+)+))', remove_duplicate_debug, original)
     debug = '  debug:\n    verbosity: basic\n' if 'exporters: [debug]' in updated else ''
-    return re.sub(r'(?m)^  debug: *\n(?: {4}[^\n]*\n|[ \t]*\n)*', debug, updated)
+    return re.sub(r'(?m)^ {2}debug: *\n(?: {4}[^\n]*\n|[ \t]*\n)*', debug, updated)
 
 
 def with_eval_retention(original):

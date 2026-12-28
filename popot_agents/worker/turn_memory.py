@@ -115,7 +115,16 @@ def _unrelated_check(record, revision):
                or note['provenance'].get('revision') != revision for note in notes)
 
 
-_SOURCE_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:py|js|mjs|ts|tsx|go|sh|md|txt|toml|json|ya?ml|properties)\b')
+_SOURCE_PATH = re.compile(r'(?<![\w./-])[\w.-][\w./-]*\.[A-Za-z0-9]+')
+_SOURCE_EXTENSIONS = frozenset({
+    'py', 'js', 'mjs', 'ts', 'tsx', 'go', 'sh', 'md', 'txt', 'toml',
+    'json', 'yml', 'yaml', 'properties',
+})
+
+
+def _source_paths(text):
+    return {path for path in _SOURCE_PATH.findall(text)
+            if path.rsplit('.', 1)[-1] in _SOURCE_EXTENSIONS}
 
 
 _CODE_NAME = re.compile(r'\b(?:[a-zA-Z_]\w{1,79}(?=\()|[a-zA-Z_]\w{0,39}_\w{1,40}|[A-Z][a-z]+[A-Z]\w{1,60})\b', re.ASCII)
@@ -123,15 +132,15 @@ _CODE_NAME = re.compile(r'\b(?:[a-zA-Z_]\w{1,79}(?=\()|[a-zA-Z_]\w{0,39}_\w{1,40
 
 def _source_evidence(directory, revision, texts, seconds):
     started = time.monotonic()
-    paths = {path for text in texts for path in _SOURCE_PATH.findall(text)}
+    paths = {path for text in texts for path in _source_paths(text)}
     objects = source_blobs(directory, revision, paths, seconds)
-    names = {name for text in texts if _SOURCE_PATH.search(text)
+    names = {name for text in texts if _source_paths(text)
              for name in _CODE_NAME.findall(_SOURCE_PATH.sub(' ', text))}
     return objects, source_symbols(directory, objects, names, seconds - (time.monotonic() - started))
 
 
 def _symbol_hint(previous, text, symbols):
-    paths = set(_SOURCE_PATH.findall(text))
+    paths = _source_paths(text)
     names = set(_CODE_NAME.findall(_SOURCE_PATH.sub(' ', text)))
     hints = []
     for key, (digest, line) in symbols.items():
@@ -253,7 +262,59 @@ def pack_recall(result, *, char_limit=None, revision=None, objects=None, symbols
     return chunks, results, warming_up
 
 
-_PROJECT_PATH = re.compile(r'(?<![\w./-])(?:[\w.-]+/)+[\w.-]+\.\w+')
+def _word_character(char):
+    return char.isalnum() or char == '_'
+
+
+def _path_character(char):
+    return _word_character(char) or char in '.-/'
+
+
+def _valid_project_path(candidate):
+    parts = candidate.split('/')
+    if len(parts) < 2 or not all(parts):
+        return False
+    return bool(parts[-1].rsplit('.', 1)[0])
+
+
+def _path_end(text, start):
+    end = start + 1
+    while end < len(text) and _path_character(text[end]):
+        end += 1
+    return end
+
+
+def _candidate_end(text, start, end):
+    dot = end - 1
+    while dot > start:
+        if text[dot] == '.' and dot + 1 < end and _word_character(text[dot + 1]):
+            candidate_end = dot + 2
+            while candidate_end < end and _word_character(text[candidate_end]):
+                candidate_end += 1
+            return candidate_end
+        dot -= 1
+    return None
+
+
+def _project_paths(text):
+    start = 0
+    while start < len(text):
+        if not _path_character(text[start]):
+            start += 1
+            continue
+        end = _path_end(text, start)
+        candidate_end = _candidate_end(text, start, end)
+        if candidate_end is not None:
+            candidate = text[start:candidate_end]
+            if _valid_project_path(candidate):
+                yield candidate
+        start = end
+
+
+def _canonical_path(path):
+    while path.startswith('./'):
+        path = path[2:]
+    return path
 
 
 class TurnMemory:
@@ -286,6 +347,7 @@ class TurnMemory:
         self.saved_count = 0
         self.recall_context = ''
         self.recalled_paths = {}
+        self.checkout_directory = None
         self.memory_calls = set()
         self.progress = {'read': 'pending', 'write': 'pending', 'chunks': 0, 'notes': []}
         self.session_started = False
@@ -328,7 +390,7 @@ class TurnMemory:
         except (RuntimeError, OSError, ValueError) as exc:
             trace('memory_progress_failed', error_type=type(exc).__name__)
 
-    def record_request(self, request_id, messages, result, failure, elapsed):
+    def record_request(self, request_id, messages, result, failure, elapsed):  # NOSONAR (S3776)
         inspection = self.progress.get('inspection')
         if not inspection or not request_id:
             return
@@ -344,8 +406,8 @@ class TurnMemory:
             for item in messages:
                 content = item.get('content')
                 if isinstance(content, str) and content != self.recall_context:
-                    for path in _PROJECT_PATH.findall(content):
-                        self.recalled_paths.pop(path, None)
+                    for path in _project_paths(content):
+                        self.recalled_paths.pop(_canonical_path(path), None)
         output = message.get('content')
         names = [scrub(str(call['function'].get('name', '')))[:128]
                  for call in (message.get('tool_calls') or [])[:16] if isinstance(call, dict)
@@ -376,7 +438,7 @@ class TurnMemory:
             self.cost_usd += cost
             self.cost_reported = True
 
-    def finish_session(self, success):
+    def finish_session(self, success):  # NOSONAR (S3776)
         if not self.session_started:
             return
         try:
@@ -437,7 +499,7 @@ class TurnMemory:
             return limits
         return min(count, limits[0]), min(chars, limits[1])
 
-    def context(self, seconds: float, *, requirements=None, revision=None, directory=None) -> str:
+    def context(self, seconds: float, *, requirements=None, revision=None, directory=None) -> str:  # NOSONAR (S3776)
         self.directory = directory
         if not self.enabled or seconds < MEMORY["timeouts"]["memory_recall_min_seconds"]:
             return ''
@@ -470,13 +532,19 @@ class TurnMemory:
             selected = (r for r in results if r['decision'] == 'selected')
             for entry, chunk in zip(selected, chunks, strict=True):
                 text = chunk['text'] if isinstance(chunk, dict) else chunk
-                for path in set(_PROJECT_PATH.findall(text)):
+                for path in set(_project_paths(text)):
+                    path = _canonical_path(path)
                     # Ambiguous and flagged references cannot identify a reliable source.
                     self.recalled_paths[path] = None if entry['warnings'] or path in self.recalled_paths else entry
             if chunks:
                 self.recall_context = prefix + json.dumps(chunks, ensure_ascii=False)
                 inspection['context_chars'] = len(self.recall_context)
-            outcome = 'retrieved' if chunks else 'warming_up' if warming_up else 'empty'
+            if chunks:
+                outcome = 'retrieved'
+            elif warming_up:
+                outcome = 'warming_up'
+            else:
+                outcome = 'empty'
             self.tools.append({'name': 'cognee.recall', 'status': 'success',
                                'output_chars': len(json.dumps(result)),
                                'recall_outcome': outcome, 'chunks': len(chunks)})
@@ -509,8 +577,15 @@ class TurnMemory:
             return
         paths = arguments.get('command') if name == 'run_checks' else [arguments.get('path')]
         for path in paths if isinstance(paths, list) else ():
-            if isinstance(path, str) and (entry := self.recalled_paths.get(path.removeprefix('./'))):
+            if isinstance(path, str) and (entry := self.recalled_paths.get(self._action_path(path))):
                 entry.setdefault('action_match', name)
+
+    def _action_path(self, path):
+        path = _canonical_path(path)
+        checkout = _canonical_path(self.checkout_directory or '').rstrip('/')
+        if checkout and path.startswith(checkout + '/'):
+            return path[len(checkout) + 1:]
+        return path
 
     def observe(self, call_id: str, name: str, arguments: dict, output: str) -> None:  # NOSONAR (S3776)
         if not self.enabled:

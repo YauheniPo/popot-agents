@@ -188,7 +188,7 @@ def _finish_checkout(action, arguments):
         shutil.rmtree(staged)
         return
     destination = arguments['destination']
-    if not re.fullmatch(r'pr-[0-9]+\.[a-z0-9-]+\.[a-z0-9_.-]+', destination):
+    if not re.fullmatch(r'pr-\d+\.[a-z0-9-]+\.[a-z0-9_.-]+', destination):
         raise ValueError('invalid checkout destination')
     target = WORKSPACE_ROOT / destination
     if target.exists() or target.is_symlink():

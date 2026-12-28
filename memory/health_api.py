@@ -387,7 +387,7 @@ async def review_due(user, due, reports):
         due = [(ds, job) for ds, job in due if job['state'] == 'waiting' and job['revision'] not in reviewed]
 
 
-async def maintain_memory(user, reports, batches, now):
+async def maintain_memory(user, reports, batches, now):  # NOSONAR (S3776)
     due = []
     for report in reports:
         jobs = report.get('jobs', [])
@@ -643,7 +643,7 @@ def install(app):  # NOSONAR (S3776)
                 if item['id'] in jobs:
                     item['cleanup'] = jobs[item['id']]
                 item['history'] = store.history(str(user.id), report['dataset'], item['id'])
-            report['items'].sort(key=lambda i: jobs.get(i['id'], {}).get('deadline') or float('inf'))
+            report['items'].sort(key=lambda i, jobs=jobs: jobs.get(i['id'], {}).get('deadline') or float('inf'))
         return JSONResponse({'projects': projects, 'checked': int(time.time()), 'scheduled': last_scan},
                             headers={'Cache-Control': 'no-store'})
 

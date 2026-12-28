@@ -164,8 +164,10 @@ def test_dependency_suite_reused_only_for_an_identical_clean_checkout(tmp_path, 
     def repeat(**options):
         return checks.run_checks({**args, 'directory':'copy', **options}, tools.WORKSPACE_ROOT, 10, cached=cached)
     result = repeat()
-    assert result['reused'] and result['sourceSessionId'] == 'a'*16
-    assert 'output_path' not in result and result['executed'] is False
+    assert result['reused']
+    assert result['sourceSessionId'] == 'a'*16
+    assert 'output_path' not in result
+    assert result['executed'] is False
     assert observe_tool_result('run_checks', args, json.dumps(result), 'copy') is None
     assert not repeat(fresh=True).get('reused')
     assert not repeat(command=['pytest','-v']).get('reused')

@@ -501,8 +501,10 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     role = {'_ax_role':'planner', 'tools':['calculate']}
     delegate = Mock(return_value=pending())
     _, checkpoint, bodies = helper.run_sequence([], role=role, run_context=context, delegate=delegate)
-    assert not bodies and checkpoint['outcome']['reason'] == 'child_pending'
-    assert delegate.call_count == 1 and delegate.call_args.args[0]['_pr_assessment']
+    assert not bodies
+    assert checkpoint['outcome']['reason'] == 'child_pending'
+    assert delegate.call_count == 1
+    assert delegate.call_args.args[0]['_pr_assessment']
     receipt = observe_tool_result('pr_readiness', {'repository':'team/repo','number':74,'coverage_scope':'patch','minimum_coverage':100},
                                   json.dumps(check()), 'original')
     sid = 'a' * 16
@@ -511,14 +513,17 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     checkpoint['completed_delegations'] = {sid: {'sessionId':sid, 'role':'qa_engineer', 'stage':'pr_readiness',
         'observations':[receipt], 'outcome':{'status':'completed', 'revision':SHA}}}
     _, state, bodies = helper.run_sequence([], role=role, state=checkpoint, run_context=context, delegate=delegate)
-    assert not bodies and delegate.call_count == 1
-    assert state['outcome']['status'] == 'completed' and state['outcome']['revision'] == SHA
+    assert not bodies
+    assert delegate.call_count == 1
+    assert state['outcome']['status'] == 'completed'
+    assert state['outcome']['revision'] == SHA
     assert state['outcome']['verification_status'] == 'passed'
     assert 'sonar_open_issues=0' in state['outcome']['evidence'][0]
     context['pr_requirements']['readiness_only'] = False
     _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Independent review'])],
         role=role, run_context=context, delegate=delegate)
-    assert bodies and delegate.call_count == 1
+    assert bodies
+    assert delegate.call_count == 1
 
 
 @pytest.mark.parametrize('merged,changes,expected', [
@@ -711,7 +716,8 @@ def test_delegation_reuses_only_current_scoped_success_across_roles(remote, chan
     assert delegate.call_count == int(change != 'same')
     if change == 'same':
         result = next(json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'again')
-        assert result['executed'] is False and result['sessionId'] == sid
+        assert result['executed'] is False
+        assert result['sessionId'] == sid
         assert result['observedAt'] == receipt['observedAt']
 
 
