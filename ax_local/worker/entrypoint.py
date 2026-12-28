@@ -64,8 +64,7 @@ def main() -> None:
         root_mode = os.stat("/").st_mode & 0o7777
         if root_mode & 0o555 != 0o555:
             os.chmod("/", root_mode | 0o555)
-        # AX creates /dev/shm as root:0755. All tools share UID 10001, so
-        # their POSIX semaphores need no access from other unprivileged users.
+        # Keep workspace tools' POSIX semaphores private from temporary scripts.
         # Pin each directory rather than following a replacement or symlink.
         tool_user = os.getenv("POPOT_TOOLS_UID") == "10001"
         for path in ("/workspace", "/dev/shm"):

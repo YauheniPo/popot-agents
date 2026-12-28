@@ -516,7 +516,15 @@ class OperatorEvalTests(unittest.TestCase):
                 asyncio.run(server.call_tool('run_runtime_evals', {'publish': False}))
             self.assertNotIn('sensitive', str(caught.exception))
 
-    def test_only_operator_loads_eval_tools_and_runbook_is_in_effective_prompt(self):
+    def operator_instructions(self, role):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+        helper = AgentReliabilityTests()
+        _, _, bodies = helper.run_sequence([call('read_skill', {'name': 'operations/runtime-evals'}), helper.result()],
+                                          role={**role, 'mcpServers': {}})
+        return '\n'.join(m['content'] for m in bodies[-1]['messages'] if m.get('content'))
+
+    def test_only_operator_loads_eval_tools_and_can_read_the_runbook(self):
         from popot_agents.skills import prepare_role_config
         roles = {p.stem: json.loads(p.read_text()) for p in (ROOT / 'config/roles').glob('*.json')}
         operator = roles['project_operator']
@@ -527,17 +535,21 @@ class OperatorEvalTests(unittest.TestCase):
         self.assertEqual({name for name, role in roles.items() if 'evals' in role.get('mcpServers', {})},
                          {'project_operator'})
         self.assertNotIn('PHOENIX_ADMIN_SECRET', operator['env_names'])
-        self.assertNotIn('bash', operator['tools'])
+        self.assertIn('bash', operator['tools'])
+        self.assertEqual(operator['permissions']['workspace'], 'temporary')
+        self.assertFalse({'read_file', 'write_file', 'run_checks'} & set(operator['tools']))
         prepared = prepare_role_config(operator)
+        self.assertIn('operations/runtime-evals', prepared['instructions'])
+        self.assertNotIn('popot_eval_comparison', prepared['instructions'])
+        instructions = self.operator_instructions(operator)
         for text in ('run_runtime_evals', 'read_eval_report', 'functional_success',
                      'cases.json', 'VIEWER', '64', 'PHOENIX_API_KEY', 'publish=false',
                      'uncovered period', 'continue independent diagnostics'):
-            self.assertIn(text, prepared['instructions'])
+            self.assertIn(text, instructions)
 
     def test_operator_can_locate_dashboards_and_query_comparable_metric_evidence(self):
-        from popot_agents.skills import prepare_role_config
         operator = json.loads((ROOT / 'config/roles/project_operator.json').read_text())
-        instructions = prepare_role_config(operator)['instructions']
+        instructions = self.operator_instructions(operator)
         for text in ('http://127.0.0.1:3002/d/popot-evals', 'kind=metrics',
                      'popot_eval_info', 'popot_eval_progress', 'popot_eval_comparison',
                      'popot_eval_value', 'popot_eval_improvement', 'last_over_time',
@@ -547,9 +559,8 @@ class OperatorEvalTests(unittest.TestCase):
                 self.assertIn(text, instructions)
 
     def test_operator_guidance_covers_current_comparison_limits(self):
-        from popot_agents.skills import prepare_role_config
         operator = json.loads((ROOT / 'config/roles/project_operator.json').read_text())
-        instructions = prepare_role_config(operator)['instructions']
+        instructions = self.operator_instructions(operator)
         for tool in operator['mcpServers']['evals']['tools']:
             self.assertIn('mcp__evals__' + tool, instructions)
         for text in ('compare different dates', 'same cases and repetitions',

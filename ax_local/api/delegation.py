@@ -256,7 +256,6 @@ class Run:
     max_turns: int = 0
     root_id: str = ''
     clarification_context: dict | None = None
-    assessment_roles: tuple[str, ...] = ()
     pool: object = field(default=None, repr=False)
     reservation: str | None = None
     reserved_slots: int = 0
@@ -336,6 +335,7 @@ class Grant:
     token: str = field(repr=False)
     probe_token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     probes: int = 0
+    probe_width: int = 1
     config: dict = field(default_factory=dict, repr=False)
     approved_change: str = ''
     run: Run | None = None
@@ -408,10 +408,6 @@ class DelegationService:
                 yield_run = Run(deadline, persistent=True, calls=metadata.get('delegationCalls', 0),
                                 metadata=metadata, max_turns=max_turns, root_id=session_id,
                                 call_limit=self.policy['max_calls_per_turn'] * max_turns)
-                if grant.role == 'planner' and not grant.config.get('_disable_delegation'):
-                    yield_run.assessment_roles = tuple(
-                        role for role in grant.config.get('allowed_roles', [])
-                        if 'pr_readiness' in self.roles.get(role, {}).get('tools', []))
                 if self._interactive(grant) and not metadata.get('github'):
                     yield_run.clarification_context = {'session_id': session_id, 'role': grant.role}
                 if metadata.get('turns') and metadata.get('run_id') and not metadata.get('discoveryBlock'):
@@ -837,6 +833,14 @@ class DelegationService:
                     and config.get('harness2', {}).get('mode') == 'execution':
                 environment = {'AX_HARNESS2_URL': self.base_url, 'AX_HARNESS2_TOKEN': grant.probe_token,
                                'AX_HARNESS2_ROLE': role}
+                runner = self.runners[self.roles[role]['agent']]
+                pool = getattr(runner, 'worker_pool', None)
+                queue = getattr(runner, 'worker_queue', None)
+                if pool and queue and pool.has_spare_capacity(2):
+                    capacity = queue.status()
+                    if not capacity['queued'] and capacity['active'] + 2 <= capacity['limit']:
+                        grant.probe_width = 2
+                        environment['AX_HARNESS2_WIDTH'] = '2'
             allowed = [target for target in self.roles[role].get("allowed_roles", [])
                        if target not in grant.lineage]
             verification_owner = config.get('_ax_delegation', {}).get('verification_owner')
@@ -1082,16 +1086,20 @@ class DelegationService:
     def _check_probe_limits(self, grant, role):
         if grant.probes >= 4:
             raise A2AError('Harness2 probe limit reached')
-        if any(job.config.get('_ax_harness2_probe') and
-                job.config['_ax_delegation']['state'] in ACTIVE and
-                job.config['_ax_delegation']['parent_session_id'] == grant.session_id
-                for job in self.jobs.values()):
+        active = sum(1 for job in self.jobs.values() if job.config.get('_ax_harness2_probe') and
+                     job.config['_ax_delegation']['state'] in ACTIVE and
+                     job.config['_ax_delegation']['parent_session_id'] == grant.session_id)
+        if active >= grant.probe_width:
             raise A2AError('a Harness2 probe is already active')
-        queue = getattr(self.runners[self.roles[role]['agent']], 'worker_queue', None)
+        runner = self.runners[self.roles[role]['agent']]
+        queue = getattr(runner, 'worker_queue', None)
         if queue:
             capacity = queue.status()
             if capacity['active'] >= capacity['limit'] or capacity['queued']:
                 raise A2AError('No spare worker capacity for a Harness2 probe')
+        pool = getattr(runner, 'worker_pool', None)
+        if pool is not None and not pool.has_spare_capacity():
+            raise A2AError('No spare worker capacity for a Harness2 probe')
 
     def _check_submission_limits(self, grant, role, is_probe):
         if is_probe:
@@ -1128,7 +1136,8 @@ class DelegationService:
         if repository_bundle is not None:
             if (role not in {'code_reviewer', 'qa_engineer'} or is_probe
                     or 'bash' not in grant.config.get('tools', [])
-                    or grant.config.get('permissions', {}).get('shell') is not True):
+                    or grant.config.get('permissions', {}).get('shell') is not True
+                    or grant.config['permissions'].get('workspace') == 'temporary'):
                 raise A2AError('Repository handoff requires a shell-authorized sender and a reviewer/QA recipient')
             try:
                 validate_bundle(repository_bundle)
@@ -1168,6 +1177,8 @@ class DelegationService:
             raise A2AError('Consultation requires an implementation specialist')
         assessment = None
         if extra.get('stage') == 'pr_readiness':
+            if repository_bundle is not None:
+                raise A2AError('Use stage=subtask for repository handoff and independent verification')
             requirements = grant.run.metadata.get('pr_requirements')
             if not requirements or is_probe or 'pr_readiness' not in self.roles[role].get('tools', []):
                 raise A2AError('Select a role with pr_readiness for the requested PR assessment')
@@ -1597,7 +1608,7 @@ class DelegationService:
             prior = job.config['_ax_delegation'].get('outcome') or (
                 job.chat.get_checkpoint().get('outcome', {})
                 if job.chat and hasattr(job.chat, 'get_checkpoint') else {})
-            next_step = 'Arrange review and QA of available artifacts before requesting corrective implementation'
+            next_step = 'Obtain a review or QA assessment of available artifacts before requesting corrective implementation'
             remaining = list(prior.get('remaining_work', []))
             if next_step not in remaining:
                 remaining.append(next_step)

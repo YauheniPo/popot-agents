@@ -82,8 +82,9 @@ def load_memory_config(path: str | Path | None = None) -> dict:
 
 
 def _validate_memory_settings(settings) -> dict:
-    if not isinstance(settings, dict) or set(settings) != MEMORY_FIELDS | {'timeouts', 'recall_mode'}:
+    if not isinstance(settings, dict) or set(settings) - {'recall_groups'} != MEMORY_FIELDS | {'timeouts', 'recall_mode'}:
         raise ValueError('memory config has invalid x-agent fields')
+    _validate_recall_groups(settings.get('recall_groups', []))
     if settings['recall_mode'] not in RECALL_MODES:
         raise ValueError('memory config has invalid recall_mode')
     for key in MEMORY_FIELDS:
@@ -91,6 +92,19 @@ def _validate_memory_settings(settings) -> dict:
     _validate_memory_timeouts(settings['timeouts'])
     _validate_memory_limits(settings)
     return settings
+
+
+def _validate_recall_groups(groups):
+    if not isinstance(groups, list):
+        raise ValueError('recall_groups must be a list of dataset groups')
+    seen = set()
+    for group in groups:
+        if not isinstance(group, list) or len(group) < 2:
+            raise ValueError('recall_groups requires at least two datasets per group')
+        for dataset in group:
+            if not isinstance(dataset, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', dataset) or dataset in seen:
+                raise ValueError('recall_groups requires unique dataset slugs')
+            seen.add(dataset)
 
 
 def _validate_memory_int_field(key, value):
@@ -113,6 +127,12 @@ def _validate_memory_limits(settings):
         raise ValueError('memory config limits exceed the Cognee session API contract')
     if settings['recall_top_k'] > 20:
         raise ValueError('memory config recall_top_k must not exceed 20')
+
+
+def validate_harness2_improver(profile: str | None, model: str) -> None:
+    if profile != 'ollama_cloud' and model != 'ax-free' and not model.endswith(':free'):
+        raise ValueError('Harness2 requires a free model (ax-free or :free) unless '
+                         'HARNESS2_IMPROVER_PROFILE=ollama_cloud is explicitly configured')
 
 
 def validate_model_parameters(parameters: dict, label: str = "model parameters") -> dict:

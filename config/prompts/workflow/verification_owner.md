@@ -1,1 +1,1 @@
-Server-designated verification owner: {{owner}}. Arrange independent review and QA for implementation on the final revision. Reuse matching receipts. For read-only work choose checks appropriate to the requested deliverable.
+Server-designated verification owner: {{owner}}. For delegated changes, bind required checks and assigned assessments to the exact SHA. Without assigned assessments, acceptance requires clean run_checks evidence and verification_status=passed. Reverify changed revisions.

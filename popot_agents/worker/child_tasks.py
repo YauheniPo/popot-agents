@@ -10,10 +10,10 @@ from popot_agents.tools import ToolInputError
 from popot_agents.work_evidence import last_clean_checkout, reusable_checks
 
 from .delegation_policy import (
+    STATUS_ONLY,
     available_roles,
     handoff_task,
     pending_assignment,
-    publication_policy,
     take_work_identity,
     validate_integration_owner,
     verification_allows_role,
@@ -152,8 +152,8 @@ def _assignment(session, call):  # NOSONAR (S3776)
         raise ToolInputError('Only the verification owner can assign integration_owner')
     call.identity = take_work_identity(call.arguments)
     if session.requirements and 'stage' not in call.arguments and not call.arguments.get('session_id'):
-        raise ToolInputError('Select stage=pr_readiness for PR status, CI, issues and coverage, '
-                             'or stage=subtask for implementation and independent review.')
+        raise ToolInputError('Select stage=pr_readiness only for the reported CI and PR status. '
+                             'Use stage=subtask for implementation, QA, coverage measurement and independent review.')
     stage = call.arguments.pop('stage', 'subtask')
     if stage not in ('pr_readiness', 'subtask', 'consultation'):
         raise ToolInputError('Unknown delegation stage')
@@ -162,6 +162,8 @@ def _assignment(session, call):  # NOSONAR (S3776)
             raise ToolInputError('Consultation requires an implementation specialist')
         call.arguments['stage'] = stage
     if stage == 'pr_readiness':
+        if 'repository_path' in call.arguments:
+            raise ToolInputError(STATUS_ONLY)
         if not session.requirements or call.arguments.get('role') not in available_roles(session.extra_tools):
             raise ToolInputError('PR assessment requires a scoped merge request and an available role')
         call.revision = call.arguments.get('revision') or session.current_revision()
@@ -172,7 +174,7 @@ def _assignment(session, call):  # NOSONAR (S3776)
                           session.requirements['minimum_coverage'], session.requirements['issues'])
         if session.requirements.get('require_gitguardian'):
             assessment_key += ('gitguardian',)
-        if not any(call.arguments.get(k) for k in ('session_id', 'replaces_session_id', 'depends_on', 'repository_path')):
+        if not any(call.arguments.get(k) for k in ('session_id', 'replaces_session_id', 'depends_on')):
             pending_child = next((child for key, child in session.child_results.failed.items()
                 if key[1:] == assessment_key and child.get('pending')), None)
     elif call.arguments.get('role') in available_roles(session.extra_tools):
@@ -320,18 +322,18 @@ def _handoff(session, call, assessment_key, continued_child):
         task_text += ('\nRead the current PR head with pr_readiness using these acceptance criteria: '
                       + json.dumps(session.requirements, ensure_ascii=False)
                       + '. For an issues check, use the repository’s configured Sonar project key. '
-                        'Return failed checks and missing measurements for the implementation owner.')
+                        'Return failed checks and missing measurements for the implementation owner. ' + STATUS_ONLY)
         call.arguments['_pr_assessment'] = True
         if assessment_key[3]:
             call.revision = assessment_key[3]
-    scope_assignment = task_text + '\n' + publication_policy(session.role_config)
+    scope_assignment = task_text
     if session.user_updates:
         scope_assignment += '\nAdditional user requirements:\n' + '\n'.join(session.user_updates.values())
     checks = reusable_checks([*session.tool_evidence, *session.child_results.handoff_checks()], call.revision)
     if not assessment_key and (assessment := reusable_assessment(session, call.revision)):
         checks.append(assessment)
     call.arguments = {**call.arguments, 'task': handoff_task(
-        task_text, session.user_context, session.role_config,
+        task_text, session.user_context,
         previous_attempt=session.child_results.failed.get(call.delegation_key), checks=checks)}
     call.arguments['_scope_assignment'] = scope_assignment
     if call.revision is not None:
@@ -347,7 +349,7 @@ def _delegate(session, call):  # NOSONAR (S3776)
                                           'were sent. Reconcile any remaining work after the result.'})
     assignment, session_id = _select_child(session, call, assessment_key)
     if (assessment_key and not session_id and call.delegation_scope == 'subtask'
-            and not {'depends_on', 'replaces_session_id', 'repository_path'} & call.arguments.keys()
+            and not {'depends_on', 'replaces_session_id'} & call.arguments.keys()
             and (prior := reusable_assessment(session, call.revision))
             and (source := prior.get('sourceSessionId')) in session.child_results.completed):
         child = session.child_results.completed[source]
@@ -366,6 +368,8 @@ def _delegate(session, call):  # NOSONAR (S3776)
                        if isinstance(session_id, str) else None)
     if call.completed_child and call.completed_child['role'] != call.arguments['role']:
         call.completed_child = None
+    if call.completed_child and call.completed_child.get('stage') == 'pr_readiness' and not assessment_key:
+        raise ToolInputError(STATUS_ONLY + ' Omit session_id to start independent work.')
     if call.completed_child and call.revision and call.completed_child.get('outcome',{}).get('revision') != call.revision.lower():
         raise ToolInputError('Completed child verified a different revision; start fresh verification without session_id')
     # An explicit continuation owns that child's checkpoint even when

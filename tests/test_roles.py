@@ -54,8 +54,8 @@ class RoleDirectoryTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / 'config/roles/code_reviewer.json'
         reviewer = json.loads(path.read_text())
         self.assertIn('backend_engineer', reviewer['allowed_roles'])
-        prompt = (path.parents[1] / 'prompts/delegation/reviewer.md').read_text()
-        self.assertIn('delegate implementation to backend_engineer', prompt)
+        self.assertIn('Do not create commits', reviewer['instructions'])
+        self.assertNotIn('create_or_update_file', reviewer['mcpServers']['github']['tools'])
 
     def test_every_configured_role_can_delegate_with_team_scoped_permissions(self):
         directory = Path(__file__).resolve().parents[1] / 'config/roles'
@@ -100,6 +100,7 @@ class RoleDirectoryTests(unittest.TestCase):
         for filename, config, error in (
                 ('Bad-role.json', valid, 'invalid role name'),
                 ('reviewer.json', [], 'must define'),
+                ('reviewer.json', {**valid, 'publication_policy': 'pull_request'}, 'must define'),
                 ('reviewer.json', {'reviewer': valid}, 'must define'),
                 ('reviewer.json', {**valid, 'agent': 'missing'}, 'unknown agent'),
                 ('reviewer.json', {**valid, 'tools': ['run_checks']}, 'shell permission'),
@@ -308,14 +309,34 @@ class FeatureTeamConfigTests(unittest.TestCase):
         for name in expected:
             self.assertGreater(len(roles[name]["instructions"]), 80, name)
             self.assertEqual(roles[name]["agent"], "omniroute_cloud", name)
-        self.assertEqual(roles["tech_lead"]["tools"], ["calculate"])
-        self.assertEqual(roles["tech_lead"]["permissions"], {"internet": True})
+        self.assertEqual(set(roles["tech_lead"]["tools"]), {"bash", "web_search", "web_fetch"})
+        self.assertEqual(roles["tech_lead"]["permissions"],
+                         {"internet": True, "workspace": "temporary", "shell": True})
         self.assertEqual(set(roles["tech_lead"]["mcpServers"]), {"cognee", "context7"})
         self.assertIn("backend_engineer", roles["tech_lead"]["allowed_roles"])
-        self.assertIn("calculate", roles["analyst"]["tools"])
+        self.assertIn("bash", roles["analyst"]["tools"])
         self.assertEqual(roles["backend_engineer"]["env_names"],
                          ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GITHUB_PERSONAL_ACCESS_TOKEN", "COGNEE_API_URL", "COGNEE_PASSWORD",
                           "GITGUARDIAN_API_KEY", "SONAR_TOKEN"])
+
+    def test_public_web_access_follows_explicit_role_permissions(self):
+        config = Path(__file__).resolve().parents[1] / 'config'
+        roles = load_roles(config / 'roles', load_agents(config / 'agents.json'))
+        for name, role in roles.items():
+            with self.subTest(role=name):
+                web = {'web_search', 'web_fetch'}
+                if name == 'cron_demo':
+                    self.assertFalse(web & set(role['tools']))
+                else:
+                    self.assertTrue(role['permissions']['internet'])
+                    self.assertLessEqual(web, set(role['tools']))
+                    self.assertNotIn('OLLAMA_API_KEY', role.get('env_names', []))
+        with tempfile.TemporaryDirectory() as root:
+            for tool in web:
+                role = {'agent': 'nous', 'instructions': 'Check public sources.', 'tools': [tool]}
+                Path(root, 'reader.json').write_text(json.dumps(role))
+                with self.assertRaisesRegex(ValueError, 'internet permission'):
+                    load_roles(Path(root), load_agents(config / 'agents.json'))
 
     def test_frontend_and_qa_can_execute_checks_with_readonly_github_access(self):
         config = Path(__file__).resolve().parents[1] / 'config'
@@ -365,6 +386,20 @@ class FeatureTeamConfigTests(unittest.TestCase):
 
 
 class ToolLoopTests(unittest.TestCase):
+    def test_calculate_floor_division_uses_python_rounding_and_precedence(self):
+        for expression, expected in [('0 // 10 + 1', '1'), ('(11 + 10 - 1) // 10', '2'),
+                                     ('-7 // 3', '-3'), ('7 // -3', '-3'), ('7.5 // 2', '3.0'),
+                                     ('7 / 2', '3.5')]:
+            with self.subTest(expression=expression):
+                self.assertEqual(execute_tool('calculate', {'expression': expression}, ['calculate']), expected)
+
+    def test_floor_division_keeps_calculator_guards(self):
+        for expression, error in [('1 // 0', 'invalid arithmetic expression'),
+                                  ('1000000000000 // 0.1', 'result is out of range'),
+                                  ('True // 2', 'unsupported expression')]:
+            with self.subTest(expression=expression), self.assertRaisesRegex(ValueError, error):
+                execute_tool('calculate', {'expression': expression}, ['calculate'])
+
     def test_only_configured_safe_tools_can_run(self):
         self.assertEqual(execute_tool("calculate", {"expression": "2+3*4"}, ["calculate"]), "14")
         with self.assertRaisesRegex(ValueError, "not allowed"):

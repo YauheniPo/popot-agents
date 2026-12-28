@@ -29,7 +29,7 @@ class SecurityRoleTests(unittest.TestCase):
                          set(role['mcpServers']['github']['tools']))
         self.assertFalse({'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL'} & set(role['env_names']))
         self.assertTrue({'COGNEE_PASSWORD', 'SONAR_TOKEN', 'GITGUARDIAN_API_KEY'} <= set(role['env_names']))
-        self.assertFalse(role.get('harness2', {}).get('enabled', False))
+        self.assertTrue(role['harness2']['enabled'])
 
     def test_security_delegation_matches_team_responsibilities(self):
         roles = self.roles()
@@ -47,7 +47,8 @@ class SecurityRoleTests(unittest.TestCase):
         for key in ('name', '_ax_role'):
             prompt = delegation_instructions({key: 'security_engineer'}, tools)
             self.assertNotIn('delegate before performing your own full review', prompt)
-            self.assertIn('Own the security assessment', prompt)
+            self.assertIn('You are security_engineer', prompt)
+            self.assertNotIn('code_reviewer', prompt)
 
     def test_mcp_client_can_select_configured_security_role(self):
         from popot_agents.mcp_server import OrchestratorClient

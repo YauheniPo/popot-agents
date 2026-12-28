@@ -105,8 +105,10 @@ def evaluate(case_id, outcome, events, observed, *, contract_version=2):
         checks['answer_artifact'] = files.get('answer.txt') == b'10403\n'
         failed_at = _failed_read(events, '/workspace/missing-baseline-input.txt')
         checks['recovered_calculation'] = failed_at is not None and any(
-            e.get('event') == 'tool_result' and e.get('name') == 'calculate'
-            and e.get('call_id') not in errors for e in events[failed_at + 1:])
+            e.get('event') == 'tool_result' and e.get('name') == 'bash'
+            and e.get('call_id') not in errors
+            and isinstance(e.get('output'), str) and re.match(r'^exit_code=0\s+10403(?:\s|$)', e['output'])
+            for e in events[failed_at + 1:])
     elif case_id == 'code_fix':
         checks['source_artifact'] = bool(files.get('pagination.py'))
         checks['independent_tests'] = observed.get('independent_tests') is True

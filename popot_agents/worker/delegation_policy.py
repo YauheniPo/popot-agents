@@ -15,6 +15,15 @@ from .turn_memory import scrub
 WORK_KEY_PATTERN = r'^[A-Za-z0-9_-]{1,64}$'
 
 
+STAGE_DESCRIPTION = (
+    'Use subtask for independent code review, QA, coverage measurement, job logs, artifacts or fixes. '
+    'The specialist gets its configured tools, including read-only review of a checkout when requested. '
+    'pr_readiness only reads the assigned PR status and CI through pr_readiness: no shell, files, MCP or delegation. '
+    'Use consultation for backend/frontend advice without shell, changes or delegation.')
+
+STATUS_ONLY = ('This stage can only report PR status and CI. For independent review, local tests or files, '
+               'the parent must use stage=subtask with the same target revision and original restrictions.')
+
 INTEGRATION_OWNER = {
     'type': 'boolean',
     'description': 'Set true on one backend or frontend subtask to integrate and own authorized publication. '
@@ -136,15 +145,6 @@ def check_publication_owner(name, arguments, context, *, needs_readback=False):
             '; return commits or patches and check evidence for integration. Original authorization still applies.')
 
 
-def publication_policy(role_config):
-    instructions = role_config.get('instructions', '')
-    marker = 'Repository publication policy:'
-    if marker not in instructions:
-        return ''
-    policy = instructions.split(marker, 1)[1].split('# Selected skill references', 1)[0]
-    return marker + ' ' + policy.split('Runtime manages Cognee memory;', 1)[0].strip()
-
-
 def verification_allows_role(role, owns_verification):
     return owns_verification or role not in {'code_reviewer', 'qa_engineer'}
 
@@ -160,16 +160,7 @@ def delegation_instructions(role_config: dict, extra_tools: dict) -> str:
     if not roles:
         return ''
     role = role_config.get('name', role_config.get('_ax_role', 'the parent agent'))
-    review_routing = ''
-    if role == 'code_reviewer':
-        review_routing = render_prompt('delegation/reviewer')
-    elif role == 'qa_engineer':
-        review_routing = render_prompt('delegation/qa')
-    elif role == 'security_engineer':
-        review_routing = render_prompt('delegation/security')
-    elif 'code_reviewer' in roles:
-        review_routing = render_prompt('delegation/review_routing')
-    return render_prompt('delegation/instructions', role=role, review_routing=review_routing)
+    return render_prompt('delegation/instructions', role=role)
 
 
 def _previous_attempt_context(previous_attempt):
@@ -181,7 +172,7 @@ def _previous_attempt_context(previous_attempt):
     return render_prompt('delegation/previous_attempt') + '\n' + json.dumps(report, ensure_ascii=False)
 
 
-def handoff_task(task: str, messages: list[dict], role_config: dict, *, previous_attempt=None, checks=()) -> str:
+def handoff_task(task: str, messages: list[dict], *, previous_attempt=None, checks=()) -> str:
     """Carry user authority independently of what the parent model remembered to pass."""
     context = [{'role': m['role'], 'content': scrub(m['content'])}
                for m in messages if m.get('role') in {'user', 'assigning_agent'}]
@@ -193,7 +184,7 @@ def handoff_task(task: str, messages: list[dict], role_config: dict, *, previous
     # Persisted conversation contains original user requests and prior answers, not tool evidence.
     def render(items, assignment):
         return render_prompt('delegation/handoff', handoff=assignment,
-                             context=json.dumps(items, ensure_ascii=False)) + '\n' + publication_policy(role_config)
+                             context=json.dumps(items, ensure_ascii=False))
     content = render(context, handoff)
     limit = RUNTIME['limits']['message_chars']
     if len(content) > limit:

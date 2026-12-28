@@ -717,6 +717,10 @@ def test_planner_can_watch_ci_alongside_disjoint_repairs_and_join_only_the_fixes
                                            run_context={'run_id': 'run', 'pr_requirements': target})
     plan = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_plan')
     assert 'pr_readiness' in plan['parameters']['properties']['steps']['items']['properties']['stage']['enum']
+    direct = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')
+    description = direct['parameters']['properties']['stage']['description']
+    assert plan['parameters']['properties']['steps']['items']['properties']['stage']['description'] == description
+    assert 'subtask' in description and 'independent' in description and 'no shell' in description
     first, parser, writer, join = [c.args[0] for c in delegate.call_args_list]
     assert first['_pr_assessment'] and first['_scope_revision'] == 'a' * 40
     assert 'depends_on' not in parser and 'depends_on' not in writer

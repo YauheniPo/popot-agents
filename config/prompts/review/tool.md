@@ -1,4 +1,1 @@
-Record reviewed paths, accepted/rejected candidates with evidence, and concrete remaining work.
-Paths and decisions accumulate: send only additions, citing new evidence and the earlier decision when superseding it. remaining_work replaces the pending list.
-Include publication and read-back in remaining_work.
-An empty remaining_work records the current assessment. Follow up on new evidence if needed or return the final report.
+Optional review notes for your assigned review. Append new covered files and decisions with evidence. Cite new evidence when superseding a decision. remaining_work replaces the pending list, including outstanding publication and read-back. An empty list leaves tools available. Notes are not verification receipts.

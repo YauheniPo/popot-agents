@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 from ax_local.api.delegation import A2AError, start_a2a_server
 from ax_local.api.ax_runner import AxAgentRunner
+from ax_local.api.worker_pool import WorkerPoolController
 from ax_local.tests import test_delegation as delegation_tests
+from ax_local.tests.test_worker_pool_scaling import Backend
 
 
 class Harness2ExecutionTests(unittest.TestCase):
@@ -51,6 +53,8 @@ class Harness2ExecutionTests(unittest.TestCase):
                          ['get_file_contents', 'pull_request_read'])
         self.assertTrue(probe.config['mcpServers']['github']['url'].endswith('/readonly'))
         self.assertIn('Verify the regression test.', probe.config['instructions'])
+        self.assertIn('"evidence"', probe.config['instructions'])
+        self.assertIn('"answer"', probe.config['instructions'])
         self.assertEqual(self.service.worker_environment(probe.session_id, probe.config), {})
         self.assertEqual(self.roles['backend_engineer']['allowed_roles'], ['qa_engineer', 'tech_lead'])
 
@@ -108,7 +112,45 @@ class Harness2ExecutionTests(unittest.TestCase):
                 self.probe()
         self.assertEqual(self.runner.chats, [])
 
-    def test_only_one_probe_is_active_per_parent_and_other_parents_cannot_read_it(self):
+    def test_probe_respects_physical_capacity_even_when_logical_slots_remain(self):
+        self.runner.worker_queue = SimpleNamespace(status=lambda: {'active': 2, 'limit': 16, 'queued': 0})
+        pool = WorkerPoolController(Backend(), warm_workers=0, max_workers=16, idle_seconds=60,
+                                    poll_seconds=.01, capacity_limit=lambda: 2)
+        self.runner.worker_pool = pool
+        pool.start()
+        self.addCleanup(pool.close)
+        pool.acquire('parent', deadline=time.monotonic() + 2)
+        pool.acquire('other', deadline=time.monotonic() + 2)
+        with self.service.turn(self.actor, 5):
+            with self.assertRaisesRegex(A2AError, 'worker capacity'):
+                self.probe()
+            self.assertEqual(self.runner.chats, [])
+            pool.release('other')
+            task = self.probe(message_id='retry')
+            result = self.wait_task(task['id'], token=self.environment['AX_HARNESS2_TOKEN'],
+                                    role='backend_engineer')
+            self.assertEqual(result['status']['state'], 'TASK_STATE_COMPLETED')
+
+    def test_parallel_trials_need_free_slots_and_stop_at_two(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.runner.callback = lambda *_: release.wait(2)
+        self.runner.worker_queue = SimpleNamespace(status=lambda: {'active': 1, 'limit': 3, 'queued': 0})
+        self.runner.worker_pool = WorkerPoolController(Backend(), warm_workers=0, max_workers=3, idle_seconds=60)
+        self.runner.worker_pool.capacity = 3
+        self.runner.worker_pool.admitted.add('parent')
+        env = self.service.worker_environment(self.actor, self.roles['backend_engineer'])
+        self.assertEqual(env['AX_HARNESS2_WIDTH'], '2')
+        with self.service.turn(self.actor, 5):
+            first = self.probe()
+            second = self.probe(message_id='other', prompt='Test alternative')
+            with self.assertRaisesRegex(A2AError, 'already active'):
+                self.probe(message_id='third')
+            release.set()
+            for item in (first, second):
+                self.wait_task(item['id'], token=self.environment['AX_HARNESS2_TOKEN'], role='backend_engineer')
+
+    def test_without_capacity_information_only_one_trial_runs_and_other_parents_cannot_read_it(self):
         release = threading.Event()
         self.addCleanup(release.set)
         self.runner.callback = lambda chat, task: release.wait(1)

@@ -1107,7 +1107,7 @@ def _readiness_summary(criteria, states):
 
 
 def observe_tool_result(name, arguments, output, call_id):
-    if name in {'delegate_task', 'review_checkpoint', 'read_tool_output', 'read_child_artifact'}:
+    if name in {'delegate_task', 'review_checkpoint', 'read_skill', 'read_tool_output', 'read_child_artifact'}:
         return None
     text = redact_text(output)
     exit_match = re.match(r'exit_code=(-?\d+)\n', text)

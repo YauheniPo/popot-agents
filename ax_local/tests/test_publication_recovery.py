@@ -635,6 +635,7 @@ def test_terminal_resume_after_initial_network_outage(tmp_path, monkeypatch):
         assert card['rows'][0]['status'] == 'completed'
         assert card['resumedFrom'] == meta['run_id']
         assert task in requests[0][-1]['content']
+        assert 'Pending CI is unfinished work' not in json.dumps(requests[0])
         assert cards.dispatch(sid, resume=meta['run_id'])[0] == 409
 
 

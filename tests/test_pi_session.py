@@ -130,44 +130,45 @@ def test_pi_session_run_resume_read_waiting():
         assert session.run() == 'waiting'
 
 
-def _assessment_session():
-    session = pi_session.PiSession.__new__(pi_session.PiSession)
-    session.network_pause = None
-    session.assessment_stage = True
-    session.include_interventions = Mock()
-    session.included_intervention_ids = set()
-    session.delivered_intervention_ids = set()
-    session.requirements = {'repository': 'o/r', 'pullRequest': 103, 'coverage_scope': 'patch',
-                            'minimum_coverage': 100, 'issues': True}
-    session.allowed = ['pr_readiness']
-    session.run_context = {'network_recovery': False, 'target_revision': 'a' * 40}
-    session.deadline = time.monotonic() + 60
-    session.turn_id = 'turn'
-    session.record_receipt = Mock()
-    session.scoped_assessment = Mock(return_value=None)
-    return session
+def test_assessment_is_read_only_and_cannot_complete_without_receipts():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    requirements = {'repository': 'o/r', 'pullRequest': 12, 'coverage_scope': 'patch',
+                    'minimum_coverage': 100, 'issues': True, 'repair': False}
+    context = {'run_id': 'run', 'session_id': 'worker', 'root_session_id': 'root',
+               'stage': 'pr_readiness', 'target_revision': 'a' * 40, 'pr_requirements': requirements}
+    role = {'_ax_role': 'code_reviewer', 'tools': ['pr_readiness', 'write_file', 'bash']}
+    for args in ({'number': 55}, {'minimum_coverage': 0}, {'repository': 'elsewhere/repo'}):
+        with patch.object(pi_session.tools, 'execute_tool') as execute:
+            _, state, bodies = helper.run_sequence([call('pr_readiness', args), helper.result()],
+                                                   run_context=context, role=role, delegate=Mock())
+        execute.assert_not_called()
+        assert {s['function']['name'] for s in bodies[0]['tools']} == {'pr_readiness'}
+        assert state['outcome']['status'] == 'partial'
+        assert state['outcome']['reason'] == 'pr_assessment_unavailable'
+        assert 'stage=subtask' in ' '.join(state['outcome']['remaining_work'])
 
 
-def test_assessment_reports_missing_scope_offline_and_tool_failure():
-    session = _assessment_session()
-    with patch.object(pi_session.tools, 'execute_tool', return_value='output'), \
-         patch.object(pi_session, 'observe_tool_result', return_value=None), \
-         patch.object(pi_session.turn_result, 'save_result', return_value='saved') as save:
-        assert session.run() == 'saved'
-    assert save.call_args.args[2:4] == ('partial', 'pr_assessment_unavailable')
+def test_assessment_tool_errors_return_to_model_or_network_wait():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
 
-    session = _assessment_session()
-    error = tools.ReadinessOffline('down')
-    with patch.object(pi_session.tools, 'execute_tool', side_effect=error), \
-         patch.object(pi_session.turn_result, 'wait_for_network', return_value='waiting') as wait:
-        assert session.run() == 'waiting'
-    wait.assert_called_once_with(session, 1, 'down')
-
-    session = _assessment_session()
-    with patch.object(pi_session.tools, 'execute_tool', side_effect=tools.ToolInputError('bad')), \
-         patch.object(pi_session.turn_result, 'save_result', return_value='saved2') as save:
-        assert session.run() == 'saved2'
-    assert 'bad' in save.call_args.args[1]
+    helper = AgentReliabilityTests()
+    context = {'network_recovery': True, 'run_id': 'run', 'stage': 'pr_readiness',
+               'session_id': 'worker', 'root_session_id': 'owner', 'pr_requirements': {
+                   'repository': 'o/r', 'pullRequest': 12, 'coverage_scope': 'patch',
+                   'minimum_coverage': 100, 'issues': True, 'repair': False}}
+    role = {'tools': ['pr_readiness']}
+    with patch.object(pi_session.tools, 'execute_tool', side_effect=tools.ToolInputError('bad input')):
+        _, state, bodies = helper.run_sequence([call('pr_readiness', {}), helper.result()],
+                                               run_context=context, role=role)
+    assert 'bad input' in str(bodies[1]['messages'])
+    assert state['outcome']['status'] == 'partial'
+    with patch.object(pi_session.tools, 'execute_tool', side_effect=tools.ReadinessOffline('github')):
+        _, state, _ = helper.run_sequence([call('pr_readiness', {})], run_context=context, role=role)
+    assert state['network_pause']['retry_read'] == 'call'
 
 
 def test_pi_session_turn_early_exits_and_forced_final_fallback():
@@ -192,6 +193,7 @@ def test_pi_session_turn_early_exits_and_forced_final_fallback():
     session.ci_watch = None
     session.refresh_publication = Mock(return_value=None)
     session.run_context = None
+    session.checkout_error = None
     session.requirements = None
     session.remaining_or_none = lambda: 100
     session.recall_context = ''
@@ -238,22 +240,19 @@ def test_publication_refresh_handles_unclassified_transport_failure():
     trace.assert_called_with('pr_readback_failed', error='offline')
 
 
-def test_pi_session_assessment_skips_readiness_and_handles_unverified_evidence():
-    session = _assessment_session()
-    session.requirements = None
-    with patch.object(pi_session.turn_result, 'save_result', return_value='saved') as save:
-        assert session.run() == 'saved'
-    assert 'Missing PR authority' in save.call_args.args[1]
-    assert save.call_args.args[2] == 'blocked'
+def test_unverified_assessment_result_is_not_a_verdict():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
 
-    session = _assessment_session()
-    receipt = {'kind': 'pr_readiness'}
-    with patch.object(pi_session.tools, 'execute_tool', return_value='output'), \
-         patch.object(pi_session, 'observe_tool_result', return_value=receipt), \
-         patch.object(pi_session.turn_result, 'save_result', return_value='saved2') as save:
-        assert session.run() == 'saved2'
-    assert 'did not verify the assigned revision' in save.call_args.args[1]
-    session.record_receipt.assert_called_once_with(receipt)
+    helper = AgentReliabilityTests()
+    context = {'stage': 'pr_readiness', 'target_revision': 'a' * 40, 'pr_requirements': {
+        'repository': 'o/r', 'pullRequest': 12, 'coverage_scope': 'patch',
+        'minimum_coverage': 100, 'issues': True, 'repair': False}}
+    with patch.object(pi_session.tools, 'execute_tool', return_value='no evidence'):
+        _, state, _ = helper.run_sequence([call('pr_readiness', {}), helper.result()],
+                                          role={'tools': ['pr_readiness']}, run_context=context)
+    assert state['outcome']['reason'] == 'pr_assessment_unavailable'
+    assert 'verification_status' not in state['outcome']
 
 
 @pytest.mark.parametrize('state, context', [

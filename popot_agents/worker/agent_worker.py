@@ -80,7 +80,8 @@ def main() -> None:
         task = request["task"]
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task is required")
-        role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")))
+        role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")),
+            include_references=os.getenv("HARNESS_SESSION_MODE") != "http")
         if os.getenv("HARNESS_SESSION_MODE") == "http":
             from .pi_session import run_session
             answer = run_session(task, role_config)

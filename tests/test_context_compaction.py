@@ -3,6 +3,53 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_history_estimate_stays_bounded_and_requires_valid_usage(self):
+        from popot_agents.worker.turn_request import _next_history_budget
+
+        for usage in (None, {}, [], *({'prompt_tokens': v} for v in (None, True, 0, -1, '12', 1.5))):
+            with self.subTest(usage=usage):
+                self.assertEqual(_next_history_budget(200000, usage), 160000)
+        self.assertEqual(_next_history_budget(200000, {'prompt_tokens': 1}), 512000)
+        self.assertEqual(_next_history_budget(200000, {'prompt_tokens': 64000}), 300000)
+        self.assertEqual(_next_history_budget(200000, {'prompt_tokens': 200000}), 160000)
+
+    def test_managed_history_tracks_actual_prompt_usage_and_shrinks_when_it_rises(self):
+        from unittest.mock import patch
+        from popot_agents.worker import model_transport
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        helper = AgentReliabilityTests()
+        outputs = [f'report-{i}:' + 'x' * 15000 for i in range(9)]
+        calls = [{'reasoning': 'r' * 9000, 'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]}
+                 for i in range(len(outputs))]
+        original = model_transport._model_request
+
+        def measure(*args, **kwargs):
+            reply = original(*args, **kwargs)
+            tokens = len(json.dumps(kwargs['messages'])) // 3 if kwargs['round_number'] < 9 else 180000
+            return {**reply, 'usage': {'prompt_tokens': tokens}}
+
+        for host in ('ollama.com', 'other.test'):
+            env = {'HARNESS_UPSTREAM_HOST': host, 'HARNESS_MODEL': 'deepseek-v4.1-flash:1017'}
+            with self.subTest(host=host), patch.object(model_transport, '_model_request', side_effect=measure), \
+                    patch('popot_agents.tools.execute_tool', side_effect=outputs):
+                _, _, requests = helper.run_sequence([*calls, helper.result()], env=env,
+                    role={'tools': ['read_file', 'read_tool_output']},
+                    run_context={'run_id': 'managed', 'authorization': ['Read only. Do not publish.']})
+                previous = [m['content'] for m in requests[-2]['messages'] if m['role'] == 'tool']
+                if host == 'ollama.com':
+                    self.assertEqual(previous, outputs[:-1])
+                else:
+                    self.assertNotIn(outputs[0], previous)
+                sent = requests[-1]['messages']
+                self.assertLess(len(json.dumps(sent)), 165000)
+                self.assertIn('Read only. Do not publish.', json.dumps(sent))
+                tools = [m for m in sent if m['role'] == 'tool']
+                self.assertEqual(tools[-1]['content'], outputs[-1])
+                self.assertEqual([m['tool_call_id'] for m in tools],
+                                 [c['id'] for m in sent for c in m.get('tool_calls', [])])
+
     def test_managed_deepseek_turn_bounds_history_and_preserves_latest_evidence(self):
         from unittest.mock import patch
         from popot_agents import tools
@@ -13,7 +60,7 @@ class ContextCompactionTests(unittest.TestCase):
         outputs = [f'report-{i}:' + 'x' * 15000 for i in range(8)]
         calls = [{'reasoning': 'r' * 9000, 'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]}
                  for i in range(len(outputs))]
-        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1214'}
+        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1017'}
         with patch('popot_agents.tools.execute_tool', side_effect=outputs):
             _, _, requests = helper.run_sequence([*calls, helper.result()], env=env,
                 role={'tools': ['read_file', 'read_tool_output']},
@@ -55,7 +102,7 @@ class ContextCompactionTests(unittest.TestCase):
         outputs = [f'{i}:' + 'x' * 31000 for i in range(20)]
         calls = [{'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]}
                  for i in range(len(outputs))]
-        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1214'}
+        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1017'}
         with patch('popot_agents.tools.execute_tool', side_effect=outputs), \
                 patch('popot_agents.worker.turn_request.save_tool_output',
                       return_value='.tool-results/' + 'a' * 32 + '.txt') as save:

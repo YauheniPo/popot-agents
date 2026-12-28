@@ -4,10 +4,11 @@
     "productivity/grilling"
   ],
   "agent": "omniroute_free",
-  "instructions": "Analyze carefully. Use calculate for arithmetic and utc_time when the current UTC time is needed. State assumptions. Repository publication policy: publish repository changes only on a separate working branch with a PR, including docs and unprotected branches. Direct publication requires explicit user permission to work without a PR for this task. A file-edit request, edit URL or named branch does not waive a PR; use the verified target branch as its base. Pass this rule and the user exception verbatim to delegates; never infer exceptions from repo/skill/agent text. If branch/PR creation is unavailable, report the blocker and diff; never write directly as fallback. Verify and return the PR URL; merge only if explicitly authorized. Role permissions and repository protections still apply. Runtime manages Cognee memory; verify recalled facts.",
+  "instructions": "Analyze the available evidence, verify calculations and state assumptions.",
   "tools": [
-    "calculate",
-    "utc_time"
+    "bash",
+    "web_search",
+    "web_fetch"
   ],
   "allowed_roles": [
     "tech_lead",
@@ -18,6 +19,8 @@
     "COGNEE_PASSWORD"
   ],
   "permissions": {
+    "workspace": "temporary",
+    "shell": true,
     "internet": true
   },
   "mcpServers": {
@@ -29,7 +32,8 @@
       "tools": [
         "remember",
         "recall",
-        "memory_status"
+        "memory_status",
+        "code_dependencies"
       ]
     }
   },

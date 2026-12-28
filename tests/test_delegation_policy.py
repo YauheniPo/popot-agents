@@ -315,8 +315,9 @@ class DelegationRoutingTests(unittest.TestCase):
         self.assertIn('Проверь тесты, ничего не публикуй.', task)
         self.assertIn('Check the diff', task)
         self.assertEqual(self.delegate.call_args.args[0]['role'], 'qa_engineer')
-        self.assertTrue(any('delegate_task' in m['content'] for m in requests[0]['messages']
-                            if m['role'] == 'system'))
+        schema = next(tool['function'] for tool in requests[0]['tools']
+                      if tool['function']['name'] == 'delegate_task')
+        self.assertEqual(schema['parameters']['properties']['role']['enum'], self.role['allowed_roles'])
 
     def test_explicit_request_executes_the_named_allowed_agent(self):
         self.delegate.return_value = json.dumps({

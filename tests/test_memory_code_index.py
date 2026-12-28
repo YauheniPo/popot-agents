@@ -1,0 +1,125 @@
+import asyncio
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from memory import index_code
+
+
+def test_snapshot_contains_only_tracked_runtime_sources_from_the_working_tree(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+    for path in ('pyproject.toml', 'popot_agents/tool.py', 'memory/ui/panel.tsx', 'ax_local/tests/test.py',
+                 'scripts/run.mjs', 'memory/.env', 'memory/settings.json', 'other/tool.py'):
+        file = repo / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text('initial')
+    (repo / 'memory/link.py').symlink_to(repo / 'memory/.env')
+    subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+    (repo / 'popot_agents/tool.py').write_text('working_tree')
+    (repo / 'memory/local.py').write_text('untracked')
+    dest = tmp_path / 'snapshot'
+    index_code.materialize(index_code.sources(repo), dest)
+    assert {str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file()} == {
+        'pyproject.toml', 'popot_agents/tool.py', 'memory/ui/panel.tsx', 'scripts/run.mjs'}
+    assert (dest / 'popot_agents/tool.py').read_text() == 'working_tree'
+
+
+def test_refresh_validates_snapshot_and_retries_only_unfinished_work(tmp_path):
+    import json
+    state = tmp_path / 'state'
+    pending = tmp_path / 'pending'
+    repo = tmp_path / 'popot-agents'
+    files = {'pyproject.toml': '[project]', 'popot_agents/core.py': '"""Operate the queue."""'}
+    remember = AsyncMock(return_value=SimpleNamespace(status='completed'))
+
+    def refresh():
+        pending.write_text(json.dumps(files))
+        return asyncio.run(index_code.refresh(remember, pending, state, repo))
+
+    assert refresh()
+    assert not repo.exists()
+    assert json.loads(state.read_text())['purposes']['popot_agents/core.py'] == 'Operate the queue.'
+    assert not refresh()
+    initial = state.read_bytes()
+    for path in ('../outside.py', '/etc/secret.py', 'memory/tests/bad.py', 'memory/.env'):
+        files[path] = 'invalid'
+        with pytest.raises(ValueError):
+            refresh()
+        del files[path]
+    files['popot_agents/core.py'] = 'def incomplete('
+    with pytest.raises(SyntaxError):
+        refresh()
+    remember.assert_awaited_once()
+    files['popot_agents/core.py'] = 'def replacement(): pass'
+    remember.return_value.status = 'errored'
+    with pytest.raises(RuntimeError):
+        refresh()
+    assert not repo.exists() and state.read_bytes() == initial
+    remember.return_value.status = 'completed'
+    assert refresh()
+    assert json.loads(state.read_text())['purposes'] == {}
+
+
+def test_file_dependencies_are_scoped_bounded_and_directional():
+    def node(key, kind, path, label):
+        return dict(id=key, type=kind, label=label, properties={'file_path': path, 'line': 7})
+    graph = dict(nodes=[node('f', 'CodeFileReference', 'a.py', 'a.py'),
+                        node('a', 'CodeSymbol', 'a.py', 'a.start'),
+                        node('b', 'CodeSymbol', 'b.py', 'b.run'),
+                        node('c', 'CodeSymbol', 'c.py', 'c.run'),
+                        node('i', 'ExternalDependency', 'a.py', 'a -> os'),
+                        node('x', 'TextDocument', 'a.py', 'private')],
+                 edges=[dict(source=s, target=t, label='calls') for s, t in [('a', 'b'), ('c', 'a'), ('x', 'a')]])
+    data = index_code.dependencies(graph, 'a.py')
+    assert data == index_code.dependencies(graph, node_id='f')
+    assert data['symbols'] == ['a.start · a.py:7']
+    assert data['imports'] == ['os']
+    assert data['outgoing'] == ['calls b.run · b.py:7']
+    assert data['incoming'] == ['calls from c.run · c.py:7']
+    assert index_code.dependencies(graph, 'start')['path'] == 'a.py'
+    assert index_code.dependencies(graph, 'run')['matches'] == ['b.py', 'c.py']
+    assert index_code.dependencies(graph, 'private')['matches'] == []
+    graph['nodes'].extend(node(str(i), 'CodeSymbol', 'a.py', f'a.fn{i}') for i in range(60))
+    result = index_code.dependencies(graph, 'a.py')
+    assert len(result['symbols']) <= 30 and result['totals']['symbols'] == 61
+
+
+def test_code_import_only_builds_repository_graph(tmp_path):
+    remember = AsyncMock(return_value=SimpleNamespace(status='completed'))
+    asyncio.run(index_code.ingest(remember, tmp_path))
+    remember.assert_awaited_once_with(str(tmp_path), dataset_name='popot-agents', self_improvement=False,
+                                     codegraph_config={'treat_as_repository': True, 'include_documents': False,
+                                                       'index_vectors': False})
+    remember.return_value.status = 'errored'
+    with pytest.raises(RuntimeError, match='errored'):
+        asyncio.run(index_code.ingest(remember, tmp_path))
+
+
+def test_publisher_debounces_changes_and_retries_docker_restarts(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(index_code, 'ROOT', tmp_path)
+    monkeypatch.setattr(index_code.time, 'sleep', lambda delay: None)
+    busy = subprocess.TimeoutExpired('docker', 20)
+    running = SimpleNamespace(stdout='running first')
+    restarted = SimpleNamespace(stdout='running second')
+    down = SimpleNamespace(stdout='exited second')
+    states = [running] * 5 + [busy, down, restarted, restarted, down, down, down]
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=states))
+    monkeypatch.setattr(index_code, 'sources', Mock(side_effect=[
+        {'name': name} for name in ('editing', 'saved', 'saved', 'saved', 'saved', 'saved', 'saved')]))
+    sent = Mock(side_effect=[subprocess.CalledProcessError(1, 'docker'), None, None])
+    monkeypatch.setattr(index_code, 'publish', sent)
+    index_code.watch()
+    assert [call.args[0] for call in sent.call_args_list] == [b'{"name": "saved"}'] * 3
+
+
+def test_query_includes_requested_definition_even_in_large_files():
+    nodes = [dict(id=str(i), type='CodeSymbol', label=f'core.method{i}', properties={'file_path': 'core.py'})
+             for i in range(70)]
+    result = index_code.dependencies(dict(nodes=nodes, edges=[]), 'method69')
+    assert result['symbols'][0] == 'core.method69 · core.py'

@@ -48,6 +48,7 @@ class WorkerDelegationTests(unittest.TestCase):
         for config, roles, probe, visible in (
             ({'tools': ['read_file'], 'permissions': {'shell': False}}, ['qa_engineer'], None, False),
             ({'tools': ['bash'], 'permissions': {'shell': False}}, ['qa_engineer'], None, False),
+            ({'tools': ['bash'], 'permissions': {'shell': True, 'workspace': 'temporary'}}, ['qa_engineer'], None, False),
             ({'tools': [], 'permissions': {'shell': True}}, ['qa_engineer'], None, False),
             ({'tools': ['bash'], 'permissions': {'shell': True}}, ['backend_engineer'], None, False),
             ({'tools': ['bash'], 'permissions': {'shell': True}}, ['qa_engineer'], {}, False),

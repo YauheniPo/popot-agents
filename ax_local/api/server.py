@@ -11,10 +11,9 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from popot_agents.prompts import render_prompt
 from popot_agents.orchestrator.main import AgentProfile, create_server, load_dotenv, load_roles
 from ax_local.config import AX_CONFIG
-from popot_agents.runtime_config import RUNTIME
+from popot_agents.runtime_config import RUNTIME, validate_harness2_improver
 from popot_agents.workflow_config import POLICY as WORKFLOW_POLICY, role_policy
 from . import github_webhook
 from .model_routes import LiveModelRoutes, RouteNotificationServer
@@ -24,6 +23,7 @@ from .cron import CronScheduler
 from .delegation import DelegationService, start_a2a_server
 from .worker_queue import WorkerQueue
 from .worker_pool import KubernetesWorkerPool, WorkerPoolController, memory_worker_limit
+from .web_access import WebAccess
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -58,11 +58,12 @@ def configure_harness2(roles, profiles, runners, routes):
     if profile not in profiles:
         raise ValueError('HARNESS2_IMPROVER_PROFILE must name a profile from config/agents.json; '
                          'use HARNESS2_IMPROVER_MODEL for a model or combo')
-    model = os.getenv('HARNESS2_IMPROVER_MODEL', '').strip() or profile_model(profiles[profile])
+    configured_model = profile_model(profiles[profile])
+    model = os.getenv('HARNESS2_IMPROVER_MODEL', '').strip() or configured_model
+    if profile == 'ollama_cloud' and model != configured_model:
+        raise ValueError('Harness2 with ollama_cloud must use OLLAMA_CLOUD_MODEL')
     selected = resolve_provider(profile, model, profiles, os.environ)
-    if model != 'ax-free' and not model.endswith(':free'):
-        raise ValueError('Harness2 requires a free model (ax-free or a model ending in :free); '
-                         'set HARNESS2_IMPROVER_MODEL to override the profile model')
+    validate_harness2_improver(profile, model)
     token = secrets.token_urlsafe(32)
     routes[token] = selected
     for runner in runners.values():
@@ -157,8 +158,6 @@ def make_server():
         if policy["enabled"] and config.get("allowed_roles"):
             config["timeout_seconds"] = max(config.get("timeout_seconds", 60),
                                             policy["turn_timeout_seconds"])
-            config["instructions"] += (
-                ' ' + render_prompt('delegation/selection'))
     store = _session_store()
     server = create_server(
         runners,
@@ -229,13 +228,28 @@ def _run_server(context, kind_ip, kubeconfig):
             if server.delegation:
                 server.delegation.tracer = tracer
         configure_ax_server_tunnel(context, AX_CONFIG['atespace'])
-        proxy = start_proxy(server.provider_routes, host=kind_ip, tracer=tracer, model_routes=server.model_routes)
+        web = WebAccess(os.environ['OLLAMA_API_KEY']) if os.getenv('OLLAMA_API_KEY') else None
+        proxy = start_proxy(server.provider_routes, host=kind_ip, tracer=tracer, model_routes=server.model_routes,
+                            web=web)
         worker_pool = WorkerPoolController(
             KubernetesWorkerPool(context, AX_CONFIG['worker_namespace'], AX_CONFIG['worker_pool_name'], kubeconfig),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
             idle_seconds=AX_CONFIG['worker_pool_idle_seconds'], capacity_limit=memory_worker_limit)
         for runner in server.worker_managers:
             runner.worker_pool = worker_pool
+            runner.web_token = web.token if web else None
+            if getattr(runner, 'harness2_environment', None) and os.getenv('COGNEE_PASSWORD'):
+                from popot_agents.worker.cognee_memory import CogneeMemory
+                from .harness2_feedback import ReflectionQueue
+
+                root = Path(os.getenv('AX_WORKER_LEASE_DIR') or ROOT / 'ax_local' / '.local')
+                try:
+                    memory = CogneeMemory(os.environ['COGNEE_API_URL'], os.environ['COGNEE_PASSWORD'])
+                    feedback = ReflectionQueue(root / 'harness2' / runner.model_provider, runner, memory)
+                    feedback.start()
+                    runner.harness2_feedback = feedback
+                except (KeyError, ValueError, OSError) as exc:
+                    print(f'Harness2 reflection unavailable: {type(exc).__name__}', flush=True)
         # Let startup cleanup finish before orphan reconciliation claims leases.
         if server.delegation:
             server.delegation.recover_interrupted()
@@ -264,6 +278,9 @@ def _run_server(context, kind_ip, kubeconfig):
 
 def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     """Close started components in reverse startup order; tolerate absent ones."""
+    for runner in getattr(server, 'worker_managers', ()):
+        if feedback := getattr(runner, 'harness2_feedback', None):
+            feedback.close()
     if incidents := getattr(server, 'incidents', None):
         incidents.close()
     if server is not None and (listener := getattr(server, 'github_webhook', None)):

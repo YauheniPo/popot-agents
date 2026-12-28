@@ -142,7 +142,9 @@ class StabilityTests(unittest.TestCase):
     def test_directory_replacement_is_rejected_before_permissions_change(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'path'; path.mkdir(mode=0o755)
-            other = Path(directory) / 'other'; other.mkdir(mode=0o755)
+            other = Path(directory) / 'other'
+            other.mkdir()
+            other.chmod(0o755)
             real_open = os.open
             with patch.object(entrypoint.os, 'open', side_effect=lambda _path, flags: real_open(other, flags)):
                 with self.assertRaises(OSError):

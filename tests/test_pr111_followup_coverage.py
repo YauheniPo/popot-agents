@@ -45,22 +45,16 @@ def test_handoff_appends_reusable_assessment_without_assessment_key():
     call = SimpleNamespace(arguments={'task': 'fix', 'role': 'backend_engineer'},
                            revision=HEAD, delegation_key='key')
     session = SimpleNamespace(
-        role_config={}, user_updates={}, tool_evidence=[], user_context={}, requirements={},
+        role_config={}, user_updates={}, tool_evidence=[], user_context=[], requirements={},
         child_results=SimpleNamespace(failed={}, handoff_checks=lambda: []))
-    captured = {}
     assessment = {'callId': 'assessment'}
 
-    def fake_handoff(task, context, role_config, previous_attempt=None, checks=None):
-        captured['checks'] = checks
-        return 'rendered'
-
     with patch.object(child_tasks, 'needs_checkpoint', return_value=False), \
-         patch.object(child_tasks, 'publication_policy', return_value='policy'), \
          patch.object(child_tasks, 'reusable_checks', return_value=[]), \
-         patch.object(child_tasks, 'reusable_assessment', return_value=assessment), \
-         patch.object(child_tasks, 'handoff_task', side_effect=fake_handoff):
+         patch.object(child_tasks, 'reusable_assessment', return_value=assessment):
         child_tasks._handoff(session, call, None, None)
-    assert captured['checks'] == [assessment]
+    assert json.dumps([assessment]) in call.arguments['task']
+    assert call.arguments['_scope_assignment'] == 'fix'
 
 
 def test_pi_session_dependency_checks_match_run_and_revision():

@@ -21,7 +21,7 @@ from popot_agents.orchestrator.main import AgentConfigurationError, AgentRunErro
 from popot_agents.role_env import selected_role_env
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
 from popot_agents.worker.task_contract import ContractError, model_contract, rate_limit_result
-from popot_agents.tools import expand_local_tools
+from popot_agents.tools import WEB_TOOLS, expand_local_tools
 from popot_agents.workflow_config import worker_turn_seconds
 from popot_agents.progress import is_progress_message, emit_progress, progress_observer, redact_text, format_progress
 from ax_local.config import AX_CONFIG
@@ -86,9 +86,11 @@ class AxAgentRunner:
         self.snapshot_mode = AX_CONFIG['snapshot_mode']
         self.tool_mode = AX_CONFIG['tool_mode'] if tool_mode is None else tool_mode
         self.proxy_token = proxy_token
+        self.web_token: str | None = None
         self.model_parameters = validate_model_parameters(
             {} if model_parameters is None else model_parameters, 'model_parameters')
         self.harness2_environment = {}
+        self.harness2_feedback = None
         self.delegation = None
         self.worker_pool = None
         self.worker_queue = worker_queue if worker_queue is not None else WorkerQueue(
@@ -103,7 +105,7 @@ class AxAgentRunner:
         return getattr(self.worker_pool, 'ownership', None)
 
     def _command_error(self, command, result):
-        secrets = [self.proxy_token, *self.harness2_environment.values()]
+        secrets = [self.proxy_token, self.web_token, *self.harness2_environment.values()]
         if self.delegation:
             for grant in self.delegation.tokens.copy().values():
                 secrets.extend((grant.token, grant.probe_token))
@@ -176,13 +178,19 @@ class AxAgentRunner:
                 role_config.get("timeout_seconds", RUNTIME["timeouts"]["turn_seconds"]))),
         }
         self._apply_worker_options(env, chat_id, role_config)
+        if self.web_token and WEB_TOOLS.intersection(worker_role.get('tools', [])):
+            env['AX_WEB_TOKEN'] = self.web_token
         self._apply_role_env(env, role_config)
         return {"command": ["python", "-u", "-m", "ax_local.worker.entrypoint"], "env": env}
 
     def _worker_role(self, role_config: dict) -> dict:
-        if (self.tool_mode is False and not role_config.get('_ax_harness2_probe')
-                and not role_config.get('_ax_delegation', {}).get('consultation')):
+        restricted = role_config.get('_ax_harness2_probe') or role_config.get('_ax_delegation', {}).get('consultation')
+        if self.tool_mode is False and not restricted:
             role_config = {**role_config, 'tools': expand_local_tools(role_config)}
+        if (restricted or not self.web_token or role_config.get('permissions', {}).get('internet') is not True
+                or role_config.get('_ax_delegation', {}).get('stage') == 'pr_readiness'):
+            if WEB_TOOLS.intersection(role_config.get('tools', [])):
+                role_config = {**role_config, 'tools': [t for t in role_config['tools'] if t not in WEB_TOOLS]}
         # Server bookkeeping can exceed AX's 32 KiB per-env-value limit. The
         # worker receives its task/checkpoint over the control socket instead.
         return {key: value for key, value in role_config.items()
@@ -995,8 +1003,7 @@ class AxChat:
             criteria = model_contract(texts, base_url=self.runner.base_url,
                                       model=self.runner.model, parameters=self.runner.model_parameters,
                                       headers=headers, timeout=timeout, answers=metadata.get('user_answers', []),
-                                      clarification_context=getattr(run, 'clarification_context', None),
-                                      assessment_roles=getattr(run, 'assessment_roles', ()))
+                                      clarification_context=getattr(run, 'clarification_context', None))
         except ContractError as exc:
             self._retain_setup_checkpoint(run)
             if exc.offline and 'X-Popot-Network-Wait' in headers:
@@ -1065,6 +1072,9 @@ class AxChat:
             return {'network_pause': result['network_setup_pause']}
         if not isinstance(result.get("answer"), str):
             raise AgentRunError("AX chat worker returned no answer")
+        if (result.get('harness2_feedback') and result.get('outcome', {}).get('status') == 'completed'
+                and getattr(self.runner, 'harness2_feedback', None)):
+            self._queue_reflection(payload, result['harness2_feedback'])
         self._checkpoint = result.get('checkpoint', {})
         if (run and run.persistent and self._checkpoint.get('network_pause')
                 and result.get('outcome', {}).get('reason') == 'waiting_for_network'):
@@ -1074,6 +1084,23 @@ class AxChat:
             {'role': 'assistant', 'content': result['answer']},
         ]
         return {key: result[key] for key in ('answer', 'outcome', 'interventionIds') if key in result}
+
+    def _queue_reflection(self, payload, candidate):
+        from popot_agents.worker.turn_memory import project_dataset
+
+        try:
+            env = self.launch['env']
+            if not env.get('COGNEE_PASSWORD'):
+                return
+            role = json.loads(env['HARNESS_ROLE_JSON'])
+            if 'run_context' in payload:
+                scope = [{'role': 'user', 'content': text} for text in payload['run_context'].get('authorization', [])]
+            else:
+                scope = [*self._messages, {'role': 'user', 'content': payload['message']}]
+            project = project_dataset(scope, default=role.get('memory_project'))
+            self.runner.harness2_feedback.submit(candidate, role, project)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            emit_progress('harness2_feedback_failed', error_type=type(exc).__name__)
 
     def close(self) -> None:
         with self._close_lock:

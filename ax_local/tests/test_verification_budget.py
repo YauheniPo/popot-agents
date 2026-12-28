@@ -449,7 +449,7 @@ def test_expired_window_keeps_a_repeated_next_step_once(helper):
             'parent_session_id': helper.parent, 'root_session_id': helper.parent,
             'lineage': ['tech_lead', 'backend_engineer'],
             'implementationDeadlineAt': run.metadata['implementationDeadlineAt']}}
-        step = 'Arrange review and QA of available artifacts before requesting corrective implementation'
+        step = 'Obtain a review or QA assessment of available artifacts before requesting corrective implementation'
         prior = {'status': 'partial', 'evidence': ['patch and tests saved'], 'errors': [],
                  'remaining_work': [step]}
         checkpoint = {'outcome': prior, 'messages': [{'role': 'tool', 'content': 'tests passed'}]}

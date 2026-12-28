@@ -65,15 +65,16 @@ class ReviewProgressTests(unittest.TestCase):
             self.assertNotIn('private task', message)
             self.assertEqual(progress.snapshot, valid)
 
-    def test_review_requests_include_evidence_and_rerun_policy(self):
-        _, _, bodies = self.run_sequence([
-            {'tool_calls': [checkpoint(['Compare test_parser failure against base'])]},
-            self.result()], role=self.role)
-        content = '\n'.join(m['content'] for m in bodies[0]['messages'] if isinstance(m.get('content'), str))
-        for rule in ('test IDs and failure causes', 'same failure counts',
-                     'saved output', 'changed source, environment or invocation',
-                     'required check or an unresolved risk'):
-            self.assertIn(rule, content)
+    def test_reviewer_reads_failure_comparison_and_rerun_guidance_on_demand(self):
+        from tests.test_async_delegation import call as request
+        guide = {'name': 'engineering/ax-workflow', 'path': 'verification.md'}
+        _, _, bodies = self.run_sequence([request('read_skill', guide), self.result()],
+            role={**self.role, 'skills': [guide['name']]})
+        initial = json.dumps(bodies[0]['messages'])
+        response = next(m['content'] for m in bodies[1]['messages'] if m.get('tool_call_id') == 'call')
+        for rule in ('test IDs and failure causes', 'saved output', 'changed source, environment or invocation'):
+            self.assertNotIn(rule, initial)
+            self.assertIn(rule, response)
 
     def test_checkpoint_deltas_preserve_coverage_and_decision_history(self):
         from popot_agents.worker.review_progress import ReviewProgress
@@ -90,16 +91,15 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertEqual(output['reported_progress']['remaining_work'], [])
         self.assertEqual(first['covered_files'], ['a.py'])
 
-    def test_next_work_request_focuses_on_latest_remaining_work(self):
+    def test_visible_checkpoint_is_not_repeated_in_system_instructions(self):
         _, _, bodies = self.run_sequence([
             {'tool_calls': [checkpoint(['Inspect only the remaining parser branch'])]},
             {'tool_calls': [call('calculate', {'expression': '2+2'})]}, self.result()], role=self.role)
         for body in bodies[1:]:
-            focus = body['messages'][-1]
-            self.assertEqual(focus['role'], 'system')
-            self.assertIn('Inspect only the remaining parser branch', focus['content'])
-            self.assertIn('new evidence', focus['content'])
-            self.assertIn('Rejected timeout candidate', focus['content'])
+            notes = [m for m in body['messages'] if 'Rejected timeout candidate' in (m.get('content') or '')
+                     and m['role'] != 'assistant']
+            self.assertEqual([m['role'] for m in notes], ['tool'])
+            self.assertIn('Inspect only the remaining parser branch', notes[0]['content'])
 
     def test_reviewer_can_finish_voluntarily_after_empty_checkpoint(self):
         _, state, bodies = self.run_sequence([
@@ -127,10 +127,16 @@ class ReviewProgressTests(unittest.TestCase):
                 self.assertEqual(state['review_progress']['covered_files'], ['app.py', 'tests/test_api.py'])
                 self.assertEqual(state['review_progress']['remaining_work'], ['Verify CI'])
 
-    def test_final_summary_keeps_failure_comparison_rule(self):
-        _, _, bodies = self.run_sequence([
-            {'tool_calls': [checkpoint()]}, self.result()], role=self.role)
-        self.assertIn('test IDs and failure causes', json.dumps(bodies[-1]['messages']))
+    def test_resume_restores_notes_when_tool_output_is_no_longer_visible(self):
+        snapshot = {'covered_files': ['app.py'], 'decisions': ['Check cause on base'],
+                    'remaining_work': ['Verify CI']}
+        state = {'messages': [{'role': 'user', 'content': 'Review code'}],
+                 'review_progress': snapshot, 'outcome': {'status': 'partial'}}
+        _, saved, bodies = self.run_sequence([self.result()], role=self.role, state=state)
+        restored = bodies[0]['messages'][-1]
+        self.assertEqual(restored['role'], 'user')
+        self.assertEqual(json.loads(restored['content']), {'unverified_review_checkpoint': snapshot})
+        self.assertNotIn(restored, saved['messages'])
 
     def test_checkpoint_final_partial_does_not_claim_budget_exhaustion(self):
         answer, state, _ = self.run_sequence([
@@ -147,15 +153,16 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertIn('Rejected timeout candidate', json.dumps(bodies[-1]['messages']))
         self.assertEqual(state['review_progress']['remaining_work'], ['Verify the publication response'])
 
-    def test_six_work_rounds_remind_the_reviewer_without_disabling_tools(self):
+    def test_reviewer_controls_when_to_checkpoint_without_periodic_instructions(self):
         calc = {'tool_calls': [call('calculate', {'expression': '2+2'})]}
         _, state, bodies = self.run_sequence([*[calc] * 13, self.result()], role=self.role)
-        self.assertEqual({schema['function']['name'] for schema in bodies[6]['tools']},
-                         {'calculate', 'review_checkpoint'})
-        self.assertNotIn('tool_choice', bodies[6])
-        self.assertEqual([i for i, body in enumerate(bodies)
-                          if any('Record a progress checkpoint if' in message.get('content', '')
-                                 for message in body['messages'])], [6, 12])
+        for body in bodies:
+            self.assertEqual({schema['function']['name'] for schema in body['tools']},
+                             {'calculate', 'review_checkpoint'})
+            self.assertNotIn('tool_choice', body)
+            for message in body['messages']:
+                if message['role'] == 'system':
+                    self.assertNotIn('checkpoint', message['content'].lower())
         self.assertEqual(state['outcome']['status'], 'completed')
 
     def test_reviewer_can_follow_new_evidence_in_same_or_next_batch(self):
@@ -214,7 +221,9 @@ class ReviewProgressTests(unittest.TestCase):
         _, _, bodies = self.run_sequence([self.result()], role=self.role, state=state)
         instructions = [message['content'] for message in bodies[0]['messages'] if message['role'] == 'system']
         self.assertNotIn(old_instruction, instructions)
-        self.assertTrue(any('The checkpoint is optional' in instruction for instruction in instructions))
+        schema = next(tool['function'] for tool in bodies[0]['tools']
+                      if tool['function']['name'] == 'review_checkpoint')
+        self.assertIn('Optional review notes', schema['description'])
 
     def test_repeated_invalid_optional_checkpoints_preserve_progress_and_allow_work(self):
         calc = {'tool_calls': [call('calculate', {'expression': '2+2'})]}

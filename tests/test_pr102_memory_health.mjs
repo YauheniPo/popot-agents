@@ -187,7 +187,7 @@ test('MemoryHealth renders a clean report without pending reviews', async () => 
       ok: true,
       json: async () => report({
         scheduled: 0,
-        projects: [{ project: 'popot', dataset: 'ds1', counts: { disputed: 0, stale: 0, corrected: 2,
+        projects: [{ project: 'popot', dataset: 'ds1', notes: 6, nodes: 42, counts: { disputed: 0, stale: 0, corrected: 2,
           archived: 1, total: 3 }, review: null, items: [] }],
       }),
     }),
@@ -197,6 +197,8 @@ test('MemoryHealth renders a clean report without pending reviews', async () => 
   await flush();
   view.render();
   assert.match(text(view.tree), /0 awaiting your decision/);
+  assert.match(text(view.tree), /6 AX notes/);
+  assert.match(text(view.tree), /42 indexed nodes/);
   assert.match(text(view.tree), /Pending/);
   view.cleanup();
 });

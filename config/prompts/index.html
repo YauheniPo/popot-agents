@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Как AX собирает запрос к модели</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#132941;--sub:#4c647a;--line:#d5dfe6;--teal:#086956;--blue:#2552ac;--purple:#7240a4}
+body{margin:0;background:#f4f7f9;color:var(--ink);font:16px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{width:min(1100px,93%);margin:auto;padding:28px 0 48px}
+a{color:var(--blue);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{text-decoration-thickness:2px}
+button,input{font:inherit;color:inherit}
+button,summary{cursor:pointer}
+:focus-visible{outline:3px solid #e99731;outline-offset:3px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(28px,4vw,43px);line-height:1.13;letter-spacing:-.04em;margin:19px 0 8px}
+h2{font-size:23px;line-height:1.2;letter-spacing:-.02em}
+header,.row,nav,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.row{justify-content:space-between}
+header,.legend,footer{font-size:14px;color:var(--sub)}
+header strong{letter-spacing:.13em;color:var(--teal)}
+nav{gap:7px;margin:21px 0 12px}
+nav button{font-weight:550;font-size:15px;border:1px solid var(--line);border-radius:24px;padding:8px 17px;background:white}
+nav button[aria-pressed=true]{color:white;background:var(--ink);border-color:var(--ink)}
+nav button:hover,.step:hover{border-color:var(--blue)}
+.panel,details{background:white;border:1px solid var(--line);border-radius:17px}
+.panel{padding:21px}
+#task{font-size:17px;font-weight:600}
+.legend{gap:15px;font-size:13px;margin:6px 0 18px}
+.legend span:before{content:'';display:inline-block;background:var(--tone);height:9px;width:9px;border-radius:50%;margin-right:6px}
+.ax{--tone:var(--blue);--pale:#edf4ff}
+.llm{--tone:var(--teal);--pale:#e6f7f1}
+.extra{--tone:var(--purple);--pale:#f6f0fc}
+#diagram{display:grid;grid-template-columns: minmax(0,1.04fr) minmax(0,1fr);gap:30px}
+#flow{display:flex;flex-direction:column;justify-content:center;gap:17px;scroll-margin-top:12px}
+.back{display:none}
+.step{position:relative;display:grid;grid-template-columns:32px 1fr auto;align-items:center;text-align:left;gap:12px;border:1px solid var(--line);border-radius:11px;background:white;padding:10px 12px;font-size:15px}
+.step[aria-pressed=true]{background:var(--pale);border-color:var(--tone);box-shadow:0 0 0 1px var(--tone)}
+.step:not(:last-child):after{position:absolute;content:'↓';left:22px;bottom:-17px;font:16px/16px sans-serif;color:var(--sub)}
+.n{color:var(--tone);font:bold 14px/32px monospace;text-align:center;background:var(--pale);border-radius:8px}
+.step[aria-pressed=true] .n{color:white;background:var(--tone)}
+.step small{color:var(--sub);display:block;font-size:13px}
+.step b:last-child{font-size:21px;color:var(--tone)}
+aside{border-left:1px solid var(--line);padding-left:28px;min-width:0}
+#phase{font-weight:650;font-size:13px;letter-spacing:.05em;color:var(--tone);margin:3px 0 9px}
+#explain{margin:11px 0 15px}
+#sources{display:grid;gap:9px}
+.file{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;font-size:14px;line-height:1.35;color:var(--sub)}
+.file a,code{font:13px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+#effect{margin-top:16px;font-size:15px;padding:13px 15px;border-left:3px solid var(--tone);background:var(--pale);border-radius:0 8px 8px 0}
+.note{display:flex;gap:12px;align-items:baseline;color:var(--sub);padding:16px 0;font-size:15px}
+.note strong{color:var(--ink);white-space:nowrap}
+#catalog{margin:13px 0}
+#catalog p, .intro{color:var(--sub);margin-top:6px}
+input{max-width:100%;padding:8px 12px;background:white;border:1px solid #aebfcd;border-radius:9px;font-size:15px}
+details{margin:8px 0;border-radius:11px}
+summary{padding:12px 15px;font-weight:600}
+summary small{font-weight:400;margin-left:10px;color:var(--sub);font-size:14px}
+summary em{float:right;font-style:normal;color:var(--sub)}
+.list{display:grid;grid-template-columns:1fr 1fr;gap:16px 24px;padding:16px;border-top:1px solid var(--line)}
+footer{padding-top:14px}
+@media(max-width:750px){
+ main{padding-top:18px}.panel{padding:14px}#diagram,.list{grid-template-columns:1fr}#diagram{gap:16px}
+ aside{border:0;border-top:1px solid var(--line);padding:14px 0 0}.note{display:block}
+ .back{display:block;float:right;font-size:14px}
+ #flow{gap:14px}.step{padding:7px;gap:8px}.step:not(:last-child):after{left:17px;bottom:-15px;font-size:14px}
+ nav button{padding:7px 11px;font-size:14px}.step small{font-size:12px}summary small{display:block;margin-left:18px}
+}
+</style>
+</head>
+<body>
+<main>
+<header><strong>AX / PROMPTS</strong><div><a href="../roles/index.html">Роли</a>　<a href="#catalog">Все шаблоны ↓</a></div></header>
+<h1>Как AX собирает запрос к модели</h1>
+<p class="intro">AX выбирает шаблоны для текущего шага. Модель решает, как действовать. Выберите сценарий и нажмите на шаг.</p>
+<nav aria-label="Пример задачи" id="cases"></nav>
+<section class="panel" aria-label="Путь задачи">
+<p id="task"></p>
+<div class="legend"><span class="ax">Оркестрация AX</span><span class="llm">Выбор модели</span><span class="extra">Отдельный вызов модели</span></div>
+<div id="diagram">
+<div id="flow" aria-label="Выберите шаг"></div>
+<aside aria-live="polite">
+<a class="back" href="#flow">К шагам ↑</a>
+<p id="phase"></p><h2 id="title"></h2>
+<p id="explain"></p><div id="sources"></div><p id="effect"></p>
+</aside>
+</div>
+</section>
+<div class="note"><strong>Права доступа</strong><span>Перед push AX проверяет полномочия и согласование операции. Промпты и навыки не выдают права на запись.</span></div>
+<section id="catalog">
+<div class="row"><h2 id="count"></h2><input id="filter" type="search" aria-label="Поиск по шаблонам" placeholder="Поиск по имени или смыслу"></div>
+<p>Выберите группу, чтобы увидеть назначение каждого файла. Ссылки открывают исходники в этом репозитории.</p>
+<div id="groups"></div>
+</section>
+<footer>Сценарии иллюстрируют возможные шаги. Фактический набор зависит от роли, состояния сессии и доступных инструментов. <a href="README.md">Руководство</a> · <a href="../../popot_agents/worker/turn_request.py">Сборка запроса Pi</a></footer>
+</main>
+<script>
+
+const groupNames = {
+  workflow: 'Задача, ограничения и состояние работы',
+  harness2: 'Подготовка и сравнение вариантов',
+  skills: 'Поиск подходящего навыка',
+  delegation: 'Передача работы другому агенту',
+  tools: 'Рабочая копия и вызовы инструментов',
+  review: 'Заметки ревьюера',
+  memory: 'Память проекта и её обслуживание',
+  reporting: 'Формат и проверка результата',
+  holmes: 'Отдельная диагностика инфраструктуры AX'
+};
+
+const prompts = {
+  workflow: {
+    task_contract: 'При разборе задания модель выделяет проверяемые требования в JSON.',
+    task_pr: 'Когда указан PR, модель определяет цель, объём исправлений и критерии приёмки.',
+    task_artifacts: 'Если в запросе указаны файлы, модель определяет, какие из них нужно вернуть.',
+    task_clarification: 'Если можно задавать вопросы, модель решает, нужно ли уточнение до начала работы.',
+    contract_retry: 'При ошибке разбора модель получает причину и повторяет попытку.',
+    scope: 'Передаёт поручение пользователя, ограничения, уточнения и текущие критерии.',
+    budget: 'Показывает остаток времени и доступные ресурсы на начало хода.',
+    publication_owner: 'Указывает, кто отвечает за интеграцию и публикацию изменений.',
+    verification_owner: 'Напоминает ответственному за проверку, какие результаты требуется подтвердить.',
+    verification_contributor: 'Сообщает исполнителю, кто координирует проверку.',
+    dependency_results: 'Передаёт результаты предыдущих этапов зависимой задачи.',
+    child_checks: 'Показывает результаты локальных проверок и CI от дочерних агентов.',
+    ci: 'Для работы с PR и публикацией напоминает проверить CI на точном SHA и обосновать повтор.',
+    push_policy: 'Объясняет исполнителю, где проходит согласование push и как сверить прошлую попытку.',
+    approved_publication: 'Сообщает, какую конкретную операцию пользователь уже одобрил.',
+    published_pr: 'Передаёт наблюдаемые данные о состоянии PR после push.',
+    saved_results: 'Возвращает в контекст сохранённые результаты инструментов.',
+    continuation: 'При возобновлении напоминает о выполненной работе и оставшихся шагах.',
+    closed_pr: 'Сообщает о закрытом PR и останавливает попытки его исправления.',
+    merged_pr: 'Сообщает о проверенной слитой ревизии и завершает исправление этого PR.',
+    github_check: 'Запускает диагностику события GitHub с доступом только на чтение.',
+    github_run: 'Оформляет поручение доверенного пользователя из GitHub.'
+  },
+  harness2: {
+    depth: 'Если подготовка включена, модель оценивает, нужен ли дополнительный план.',
+    seed: 'Задаёт исходный вариант с сохранением правил роли.',
+    improver: 'Ограничивает оптимизатор рекомендациями для текущего задания.',
+    proposal: 'Просит предложить дополнение к инструкции роли.',
+    proposal_tool: 'Описывает инструмент propose_prompt для передачи варианта.',
+    planning: 'Задаёт режим сравнения планов без выполнения инструментов.',
+    work_planning: 'Формулирует задание на составление плана.',
+    work_execution: 'Формулирует задание на пробное выполнение.',
+    probe: 'Задаёт условия изолированной пробы с инструментами.',
+    retry: 'Повторяет запрос после неполного плана.',
+    comparison_planning: 'Описывает, как сравнивать планы и учитывать отсутствие фактических проверок.',
+    comparison_execution: 'Сопоставляет результаты проб, вызовы инструментов и полученные файлы.',
+    selection: 'Просит выбрать вариант на основании доступных данных.',
+    selection_checks: 'Уточняет критерии выполнимости плана и качества проверок.',
+    addendum: 'Отделяет выбранную подсказку для текущей задачи от исходной инструкции роли.',
+    experience: 'После проверенного результата помогает сформулировать опыт для будущих задач.'
+  },
+  skills: {
+    catalog: 'Даёт модели названия и описания навыков, доступных роли, и объясняет read_skill.',
+    references: 'Сопровождает режим, в котором содержимое навыков передано целиком.'
+  },
+  delegation: {
+    instructions: 'Объясняет агенту, как продолжить поручение и проверить ответ исполнителя.',
+    disabled: 'Сообщает, что делегирование в текущей сессии выключено.',
+    tool: 'Описывает вызов разрешённого специалиста через delegate_task.',
+    scope: 'Различает отдельное поручение и передачу всей задачи.',
+    handoff: 'Передаёт задание дочернему агенту с историей поручений и ограничениями пользователя.',
+    latest_request: 'Отсылает к последнему запросу пользователя без повторения его текста.',
+    previous_attempt: 'Помечает результат прежней попытки как требующий перепроверки.',
+    checkpoint_recovery: 'Предупреждает об уже имеющихся незакоммиченных изменениях.',
+    incomplete_result: 'Возвращает модели незакрытые пункты и ошибки дочернего задания.',
+    reconcile: 'Помогает сверить сохранённые данные и уже выполненные внешние действия.'
+  },
+  tools: {
+    pr_checkout: 'Сообщает, какая рабочая копия PR подготовлена для агента.',
+    repository_context: 'Добавляет инструкции из репозитория с пометкой о происхождении.',
+    checkout_unavailable: 'Объясняет, почему рабочую копию не удалось подтвердить.',
+    inspection_progress: 'Сообщает, что повторные проверки не дали новых данных.',
+    unavailable: 'Объясняет, что роль не может вызвать выбранный инструмент.'
+  },
+  review: {tool: 'Описывает инструмент сохранения промежуточных заметок ревьюера.'},
+  memory: {
+    lifecycle: 'При подключённой памяти объясняет, как используются сведения о проекте.',
+    unknown_project: 'Помогает уточнить проект, если он ещё не определён.',
+    context: 'Помечает найденные в памяти сведения как исторические данные для проверки.',
+    limitations: 'Предупреждает об ограничениях доступа к памяти.',
+    extract: 'Выбирает из выполненной работы сведения для долгосрочного хранения.',
+    retry: 'Повторяет извлечение при некорректном формате записи.',
+    curation: 'При обслуживании памяти ищет дубликаты внутри одного проекта.',
+    cleanup: 'При очистке оценивает записи, помещённые в карантин.'
+  },
+  reporting: {
+    result_contract: 'Заранее задаёт формат ответа со статусом, доказательствами, ошибками и остатком работы.',
+    final: 'На отдельном финальном шаге просит составить отчёт по собранным данным без инструментов.',
+    repair: 'Передаёт ошибку проверки результата и просит исправить только формат.',
+    short_result: 'Просит сократить повторный ответ и сохранить нерешённые пункты.',
+    output_read_failure: 'Завершает ход после повторных ошибок чтения результата инструмента.',
+    runtime_evals: 'Передаёт свежие наблюдения оценщика для отчёта оператора.'
+  },
+  holmes: {
+    diagnosis: 'Задаёт отдельному диагносту Holmes проверку компонентов локального кластера AX.',
+    final_report: 'Просит Holmes подготовить заключение по собранным данным.'
+  }
+};
+
+const resources = {
+  role: ['../roles/planner.json', 'В JSON роли заданы обязанности, инструменты, навыки и разрешённые исполнители.'],
+  catalog: ['../../popot_agents/skills.py', 'Подготовка списка навыков и обработка read_skill.'],
+  skill: ['../../skills/engineering/ax-workflow/pull-requests.md', 'Справочник по публикации, проверкам PR и наблюдению за CI.'],
+  pi: ['../../popot_agents/worker/turn_request.py', 'Pi формирует сообщения и выбирает доступные на текущем шаге схемы инструментов.'],
+  validation: ['../../popot_agents/worker/final_result.py', 'Код проверяет поля отчёта, статус и формат переданной ревизии.']
+};
+const steps = {
+  role: ['ax','Роль и навыки','Обязанности, разрешения, каталог','Что агент знает на старте',
+    'У каждой роли есть свои инструкции. В обычном режиме Pi добавляет краткое описание доступных навыков. Подробные документы открывает сама модель.',
+    ['role','skills/catalog','catalog'],'Например, planner видит описание ax-workflow. Справочник по публикации появится в истории после вызова read_skill.'],
+  criteria: ['extra','Разбор задачи','PR, ограничения, критерии','Как модель понимает запрос',
+    'В этом примере есть ссылка на PR. AX передаёт модели исходное поручение и просит определить критерии. В этом вызове инструменты отключены.',
+    ['workflow/task_contract','workflow/task_pr','workflow/task_clarification'],'Результат примера — оценить готовность PR без правок. Для простого вопроса без PR и указанных файлов этот вызов обычно пропускается.'],
+  prep: ['extra','Harness²','Подготовка, если включена','Нужна ли дополнительная подготовка',
+    'В адаптивном режиме модель выбирает глубину. direct сохраняет исходные инструкции, light добавляет короткий план, full сравнивает варианты по планам или изолированным пробам.',
+    ['harness2/depth','harness2/selection','harness2/addendum'],'В основной запрос может попасть выбранное дополнение. Шаблоны сравнения нужны самому оптимизатору.'],
+  ask: ['ax','Pi собирает запрос','Поручение + история + инструменты','Что получает основная модель',
+    'В запросе есть сообщения с инструкциями роли, текст пользователя, доступная история и схемы разрешённых инструментов. При наличии контекста AX добавляет текущие ограничения. В сохранённой сессии модель заранее видит формат результата.',
+    ['workflow/scope','reporting/result_contract','pi'],'Для этого вопроса нет PR или публикации, поэтому инструкция workflow/ci не нужна. Модель может сразу ответить.'],
+  pr: ['ax','Pi собирает запрос','Цель PR + ограничения + CI','Что добавляется для PR',
+    'Pi подставляет в сообщения требования к текущему PR и результаты последней проверки, если они есть. К обычному запросу модели добавляется инструкция по CI. Она также применяется после публикации или при согласованном push.',
+    ['workflow/scope','workflow/ci','reporting/result_contract'],'Модель знает, что нужно проверить CI. Ограничение «ничего не меняй» остаётся действующим даже при красных проверках.'],
+  act: ['llm','Модель выбирает действие','Ответить или вызвать инструмент ↺','Как работает цикл агента',
+    'Модель может запросить дополнительные данные, открыть навык или сразу дать ответ. Если она выбрала инструмент, AX проверяет доступ и возвращает результат в историю. Pi собирает следующий запрос.',
+    ['skills/catalog','tools/unavailable','pi'],'Один вопрос может завершиться за один рабочий вызов. Чтение навыка или инструмента добавляет следующий раунд.'],
+  inspect: ['llm','Модель проверяет PR','Навык → проверка → новые данные ↺','Где появляется навык',
+    'Пример решения модели — открыть ax-workflow через read_skill, затем прочитать pull-requests.md и проверить текущий SHA через доступный инструмент. Результат возвращается модели, которая выбирает следующий шаг.',
+    ['skill','tools/pr_checkout','tools/inspection_progress'],'При внешнем сбое агент может проверить статус сервиса через web_search и web_fetch. Повтор CI требует разрешения и свежих оснований.'],
+  assign: ['llm','Модель выбирает исполнителя','Например, qa_engineer','Кто решает делегировать',
+    'Если у роли есть delegate_task, модель видит список разрешённых специалистов. Она выбирает исполнителя, задаёт объём проверки и передаёт критерии. AX проверяет вызов.',
+    ['delegation/instructions','delegation/tool','delegation/scope'],'Например, planner просит QA только воспроизвести ошибку. Дочерняя сессия получает собственную роль.'],
+  child: ['ax','AX передаёт поручение','Условия пользователя + задача QA','Что увидит дочерний агент',
+    'AX передаёт историю поручений и ограничения. Специалист запускает свой цикл Pi со своим каталогом навыков и доступами. Текст справочника по публикации автоматически не копируется.',
+    ['delegation/handoff','workflow/scope','workflow/verification_contributor'],'Если пользователь разрешил только проверку, делегирование не даёт QA права менять репозиторий.'],
+  evidence: ['llm','Родитель проверяет результат','Отчёт QA + доказательства ↺','Как результат возвращается к родителю',
+    'Родитель получает статус и доступные доказательства. Модель решает, достаточно ли их для ответа, нужно ли продолжить ту же сессию или сообщить о блокировке.',
+    ['workflow/child_checks','delegation/incomplete_result','delegation/reconcile'],'Успешные локальные тесты QA сами по себе не подтверждают результат удалённого CI.'],
+  invalid: ['ax','AX проверяет поля','Пример ошибки — invalid_revision','Почему ответ может не пройти',
+    'В этом примере агент описывает план без проверенного коммита, но возвращает в поле revision строку «unknown». Проверка формата отклоняет такое значение.',
+    ['reporting/result_contract','validation'],'Поле revision необязательно. Если оно есть, допустим полный SHA из 40 строчных шестнадцатеричных символов.'],
+  fix: ['extra','Модель исправляет формат','Без новых действий и инструментов','Что происходит при исправлении',
+    'Если хватает времени на повтор, Pi передаёт ошибку проверки, собранные данные и формат результата. Модель исправляет ответ без повторного запуска инструментов.',
+    ['reporting/repair','reporting/short_result','reporting/final'],'В примере модель убирает неподтверждённое поле revision. Повторная ошибка может привести к частичному результату.'],
+  result: ['ax','Проверка и ответ','Статус, доказательства, остаток работы','Как заканчивается задача',
+    'Обычный ответ может завершить рабочий вызов сразу. Если нужен отдельный финальный шаг, Pi передаёт сокращённую историю и отключает инструменты. AX проверяет отчёт и сохраняет состояние.',
+    ['reporting/result_contract','reporting/final','validation'],'Возможные статусы — completed, partial, blocked и failed. Корректный JSON сам по себе не подтверждает, что CI прошёл.']
+};
+const examples = [
+  ['PR и CI','«Проверь, готов ли PR к слиянию. Ничего не меняй» · ссылка на PR приложена',
+    ['criteria','role','prep','pr','inspect','result'],'pr'],
+  ['Обычный вопрос','«Объясни, чем ветка отличается от коммита»',
+    ['role','prep','ask','act','result'],'ask'],
+  ['Делегирование','«Попроси QA воспроизвести ошибку. Код не меняй»',
+    ['role','prep','assign','child','evidence','result'],'child'],
+  ['Ошибка ответа','«Опиши план публикации. Ничего не выполняй»',
+    ['role','ask','invalid','fix','result'],'fix']
+];
+
+const byId = id => document.getElementById(id);
+function add(parent, tag, text, cls) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function source(parent, key) {
+  const [group, file] = key.split('/');
+  const [href, summary] = resources[key] || [key + '.md', prompts[group][file]];
+  const line = add(parent,'div','','file');
+  const link = add(line,'a',href.replace(/^(\.\.\/)+/,''));
+  link.href = href;
+  link.target = '_blank';
+  link.rel = 'noopener';
+  add(line,'span',summary);
+}
+function showStep(id, index) {
+  const [kind,,,title,explain,files,effect] = steps[id];
+  const labels = {ax:'AX',llm:'Модель',extra:'Отдельный вызов'};
+  [...byId('flow').children].forEach((el,i) => el.setAttribute('aria-pressed',i===index));
+  byId('phase').parentElement.className = kind;
+  byId('phase').textContent = 'ШАГ ' + (index+1) + '  /  ' + labels[kind].toUpperCase();
+  byId('title').textContent = title;
+  byId('explain').textContent = explain;
+  byId('effect').textContent = effect;
+  byId('sources').replaceChildren();
+  files.forEach(key => source(byId('sources'),key));
+}
+function selectExample(n) {
+  const [,task,flow,selected] = examples[n];
+  [...byId('cases').children].forEach((el,i) => el.setAttribute('aria-pressed',i===n));
+  byId('task').textContent = task;
+  byId('flow').replaceChildren();
+  flow.forEach((id,index) => {
+    const [kind,caption,detail] = steps[id];
+    const btn = add(byId('flow'),'button','','step ' + kind);
+    add(btn,'span',String(index+1).padStart(2,'0'),'n');
+    const box = add(btn,'span');
+    add(box,'strong',caption);
+    add(box,'small',detail);
+    add(btn,'b','›').setAttribute('aria-hidden','true');
+    btn.onclick = () => {
+      showStep(id,index);
+      if (matchMedia('(max-width:750px)').matches) document.querySelector('aside').scrollIntoView();
+    };
+  });
+  showStep(selected,flow.indexOf(selected));
+}
+examples.forEach(([label],i) => {
+  add(byId('cases'),'button',label).onclick = () => selectExample(i);
+});
+selectExample(0);
+
+function renderCatalog() {
+  const filter = byId('filter').value.toLowerCase().trim();
+  byId('groups').replaceChildren();
+  let total = 0;
+  for (const [group,items] of Object.entries(prompts)) {
+    const keys = Object.keys(items).filter(file =>
+      [group+'/'+file+'.md',items[file],groupNames[group]].join(' ').toLowerCase().includes(filter));
+    if (!keys.length) continue;
+    total += keys.length;
+    const block = add(byId('groups'),'details');
+    block.open = Boolean(filter);
+    const heading = add(block,'summary');
+    add(heading,'em',String(keys.length));
+    add(heading,'code',group + '/');
+    add(heading,'small',groupNames[group]);
+    const list = add(block,'div','','list');
+    keys.forEach(file => source(list,group+'/'+file));
+  }
+  byId('count').textContent = (filter ? 'Найдено' : 'Каталог шаблонов') + ' · ' + total;
+}
+byId('filter').oninput = renderCatalog;
+renderCatalog();
+</script>
+</body>
+</html>

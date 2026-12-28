@@ -211,11 +211,16 @@ class UpScriptTests(unittest.TestCase):
         memory = self.root / 'memory'
         shutil.copyfile(SOURCE.parent.parent / 'memory/up.sh', memory / 'up.sh')
         (memory / 'setup.py').write_text('')
+        (memory / 'index_code.py').write_text(
+            "import os, sys\nassert sys.argv[1:] == ['--start']\n"
+            "with open(os.environ['CALLS'], 'a') as log: log.write('code-index-start\\n')\n")
         result = subprocess.run(['bash', str(memory / 'up.sh')], env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text().splitlines()
         self.assertLess(calls.index('docker volume create popot-workflow-cards'),
                         next(i for i, call in enumerate(calls) if ' up --build ' in call))
+        self.assertLess(next(i for i, call in enumerate(calls) if 'import_skills.py' in call),
+                        calls.index('code-index-start'))
 
     def test_invalid_build_config_prevents_cluster_changes(self):
         (self.root / 'pyproject.toml').write_text('[tool.popot.build]\n')

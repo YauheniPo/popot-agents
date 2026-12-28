@@ -17,7 +17,7 @@ from popot_agents.child_results import ChildResults
 from popot_agents.progress import redact_text, worker_model_scope
 from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import RUNTIME, validate_model_parameters
-from popot_agents.skills import prepare_role_config
+from popot_agents.skills import prepare_role_config, skill_tool
 from popot_agents.telemetry import VERSION, payload_attributes, safe_value
 from popot_agents.tools import (
     COPY_CHILD_ARTIFACT_SCHEMA,
@@ -46,7 +46,7 @@ from .git_checks import GitChecks
 from . import mcp_client, tool_calls, turn_request, turn_result
 from .context import refresh_repository_handoff, upsert_context
 from .delegation_plan import DelegationPlan
-from .delegation_policy import WORK_KEY_PATTERN, available_roles, verification_allows_role
+from .delegation_policy import STAGE_DESCRIPTION, WORK_KEY_PATTERN, available_roles, verification_allows_role
 from .final_result import without_format_repairs
 from .model_transport import (
     _FinalAnswerRequired,
@@ -137,12 +137,15 @@ def _task_messages(task):
     return list(task)
 
 
-def _refined_role_config(role_config, messages, extra_tools, deadline, state, run_context):
+def _refined_role_config(role_config, messages, extra_tools, deadline, state, run_context, memory=None):
     if (role_config.get('harness2', {}).get('enabled') and (run_context or {}).get('stage') != 'pr_readiness'
             and not _checkpoint_matches_run(state, run_context)):
         from .harness2 import refine_role
+        tools = extra_tools or {}
+        if role_config.get('_disable_delegation') or (run_context or {}).get('can_delegate') is False:
+            tools = {name: tool for name, tool in tools.items() if name != 'delegate_task'}
         return refine_role(messages, role_config, deadline=deadline,
-                           tool_names=list(extra_tools or {}))
+                           tool_names=list(tools), delegation_roles=available_roles(tools), memory=memory)
     return role_config
 
 
@@ -197,12 +200,22 @@ def run_session(task: str | list[dict[str, str]], role_config: dict | None = Non
     memory.start_session()
     success = False
     try:
-        role_config = _refined_role_config(role_config, messages, extra_tools, deadline, state, run_context)
+        role_config = _refined_role_config(role_config, messages, extra_tools, deadline, state, run_context, memory)
+        trial = role_config.get('_harness2_trial')
+        if _checkpoint_matches_run(state, run_context):
+            trial = state.get('harness2_trial')
         session, answer = _create_session(task, role_config, extra_tools, memory, deadline, turn_timeout,
                                           state, discovery_cache, run_context)
         if session is None:
             return answer
         answer, success = _run_session_turn(session, memory, state, run_context)
+        if trial and state is not None:
+            from .harness2 import verified_trial
+            outcome = state.get('outcome') or {}
+            if outcome.get('status') == 'partial':
+                state['harness2_trial'] = trial
+            elif success and (verified := verified_trial(session, trial, outcome)):
+                state['harness2_feedback'] = verified
         return answer
     except Exception as exc:
         memory.outcome = {'status': 'failed', 'reason': 'execution_error',
@@ -232,10 +245,15 @@ class PiSession:
         self.sophea_qwen = ((self.upstream_host == 'platform.sophea.ai' and self.model == 'qwen4-max:free')
                        or (self.upstream_host == 'omniroute' and self.model == 'ax-free'))
         self.allowed = self.role_config.get("tools", [])
+        self.temporary_shell = self.role_config.get('permissions', {}).get('workspace') == 'temporary'
         self.export_deadline = self.deadline
         self.ci_watch = None
         self.ci_updated = False
         self.assessment_stage = (self.run_context or {}).get('stage') == 'pr_readiness'
+        if self.assessment_stage:
+            # An assessment remains read-only even when the role normally has shell and delegation.
+            self.allowed = [name for name in self.allowed if name == 'pr_readiness']
+            self.extra_tools = {}
         self.repository_handoff = (not self.assessment_stage and self.role_config.get('_ax_role') in {'backend_engineer', 'frontend_engineer'}
                               and 'bash' in self.allowed
                               and self.role_config.get('permissions', {}).get('shell') is True)
@@ -399,6 +417,8 @@ class PiSession:
     def _configure_tools(self):  # NOSONAR (S3776)
         self.extra_tools = dict(self.extra_tools or {})
         self.questions = []
+        if self.role_config.get('_loaded_skills'):
+            self.extra_tools['read_skill'] = skill_tool(self)
         if (self.run_context or {}).get('interactive'):
             self.extra_tools['ask_user'] = question_tool(self.run_context, self.questions)
         if 'delegate_task' in self.extra_tools:
@@ -417,9 +437,8 @@ class PiSession:
                 'type':'string', 'pattern':'^[a-fA-F0-9]{40}$',
                 'description':'Exact target commit SHA. The runtime shares matching tool-observed check receipts; verify scope, provenance and working-tree changes before reusing them.'}
             delegation['schema']['function']['parameters']['properties']['stage'] = {
-                'type': 'string', 'enum': ['pr_readiness', 'subtask', 'consultation'],
-                'description': 'Use pr_readiness for a PR assessment, consultation for read-only backend/frontend '
-                               'advice without changes, shell or delegation, and subtask for other work.'}
+                'type': 'string', 'enum': ['subtask', 'pr_readiness', 'consultation'],
+                'description': STAGE_DESCRIPTION}
             if self.requirements:
                 parameters = delegation['schema']['function']['parameters']
                 parameters['required'] = [*parameters.get('required', []), 'stage']
@@ -440,12 +459,13 @@ class PiSession:
         self.mcp_tools.pop('mcp__cognee__remember', None)
         self.reviewer = self.role_config.get('name', self.role_config.get('_ax_role')) == 'code_reviewer'
         self.review_progress = None
-        if self.reviewer:
+        if self.reviewer and not self.assessment_stage:
             progress_state = self.state.get('review_progress') if self.resuming else None
             self.review_progress = ReviewProgress(progress_state)
         if self.review_progress:
             self.extra_tools[REVIEW_CHECKPOINT] = {'schema': REVIEW_SCHEMA, 'call': self.review_progress.record}
-        self.schemas = [TOOL_SCHEMAS[name] for name in self.allowed]
+        self.schemas = [self._tool_schema(name) for name in self.allowed]
+        self.previously_offered_tools = []
         self.schemas.extend(item["schema"] for item in self.mcp_tools.values())
         if (self.mcp_tools or 'bash' in self.allowed) and 'read_tool_output' not in self.allowed:
             self.allowed = [*self.allowed, 'read_tool_output']
@@ -779,38 +799,58 @@ class PiSession:
     def can_assess_pr(self):
         return (self.requirements or {}).get('coverage_scope') in {'none', 'patch', 'project'}
 
-    def readiness_only(self):
-        context = self.run_context or {}
-        return (self.role_config.get('_ax_role') == 'planner' and self.run_id and self.state is not None
-                and context.get('root_session_id')
-                and context.get('root_session_id') == context.get('session_id')
-                and (self.requirements or {}).get('readiness_only') is True
-                and self.can_assess_pr
-                and not (self.artifact_requirements or self.user_updates or self.published_pr
-                         or self.network_pause or self.repairing_checkpoint or self.needs_readback
-                         or context.get('approved_publications') or context.get('assignments')))
+    def _can_checkout_pr(self):
+        permissions = self.role_config.get('permissions', {})
+        return (self.repository_handoff and 'git_clone' in self.allowed
+                and permissions.get('internet') is True and permissions.get('workspace') == 'persistent'
+                and not self.repairing_checkpoint and (self.requirements or {}).get('repair') is True)
 
-    def _start_assessment(self):
-        if (self.resuming or self.role_config.get('_disable_delegation') or not self.readiness_only()
-                or not self.run_context.get('can_delegate') or not self.run_context.get('delegations_remaining', 1)
-                or 'await_tasks' not in self.extra_tools or 'delegate_task' not in self.extra_tools):
-            return None
-        role = self.requirements.get('assessment_role')
-        if role not in available_roles(self.extra_tools) or not verification_allows_role(role, self.owns_verification):
-            return None
-        self.include_interventions()
-        if self.user_updates:
-            return None
-        args = {'role': role, 'stage': 'pr_readiness', 'task': 'Assess current pull request readiness.'}
-        call = {'id': self.turn_id, 'type': 'function',
-                'function': {'name': 'delegate_task', 'arguments': json.dumps(args)}}
-        progress.trace_event('pr_assessment_started', role=role, call_id=self.turn_id)
-        self.messages.append({'role': 'assistant', 'tool_calls': [call]})
-        batch = tool_calls.ToolBatch(self, 1, None, None, {})
-        batch.invoke(call, rejected=False)
-        if any(child.get('pending') for child in self.child_results.failed.values()):
-            return turn_result.wait_for_children(self)
-        return batch.finish([call])
+    def _tool_schema(self, name):
+        if name == 'bash' and self.temporary_shell:
+            schema = deepcopy(TOOL_SCHEMAS[name])
+            function = schema['function']
+            function['description'] = ('Run a local Bash command, including Python 3 scripts, in an isolated '
+                                       'temporary directory. Files last for this worker process. '
+                                       'No access to the private workspace or service credentials.')
+            del function['parameters']['properties']['directory']
+            return schema
+        if name == 'pr_readiness' and self.assessment_stage:
+            schema = deepcopy(TOOL_SCHEMAS[name])
+            function = schema['function']
+            function['description'] = 'Read CI and readiness for the assigned PR using its fixed scope and thresholds.'
+            parameters = function['parameters']
+            parameters['properties'] = {key: parameters['properties'][key] for key in ('wait_for_ci', 'include_gaps')}
+            parameters['required'] = []
+            return schema
+        if name == 'git_clone' and self._can_checkout_pr():
+            schema = deepcopy(TOOL_SCHEMAS[name])
+            function = schema['function']
+            function['description'] = ('Use assigned_pr=true alone to prepare or resume the assigned PR, verify '
+                                       'its SHA and set the default shell directory. A pinned repair requires verification '
+                                       'before shell access or changes. Otherwise supply url and directory.')
+            function['parameters']['properties']['assigned_pr'] = {'type': 'boolean'}
+            function['parameters']['required'] = []
+            return schema
+        return TOOL_SCHEMAS[name]
+
+    def checkout_pr(self, call_id):
+        if not self._can_checkout_pr():
+            raise ToolInputError('No authorized PR checkout for this assignment.')
+        self.auto_checkout = True
+        try:
+            self.checkout = prepare_pr_checkout(self.requirements['repository'], self.requirements['pullRequest'],
+                                                (self.run_context or {}).get('target_revision'), self.tool_seconds())
+            self.checkout.update(self.git_checks.inspect_checkout(self, self.checkout['directory']))
+        except (ToolInputError, ToolExecutionError, OSError) as exc:
+            detail = redact_text(str(exc))
+            progress.trace_event('pr_checkout_unavailable', error=detail)
+            self._diagnose_checkout(detail)
+            raise ToolExecutionError(detail) from exc
+        self.repository_context = ''
+        progress.trace_event('pr_checkout_ready', **self.checkout)
+        output = json.dumps(self.checkout)
+        self.record_receipt(observe_tool_result('prepare_pr_checkout', {}, output, call_id))
+        return output
 
     def _diagnose_checkout(self, detail):
         """Allow existing read capabilities only until a subsequent turn verifies the checkout."""
@@ -819,10 +859,12 @@ class PiSession:
         self.allowed = [t for t in self.allowed if t in {'read_file', 'pr_readiness', 'read_tool_output', 'calculate', 'utc_time'}]
         self.mcp_tools = {name: tool for name, tool in self.mcp_tools.items() if mcp_client.resumable_read(tool)}
         self.extra_tools = {name: tool for name, tool in self.extra_tools.items()
-                            if name in {'read_child_artifact', 'ask_user', 'await_tasks'}}
+                            if name in {'read_child_artifact', 'read_skill', 'ask_user', 'await_tasks'}}
         permitted = set(self.allowed) | self.extra_tools.keys() | self.mcp_tools.keys()
         self.schemas = [schema for schema in self.schemas if schema['function']['name'] in permitted]
-        return bool(permitted & {'read_file', 'pr_readiness'} or self.mcp_tools)
+
+    def _can_diagnose_checkout(self):
+        return bool({'read_file', 'pr_readiness'} & set(self.allowed) or self.mcp_tools)
 
     def run(self):  # NOSONAR (S3776)
         if self.network_pause and self.network_pause.get('directory'):
@@ -839,64 +881,26 @@ class PiSession:
         if self.assessment_stage:
             self.include_interventions()
             self.delivered_intervention_ids.update(self.included_intervention_ids)
-            status = 'blocked'
+            detail = None
             if not self.requirements:
                 detail = 'Missing PR authority for this assignment. Reconcile the current request before reassignment.'
             elif not self.can_assess_pr:
                 detail = 'Missing coverage scope. Resolve it before assigning another assessment.'
             elif 'pr_readiness' not in self.allowed:
                 detail = 'This role lacks the pr_readiness tool. Assign an authorized role.'
-            else:
-                status = 'partial'
-                args = {'repository': self.requirements['repository'], 'number': self.requirements['pullRequest'],
-                        'wait_for_ci': self.requirements.get('repair', False),
-                        'coverage_scope': self.requirements['coverage_scope'], 'minimum_coverage': self.requirements['minimum_coverage'],
-                        'sonar_project': '', 'discover_sonar_project': self.requirements['issues']}
-                if self.requirements.get('require_gitguardian'):
-                    args['require_gitguardian'] = True
-                try:
-                    output = tools.execute_tool('pr_readiness', args, self.allowed,
-                                                network_recovery=bool(self.run_context.get('network_recovery')),
-                                                timeout_seconds=max(0, self.deadline - time.monotonic()))
-                    receipt = observe_tool_result('pr_readiness', args, output, self.turn_id)
-                    if receipt:
-                        self.record_receipt(receipt)
-                        evidence = self.scoped_assessment([receipt], self.run_context.get('target_revision'))
-                        if evidence and evidence.get('revisionSource') == 'pr_assessment':
-                            summary = evidence['revision'] + ' ' + evidence['status'] + ': ' + evidence['summary']
-                            return turn_result.save_result(self, summary, 'completed', 'pr_assessed', {
-                                'evidence': [summary], 'revision': evidence['revision'], 'errors': [], 'remaining_work': [],
-                                'verification_status': evidence['status']})
-                    detail = 'PR assessment did not verify the assigned revision. Read the current head and reassess it.'
-                except tools.ReadinessOffline as exc:
-                    return turn_result.wait_for_network(self, 1, exc.args[0])
-                except (ToolInputError, ToolExecutionError) as exc:
-                    detail = redact_text(str(exc))
-            return turn_result.save_result(self, detail, status, 'pr_assessment_unavailable', {
-                'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
-
-        if answer := self._start_assessment():
-            return answer
-        permissions = self.role_config.get('permissions', {})
-        can_prepare_checkout = (self.repository_handoff and (not self.resuming or self.auto_checkout) and 'git_clone' in self.allowed
-                                and permissions.get('internet') is True and permissions.get('workspace') == 'persistent'
-                                and not self.repairing_checkpoint)
-        if can_prepare_checkout:
+            if detail:
+                return turn_result.save_result(self, detail, 'blocked', 'pr_assessment_unavailable', {
+                    'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
+        if self.auto_checkout and self._can_checkout_pr():
+            # Revalidate a previously selected checkout, including pre-upgrade checkpoints.
             self.include_interventions()
-        if can_prepare_checkout and self.requirements and self.requirements.get('repair'):
-            self.auto_checkout = True
-            try:
-                self.checkout = prepare_pr_checkout(self.requirements['repository'], self.requirements['pullRequest'],
-                                               (self.run_context or {}).get('target_revision'), self.tool_seconds())
-                self.checkout.update(self.git_checks.inspect_checkout(self, self.checkout['directory']))
-                progress.trace_event('pr_checkout_ready', **self.checkout)
-                self.record_receipt(observe_tool_result('prepare_pr_checkout', {}, json.dumps(self.checkout), self.turn_id))
-            except (ToolInputError, ToolExecutionError, OSError) as exc:
-                detail = redact_text(str(exc))
-                progress.trace_event('pr_checkout_unavailable', error=detail)
-                if not self._diagnose_checkout(detail):
-                    return turn_result.save_result(self, detail, 'blocked', 'pr_checkout_unavailable', {
-                        'evidence': [], 'errors': [detail], 'remaining_work': [detail]})
+            if self._can_checkout_pr():
+                try:
+                    self.checkout_pr(self.turn_id)
+                except ToolExecutionError as exc:
+                    if not self._can_diagnose_checkout():
+                        return turn_result.save_result(self, str(exc), 'blocked', 'pr_checkout_unavailable', {
+                            'evidence': [], 'errors': [str(exc)], 'remaining_work': [str(exc)]})
         if self.remaining_or_none() is None:
             progress.trace_event('turn_partial', reason='turn_deadline_exhausted', round=1)
             return turn_result.partial_answer(self)
@@ -914,8 +918,9 @@ class PiSession:
         self.include_interventions()
         if stopped := turn_result.closed_pr_repair(self):
             return stopped
-        if self.readiness_only() and (answer := turn_result.verified_readiness(self)):
-            return answer
+        if self.checkout_error and not self._can_diagnose_checkout():
+            return turn_result.save_result(self, self.checkout_error, 'blocked', 'pr_checkout_unavailable', {
+                'evidence': [], 'errors': [self.checkout_error], 'remaining_work': [self.checkout_error]})
         if self.recall_context is None:
             self.recall_context = turn_request.recall(self)
         # Leave a useful model-call window, including on short resumed turns.
@@ -1034,8 +1039,6 @@ class PiSession:
             reads = tool_calls._local_read_batch(calls)
         reply = ModelReply(message, finish, result.get('usage'), bool(reads))
         if calls:
-            if self.review_progress:
-                self.review_progress.rounds += 1
             content = message.get("content")
             if isinstance(content, str) and content.strip():
                 progress.trace_event("assistant_message", round=round_number, content=content)

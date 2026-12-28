@@ -73,6 +73,9 @@ def _now():
 def _skill_reference(tool, arguments, configured):
     if not isinstance(arguments, dict):
         return None
+    if tool == 'read_skill':
+        name = arguments.get('name')
+        return name if isinstance(name, str) and name in configured else None
     if tool == 'read_file':
         path = arguments.get('path')
         if isinstance(path, str) and '..' not in path.split('/') and path.lower().endswith('.md'):
@@ -347,7 +350,8 @@ class AgentSpan(Span):
                 span.data['attributes']['popot.error_type'] = redact_text(event['error_type'])[:160]
         elif span.data['status_code'] != 'ERROR' and SKILL_REFERENCE_REQUESTED in span.data['attributes']:
             output = event.get('output')
-            if (span.data['name'] == 'read_file' and output is not None
+            if (span.data['name'] == 'read_skill' and isinstance(output, str) and output.startswith('Skill document ')
+                    or span.data['name'] == 'read_file' and output is not None
                     or isinstance(output, str) and output.startswith('exit_code=0\n')):
                 span.data['attributes']['popot.skill.reference_read'] = span.data['attributes'][SKILL_REFERENCE_REQUESTED]
         if kind == 'tool_result':

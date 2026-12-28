@@ -189,6 +189,14 @@ class CogneeMemory:
         datasets = self._request('/api/v1/datasets', deadline=deadline)
         return next((item['id'] for item in datasets if item['name'] == dataset_name), None)
 
+    def code_dependencies(self, query: str, dataset_name: str):
+        query = self._text(query)
+        dataset = self._dataset_id(self._dataset(dataset_name))
+        if not dataset:
+            return {'matches': [], 'status': 'unknown_dataset'}
+        params = parse.urlencode({'dataset_id': dataset, 'query': query})
+        return self._request('/api/v1/popot/code-graph?' + params)
+
     def recall(self, query: str, dataset_name: str = 'popot-agents', top_k: int = 5,
                *, timeout_seconds: float | None = None, mode: str = 'CHUNKS', details: bool = False,
                role: str | None = None):
@@ -253,6 +261,16 @@ def create_server():
         Report memory failures and continue the main task without memory.
         """
         return json.dumps(memory().recall(query, dataset_name, top_k, mode=mode), ensure_ascii=False)
+
+    @server.tool()
+    def code_dependencies(query: str, dataset_name: str = 'popot-agents') -> str:
+        """Look up a repository-relative file or symbol in a project's static code graph.
+
+        Returns definitions, imports, callers and callees, or candidate paths. For this
+        checkout the graph is in popot-agents when allowed. Verify against the current
+        revision; working-tree indexes can lag or miss dynamic dependencies.
+        """
+        return json.dumps(memory().code_dependencies(query, dataset_name), ensure_ascii=False)
 
     @server.tool()
     def memory_status(dataset_name: str = 'popot-agents') -> str:

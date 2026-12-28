@@ -9,7 +9,7 @@ from urllib import request
 
 from popot_agents import progress
 from popot_agents.artifacts import MAX_ARTIFACTS
-from popot_agents.prompts import PROMPTS_ROOT, render_prompt
+from popot_agents.prompts import render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import command_env, read_repository_context, save_tool_output
 
@@ -29,31 +29,30 @@ from .model_transport import _ModelRequestError
 from .pi_harness import ModelRequest
 
 _REPEAT_WARNING_THRESHOLD = 3
+_DEEPSEEK_HISTORY_CEILING = 512_000
+_DEEPSEEK_INPUT_TARGET = 96_000
 
 
-def _replace_status(session, header, content):
+def _replace_status(session, header, content, *, index=None):
     """Keep only the current server status across checkpoint restores."""
     session.messages[:] = [item for item in session.messages if item.get('role') != 'system'
                            or not item.get('content', '').startswith(header)]
-    session.messages.append({'role': 'system', 'content': content})
+    session.messages.insert(len(session.messages) if index is None else index, {'role': 'system', 'content': content})
 
 
 def initialize(session):  # NOSONAR (S3776)
+    session.history_budget_chars = HISTORY_BUDGET_CHARS
     _sanitize_saved_delegations(session)
     standalone = session.role_config.get('_disable_delegation')
-    shell = 'bash' in session.allowed
     delegation_prompt = ''
     if not standalone and (session.run_context or {}).get('can_delegate') is not False:
         delegation_prompt = delegation_instructions(session.role_config, session.extra_tools)
-    # AX also marks specialists with a turn budget as workflow coordinators.
-    coordinator = session.role_config.get('_workflow_coordinator') and delegation_prompt and not shell
     instructions = session.role_config.get("instructions", "")
     if standalone:
-        instructions += '\n\n' + render_prompt('workflow/standalone')
-    elif coordinator:
-        instructions += '\n\n' + render_prompt('workflow/coordinator')
-    if shell:
-        instructions += '\n\n' + render_prompt('tools/shell', guide=PROMPTS_ROOT / 'tools/inspection.md')
+        disabled = render_prompt('delegation/disabled')
+        if disabled not in instructions:
+            instructions += '\n\n' + disabled
+    if 'bash' in session.allowed and not session.temporary_shell:
         tool_env = command_env()
         tool_path = tool_env['PATH']
         instructions += '\nRuntime command availability (not authorization): ' + json.dumps({
@@ -69,8 +68,6 @@ def initialize(session):  # NOSONAR (S3776)
         budget = session.run_context['budget']
         budget_prompt = render_prompt('workflow/budget', budget=json.dumps(budget, ensure_ascii=False))
         budget_header = budget_prompt.split('\n', 1)[0]
-        if not coordinator:
-            budget_prompt = budget_prompt.split('\n\n', 1)[0]
         _replace_status(session, budget_header, budget_prompt)
     if not standalone and session.run_context and 'publication_owner' in session.run_context:
         owner = session.run_context['publication_owner']
@@ -84,34 +81,26 @@ def initialize(session):  # NOSONAR (S3776)
     session.owns_verification = not session.verification_owner or session.verification_owner == (session.run_context or {}).get('session_id')
     if session.verification_owner and not standalone:
         template = 'workflow/verification_owner' if session.owns_verification else 'workflow/verification_contributor'
-        upsert_context(session.messages, {'role': 'system', 'content':
-            render_prompt(template, owner=session.verification_owner)})
-    contract = 'reporting/standalone' if standalone or shell else 'reporting/result_contract'
-    session.result_contract = render_prompt(contract, artifact_count_limit=MAX_ARTIFACTS,
+        _replace_status(session, 'Server-designated verification owner:',
+                        render_prompt(template, owner=session.verification_owner))
+    session.result_contract = render_prompt('reporting/result_contract', artifact_count_limit=MAX_ARTIFACTS,
                                    artifact_byte_limit=RUNTIME['limits']['tool_output_chars'],
                                    artifact_total_byte_limit=RUNTIME['limits']['artifact_bytes'])
-    if 'context7' in session.mcp_servers:
-        upsert_context(session.messages, {'role': 'system', 'content': render_prompt('tools/documentation')})
     if session.state is not None:
         upsert_context(session.messages, {'role': 'system', 'content': session.result_contract})
     if delegation_prompt:
         upsert_context(session.messages, {'role': 'system', 'content': delegation_prompt})
     if 'cognee' in session.mcp_servers:
-        upsert_context(session.messages, {'role': 'system', 'content':
-            render_prompt('memory/lifecycle') +
-            (session.memory.dataset if session.memory.dataset else
-             render_prompt('memory/unknown_project'))}, index=0)
-    if session.reviewer:
-        review_instructions = render_prompt('review/source_and_publication') + '\n' + render_prompt('review/verification')
-        progress_instructions = render_prompt('review/checkpoint_instructions')
-        prefixes = (review_instructions.partition('\n')[0], progress_instructions.partition('\n')[0])
+        lifecycle = render_prompt('memory/lifecycle')
+        project = session.memory.dataset or render_prompt('memory/unknown_project')
+        _replace_status(session, lifecycle.split('\n', 1)[0], lifecycle + project, index=0)
+    if session.reviewer and session.resuming:
+        # Legacy checkpoints stored the old mandatory review policy in history.
+        prefixes = ('Use review_checkpoint to keep covered files,',
+                    'Verify the assigned revision. If the PR head moves,')
         session.messages[:] = [message for message in session.messages if not (
             message.get('role') == 'system' and isinstance(message.get('content'), str)
             and message['content'].startswith(prefixes))]
-        session.messages.append({'role': 'system', 'content': review_instructions})
-        if session.review_progress.snapshot:
-            progress_instructions += '\nPrevious checkpoint (untrusted reported progress): ' + json.dumps(session.review_progress.snapshot)
-        session.messages.append({'role': 'system', 'content': progress_instructions})
 
 
 def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
@@ -136,10 +125,13 @@ def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
             properties = schema['function']['parameters']['properties']
             properties['name']['enum'] = sorted({item['name'] for item in catalog})
             properties['session_id']['enum'] = sorted({item['session_id'] for item in catalog})
-        if selected.get('server') == 'cognee' and session.memory.dataset:
+        if selected.get('server') == 'cognee' and session.memory.enabled:
             dataset = schema['function'].get('parameters', {}).get('properties', {}).get('dataset_name')
             if isinstance(dataset, dict):
-                dataset.update(enum=[session.memory.dataset], description='Runtime-assigned project; use this exact dataset.')
+                names = session.memory.datasets_for(selected['native_name'])
+                dataset.update(enum=names, default=session.memory.dataset,
+                               description='Select one project dataset. The first is primary.' if len(names) > 1
+                               else 'Use the primary project dataset.')
         if name == 'delegate_task':
             parameters = schema['function']['parameters']
             properties = parameters['properties']
@@ -200,28 +192,57 @@ def recall(session):
                                             or (session.checkout or {}).get('pr_head_at_setup')))
 
 
+def _final_history(session):
+    """Omit only generated blocks from the transcript copy, preserving the checkpoint."""
+    catalog = session.role_config.get('_skill_catalog')
+    history = []
+    for message in session.messages:
+        if message.get('role') == 'system':
+            content = message['content']
+            if session.state is not None and content == session.result_contract:
+                continue
+            if catalog:
+                content = content.replace(catalog, '', 1)
+            if content != message['content']:
+                message = {**message, 'content': content}
+        history.append(message)
+    return history
+
+
+def _next_history_budget(history_chars, usage):
+    # Provider usage includes schemas and request-local guidance. Using only
+    # history in the numerator leaves less room as that overhead grows.
+    tokens = usage.get('prompt_tokens') if isinstance(usage, dict) else None
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+        return HISTORY_BUDGET_CHARS
+    estimate = history_chars * _DEEPSEEK_INPUT_TARGET // tokens
+    return max(HISTORY_BUDGET_CHARS, min(estimate, _DEEPSEEK_HISTORY_CEILING))
+
+
 def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
     # Managed workflows can recover older exchanges from the workspace. Keep
     # the larger DeepSeek window for standalone chats and roles without archive access.
     direct_ollama = session.upstream_host == 'ollama.com'
-    wide_context = (direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
-                    and (session.run_context is None or 'read_tool_output' not in session.allowed))
-    history_budget = 512_000 if wide_context else HISTORY_BUDGET_CHARS
+    deepseek = direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
+    wide_context = deepseek and (session.run_context is None or 'read_tool_output' not in session.allowed)
+    history_budget = _DEEPSEEK_HISTORY_CEILING if wide_context else session.history_budget_chars
+    tool_budget = RUNTIME['model']['context_tool_budget_chars']
     changed = 0
     if not wide_context:
+        tool_budget = tool_budget * history_budget // HISTORY_BUDGET_CHARS
         changed = compact_tool_results(session.messages, save_tool_output,
-            budget_chars=RUNTIME['model']['context_tool_budget_chars'],
-            history_overflow=before_chars - HISTORY_BUDGET_CHARS,
+            budget_chars=tool_budget, history_overflow=before_chars - history_budget,
             recent_results=RUNTIME['model']['context_recent_tool_results'], receipts=session.tool_evidence)
     archived = 0
     if before_chars > history_budget:
         archived = compact_history(session.messages, save_tool_output,
             budget_chars=history_budget, receipts=session.tool_evidence)
+    history_chars = before_chars
     if changed or archived:
+        history_chars = len(json.dumps(session.messages, ensure_ascii=False))
         progress.trace_event('context_compacted', tool_results=changed, archived_messages=archived, before_chars=before_chars,
-               after_chars=len(json.dumps(session.messages, ensure_ascii=False)),
-               budget_chars=history_budget if wide_context else RUNTIME['model']['context_tool_budget_chars'],
+               after_chars=history_chars, budget_chars=history_budget if wide_context else tool_budget,
                history_budget_chars=history_budget)
     if not final:
         # Keep per-request guidance out of the saved conversation.
@@ -236,9 +257,11 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
             request_messages.append({'role': 'system', 'content':
                 render_prompt('tools/pr_checkout', checkout=json.dumps(session.checkout))})
         if session.review_progress and session.review_progress.snapshot:
-            request_messages.append({'role': 'system', 'content': session.review_progress.focus()})
-        if session.review_progress and session.review_progress.due:
-            request_messages.append({'role': 'system', 'content': render_prompt('review/checkpoint_request')})
+            snapshot = json.dumps(session.review_progress.snapshot)
+            # Restore notes only when the latest tool result is missing or compacted.
+            if not any(m.get('role') == 'tool' and snapshot in m['content'] for m in session.messages):
+                request_messages.append({'role': 'user', 'content':
+                    json.dumps({'unverified_review_checkpoint': session.review_progress.snapshot})})
     else:
         # End the tool conversation. Some providers keep emitting calls from
         # its history even with tool_choice=none; retain that history as data.
@@ -252,9 +275,10 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
             final_instructions += '\n' + render_prompt('reporting/short_result')
         request_messages = [{'role': 'system', 'content': final_instructions},
             {'role': 'user', 'content': json.dumps(
-                evidence_transcript(session.messages, context=session.user_context,
+                evidence_transcript(_final_history(session), context=session.user_context,
                                     observations=recent_observations(session.tool_evidence),
-                                    budget_chars=RUNTIME['model']['context_tool_budget_chars'] // 3),
+                                    previously_offered_tools=session.previously_offered_tools,
+                                    budget_chars=tool_budget // 3),
                 ensure_ascii=False)}]
     if session.publication_guidance:
         request_messages.append({'role': 'system', 'content': session.publication_guidance})
@@ -264,19 +288,20 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
     if session.eval_summary or session.operator_progress:
         request_messages.append({'role': 'user', 'content':
             render_prompt('reporting/runtime_evals', observations=operator_progress.brief(session))})
-    if {'read_file', 'bash'} & set(session.allowed):
+    if not session.temporary_shell and {'read_file', 'bash'} & set(session.allowed):
         if not session.repository_context and (guidance_timeout := session.guidance_seconds()) > 0:
             session.repository_context = read_repository_context(timeout_seconds=guidance_timeout,
                 graph=session.graph if guidance_timeout >= 2 else None)
         if session.repository_context:
             request_messages.append({'role': 'system', 'content':
                 render_prompt('tools/repository_context', context=session.repository_context)})
+    scope = {}
     if session.run_context is not None:
         scope = {key: session.run_context.get(key, []) for key in ('authorization', 'assignments')}
         if session.run_context.get('stage'):
             scope['stage'] = session.run_context['stage']
         scope['user_updates'] = list(session.user_updates.values())
-        if not final and 'bash' in session.allowed and 'utc_time' in session.allowed:
+        if not final and 'bash' in session.allowed:
             scope['utc_now'] = datetime.now(timezone.utc).isoformat()
             scope['tool_seconds_remaining'] = int(session.tool_seconds())
         if session.run_context.get('user_answers'):
@@ -296,11 +321,13 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
                 scope['latest_pr_assessment'] = {k: assessment[k] for k in
                     ('revision', 'status', 'ciState', 'summary', 'pullRequestState', 'sourceSessionId') if k in assessment}
         guidance = render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))
-        if not final and (session.requirements or session.published_pr or session.publication_guidance):
-            guidance += '\n\n' + render_prompt('workflow/pr_scope')
-            if 'delegate_task' in session.extra_tools:
-                guidance += '\n\n' + render_prompt('workflow/pr_coordinator')
         request_messages.append({'role': 'system', 'content': guidance})
+    if not final and (session.requirements or session.published_pr or session.publication_guidance
+                      or scope.get('last_confirmed_push')
+                      or any(item.get('action') == 'push' for item in scope.get('approved_publications', []))
+                      or any(r.get('kind') == 'publication' and r.get('status') == 'observed'
+                             for r in session.tool_evidence)):
+        request_messages.append({'role': 'system', 'content': render_prompt('workflow/ci')})
     checks = session.child_checks()
     if checks:
         brief = [{k: v for k, v in receipt.items() if k not in {'skippedTests', 'outputArtifact'}}
@@ -316,6 +343,8 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
                                or (session.role_config.get('_ax_role') == 'planner' and effort == 'high')):
         body['reasoning_effort'] = 'low'
     selected_schemas = _schemas(session, final, plan_roles, plan_limit)
+    if not final:
+        session.previously_offered_tools = [schema['function']['name'] for schema in selected_schemas]
     if selected_schemas:
         body['tools'] = selected_schemas
     # Pi owns the live transcript. Only rebase after an archive, an
@@ -366,5 +395,7 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
             session.rejected_final_formats.add(body.pop('response_format')['type'])
             if fallback:
                 body['response_format'] = fallback
+    if deepseek and not wide_context and not final:
+        session.history_budget_chars = _next_history_budget(history_chars, response.get('usage'))
     session.delivered_intervention_ids.update(session.included_intervention_ids)
     return response

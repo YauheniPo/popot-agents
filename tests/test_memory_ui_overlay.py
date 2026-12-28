@@ -15,10 +15,13 @@ def pin_upstream_tree(root):
     (business / 'layers').mkdir()
     sessions = root / 'src/app/(app)/sessions'
     (sessions / 'partials').mkdir(parents=True)
+    (business / 'codeGraph.ts').write_text('  "CodeInsight",')
     (business / 'getBrainGraph.ts').write_text(
+        'signal?: AbortSignal,\n): Promise<Response> {\n  const params = new URLSearchParams({ max_nodes: String(MAX_NODES) });\n'
         'import readGraphStream from "./readGraphStream";\nfunction requestGraph(\n'
         '  const response = await requestPreferringStream(instance, datasetId, signal);\n')
     (business / 'useBusinessScene.ts').write_text(
+        'export interface BusinessScene {\n  const brainState = useMemo(() => {\n    brainState,\n'
         'import governanceLayer from "./governanceLayer";\n'
         'Object.values(layerData).filter((d): d is VisualizationPayload => d !== null)\n'
         '}, [layerData]);\n')
@@ -54,6 +57,8 @@ def pin_upstream_tree(root):
         '      {/* The shortest-path trace\n')
     (root / 'src/app/(app)/business').mkdir(parents=True)
     (root / 'src/app/(app)/business/BusinessView.tsx').write_text(
+        '          hoveredPrincipalId={hoveredPrincipalId}\n        />\nscene.setActiveDatasetId(id);\n'
+        'className="absolute left-0 top-[68px] bottom-[208px] w-[196px]"\n'
         'const WHAT_IF_SPOTLIGHT_MS = 1;\n'
         '          entity={selection.selectedEntity}\n')
     (business / 'layers/contentLayer.ts').write_text(
@@ -67,7 +72,7 @@ def pin_upstream_tree(root):
         '<SelfImprovementCard datasetId=\n'
         '    case "completed":\n'
         '  const [refreshNonce, setRefreshNonce] = useState(0);\n'
-        '${Math.round(stats.success_rate * 100)}% success\n'
+        '${stats.sessions} sessions · ${Math.round(stats.success_rate * 100)}% success · $$\n'
         'const active = s.session_id === selectedId;\n'
         'statusColor(s.effective_status || s.status)\n'
         '<StatusBadge status={statusLabel(s)} />\n'
@@ -75,6 +80,8 @@ def pin_upstream_tree(root):
         'function SessionDetailPanel({ detail, refreshNonce }: {\n'
         '<SessionDetailPanel detail={detail}\n'
         '  const [range, setRange]\n'
+        '          {/* List */}\n'
+        '          {/* Detail */}\n'
         '      {/* Header + range filter */}\n'
         'rgba(188,155,255,0.60) rgba(237,236,234,0.25)\n'
         + 'rgba(237,236,234,0.35)\n' * 9 + 'rgba(237,236,234,0.45)\n' * 5)
@@ -89,7 +96,7 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     for name in ('linkedKnowledge.ts', 'KnowledgePanel.tsx', 'knowledgeLabels.ts'):
         assert (business / name).read_text() == (OVERLAY / name).read_text()
     sessions = tmp_path / 'src/app/(app)/sessions'
-    for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx', 'WorkflowCard.tsx', 'MemoryActivity.tsx', 'MemoryHealth.tsx'):
+    for name in ('sessionDiagnostics.ts', 'ProviderDiagnostics.tsx', 'WorkflowCard.tsx', 'TaskList.tsx', 'MemoryActivity.tsx', 'MemoryHealth.tsx'):
         assert (sessions / name).read_text() == (OVERLAY / name).read_text()
 
     assert 'activeGraph<VisualizationPayload>' in (business / 'getBrainGraph.ts').read_text()
@@ -101,6 +108,8 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     assert 'w-[420px] max-w-[calc(100%-2rem)]' in panel
     assert '{knowledge}' in panel
     view = (tmp_path / 'src/app/(app)/business/BusinessView.tsx').read_text()
+    assert 'aria-label="Graph view"' in view and 'scene.setGraphView(mode)' in view
+    assert 'X-Popot-Repository' in (business / 'getBrainGraph.ts').read_text()
     assert 'import KnowledgePanel from "@/modules/business/KnowledgePanel";' in view
     assert '<KnowledgePanel instance={cogniInstance} datasetId={scene.activeDatasetId}' in view
     assert 'entityId={selection.selectedEntity.id} graph={scene.layerData[CONTENT_LAYER_ID]}' in view
@@ -109,6 +118,9 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     assert 'const labeled = useMemo(' in layer
     page = (sessions / 'page.tsx').read_text()
     assert 'summary?.turns[s.session_id]' in page
+    assert '<TaskList summary={summary}' in page
+    assert 'Issue sources' in page
+    assert 'Cognee sessions' in page and 'estimated $' in page
     assert 'stats.success_rate' not in page
     assert 'Task · {turn.task}' in page
     assert 'import ProviderDiagnostics from "./ProviderDiagnostics";' in page

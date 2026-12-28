@@ -354,6 +354,16 @@ class TurnMemory:
         elif 'cognee' in role.get('mcpServers', {}):
             trace('memory_skipped', reason='no_project_or_credentials')
 
+    def datasets_for(self, tool):
+        """Only explicit read tools may access a related dataset. The primary stays first."""
+        if not self.enabled:
+            return []
+        if tool in {'recall', 'code_dependencies'}:
+            for group in MEMORY.get('recall_groups', []):
+                if self.dataset in group:
+                    return [self.dataset, *(name for name in group if name != self.dataset)]
+        return [self.dataset]
+
     def _offline(self, exc):
         return self.network_recovery and isinstance(exc, MemoryConnectionError) and not reachable(self.client.api_url)
 

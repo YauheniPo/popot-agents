@@ -38,6 +38,8 @@ class AxRunnerTests(unittest.TestCase):
             self.assertEqual(bool(tls), internet)
             if internet:
                 self.assertIn("github.com", tls[0]["hostnames"])
+                self.assertIn("galaxy.ansible.com", tls[0]["hostnames"])
+                self.assertNotIn("*.ansible.com", tls[0]["hostnames"])
                 self.assertNotIn("*", tls[0]["hostnames"])
                 self.assertEqual(tls[0]["ports"], {"numbers": [443]})
             task = self.runner.task_manifest("0123456789abcdef", config)
@@ -366,13 +368,46 @@ class AxRunnerTests(unittest.TestCase):
         manifest = runner.worker_launch("0123456789abcdef", stored_role)
         env = manifest['env']
         worker_role = json.loads(env["HARNESS_ROLE_JSON"])
-        self.assertIn("utc_time", worker_role["tools"])
+        self.assertNotIn("utc_time", worker_role["tools"])
         self.assertIn("write_file", worker_role["tools"])
         self.assertNotIn("bash", worker_role["tools"])
         self.assertNotIn("git_clone", worker_role["tools"])
         self.assertEqual(worker_role["permissions"], stored_role["permissions"])
         self.assertEqual(worker_role["mcpServers"], stored_role["mcpServers"])
         self.assertEqual(stored_role["tools"], ["calculate"])
+
+    def test_expanded_shell_tools_avoid_duplicate_clock_and_calculator_unless_requested(self):
+        runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url, tool_mode=False)
+        role = {'tools': [], 'permissions': {'workspace': 'persistent', 'shell': True}}
+        allowed = set(runner._worker_role(role)['tools'])
+        self.assertIn('bash', allowed)
+        self.assertFalse({'calculate', 'utc_time', 'run_checks', 'download_file', 'pr_readiness'} & allowed)
+        for tool in ('calculate', 'utc_time'):
+            explicit = runner._worker_role({**role, 'tools': [tool]})
+            self.assertEqual(set(explicit['tools']), allowed | {tool})
+
+    def test_work_roles_use_shell_without_implicit_specialized_tools(self):
+        root = Path(__file__).parents[2] / 'config' / 'roles'
+        for mode in (False, True):
+            runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url, tool_mode=mode)
+            self.addCleanup(runner.shutdown_worker_queue)
+            for path in root.glob('*.json'):
+                with self.subTest(role=path.stem, mode=mode):
+                    role = json.loads(path.read_text())
+                    env = runner.worker_launch('a' * 16, {**role, 'env_names': []})['env']
+                    launched = json.loads(env['HARNESS_ROLE_JSON'])
+                    exposed = set(launched['tools'])
+                    if path.stem == 'cron_demo':
+                        self.assertEqual(exposed, {'utc_time'})
+                        continue
+                    self.assertIn('bash', exposed)
+                    self.assertTrue(role['permissions']['shell'])
+                    self.assertFalse({'calculate', 'utc_time'} & exposed)
+                    if path.stem in {'chat', 'analyst', 'tech_lead', 'project_operator'}:
+                        self.assertEqual(exposed, {'bash'})
+                        self.assertEqual(launched['permissions']['workspace'], 'temporary')
+                    else:
+                        self.assertEqual(launched['permissions']['workspace'], 'persistent')
 
     def test_evals_probes_and_consultations_keep_configured_tools_in_expanded_mode(self):
         with patch.dict(AX_CONFIG, {"tool_mode": False}):

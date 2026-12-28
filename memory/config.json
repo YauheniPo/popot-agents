@@ -1,6 +1,9 @@
 {
   "x-local-source-datasets": ["popot-agents", "github-yauhenipo-popot-agents-f4851179ade3aa3c"],
   "x-agent": {
+    "recall_groups": [
+      ["popot-agents", "github-yauhenipo-popot-agents-f4851179ade3aa3c"]
+    ],
     "summary_attempts": 2,
     "summary_max_tokens": 2000,
     "summary_retry_max_tokens": 4000,

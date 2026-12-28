@@ -9,11 +9,17 @@ type Change = { revision:number; status:string; reason:string; action:string; at
 type Item = Change & { id:string; text:string; history:Change[];
   cleanup?:{state:string; reason:string; deadline:number|null} };
 type Report = { checked:number; scheduled:number; projects:{
-  project:string; dataset:string; counts:Record<string,number>; items:Item[];
+  project:string; dataset:string; notes:number; nodes:number|null; counts:Record<string,number>; items:Item[];
   review:{at:number; status:string} | null;
 }[] };
 const date = (seconds:number) => new Date(seconds * 1000).toLocaleString();
 const endpoint = "/v1/popot/memory-health";
+
+function inventory(projects: Report["projects"]) {
+  const count = (field: "notes" | "nodes") => projects.every(p => typeof p[field] === "number")
+    ? projects.reduce((total,p) => total + (p[field] ?? 0), 0).toLocaleString() : "—";
+  return `${count("notes")} AX notes · ${count("nodes")} indexed nodes`;
+}
 
 export default function MemoryHealth() {
   const { cogniInstance } = useCogniInstance();
@@ -70,11 +76,13 @@ export default function MemoryHealth() {
     {error && <div role="alert">{error} <button disabled={busy} onClick={() => refresh(n => n+1)}>Refresh</button></div>}
     {!data && !error && "Checking memory…"}
     {data && <details>
-      <summary><strong>Memory Health</strong> · {totals.total} records · <strong style={{
+      <summary><strong>Memory Health</strong> · {totals.total} documents · {inventory(data.projects)} · <strong style={{
         color:approvals ? "#ffd491" : "#91e5c1"}}>{approvals} awaiting your decision</strong> · {totals.pending} held
         {" · "}{totals.corrected} corrected
         {" · "}{totals.archived} archived · {date(data.checked)}</summary>
       <div style={{marginBlock:8}}>
+        <div>One document can hold several AX notes. Indexed nodes include code, entities and summaries.</div>
+        <div>Counts use the latest graph snapshot. The graph view can show a subset.</div>
         AX skips disputed, stale and archived records. Corrections apply to search results.
         <div>After seven days without a reply, the model decides whether to delete, restore or update the record.</div>
         <div>Scheduled check · {data.scheduled ? date(data.scheduled) : "Pending"} ·{" "}
@@ -83,7 +91,8 @@ export default function MemoryHealth() {
         </div>
       </div>
       {data.projects.map(p => <div key={p.dataset} style={{paddingBlock:8, borderTop:"1px solid #494356"}}>
-        <strong>{p.project}</strong> · {Object.entries(p.counts).map(([k,n]) => (typeof n === "number" ? String(n) : "")+" "+k).join(" · ")}
+        <strong>{p.project}</strong> · {healthTotals([p]).total} documents · {inventory([p])}
+        <div>{Object.entries(p.counts).map(([k,n]) => (typeof n === "number" ? String(n) : "")+" "+k).join(" · ")}</div>
         {p.review && <div>Graph review · {p.review.status} · {date(p.review.at)}</div>}
         {p.items.map(item => <details key={item.id} style={{paddingBlock:4}}>
           <summary>{item.cleanup && <strong>{item.cleanup.state} · </strong>}{item.status} · {item.reason} · {item.text.slice(0,80)}</summary>

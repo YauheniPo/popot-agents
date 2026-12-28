@@ -1228,6 +1228,53 @@ class TurnMemoryTests(unittest.TestCase):
         self.assertNotIn('enum', tools['mcp__cognee__recall']['schema']['function']['parameters']
                          ['properties']['dataset_name'], 'Shared discovery cache must not retain another project')
 
+    def test_linked_recall_keeps_automatic_reads_status_and_capture_on_primary(self):
+        primary = project_dataset([{'role': 'user', 'content': TASK}])
+        tools = {}
+        for native in ('recall', 'memory_status', 'remember', 'code_dependencies'):
+            name = 'mcp__cognee__' + native
+            tools[name] = {'server': 'cognee', 'native_name': native, 'schema': {'type': 'function',
+                'function': {'name': name, 'parameters': {'type': 'object', 'properties': {
+                    'dataset_name': {'type': 'string', 'default': 'unrelated'}}}}}}
+        client = Mock()
+        client.recall.return_value = []
+        requests = []
+        def action(native, **arguments):
+            return {'tool_calls': [{'id': native + '-' + arguments.get('dataset_name', 'default'), 'function': {
+                'name': 'mcp__cognee__' + native, 'arguments': json.dumps(arguments)}}]}
+        replies = iter([
+            action('recall', query='facts', dataset_name='local'),
+            action('memory_status', dataset_name='local'),
+            action('code_dependencies', query='core', dataset_name='unrelated'),
+            action('code_dependencies', query='core', dataset_name='local'),
+            action('recall', query='facts', dataset_name='unrelated'),
+            action('recall', query='facts'),
+            {'content': 'done'},
+            {'content': json.dumps({'memories': [{'kind': 'constraint', 'text': 'Review the requested PR',
+                                                    'source': 'user', 'quote': 'Review'}]})},
+        ])
+        def respond(req, **kwargs):
+            requests.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({'choices': [{'message': next(replies)}]}).encode())
+        with patch.dict(os.environ, ENV, clear=True), \
+             patch.dict(MEMORY, recall_groups=[['local', primary, 'archive'], ['unrelated', 'another']]), \
+             patch('popot_agents.worker.turn_memory.CogneeMemory', return_value=client), \
+             patch('popot_agents.worker.mcp_client.discover_tools', return_value=tools), \
+             patch('popot_agents.worker.mcp_client.call_tool', return_value='[]') as tool, \
+             patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            self.assertEqual(run_session(TASK, ROLE), 'done')
+        schema = {t['function']['name']: t['function']['parameters']['properties']['dataset_name']
+                  for t in requests[0]['tools'] if t['function']['name'].startswith('mcp__cognee__')}
+        self.assertEqual(schema['mcp__cognee__recall']['enum'], [primary, 'local', 'archive'])
+        self.assertEqual(schema['mcp__cognee__recall']['default'], primary)
+        self.assertEqual(schema['mcp__cognee__memory_status']['enum'], [primary])
+        self.assertEqual(schema['mcp__cognee__code_dependencies']['enum'], [primary, 'local', 'archive'])
+        self.assertNotIn('mcp__cognee__remember', schema)
+        self.assertEqual([(c.args[1], c.args[2]['dataset_name']) for c in tool.call_args_list],
+                         [('recall', 'local'), ('code_dependencies', 'local'), ('recall', primary)])
+        self.assertEqual(client.recall.call_args.args[1], primary)
+        self.assertEqual(client.remember.call_args.args[1], primary)
+
     def test_failed_task_never_captures_memory(self):
         client = Mock()
         client.recall.return_value = []

@@ -119,6 +119,7 @@ class WorkerPoolController:
         self.pending = {}
         self.admitted = set()
         self.ready = 0
+        self.capacity = 0
         self.last_demand = clock()
         self.closed = False
         self.thread = None
@@ -141,6 +142,7 @@ class WorkerPoolController:
                     self.error = None
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                     self.ready = 0
+                    self.capacity = 0
                     self.error = type(exc).__name__
                 self.condition.notify_all()
                 self.condition.wait(self.poll_seconds)
@@ -159,6 +161,7 @@ class WorkerPoolController:
         limit = self.max_workers
         if self.capacity_limit is not None:
             limit = min(limit, self.capacity_limit())
+        self.capacity = max(0, limit - len(external))
         self.ready = max(0, min(snapshot['ready'], limit) - len(external))
         target = min(limit, max(self.warm_workers,
                      len(self.pending) + len(self.admitted) + len(external)))
@@ -168,6 +171,11 @@ class WorkerPoolController:
                 and self.clock() - self.last_demand >= self.idle_seconds \
                 and snapshot['desired'] > self.warm_workers:
             self.backend.scale(self.warm_workers, snapshot, idle_seconds=self.idle_seconds)
+
+    def has_spare_capacity(self, slots=1):
+        """A probe may trigger scale-up, but must not wait behind other work."""
+        with self.condition:
+            return not self.closed and not self.pending and len(self.admitted) + slots <= self.capacity
 
     def acquire(self, name, *, deadline, cancel_event=None):
         with self.condition:

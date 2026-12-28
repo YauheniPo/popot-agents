@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from itertools import chain
 from typing import TYPE_CHECKING, TypeGuard
 
+from popot_agents.work_evidence import reusable_checks
+
 if TYPE_CHECKING:
     from .contracts import AgentOutcome, DelegationResult, VerificationEvidence
 
@@ -260,6 +262,29 @@ def verified_roles(children, target, *, require_findings=False):
             and c.get('outcome', {}).get('status') == 'completed' and c['outcome'].get('evidence')
             and (not require_findings or c['role'] not in {'code_reviewer', 'qa_engineer'}
                  or 'findings' in c['outcome'])}
+
+
+def _verified_checks(receipts, target, run_id):
+    """Match the latest actual result of each suite on this run and revision."""
+    current = [r for r in receipts if r.get('kind') == 'checks' and r.get('tool') == 'run_checks'
+               and r.get('runId') == run_id and r.get('revision') == target and r.get('suiteKey')]
+    latest = {r['suiteKey']: r for r in sorted(current, key=lambda r: _moment(r.get('observedAt')) or _EPOCH)}
+    return bool(latest) and len(reusable_checks(latest.values(), target)) == len(latest)
+
+
+def implementation_verification_gap(children, target, run_id, verdict, receipts):
+    """Honor the agent's verification assignments, including those made before a head change."""
+    assigned = {c['role'] for c in children if c.get('role') in {'code_reviewer', 'qa_engineer'}
+                or (not requires_implementation_checks(c) and c.get('role')
+                    and c.get('outcome', {}).get('verification_status'))}
+    if assigned:
+        missing = assigned - verified_roles(children, target, require_findings=bool(run_id))
+        if missing:
+            return 'Obtain current revision evidence for the assigned checks from ' + ', '.join(sorted(missing))
+    elif verdict != 'passed' or not _verified_checks(receipts, target, run_id):
+        return ('Verify the implementation on the current revision. Supply a specialist assessment '
+                'or confirm passing run_checks evidence with verification_status=passed.')
+    return None
 
 
 def _readiness_receipts(receipts, target):

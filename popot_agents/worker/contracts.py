@@ -40,6 +40,8 @@ class DelegationResult(TypedDict, total=False):
 class WorkflowCheckpoint(TypedDict, total=False):
     implementation_possible: bool
     messages: list[dict]
+    harness2_trial: dict
+    harness2_feedback: dict
     run_id: str
     outcome: AgentOutcome | None
     child_recoveries: dict

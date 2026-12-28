@@ -46,15 +46,13 @@ def answer_texts(answers):
 _PATH = re.compile(r'(?<![\w/.-])(?:/workspace/)?artifacts/([a-zA-Z0-9][a-zA-Z0-9._-]{0,199})(?![\w./-])')
 
 
-def _readiness(target, value, assessment_roles):
+def _readiness(target, value):
     if value is None:
         return None
-    if (not target or not isinstance(value, dict) or set(value) - {'readiness_only', 'assessment_role', 'require_gitguardian'} != {
+    if (not target or not isinstance(value, dict) or set(value) - {'readiness_only', 'require_gitguardian'} != {
             'mode', 'coverage_scope', 'minimum_coverage', 'issues'}
             or type(value.get('require_gitguardian', False)) is not bool
-            or type(value.get('readiness_only', False)) is not bool
-            or ('assessment_role' in value and (
-                not value.get('readiness_only') or value['assessment_role'] not in assessment_roles))):
+            or type(value.get('readiness_only', False)) is not bool):
         raise ContractError('Invalid PR criteria')
     scope, minimum = value['coverage_scope'], value['minimum_coverage']
     if (value['mode'] not in ('repair', 'assess') or type(value['issues']) is not bool
@@ -65,8 +63,7 @@ def _readiness(target, value, assessment_roles):
     return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
             'issues': value['issues'], 'repair': value['mode'] == 'repair',
             **({'require_gitguardian': True} if value.get('require_gitguardian') else {}),
-            **({'readiness_only': True} if value.get('readiness_only') else {}),
-            **({'assessment_role': value['assessment_role']} if 'assessment_role' in value else {})}
+            **({'readiness_only': True} if value.get('readiness_only') else {})}
 
 
 def _artifacts(items, names, texts):  # NOSONAR (S3776)
@@ -111,7 +108,7 @@ def _clarification(result, context, answers):
     return {'clarification_required': pending}
 
 
-def interpret(texts, complete, *, artifacts_only=False, answers=(), clarification_context=None, assessment_roles=()):
+def interpret(texts, complete, *, artifacts_only=False, answers=(), clarification_context=None):
     supplied = [*texts, *answer_texts(answers)]
     candidates = [] if artifacts_only else pull_request_candidates(
         [{'role': 'user', 'content': t} for t in supplied])
@@ -125,11 +122,16 @@ def interpret(texts, complete, *, artifacts_only=False, answers=(), clarificatio
         return {'pr_requirements': None, 'artifact_requirements': {}}
     data = {'instructions': texts, 'answers': answers, 'pull_request': target, 'artifact_names': sorted(names),
             'can_clarify': bool(clarification_context)}
-    if candidates and assessment_roles:
-        data['assessment_roles'] = assessment_roles
     if len(candidates) > 1:
         data['pull_request_candidates'] = candidates
-    messages = [{'role': 'system', 'content': render_prompt('workflow/task_contract')},
+    sections = [render_prompt('workflow/task_contract')]
+    if clarification_context:
+        sections.append(render_prompt('workflow/task_clarification'))
+    if candidates:
+        sections.append(render_prompt('workflow/task_pr'))
+    if names:
+        sections.append(render_prompt('workflow/task_artifacts'))
+    messages = [{'role': 'system', 'content': '\n\n'.join(sections)},
                 {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
     try:
         result = json.loads(complete(messages))
@@ -144,7 +146,7 @@ def interpret(texts, complete, *, artifacts_only=False, answers=(), clarificatio
         if type(index) is not int or not 0 <= index < len(candidates):
             raise ContractError('Select a supplied pull request by target_index')
         target = candidates[index]
-    return {'pr_requirements': _readiness(target, result['pr'], assessment_roles),
+    return {'pr_requirements': _readiness(target, result['pr']),
             'artifact_requirements': _artifacts(result['artifacts'], names, supplied)}
 
 

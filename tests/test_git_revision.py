@@ -11,6 +11,11 @@ from unittest.mock import Mock, patch
 from popot_agents import tools
 
 
+def assigned_clone():
+    return {'tool_calls': [{'id': 'checkout', 'function': {
+        'name': 'git_clone', 'arguments': '{"assigned_pr":true}'}}]}
+
+
 class GitRevisionTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -139,7 +144,48 @@ class GitRevisionTests(unittest.TestCase):
         return tools.execute_tool('git_clone', {'url': 'https://example.com/repo.git',
             'directory': 'checkout', 'commit_sha': sha}, ['git_clone'])
 
-    def test_repair_worker_starts_in_pr_checkout_and_resumes_unpublished_work(self):
+    def test_repair_can_start_with_a_read_without_fetching_any_repository(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+
+        helper = AgentReliabilityTests()
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash', 'read_file'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 12, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+        (self.root / 'notes.txt').write_text('Read first')
+        with patch('popot_agents.worker.pi_session.prepare_pr_checkout', return_value={}) as prepare:
+            _, state, bodies = helper.run_sequence([
+                call('read_file', {'path': 'notes.txt'}, 'inspect'),
+                helper.result('partial', remaining=['Assess scope'])], role=role, run_context=context)
+        prepare.assert_not_called()
+        self.assertIn('assigned_pr', str(bodies[0]['tools']))
+        self.assertIn('Read first', str(bodies[1]['messages']))
+        self.assertNotIn('auto_pr_checkout', state)
+
+    def test_pinned_repair_cannot_write_or_redirect_the_checkout_before_verification(self):
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_async_delegation import call
+
+        role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash', 'write_file'],
+                'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
+        context = {'target_revision': self.sha, 'pr_requirements': {'repository': 'example/repo',
+                   'pullRequest': 12, 'repair': True, 'coverage_scope': 'none',
+                   'minimum_coverage': 0, 'issues': False}}
+        helper = AgentReliabilityTests()
+        with patch('popot_agents.worker.pi_session.prepare_pr_checkout') as prepare:
+            _, _, bodies = helper.run_sequence([
+                call('git_clone', {'assigned_pr': True, 'directory': 'other'}, 'redirect'),
+                call('write_file', {'path': 'unsafe', 'content': 'edited'}, 'unsafe'),
+                helper.result('partial', remaining=['Check target'])], role=role, run_context=context)
+        prepare.assert_not_called()
+        self.assertFalse((self.root / 'unsafe').exists())
+        errors = [json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('role') == 'tool']
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all(error['isError'] for error in errors))
+
+    def test_repair_worker_requests_pr_checkout_and_resumes_unpublished_work(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 
         self.git('update-ref', 'refs/pull/90/head', self.sha)
@@ -153,17 +199,18 @@ class GitRevisionTests(unittest.TestCase):
         def invoke(state=None):
             shell = {'tool_calls': [{'id': 'head', 'function': {
                 'name': 'bash', 'arguments': '{"command":"git rev-parse HEAD"}'}}]}
-            _, state, bodies = helper.run_sequence([shell, helper.result('partial', remaining=['Run tests'])],
+            steps = [] if state else [assigned_clone()]
+            _, state, bodies = helper.run_sequence([*steps, shell, helper.result('partial', remaining=['Run tests'])],
                                                   state=state, role=role, run_context=context,
                                                   env={'PATH': os.environ['PATH']})
             return state, bodies
 
         state, bodies = invoke()
-        output = next(m['content'] for m in bodies[1]['messages'] if m.get('tool_call_id') == 'head')
+        output = next(m['content'] for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'head')
         self.assertIn(self.sha, output)
         checkout = self.root / 'pr-90.example.repo'
         self.assertEqual((checkout / 'version.txt').read_text(), 'review')
-        self.assertIn('pr-90.example.repo', str(bodies[0]['messages']))
+        self.assertIn('pr-90.example.repo', str(bodies[1]['messages']))
         prepared = next(r for r in state['tool_evidence'] if r['tool'] == 'prepare_pr_checkout')
         self.assertEqual(prepared['revision'], self.sha)
         self.assertNotIn('workingTreeClean', prepared)
@@ -191,7 +238,7 @@ class GitRevisionTests(unittest.TestCase):
                    'minimum_coverage': 0, 'issues': False}}
         checks = [tool_call(tag, 'run_checks', {'command': ['git', 'rev-parse', 'HEAD'], 'directory': path})
                   for tag, path in [('check', '.'), ('outside', '..')]]
-        _, _, bodies = helper.run_sequence([*({'tool_calls': [call]} for call in checks),
+        _, _, bodies = helper.run_sequence([assigned_clone(), *({'tool_calls': [call]} for call in checks),
             helper.result('partial', remaining=['Review'])], role=role, run_context=context,
             env={'PATH': os.environ['PATH']})
         outputs = {m['tool_call_id']: json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
@@ -219,7 +266,7 @@ class GitRevisionTests(unittest.TestCase):
             tool_call('correct', 'read_file', {'path': path}),
         ]
         replies = [{'tool_calls': [call]} for call in calls]
-        _, state, bodies = helper.run_sequence([*replies, helper.result('partial', remaining=['Run tests'])],
+        _, state, bodies = helper.run_sequence([assigned_clone(), *replies, helper.result('partial', remaining=['Run tests'])],
             role=role, run_context=context, env={'PATH': os.environ['PATH']})
         self.assertNotEqual(state['outcome']['reason'], 'output_read_loop')
         outputs = {m['tool_call_id']: m['content'] for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
@@ -242,13 +289,13 @@ class GitRevisionTests(unittest.TestCase):
         def run(commands):
             replies = [{'tool_calls': [{'id': str(i), 'function': {
                 'name': 'bash', 'arguments': json.dumps({'command': cmd})}}]} for i, cmd in enumerate(commands)]
-            return helper.run_sequence([*replies, helper.result('partial', remaining=['Run tests'])],
+            return helper.run_sequence([assigned_clone(), *replies, helper.result('partial', remaining=['Run tests'])],
                 role=role, run_context=context, env={'PATH': os.environ['PATH']})
 
         reads = [f"awk 'NR <= {i}' version.txt" for i in range(1, 16)]
         _, state, requests = run([*reads, 'echo edited > version.txt'])
-        self.assertEqual(len(requests), 17)
-        self.assertIn('tools', requests[15])
+        self.assertEqual(len(requests), 18)
+        self.assertIn('tools', requests[16])
         self.assertEqual(state['outcome']['reason'], 'artifact_export_failed')
         self.assertEqual(state['outcome']['handoff_error'], 'repository_dirty')
         self.assertEqual((self.root / 'pr-90.example.repo/version.txt').read_text(), 'edited\n')
@@ -273,6 +320,8 @@ class GitRevisionTests(unittest.TestCase):
             workflow.begin()
             replies = [{'tool_calls': [tool_call(str(i), 'bash', {'command': cmd})]}
                        for i, cmd in enumerate(commands)]
+            if not state:
+                replies.insert(0, assigned_clone())
             answer, _, requests = helper.run_sequence([*replies, helper.result('partial', remaining=['Verify'])],
                 role=role, run_context=context, state=state, env={'PATH': os.environ['PATH']})
             return workflow.record({'answer': answer, 'outcome': state['outcome']}, dict(state)), requests
@@ -308,7 +357,7 @@ class GitRevisionTests(unittest.TestCase):
 
         def run(*steps):
             script = 'echo repaired >> version.txt'
-            replies = [call(1, 'write_file', path='scratch/apply.sh', content=script),
+            replies = [assigned_clone(), call(1, 'write_file', path='scratch/apply.sh', content=script),
                        call(2, command='cat ../scratch/apply.sh'),
                        *[call(i, command=f"awk 'NR <= {i}' version.txt") for i in range(3, 16)],
                        *steps, helper.result('partial', remaining=['Check edits'])]
@@ -316,10 +365,10 @@ class GitRevisionTests(unittest.TestCase):
 
         checkout = self.root / 'pr-42.example.repo'
         _, state, requests = run(call(16, 'write_file', path='another.txt', content='scratch'))
-        self.assertEqual(len(requests), 17)
+        self.assertEqual(len(requests), 18)
         self.assertEqual(state['outcome']['reason'], 'agent_reported')
         self.assertEqual((checkout / 'version.txt').read_text(), 'review')
-        results = {m['tool_call_id']: m['content'] for m in requests[2]['messages'] if m['role'] == 'tool'}
+        results = {m['tool_call_id']: m['content'] for m in requests[3]['messages'] if m['role'] == 'tool'}
         self.assertIn('../scratch/apply.sh', results['1'])
         self.assertIn('echo repaired >> version.txt', results['2'])
         self.assertIn('../another.txt', next(m['content'] for m in requests[-1]['messages']
@@ -330,7 +379,7 @@ class GitRevisionTests(unittest.TestCase):
         pytest.chmod(0o700)
         _, state, requests = run(call(16, command='sh ../scratch/apply.sh && ../scratch/pytest -q'),
                                  call(17, 'run_checks', directory=checkout.name, command=['../scratch/pytest', '-q']))
-        self.assertEqual(len(requests), 18)
+        self.assertEqual(len(requests), 19)
         self.assertNotEqual(state['outcome']['reason'], 'inspection_loop')
         self.assertEqual((checkout / 'version.txt').read_text(), 'reviewrepaired\n')
         self.assertIn('reviewrepaired', next(m['content'] for m in requests[-1]['messages']
@@ -357,13 +406,14 @@ class GitRevisionTests(unittest.TestCase):
         # Leave space for one full result and the compacted preview of its predecessor.
         with patch('popot_agents.worker.pi_session.TurnMemory.context', return_value=memory), \
              patch('popot_agents.worker.turn_request.HISTORY_BUDGET_CHARS', 14000):
-            _, _, requests = helper.run_sequence([*calls, helper.result('partial', remaining=['Run tests'])],
+            _, _, requests = helper.run_sequence(
+                [assigned_clone(), *calls, helper.result('partial', remaining=['Run tests'])],
                 role=role, run_context=context, env={'PATH': os.environ['PATH']})
         sent = requests[-1]['messages']
         self.assertIn(memory, [msg.get('content') for msg in requests[0]['messages']])
         self.assertNotIn(memory, [msg.get('content') for msg in sent])
         results = {m['tool_call_id']: m['content'] for m in sent if m['role'] == 'tool'}
-        self.assertEqual(list(results), ['first', 'second'])
+        self.assertEqual(list(results), ['checkout', 'first', 'second'])
         prior = json.loads(results['first'])
         self.assertTrue(prior['context_compacted'])
         self.assertIn('first', prior['preview'])
@@ -383,30 +433,30 @@ class GitRevisionTests(unittest.TestCase):
         (self.root / 'notes.txt').write_text('Saved diagnosis')
         with patch('popot_agents.worker.pi_session.prepare_pr_checkout', side_effect=tools.ToolExecutionError('Fetch timed out')):
             _, state, bodies = helper.run_sequence([
-                call('read_file', {'path': 'notes.txt'}, 'inspect'),
+                assigned_clone(), call('read_file', {'path': 'notes.txt'}, 'inspect'),
                 call('write_file', {'path': 'unsafe', 'content': 'bad'}, 'write'), helper.result()],
                 role=role, run_context=context)
         self.assertTrue(bodies)
-        offered = {t['function']['name'] for t in bodies[0]['tools']}
+        offered = {t['function']['name'] for t in bodies[1]['tools']}
         self.assertTrue({'pr_readiness', 'read_file'} <= offered)
         self.assertFalse({'git_clone', 'bash', 'write_file'} & offered)
-        self.assertIn('Fetch timed out', str(bodies[0]['messages']))
-        self.assertIn('Saved diagnosis', str(bodies[1]['messages']))
+        self.assertIn('Fetch timed out', str(bodies[1]['messages']))
+        self.assertIn('Saved diagnosis', str(bodies[2]['messages']))
         self.assertFalse((self.root / 'unsafe').exists())
         self.assertEqual(state['outcome']['status'], 'partial')
         self.assertTrue(state['auto_pr_checkout'])
 
-    def test_stale_assigned_pr_revision_stops_before_model_or_checkout(self):
+    def test_stale_assigned_pr_revision_stops_requested_checkout_before_mutation(self):
         from tests.test_agent_reliability import AgentReliabilityTests
 
         self.git('update-ref', 'refs/pull/90/head', self.sha)
-        _, state, requests = AgentReliabilityTests().run_sequence([],
+        _, state, requests = AgentReliabilityTests().run_sequence([assigned_clone()],
             role={'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
                   'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}},
             run_context={'target_revision': 'a' * 40, 'pr_requirements': {
                 'repository': 'example/repo', 'pullRequest': 90, 'repair': True,
                 'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}})
-        self.assertEqual(requests, [])
+        self.assertEqual(len(requests), 1)
         self.assertEqual(state['outcome']['reason'], 'pr_checkout_unavailable')
         self.assertIn(self.sha, ' '.join(state['outcome']['errors']))
         self.assertFalse((self.root / 'pr-90.example.repo').exists())
@@ -498,7 +548,7 @@ class GitRevisionTests(unittest.TestCase):
                 'permissions': {'shell': True, 'internet': True, 'workspace': 'persistent'}}
         context = {'pr_requirements': {'repository': 'example/repo', 'pullRequest': 90, 'repair': True,
                                        'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
-        helper.run_sequence([clone, helper.result('partial', remaining=['Run tests'])], role=role, run_context=context)
+        helper.run_sequence([assigned_clone(), clone, helper.result('partial', remaining=['Run tests'])], role=role, run_context=context)
         self.assertEqual((self.root / 'another/version.txt').read_text(), 'review')
 
     def test_nondefault_commit_is_checked_out_and_verified(self):

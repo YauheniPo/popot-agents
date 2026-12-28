@@ -25,18 +25,23 @@ def test_engineering_roles_offer_only_context7_documentation_tools():
         assert 'context7' not in roles[name].get('mcpServers', {})
 
 
-def test_context7_guidance_is_only_added_to_roles_with_documentation_access():
+def test_documentation_guidance_is_read_on_demand_with_context7_available():
     from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
     helper = AgentReliabilityTests()
-    for servers in ({'context7': CONTEXT7}, {}):
-        with patch('popot_agents.worker.mcp_client.discover_tools', return_value={}):
-            _, _, requests = helper.run_sequence([helper.result()], role={'tools': [], 'mcpServers': servers})
-        instructions = '\n'.join(message['content'] for message in requests[0]['messages']
-                                 if message['role'] == 'system')
-        assert ('Context7' in instructions) == bool(servers)
-        if servers:
-            for text in ('resolve-library-id', 'query-docs', 'version', 'unavailable'):
-                assert text in instructions
+    tool = 'mcp__context7__query-docs'
+    schema = {'server': 'context7', 'native_name': 'query-docs', 'schema': {'type': 'function',
+              'function': {'name': tool, 'parameters': {'type': 'object'}}}}
+    guide = {'name': 'engineering/ax-workflow', 'path': 'inspection.md'}
+    with patch.object(mcp_client, 'discover_tools', return_value={tool: schema}):
+        _, _, requests = helper.run_sequence([call('read_skill', guide), helper.result()],
+            role={'tools': [], 'skills': [guide['name']], 'mcpServers': {'context7': CONTEXT7}})
+    assert tool in {t['function']['name'] for t in requests[0]['tools']}
+    assert 'resolve-library-id' not in json.dumps(requests[0]['messages'])
+    response = next(m['content'] for m in requests[1]['messages'] if m.get('tool_call_id') == 'call')
+    for text in ('resolve-library-id', 'query-docs', 'version', 'unavailable'):
+        assert text in response
 
 
 def test_context7_outage_is_reported_without_claiming_project_memory_failed():

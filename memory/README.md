@@ -112,7 +112,9 @@ The compact graph stream omits source text. When linked fragments lack text,
 opening the panel requests the detailed JSON graph for the selected dataset
 and matches nodes by ID. The browser reuses this response for 30 seconds.
 Use **Retry** if the request fails. An empty panel means the current graph
-view has no linked fragments for that entity. The view is capped at 1,000 nodes.
+view has no linked fragments for that entity. The default 1,000-node sample
+can contain only code. The local `popot-agents` view loads the full graph
+before filtering so notes remain visible.
 
 Run its provenance tests with Node 22.18+:
 
@@ -139,6 +141,11 @@ All conversational roles have these tools (the scheduled `cron_demo` does not):
 - `mcp__cognee__recall(query, dataset_name, top_k, mode)` retrieves evidence from
   one project without asking a second LLM to generate an answer.
 - `mcp__cognee__memory_status(dataset_name)` checks ingestion/indexing progress.
+- `mcp__cognee__code_dependencies(query, dataset_name)` looks up a file or
+  symbol on demand. It returns up to 24 candidate paths for ambiguous queries.
+  For a single file it returns up to 24 entries per section and full counts
+  for definitions, imports, outgoing dependencies and callers. The local
+  snapshot may differ from the branch or revision in the worker checkout.
 
 The worker sends automatic recall as untrusted history on the first working
 model request of a turn. Later requests use the live conversation and tool
@@ -323,12 +330,30 @@ it through `CogneeMemory.remember`; it will use the current ingestion format.
 GitHub tasks use a separate brain named `github-<owner>-<repo>-<hash>`, where
 the hash comes from the canonical owner/repository pair and prevents names with
 punctuation or different owner/repository boundaries from sharing a brain.
-Follow-up turns inherit the most recently identified repository. For other
-projects, include
-`[project: my-project]` in the task. Ambiguous multi-repository tasks and tasks
-without a project skip memory rather than sharing a global brain. Additional
-model-driven recall is restricted to that same project, and direct model-driven
-`remember` is replaced by runtime capture. `cron_demo` remains excluded.
+Follow-up turns inherit the most recently identified project. A role can
+provide a default via `memory_project` when no user turn identifies a project.
+If the current message has one explicit `[project: my-project]` tag, that tag
+takes precedence over GitHub links in the message. Distinct project tags,
+multiple repositories without a tag, or no identifiable project and no
+default cause AX to skip memory.
+
+Several datasets can describe one repository. A GitHub PR URL alone selects
+the GitHub dataset as primary. Adding `[project: popot-agents]` selects the
+local dataset instead. Automatic recall, session history, ingestion status
+and new notes always use the primary dataset.
+
+For extra context, the model can call `recall` or `code_dependencies` on one dataset in the
+primary dataset's `x-agent.recall_groups` entry in [config.json](config.json).
+The local and GitHub datasets for this repository form one group. For example,
+a PR reviewer can look up project notes in the local dataset and still save
+its findings in the GitHub dataset. No additional search runs by default.
+Returned passages can become part of the model's context.
+
+Each group must contain at least two exact dataset names. A dataset can appear
+only once across all groups. Omitting the setting or using an empty list keeps
+all datasets isolated. Similar names and `x-local-source-datasets` grant no
+access. Direct model-driven `remember` remains disabled. `cron_demo` remains
+excluded.
 Brains created with the earlier unhashed GitHub names remain in Cognee but are
 not recalled automatically under the new names; review and migrate any notes
 you still need before retiring those brains.
@@ -432,6 +457,14 @@ Upstream: [Cognee](https://github.com/topoteretes/cognee),
 
 ## Sessions
 
+The **Tasks** view groups agent turns by the AX continuation identifier for
+the selected period. Expand a task to inspect its individual turns. The task
+status comes from the latest run in that chain. A failed turn can belong to
+a completed task. The header counts each linked task once, including blocked
+tasks and waits. **Recent turns** keeps Cognee's latest 100 entries. Turns
+without a matching AX run stay outside the task counts. If AX is unavailable,
+the session list remains accessible.
+
 The workflow card groups the selected turn with its root and children by AX
 run ID and start time. It shows reported results, up to three errors per agent,
 models observed in Phoenix or the saved profile, and links to Grafana and
@@ -483,6 +516,40 @@ trigger a global rebuild. Grafana shows completed, skipped and failed builds
 in **Project memory index builds · last 24 hours**. A dataset without lesson
 anchors skips the truth adjustment.
 
+### Repository code search
+
+Open [Graph](http://localhost:3001/knowledge-graph) and select **popot-agents**.
+**Knowledge** shows notes and skills by default. **Code** groups symbols under
+their files when the index provides a file node and hides dependency records.
+Select a file to see its module docstring, definitions, imports and connections.
+Without a docstring, the panel uses indexed definitions when available.
+**All** shows the underlying graph, including individual dependencies. Archived
+notes stay hidden in every view. The **Code** tab on
+[Search](http://localhost:3001/search) uses the same repository index.
+
+`bash memory/up.sh` starts one background publisher for this checkout.
+Every 15 seconds it reads the working-tree versions of Git-tracked Python,
+JavaScript and TypeScript files in `ax_local`, `popot_agents`, `memory`, `evals`
+and `scripts`, plus the root `pyproject.toml`. Test directories, symlinks and
+untracked files are excluded. Stage file deletions so Git drops their paths.
+An unreadable tracked file prevents publication of a partial snapshot.
+
+After two identical samples, a changed snapshot goes to the local Cognee
+container over Docker stdin. The API checks for it every 15 seconds, validates
+paths and Python syntax, then runs Enola in its own process space using the
+same repository identity. The code import disables document and vector
+indexing. Cognee sweeps stale repository nodes and edges during reindexing.
+The API records success only after ingestion completes. Static analysis
+can miss dynamic calls and unresolved imports. Check the indexed timestamp
+and confirm findings against the current source.
+
+The publisher exits after three missed container checks. If you start Cognee
+outside the launcher, run `python3 memory/index_code.py --start` to resume it.
+For immediate submission without waiting for two samples, run
+`python3 memory/index_code.py`. An unchanged snapshot skips ingestion.
+Check `ax_local/.local/code-index.log` for publication failures and the Cognee
+container logs for ingestion errors.
+
 ### Code context
 
 AX workers with repository guidance use a separate, local code graph when
@@ -522,6 +589,11 @@ and note status. An interrupted background job can show **Unconfirmed**.
 
 Expand **Memory Health** at the top of [Sessions](http://localhost:3001/sessions).
 The counts cover project documents, independent of the session date filter.
+The header and each project show document counts, individual AX notes in
+document metadata and indexed nodes from the most recent graph inventory.
+One document may contain several notes. Code symbols, dependencies, entities
+and summaries are separate nodes. A dash indicates missing inventory data.
+The graph canvas can display a subset or a more recent snapshot.
 **Recheck sources** runs the local checks without calling a model. Expand a project
 record for the reason, original preview, proposed replacement and last 20 changes.
 
@@ -737,15 +809,22 @@ A wait for user input or publication approval closes the SDK turn as
 `completed` while retaining the original AX `blocked` outcome and reason.
 Other blocked turns and execution failures close as `failed`.
 
-The local Sessions page reads retained lifecycle traces and the read-only AX
-dashboard socket. It shows the attempt separately from the latest task state
+The local Sessions page reads retained lifecycle traces, compact results and
+the read-only AX dashboard socket. It shows the attempt separately from the latest task state
 in the same continuation chain. A confirmed publication must match the
 requesting worker and run. Other unsuccessful attempts become `Recovered`
 when the same worker completes a later turn in that chain. Routine checkpoints
 remain `Partial`. Without AX evidence, the page keeps the recorded outcome.
-AX success counts completed attempts divided by completed plus failed attempts.
-Waits, partial, blocked and recovered attempts are excluded. Rows without
-retained traces show the original SDK label and do not enter this ratio.
+After a new AX turn ends, Cognee keeps its user-scoped result for 90 days.
+The result contains the role, outcome, reason code and tool and memory error
+flags. It excludes requests, answers, commands and error text. Detailed traces
+still expire after seven days. The result does not extend AX's own retention
+or restore expired data. When only a task is known, the attempt displays
+**No turn data**. The recent list falls back to the SDK label.
+
+Issue sources distinguish model and infrastructure reason codes from tool
+and memory errors. They describe the recorded turn. They can coexist and a
+recovered tool error does not determine the final task outcome.
 
 Open a session to see
 the AX outcome, stop reason, and memory status (`available`, `degraded`, or

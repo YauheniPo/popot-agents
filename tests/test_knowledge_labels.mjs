@@ -69,3 +69,25 @@ const sets = {
 };
 assert.deepEqual(activeGraph(sets, ['old']).nodes.map(n => n.id),
   ['new', 'shared', 'active', 'common', 'independent']);
+
+const mixed = { nodes: [
+  { id: 'm', type: 'Entity' }, { id: 'f', type: 'CodeFileReference' },
+  { id: 's', type: 'CodeSymbol' }, { id: 'd', type: 'ExternalDependency' }, { id: 'flow', type: 'CodeFlow' },
+], links: [{ source: 'm', target: 's' }, { source: 'f', target: 's' }, { source: 's', target: 'd' }] };
+const { graphView } = await import('../memory/ui/knowledgeLabels.ts');
+assert.deepEqual(graphView(mixed, 'Knowledge').nodes.map(n => n.id), ['m']);
+assert.deepEqual(graphView(mixed, 'Knowledge').links, []);
+assert.deepEqual(graphView(mixed, 'Code').nodes.map(n => n.id), ['f', 's', 'flow']);
+assert.deepEqual(graphView(mixed, 'Code').links, [mixed.links[1]]);
+assert.equal(graphView(mixed, 'All'), mixed);
+assert.equal(mixed.nodes.length, 5);
+
+const files = { nodes: [
+  { id: 'a', type: 'CodeFileReference', file_path: 'a.py' },
+  { id: 'b', type: 'CodeFileReference', file_path: 'b.py' },
+  { id: 'method', type: 'CodeSymbol', file_path: 'a.py' },
+], links: [{ source: 'a', target: 'method' }, { source: 'method', target: 'b', relation: 'calls' },
+  { source: 'a', target: 'b', relation: 'calls' }] };
+assert.deepEqual(graphView(files, 'Code').links, [{ source: 'a', target: 'b', relation: 'calls' }]);
+assert.equal(graphView(files, 'Knowledge').nodes.length, 2);
+assert.equal(graphView(files, 'All').links.length, 3);

@@ -139,6 +139,9 @@ def _add_result_details(result, payload, harness_state):
     result['outcome'] = harness_state.get('outcome', {
         'status': 'completed', 'reason': 'answer_returned'})
     result['interventionIds'] = harness_state.get('intervention_ids', [])
+    feedback = harness_state.pop('harness2_feedback', None)
+    if feedback and result['outcome']['status'] == 'completed':
+        result['harness2_feedback'] = feedback
     if result['outcome']['status'] in {'partial', 'blocked', 'failed'}:
         result['checkpoint'] = harness_state
 
@@ -269,7 +272,8 @@ class _SessionHandler(socketserver.StreamRequestHandler):
 
 
 def serve(*, extra_tools: dict | None = None, use_pi: bool = False) -> None:
-    role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")))
+    role_config = prepare_role_config(json.loads(os.getenv("HARNESS_ROLE_JSON", "{}")),
+        include_references=not use_pi and os.getenv("HARNESS_SESSION_MODE") != "http")
     session = _WorkerSession(role_config, extra_tools, use_pi)
     handler = type('Handler', (_SessionHandler,), {'session': session})
     with socketserver.UnixStreamServer(SOCKET_PATH, handler) as server:

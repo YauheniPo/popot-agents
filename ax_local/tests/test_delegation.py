@@ -138,11 +138,21 @@ class DelegationTests(unittest.TestCase):
             self.wait_task(task['id'], role='qa_engineer')
             saved = self.store.get(task['id'])['roleConfig']['_ax_delegation']
             self.assertEqual(saved.get('repository_bundle'), payload)
+            assessment = json.loads(json.dumps(params))
+            assessment['message']['messageId'] = 'status-with-checkout'
+            assessment['message']['metadata']['stage'] = 'pr_readiness'
+            with self.assertRaisesRegex(A2AError, 'stage=subtask'):
+                self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', assessment)
             bad = json.loads(json.dumps(params))
             bad['message']['messageId'] = 'bad-bundle'
             bad['message']['metadata']['repository_bundle']['sha256'] = '0' * 64
             with self.assertRaises(A2AError):
                 self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', bad)
+            grant.config['permissions']['workspace'] = 'temporary'
+            params['message']['messageId'] = 'temporary-shell'
+            with self.assertRaisesRegex(A2AError, 'Repository handoff requires'):
+                self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', params)
+            grant.config['permissions']['workspace'] = 'persistent'
             grant.config['permissions']['shell'] = False
             params['message']['messageId'] = 'no-shell'
             with self.assertRaises(A2AError):
@@ -740,6 +750,8 @@ class DelegationTests(unittest.TestCase):
                 'metadata':{'scope_assignment':'Finish verification.'}}})
             self.wait_task(first['id'])
         self.assertEqual(contexts[-1]['assignments'],['Inspect only. Do not push.','Finish verification.'])
+        self.assertNotIn('publication_policy', self.runner.chats[-1].config)
+        self.assertNotIn('publication_policy', self.service.store.get(first['id'])['roleConfig'])
 
     def test_partial_child_resumes_same_sandbox_and_preserves_transcript(self):
         def callback(chat, task):
@@ -1025,6 +1037,8 @@ class DelegationTests(unittest.TestCase):
 
     def test_api_rejects_an_invalid_or_conflicting_integration_owner(self):
         self.roles['tech_lead']['allowed_roles'].append('qa_engineer')
+        finish = threading.Event()
+        self.runner.callback = lambda chat, task: finish.wait(5)
         with self.service.workflow(self.parent, time.monotonic() + 900, max_turns=4), self.service.turn(self.parent, 5):
             def assign(key, role='backend_engineer', **extra):
                 return self.service.dispatch(self.token, role, 'SendMessage', {'message': {
@@ -1037,9 +1051,13 @@ class DelegationTests(unittest.TestCase):
             with self.assertRaisesRegex(A2AError, 'integration_owner'):
                 assign('qa', role='qa_engineer')
             owner = assign('one')
-            self.assertEqual(assign('one')['id'], owner['id'])
-            with self.assertRaisesRegex(A2AError, 'integration_owner'):
-                assign('two')
+            try:
+                self.assertTrue(self.runner.entered.wait(1))
+                self.assertEqual(assign('one')['id'], owner['id'])
+                with self.assertRaisesRegex(A2AError, 'integration_owner'):
+                    assign('two')
+            finally:
+                finish.set()
             self.wait_task(owner['id'])
 
     def test_reviewer_handoff_assigns_backend_publication_owner(self):

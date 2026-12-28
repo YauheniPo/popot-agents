@@ -48,6 +48,7 @@ stats = Counter()
 last_scan = 0
 owner_id = None
 graph_nodes = None
+dataset_nodes = {}
 ranker = MultilingualRanker()
 
 
@@ -124,6 +125,15 @@ async def load_lessons(rows, docs):
                 doc['lesson'] = lesson
 
 
+def _note_count(metadata):
+    note = metadata.get('popot_memory') if isinstance(metadata, dict) else None
+    record = note.get('record') if isinstance(note, dict) else None
+    if not isinstance(record, dict):
+        return 0
+    items = record.get('memories')
+    return len(items) if isinstance(items, list) else 1
+
+
 async def scan_dataset(user, dataset, *, sources=None, batches=None):  # NOSONAR (S3776)
     async with scan_lock:
         rows = await get_dataset_data(dataset.id)
@@ -146,6 +156,8 @@ async def scan_dataset(user, dataset, *, sources=None, batches=None):  # NOSONAR
         settings = source_settings() if dataset.name in store.local_projects else {}
         owner, key = str(user.id), str(dataset.id)
         report = store.scan(owner, key, dataset.name, docs, conflicts, settings)
+        if sources is None and batches is None:
+            report['notes'] = sum(_note_count(row.external_metadata) for row in rows)
         if batches is not None:
             await load_lessons(rows, docs)
             batch = store.curate(owner, key, docs, pool=True)
@@ -175,7 +187,7 @@ async def scan_all(user, *, batches=None):
 
 async def refresh_inventory(user):  # NOSONAR (S3776)
     """Observe all datasets independently of recall, conflict review and model calls."""
-    global graph_nodes
+    global graph_nodes, dataset_nodes
     datasets = await get_datasets(user.id)
     snapshot, links = {}, {}
     notes = 0
@@ -189,10 +201,7 @@ async def refresh_inventory(user):  # NOSONAR (S3776)
             note = meta.get('popot_memory') if isinstance(meta, dict) else None
             if not isinstance(note, dict):
                 continue
-            record = note.get('record')
-            if isinstance(record, dict):
-                items = record.get('memories')
-                notes += len(items) if isinstance(items, list) else 1
+            notes += _note_count(meta)
             source = note.get('replaces_document_id')
             if isinstance(source, str):
                 links[key, doc_id] = source
@@ -200,12 +209,14 @@ async def refresh_inventory(user):  # NOSONAR (S3776)
     graph_nodes = None
     counts = await get_datasets_graph_counts(datasets)
     # Cognee returns a placeholder zero on a failed lookup for an indexed dataset.
-    if all(c.pipeline_run_id is None or c.computed_at is not None for c in counts.values()):
-        graph_nodes = sum(c.num_nodes for c in counts.values())
+    dataset_nodes = {str(ds.id): (c.num_nodes if (c := counts.get(ds.id)) is not None and
+                     (c.pipeline_run_id is None or c.computed_at is not None) else None) for ds in datasets}
+    if None not in dataset_nodes.values():
+        graph_nodes = sum(dataset_nodes.values())
 
 
 async def inventory_loop():
-    global owner_id, graph_nodes
+    global owner_id, graph_nodes, dataset_nodes
     while True:
         try:
             async with asyncio.timeout(45):
@@ -215,6 +226,7 @@ async def inventory_loop():
                     await refresh_inventory(user)
         except Exception as exc:
             graph_nodes = None
+            dataset_nodes = {}
             stats['inventory_errors'] += 1
             logger.warning('Memory inventory failed (%s)', type(exc).__name__)
         await asyncio.sleep(60)
@@ -547,11 +559,14 @@ class Decision(BaseModel):
 def install(app):  # NOSONAR (S3776)
     limit_vendor_review()
     lifespan = app.router.lifespan_context
+    code_state = storage / 'popot-code-index.json'
 
     @asynccontextmanager
     async def lifespan_with_review(application):
         async with lifespan(application) as context:
-            tasks = [asyncio.create_task(periodic()), asyncio.create_task(inventory_loop())]
+            from index_code import index_loop
+            tasks = [asyncio.create_task(periodic()), asyncio.create_task(inventory_loop()),
+                     asyncio.create_task(index_loop(code_state))]
             if os.getenv('AX_MULTILINGUAL_MODEL'):
                 tasks.append(asyncio.create_task(load_ranker()))
             try:
@@ -564,6 +579,26 @@ def install(app):  # NOSONAR (S3776)
                         await task
 
     app.router.lifespan_context = lifespan_with_review
+
+    @app.get('/api/v1/popot/code-graph')
+    async def code_graph(dataset_id: UUID, query: str = '', node_id: UUID | None = None,
+                         user: User = Depends(get_authenticated_user)):
+        from cognee.modules.graph.methods import get_formatted_graph_data
+        from index_code import dependencies
+
+        if not (node_id or query.strip()) or len(query) > 512:
+            raise HTTPException(422, 'Provide a file, symbol or graph node')
+        dataset = next((d for d in await get_datasets(user.id) if d.id == dataset_id), None)
+        if not dataset:
+            raise HTTPException(404, 'Unknown project')
+        graph = await get_formatted_graph_data(dataset.id, user)
+        result = dependencies(graph, query, str(node_id) if node_id else None)
+        if dataset.name == 'popot-agents' and code_state.exists() and user.id == (await get_default_user()).id:
+            state = json.loads(code_state.read_bytes())
+            result['indexed_at'] = state['indexed_at']
+            if 'path' in result:
+                result['purpose'] = state['purposes'].get(result['path'])
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     @app.post('/api/v1/popot/recall')
     async def recall_for_ax(payload: Search, user: User = Depends(get_authenticated_user)):
@@ -626,10 +661,14 @@ def install(app):  # NOSONAR (S3776)
     async def archived(dataset: UUID, request: Request, user: User = Depends(get_authenticated_user)):
         if not await asyncio.to_thread(_local_dashboard, request):
             raise HTTPException(404, DASHBOARD_ONLY)
-        if not any(ds.id == dataset for ds in await get_datasets(user.id)):
+        project = next((ds for ds in await get_datasets(user.id) if ds.id == dataset), None)
+        if not project:
             raise HTTPException(404, 'Unknown dataset')
         ids = await asyncio.to_thread(store.archived, str(user.id), str(dataset))
-        return JSONResponse(ids, headers={'Cache-Control': 'no-store'})
+        headers = {'Cache-Control': 'no-store'}
+        if project.name == 'popot-agents':
+            headers['X-Popot-Repository'] = '1'
+        return JSONResponse(ids, headers=headers)
 
     @app.get('/api/v1/popot/memory-health')
     async def overview(request: Request, user: User = Depends(get_authenticated_user)):
@@ -637,6 +676,7 @@ def install(app):  # NOSONAR (S3776)
             raise HTTPException(404, DASHBOARD_ONLY)
         projects = await scan_all(user)
         for report in projects:
+            report['nodes'] = dataset_nodes.get(report['dataset'])
             report['review'] = store.review(str(user.id), report['dataset'])
             jobs = store.queue_status(str(user.id), report['dataset'])
             for item in report['items']:

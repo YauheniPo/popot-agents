@@ -310,7 +310,9 @@ def test_repeated_passing_suite_on_same_tree_does_not_renew_repair_budget():
         if i < 2:
             assert terminal is None
             prompt = workflow.continuation(compact=True)
-            assert 'Avoid repeating the baseline' in prompt
+            assert 'work_budget_exhausted' in prompt
+            assert f'unchanged turns: {i}/' in prompt
+            assert 'Avoid repeating the baseline' not in prompt
             assert 'Add tests' in prompt
     assert len(commands) == 3
     assert terminal

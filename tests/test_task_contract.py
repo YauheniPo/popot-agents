@@ -24,6 +24,31 @@ def test_model_selects_mode_without_language_routing(text):
     assert interpret_text(URL + ' ' + text)['pr_requirements'] is None
 
 
+@pytest.mark.parametrize('request_text, artifacts_only, wants_pr, wants_artifacts', [
+    ('Create /workspace/artifacts/demo.txt', False, False, True),
+    (URL, False, True, False),
+    (URL + ' and /workspace/artifacts/demo.txt', False, True, True),
+    (URL + ' and /workspace/artifacts/demo.txt', True, False, True),
+])
+def test_contract_describes_only_supplied_resources(request_text, artifacts_only, wants_pr, wants_artifacts):
+    complete = Mock(return_value='{"pr":null,"artifacts":[]}')
+    interpret([request_text], complete, artifacts_only=artifacts_only)
+    prompt, data = complete.call_args.args[0]
+    assert ('coverage_scope' in prompt['content']) is wants_pr
+    assert ('"literal"' in prompt['content']) is wants_artifacts
+    assert 'clarification_required' not in prompt['content']
+    assert '{"pr":null,"artifacts":[]}' in prompt['content']
+    assert json.loads(data['content'])['instructions'] == [request_text]
+
+
+def test_interactive_mixed_contract_keeps_clarification_and_both_resource_types():
+    complete = Mock(return_value='{"pr":null,"artifacts":[]}')
+    interpret([URL + ' and /workspace/artifacts/demo.txt'], complete, clarification_context={'role': 'planner'})
+    instructions = complete.call_args.args[0][0]['content']
+    for field in ('clarification_required', 'coverage_scope', '"literal"'):
+        assert field in instructions
+
+
 def test_interactive_task_without_bound_resources_starts_in_the_worker():
     context = {'session_id': 'a' * 16, 'role': 'planner'}
     result = interpret(['Prepare the release'], lambda _: pytest.fail('redundant interpretation'),

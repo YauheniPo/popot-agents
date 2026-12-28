@@ -180,8 +180,8 @@ TOOL содержит фактические аргументы и резуль�
 ошибки, вывод команд и делегирование. AGENT содержит вход задачи, итоговый ответ
 и outcome. События harness показывают retries, compaction с размерами контекста,
 budget/final-result/recovery решения; `harness_started` фиксирует разрешённые
-tools, настройки бюджетов и SHA-256 harness. Skills получают общий отпечаток
-загруженного текста `popot.skills.prompt_sha256`; сам текст виден в LLM input.
+tools, настройки бюджетов и SHA-256 harness. Атрибут `popot.skills.prompt_sha256` хранит отпечаток
+начальных инструкций по навыкам. Их текст виден во входных сообщениях LLM.
 Предыдущие блоки по 64 управляющих события сохраняются дочерними CHAIN spans
 `Harness events`, остаток — на AGENT. Для анализа считайте оба вида событий.
 
@@ -208,11 +208,12 @@ Session. Это группировка диалога с данным root ID; �
 Старые spans автоматически не перегруппировываются.
 
 Атрибуты `popot.role` и `popot.agent_profile` различают роли и профили.
-`popot.skills.configured` показывает конфигурацию роли; `popot.skills.loaded` — инструкции, загрузку
-которых подтвердил worker. Phoenix ставит `popot.skill.reference_requested` при
-запросе Markdown-файла выбранного скилла через `read_file` или при отдельном вызове
-`bash` с `cat -- "/app/skills/…"`. После успешного чтения появляется
-`popot.skill.reference_read`. Составные shell-команды этой метки не получают.
+`popot.skills.configured` показывает конфигурацию роли. `popot.skills.loaded`
+показывает навыки, которые worker включил в каталог. Для `read_skill` Phoenix
+отмечает запрос атрибутом `popot.skill.reference_requested`, а полученный
+документ — `popot.skill.reference_read`. Ошибка и напоминание о повторном запросе
+не считаются чтением. Для старых вызовов поддерживаются `read_file` и отдельная
+команда `bash` с `cat -- "/app/skills/…"`. Составные команды этой метки не получают.
 Применение правил проверяйте по действиям и результату задачи. Новая сессия после rebuild получает
 актуальную загрузку skills; старые worker могут не отправлять эту метку.
 
@@ -563,7 +564,7 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m evals.matrix --output report
 
 Каталог должен быть новым. Можно повторять `--case`, выбирать `--variant` и
 переопределять `--baseline`, сохраняя его среди выбранных вариантов. Один запуск
-тоже принимает флаги: `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh" flash-low-check --model ollama-cloud/deepseek-v4.1-flash:1214 --parameters '{"max_tokens":65536,"reasoning_effort":"low"}'`.
+тоже принимает флаги: `bash "$(git rev-parse --show-toplevel)/evals/run-all.sh" flash-low-check --model ollama-cloud/deepseek-v4.1-flash:1017 --parameters '{"max_tokens":65536,"reasoning_effort":"low"}'`.
 
 Сравнение локальной Qwen4 с обеими моделями Nemotron на всех сценариях
 

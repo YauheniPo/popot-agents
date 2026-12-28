@@ -329,7 +329,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         limit = RUNTIME['limits']['message_chars']
         authority = 'Do not push. ' + 'x' * (limit - 2500)
         text = handoff_task('Review the requested revision', [
-            {'role':'user','content':authority}, {'role':'assistant','content':'old claim '*2000}], {})
+            {'role':'user','content':authority}, {'role':'assistant','content':'old claim '*2000}])
         self.assertIn(authority, text)
         self.assertLessEqual(len(text), limit)
 
@@ -338,7 +338,7 @@ class WorkflowStabilityTests(unittest.TestCase):
         limit = RUNTIME['limits']['message_chars']
         authority = 'Do not push. ' + 'x' * (limit - 2500)
         assignment = 'Verify the requested revision'
-        text = handoff_task(assignment, [{'role': 'user', 'content': authority}], {},
+        text = handoff_task(assignment, [{'role': 'user', 'content': authority}],
                             previous_attempt={'answer': 'Prior result ' * limit},
                             checks=[{'summary': 'Unusually large check result ' * limit}])
         self.assertIn(authority, text)
