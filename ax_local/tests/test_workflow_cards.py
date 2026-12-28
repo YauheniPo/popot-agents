@@ -539,3 +539,56 @@ def test_workflow_cards_rejects_approval_without_publication_reason():
             'rows': [{'reason': 'user_input_required'}], 'publications': []}
     with patch.object(workflow_cards, 'lookup', return_value=card):
         assert cards.dispatch('a' * 16, approve='b' * 16) == (409, {})
+
+
+def test_agent_reported_block_shows_the_report_and_resumes_only_by_explicit_choice(api, tmp_path, monkeypatch, capsys):
+    from ax_local.terminal_input import follow
+
+    api.delegation.retained_children.return_value = set()
+    config = api.store.get(ROOT)['roleConfig']
+    meta = config['_workflow']
+    decision = {'role': 'planner', 'question': 'Which coverage?', 'answer': 'Patch', 'requester': ROOT}
+    report = 'Dependency unavailable. token=sensitive'
+    outcome = {'status': 'blocked', 'reason': 'agent_reported', 'remaining_work': ['Confirm recovery'], 'errors': []}
+    history = [{'role': 'user', 'content': 'private task'}, {'role': 'assistant', 'content': report}]
+    meta.update(user_answers=[decision], authorization=['Inspect only'], publication_scope='earlier',
+                pr_requirements={'coverage_scope': 'patch'}, artifact_requirements={},
+                checkpoint={'run_id': RUN, 'messages': history, 'outcome': outcome}, outcome=outcome)
+    api.store.save(ROOT, 'fixture', history, 'planner', config)
+    monkeypatch.chdir(tmp_path)
+    with WorkflowCards('terminal.sock', api) as cards:
+        status, card = cards.dispatch(ROOT)
+        assert status == 200 and 'Dependency unavailable' in card['answer']
+        assert 'sensitive' not in card['answer']
+        assert 'answer' not in lookup(api, ROOT, AT)
+        assert card['canContinue'] and cards.dispatch('pending')[1][0]['root'] == ROOT
+        assert cards.dispatch(ROOT, resume='stale')[0] == 409
+        assert cards.dispatch(ROOT, resume=RUN, answers={'q': 'Changed'})[0] == 409
+        send = Mock(return_value=card)
+        assert follow(ROOT, RUN, io.StringIO('\n'), send) == 2
+        send.assert_called_once_with(ROOT)
+        assert 'Confirm recovery' in capsys.readouterr().err
+        finished = dict(card, run='new', resumedFrom=RUN, rows=[{'status': 'completed', 'role': 'planner'}],
+                        canContinue=False, answer='Verified.')
+        send = Mock(side_effect=[card, {'status': 'accepted'}, finished])
+        assert follow(ROOT, RUN, io.StringIO('1\n'), send) == 0
+        assert [c.kwargs for c in send.call_args_list] == [{}, {'resume': RUN}, {}]
+    resumed = continue_run(POLICY, meta, set())
+    assert resumed.meta['run_id'] != RUN
+    assert resumed.meta['user_answers'] == [decision]
+    assert resumed.meta['authorization'] == ['Inspect only']
+    assert resumed.meta['publication_scope'] == 'earlier'
+    assert resumed.meta['pr_requirements'] == meta['pr_requirements']
+    assert 'Confirm recovery' in resumed.continuation(compact=True)
+    assert 'private task' not in resumed.continuation(compact=True)
+
+
+def test_agent_reported_recovery_needs_a_blocked_run_and_its_own_checkpoint(api):
+    meta = api.store.get(ROOT)['roleConfig']['_workflow']
+    meta['outcome'] = {'status': 'blocked', 'reason': 'agent_reported', 'remaining_work': ['Verify status']}
+    meta['checkpoint']['run_id'] = RUN
+    assert can_continue(meta)
+    assert not can_continue({**meta, 'state': 'failed', 'outcome': {**meta['outcome'], 'status': 'failed'}})
+    assert not can_continue({**meta, 'checkpoint': {**meta['checkpoint'], 'run_id': 'other'}})
+    assert not can_continue({**meta, 'checkpoint': {'run_id': RUN}})
+    assert not can_continue({**meta, 'state': 'running'})

@@ -45,7 +45,7 @@
     }
   },
   "delegation/instructions": {
-    "sha256": "1b47b5347e84db999662e339f43b0d8d0e46d82505670d197f7a7a8af9d31697",
+    "sha256": "b59c074eeb423ea7f46b693d092f36904a338ebc4946b665657be68e11c06d43",
     "values": {
       "role": "engineer"
     }
@@ -246,6 +246,6 @@
     }
   },
   "workflow/ci": {
-    "sha256": "33aff4cc71ea84cc12f404fee345ff1e32d0b0417c80474ca2bf41c888172040"
+    "sha256": "37954f6ae2dfd8e14af98e91c11a322b026207334e410bc5d010120695bcb583"
   }
 }

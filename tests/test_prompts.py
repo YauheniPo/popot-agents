@@ -223,6 +223,11 @@ class PromptConfigTests(unittest.TestCase):
                              'Before reporting code changes complete, call delegate_task',
                              'Route repository execution directly', 'reviewer and QA must verify'):
                     self.assertNotIn(rule, system)
+                if role == 'planner':
+                    self.assertIn('delegate_plan', tools)
+                    self.assertIn('independent', system)
+                    self.assertIn('delegate_plan', system)
+                    self.assertIn('before long local checks', system)
                 self.assertIn('verification_status=passed', system)
                 self.assertIn('run_checks', system)
 
@@ -275,7 +280,8 @@ class PromptConfigTests(unittest.TestCase):
                     rule = render_prompt('workflow/ci')
                     self.assertEqual(system.count(rule), 1)
                     for concept in ('delegating a rerun', 'fresh evidence', 'dependency recovery',
-                                    'timer', 'report blocked'):
+                                    'timer', 'report blocked', 'trusted fallback', 'integrity',
+                                    'specialist', 'local workaround'):
                         self.assertIn(concept, rule)
 
     def test_branch_publication_keeps_ci_duty_without_pr_coverage_instructions(self):

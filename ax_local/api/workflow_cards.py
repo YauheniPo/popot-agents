@@ -140,12 +140,13 @@ def lookup(api, worker, at, artifact=None):  # NOSONAR (S3776)
         publications = [op for op in ledger.get('publications', {}).values()
                         if op.get('requestedRun', meta['run_id']) == meta['run_id']
                         or op['state'] in {'confirmed', 'unknown', 'approved'}]
+        outcome = meta.get('outcome') or {}
         answer = meta.get('blocked_message') or ''
-        if not answer and meta.get('state') == 'completed' and parent['messages']:
+        reported = meta.get('state') in {'blocked', 'failed'} and outcome.get('reason') == 'agent_reported'
+        if not answer and (meta.get('state') == 'completed' or reported) and parent['messages']:
             last = parent['messages'][-1]
             if last.get('role') == 'assistant':
                 answer = last['content']
-        outcome = meta.get('outcome') or {}
         remaining = [redact_text(text[:400]) for text in outcome.get('remaining_work', [])[:6]
                      if isinstance(text, str)]
         return {'root': root, 'run': meta['run_id'], 'resumedFrom': meta.get('resumed_from'),

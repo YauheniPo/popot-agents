@@ -42,10 +42,13 @@ def can_continue(meta):
     # An explicit continuation adds only bookkeeping until Pi records its first exchange.
     clarification = (reason == 'user_input_required' and outcome.get('stage') == 'task_interpretation'
                      and outcome.get('questions'))
+    reported_block = (reason == 'agent_reported' and meta.get('state') == 'blocked'
+                      and outcome.get('status') == 'blocked')
     setup_pause = ((reason in {'network_wait_expired', 'model_rate_limited'} or clarification)
                    and isinstance(checkpoint, dict) and checkpoint.keys() <= {'run_id', 'outcome'})
     return bool(meta.get('state') in {'blocked', 'failed'} and meta.get('run_id')
-                and meta.get('original_task') and reason in RECOVERABLE and isinstance(checkpoint, dict)
+                and meta.get('original_task') and (reported_block or reason in RECOVERABLE)
+                and isinstance(checkpoint, dict)
                 and (checkpoint.get('messages') or setup_pause)
                 and checkpoint.get('run_id', meta['run_id']) == meta['run_id'])
 
