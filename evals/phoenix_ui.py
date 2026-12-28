@@ -76,7 +76,16 @@ def install(directory):
     from phoenix.server.app import router, templates
 
     install_experiment_links()
-    router.include_router(routes(directory))
+    from evals.monitor_worker import install_monitor
+
+    api = routes(directory)
+    install_monitor(api)
+    router.include_router(api)
+
+    @router.get('/_popot/runtime-monitor.mjs', include_in_schema=False)
+    def runtime_monitor():
+        return FileResponse(Path(__file__).with_name('runtime-monitor.mjs'), media_type='text/javascript',
+                            headers={'Cache-Control': 'no-store'})
 
     @router.get('/_popot/run-ax.mjs', include_in_schema=False)
     def script():
@@ -94,5 +103,6 @@ def install(directory):
     if '</body>' not in source:
         raise RuntimeError('Phoenix index template has changed')
     script_tag = ('<script type="module" src="/_popot/run-ax.mjs"></script>'
-                  '<script type="module" src="/_popot/metric-help.mjs"></script>')
+                  '<script type="module" src="/_popot/metric-help.mjs"></script>'
+                  '<script type="module" src="/_popot/runtime-monitor.mjs"></script>')
     env.loader = ChoiceLoader([DictLoader({'index.html': source.replace('</body>', script_tag + '</body>')}), env.loader])

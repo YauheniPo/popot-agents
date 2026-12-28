@@ -151,6 +151,7 @@ class PhoenixJudge:
         self.config = config
         target = resolve(api, config['model'])
         self.usage = []
+        self.costs = []
         self.http = httpx.Client(follow_redirects=False, trust_env=False, event_hooks={'response': [self._usage]})
         self.llm = LLM(provider='openai', model=target['model'], base_url=target['endpoint'] + '/v1',
                        api_key='ollama' if target['local'] else api.api_key, timeout=120,
@@ -162,7 +163,9 @@ class PhoenixJudge:
     def _usage(self, response):
         if response.is_success:
             response.read()
-            self.usage.append((response.json().get('usage') or {}).get('total_tokens'))
+            usage = response.json().get('usage') or {}
+            self.usage.append(usage.get('total_tokens'))
+            self.costs.append(usage.get('cost'))
 
     def tool(self, name, data):
         with _sdk_errors():

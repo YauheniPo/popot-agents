@@ -168,7 +168,20 @@ function metricTarget(target) {
   }
 }
 
-function installMetricHelp(doc) {
+function phoenixMetric(target) {
+  const path = target.ownerDocument.location.pathname;
+  if (!/^\/(datasets|projects)\//.test(path)) return;
+  const match = metricTarget(target);
+  if (!match || (path.startsWith('/projects/') && !/^(popot|workflow)\./.test(match.name))) return;
+  if (path.endsWith('/experiments') && !match.name.includes(' ') && !match.name.startsWith('workflow.')) {
+    match.text = match.text.map((line, i) => line + ' ' + summary[i]);
+  }
+  return match;
+}
+
+// A modal dialog lives in the browser's top layer. Its tooltip must be inside it.
+export function attachMetricHelp(root, lookup) {
+  const doc = root.ownerDocument || root;
   const view = doc.defaultView;
   const tip = doc.createElement('div');
   tip.id = 'popot-metric-help';
@@ -180,29 +193,27 @@ function installMetricHelp(doc) {
     border-radius:10px;background:#232329;color:#f6f6fb;box-shadow:0 6px 24px #0004;
     font:13px/1.45 system-ui,sans-serif;overflow-wrap:anywhere;text-align:left;
   `;
-  tip.innerHTML = `<strong style="display:block;color:#cebeff;margin-bottom:7px"></strong>
+  tip.innerHTML = `<strong style="display:block;color:#cebeff;font-size:13px;letter-spacing:normal;margin:0 0 7px"></strong>
     <div lang="ru"><b style="color:#c5c6d1;font-size:11px">RU&ensp;</b><span></span></div>
     <div lang="en" style="border-top:1px solid #42424c;padding-top:7px;margin-top:7px">
       <b style="color:#c5c6d1;font-size:11px">EN&ensp;</b><span></span></div>`;
-  doc.body.append(tip);
+  (root === doc ? doc.body : root).append(tip);
   let current;
   function hide() {
     tip.hidden = true;
+    if (current?.getAttribute('aria-describedby') === tip.id) current.removeAttribute('aria-describedby');
     current = null;
   }
   function show(event) {
-    const path = doc.location.pathname;
-    if (!/^\/(datasets|projects)\//.test(path)) return;
-    const match = metricTarget(event.target);
-    if (!match || (path.startsWith('/projects/') && !/^(popot|workflow)\./.test(match.name))) return hide();
+    const match = lookup(event.target);
+    if (!match) return hide();
     const {name, text, anchor, cell} = match;
     if (current === anchor) return;
+    hide();
     current = anchor;
+    if (root !== doc) anchor.setAttribute('aria-describedby', tip.id);
     tip.querySelector('strong').textContent = name;
-    const averaged = path.endsWith('/experiments') && !name.includes(' ') && !name.startsWith('workflow.');
-    tip.querySelectorAll('span').forEach((line, i) => {
-      line.textContent = averaged ? text[i] + ' ' + summary[i] : text[i];
-    });
+    tip.querySelectorAll('span').forEach((line, i) => { line.textContent = text[i]; });
     tip.hidden = false;
     const rect = anchor.getBoundingClientRect();
     const w = tip.offsetWidth, h = tip.offsetHeight;
@@ -216,15 +227,20 @@ function installMetricHelp(doc) {
     tip.style.left = Math.max(10, Math.min(x, view.innerWidth - w - 10)) + 'px';
     tip.style.top = Math.max(10, Math.min(y, view.innerHeight - h - 10)) + 'px';
   }
-  doc.addEventListener('pointerover', show);
-  doc.addEventListener('focusin', show);
-  doc.addEventListener('pointerout', hide);
-  doc.addEventListener('focusout', hide);
-  doc.addEventListener('pointerdown', hide);
+  root.addEventListener('pointerover', show);
+  root.addEventListener('focusin', show);
+  root.addEventListener('pointerout', hide);
+  root.addEventListener('focusout', hide);
+  if (root === doc) root.addEventListener('pointerdown', hide);
+  else {
+    root.addEventListener('click', show);
+    root.addEventListener('close', hide);
+  }
   view.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); }, true);
-  doc.addEventListener('scroll', hide, true);
+  root.addEventListener('scroll', hide, true);
   view.addEventListener('resize', hide);
   view.addEventListener('blur', hide);
+  return hide;
 }
 
-if (globalThis.document) installMetricHelp(globalThis.document);
+if (globalThis.document) attachMetricHelp(globalThis.document, phoenixMetric);
