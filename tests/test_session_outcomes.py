@@ -33,9 +33,10 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
     import sqlite3
     from uuid import uuid4
 
-    from memory.turn_status import summary
+    from memory.turn_status import _tasks, summary
 
     user = uuid4()
+    assert list(_tasks([], Mock())) == []
     with sqlite3.connect(tmp_path / 'cognee_db') as db, sqlite3.connect(tmp_path / 'cache.db') as cache:
         db.execute('create table session_records(session_id, user_id, started_at, last_activity_at, status)')
         cache.execute('create table cache_trace_entries(seq integer primary key, user_id, session_id, payload, expires_at)')

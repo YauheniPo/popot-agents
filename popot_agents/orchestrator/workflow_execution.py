@@ -52,6 +52,16 @@ def _send_or_pause(execution, spent):
     return None, spent, dependency
 
 
+def _network_blocked(workflow, ready, spent):
+    """Explain the parked turn that cannot resume within its remaining budget."""
+    if ready and spent < workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
+        return None
+    reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
+    detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
+    return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
+            'remaining_work': [detail], 'errors': [], 'evidence': []}}
+
+
 def _send_with_recovery(execution):
     """Keep the original turn and tool budget while AX parks the sandbox."""
     workflow = execution.workflow
@@ -71,11 +81,9 @@ def _send_with_recovery(execution):
         workflow.meta.pop('networkResume', None)
         workflow.meta.update(phase='executing', waiting_for=None)
         execution.save_pause()
-        if not ready or spent >= workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
-            reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
-            detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
-            return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
-                    'remaining_work': [detail], 'errors': [], 'evidence': []}}
+        blocked = _network_blocked(workflow, ready, spent)
+        if blocked is not None:
+            return blocked
         execution.stage = 'worker_send'
 
 
