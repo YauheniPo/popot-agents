@@ -270,7 +270,8 @@ def test_api_restart_during_parked_turn_restores_worker_checkpoint(tmp_path, shu
     saved = context.store.get(SESSION)['roleConfig']['_workflow']
     assert saved['networkResume']['message'] == 'publish once'
     meta, runner = resume(context.store, SESSION)
-    assert meta['run_id'] == saved['run_id'] and meta['turns'] == 1
+    assert meta['run_id'] == saved['run_id']
+    assert meta['turns'] == 1
     runner.start_chat.return_value.restore.assert_called_once_with(
         [], checkpoint={**CHECKPOINT, 'run_id': meta['run_id']})
     runner.delegation.wait_for_network.assert_called_once()

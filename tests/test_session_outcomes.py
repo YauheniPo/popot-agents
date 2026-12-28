@@ -68,6 +68,9 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
     assert not summary(tmp_path, uuid4(), 'all', workflow)['turns']
     offline = summary(tmp_path, user, 'all', Mock(side_effect=TimeoutError))
     assert list(offline['turns'].values())[1] == {'status': 'waiting approval'}
+    degraded = summary(tmp_path, user, 'all', Mock(return_value=(500, [])))
+    assert [row['status'] for row in degraded['turns'].values()] == [
+        'completed', 'waiting approval', 'waiting user', 'failed', 'partial', 'partial', 'blocked', 'completed']
 
 
 @pytest.mark.parametrize('reason, status', [('publication_approval_required', 'OK'),

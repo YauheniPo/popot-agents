@@ -131,7 +131,8 @@ def test_stale_recovery_request_cannot_execute_a_replacement_run(tmp_path):
         assert not pending.is_alive()
         runner.start_chat.assert_not_called()
         meta = store.get(sid)['roleConfig']['_workflow']
-        assert meta['run_id'] == current and meta['phase'] == 'queued'
+        assert meta['run_id'] == current
+        assert meta['phase'] == 'queued'
     finally:
         server.shutdown()
         thread.join()
