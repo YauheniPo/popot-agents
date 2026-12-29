@@ -49,6 +49,19 @@ def _tasks(records, request):
         yield from rows
 
 
+def _resolve_status(outcome, reason, task, key, at, successes):
+    status = WAITING.get(reason, outcome) if outcome in ('blocked', 'partial') else outcome
+    if status == 'completed' and key[1]:
+        successes.setdefault(key, at)
+    elif status == 'waiting approval':
+        if task.get('confirmed'):
+            status = 'recovered'
+    elif (outcome != 'running' and reason not in ('child_pending', 'work_budget_exhausted')
+          and successes.get(key, 0) > at):
+        status = 'recovered'
+    return status
+
+
 def summary(directory, user, period, request):
     records = _records(directory, user, WINDOW[period])
     tasks = _tasks(records, request)
@@ -60,15 +73,7 @@ def summary(directory, user, period, request):
         if outcome == 'running' and task.get('task') != 'running':
             # Let Cognee retain its effective status (including abandoned) for stale records.
             continue
-        status = WAITING.get(reason, outcome) if outcome in ('blocked', 'partial') else outcome
-        if status == 'completed' and key[1]:
-            successes.setdefault(key, at)
-        elif status == 'waiting approval':
-            if task.get('confirmed'):
-                status = 'recovered'
-        elif (outcome != 'running' and reason not in ('child_pending', 'work_budget_exhausted')
-              and successes.get(key, 0) > at):
-            status = 'recovered'
+        status = _resolve_status(outcome, reason, task, key, at, successes)
         turns[sid] = {'status': status}
         if task.get('task'):
             turns[sid]['task'] = task['task']

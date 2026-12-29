@@ -771,8 +771,10 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     delegate = Mock(return_value=pending())
     _, checkpoint, bodies = helper.run_sequence([], role=role, run_context=context, delegate=delegate,
         delegation_roles=('code_reviewer', 'qa_engineer'))
-    assert not bodies and checkpoint['outcome']['reason'] == 'child_pending'
-    assert delegate.call_count == 1 and delegate.call_args.args[0]['_pr_assessment']
+    assert not bodies
+    assert checkpoint['outcome']['reason'] == 'child_pending'
+    assert delegate.call_count == 1
+    assert delegate.call_args.args[0]['_pr_assessment']
     assert delegate.call_args.args[0]['role'] == 'qa_engineer'
     receipt = observe_tool_result('pr_readiness', {'repository':'team/repo','number':74,'coverage_scope':'patch','minimum_coverage':100},
                                   json.dumps(check()), 'original')
@@ -782,8 +784,10 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     checkpoint['completed_delegations'] = {sid: {'sessionId':sid, 'role':'qa_engineer', 'stage':'pr_readiness',
         'observations':[receipt], 'outcome':{'status':'completed', 'revision':SHA}}}
     _, state, bodies = helper.run_sequence([], role=role, state=checkpoint, run_context=context, delegate=delegate)
-    assert not bodies and delegate.call_count == 1
-    assert state['outcome']['status'] == 'completed' and state['outcome']['revision'] == SHA
+    assert not bodies
+    assert delegate.call_count == 1
+    assert state['outcome']['status'] == 'completed'
+    assert state['outcome']['revision'] == SHA
     assert state['outcome']['verification_status'] == 'passed'
     assert 'sonar_open_issues=0' in state['outcome']['evidence'][0]
     # A missing or unavailable choice returns control to the planner, with no silent substitution.
@@ -795,7 +799,8 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     context['pr_requirements']['readiness_only'] = False
     _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Independent review'])],
         role=role, run_context=context, delegate=delegate)
-    assert bodies and delegate.call_count == 1
+    assert bodies
+    assert delegate.call_count == 1
 
 
 @pytest.mark.parametrize('merged,changes,expected', [

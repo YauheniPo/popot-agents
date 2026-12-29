@@ -83,4 +83,19 @@ def test_exclusive_registry_maintenance_rechecks_state_and_preserves_other_repos
     else:
         request.assert_called_once_with('DELETE', 'manifests/old', 123)
         assert len(gc) == 1
-        assert '--delete-untagged' not in gc[0] and '-m' not in gc[0]
+        assert '--delete-untagged' not in gc[0]
+        assert '-m' not in gc[0]
+
+
+def test_rotate_exits_when_candidates_empty(tmp_path, monkeypatch):
+    import json
+    (tmp_path / 'ax04').mkdir()
+    (tmp_path / 'ax04/worker-image').write_text('localhost:5001/ax04@pin')
+    docker = Mock(side_effect=[json.dumps([{'State': {'Running': True}, 'Config': {'Image': 'registry:3'}, 'Id': 'id', 'Image': 'img'}]), '127.0.0.1:5001:5000'])
+    monkeypatch.setattr(registry, '_docker', docker)
+    monkeypatch.setattr(registry, '_revisions', Mock(return_value={'old'}))
+    monkeypatch.setattr(registry, '_uploads', Mock(return_value=False))
+    monkeypatch.setattr(registry, '_tags', Mock(return_value={'ax04': 'pin'}))
+    monkeypatch.setattr(registry.subprocess, 'check_output', Mock(return_value='NAME\nx\n'))
+    monkeypatch.setattr(registry, '_candidates', Mock(return_value=[]))
+    assert registry.rotate(tmp_path) == 0

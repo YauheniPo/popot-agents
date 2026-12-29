@@ -278,8 +278,9 @@ def test_workflow_routes_are_read_only_and_require_dashboard_and_owned_turn(monk
         summary = Mock(return_value={'turns': {}, 'completed': 0, 'failed': 0})
         monkeypatch.setitem(sys.modules, 'turn_status', SimpleNamespace(summary=summary))
         monkeypatch.setenv('SYSTEM_ROOT_DIRECTORY', '/fixture')
+        pending = api.turn_status(request, '24h', user)
         with pytest.raises(HTTPException):
-            asyncio.run(api.turn_status(request, '24h', user))
+            asyncio.run(pending)
         summary.assert_not_called()
         assert not hasattr(api, 'continue_workflow')
         assert not hasattr(api, 'approve_workflow_publication')

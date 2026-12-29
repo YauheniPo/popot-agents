@@ -54,7 +54,8 @@ def test_user_decides_once_before_deadline(tmp_path, monkeypatch, action):
     assert not store.resolve('u', 'ds', job, 'delete', 'stale response', [], 102)
     jobs = prepare(store, doc)
     if action == 'keep':
-        assert not jobs and store.filter('u', 'ds', [{'raw': {'document_id': 'doc'}}])
+        assert not jobs
+        assert store.filter('u', 'ds', [{'raw': {'document_id': 'doc'}}])
     else:
         assert jobs[0]['state'] == 'approved'
         assert store.authorized('u', 'ds', jobs[0], doc)

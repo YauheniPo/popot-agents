@@ -65,6 +65,34 @@ export default function MemoryHealth() {
   const totals = healthTotals(data?.projects ?? []);
   const approvals = data?.projects.flatMap(p => p.items).filter(i =>
     i.cleanup?.state === "waiting" && (i.cleanup.deadline ?? 0) > data.checked).length ?? 0;
+  const cleanupPanel = (p, item) => {
+    const cleanup = item.cleanup;
+    if (cleanup?.state === "waiting" && cleanup.deadline) {
+      if (cleanup.deadline > data.checked) {
+        return <div>
+          <div>Decide by {date(cleanup.deadline)}. Deletion removes the document from Cognee after backup.</div>
+          <button disabled={busy} onClick={() => decide(p.dataset,item,"keep")}>Keep in memory</button>
+          <button disabled={busy} onClick={() => decide(p.dataset,item,"approve_delete")}>Approve deletion</button>
+        </div>;
+      }
+      return <div>Deadline passed. Awaiting a final model decision.</div>;
+    }
+    if (cleanup?.state === "approved") {
+      return <div>Deletion approved. Waiting for backup and cleanup.</div>;
+    }
+    return <div style={{display:"flex", gap:14, flexWrap:"wrap"}}>
+      {["disputed","stale"].includes(item.status) &&
+        <button disabled={busy} onClick={() => decide(p.dataset,item,"verify")}>Approve original</button>}
+      {["verified","corrected"].includes(item.status) &&
+        <button disabled={busy} onClick={() => decide(p.dataset,item,"hold")}>Hold for review</button>}
+      {item.status !== "archived" &&
+        <button disabled={busy} onClick={() => decide(p.dataset,item,"archive")}>Archive</button>}
+      {item.action !== "scan" &&
+        <button disabled={busy} onClick={() => decide(p.dataset,item,"undo")}>Undo decision</button>}
+    </div>;
+  };
+
+
   return <section className={styles.diagnostics} style={{padding:"10px 32px", flexShrink:0,
     maxHeight:"42vh", overflowY:"auto", background:"#201d2b", borderBottom:"1px solid #494356"}}>
     {error && <div role="alert">{error} <button disabled={busy} onClick={() => refresh(n => n+1)}>Refresh</button></div>}
@@ -90,23 +118,7 @@ export default function MemoryHealth() {
           <div style={{whiteSpace:"pre-wrap"}}>{item.text}</div>
           {item.replacement && <strong>Sent to AX · {item.replacement}</strong>}
           {item.cleanup?.reason && <div>Review · {item.cleanup.reason}</div>}
-          {item.cleanup?.state === "waiting" && item.cleanup.deadline ? (
-            item.cleanup.deadline > data.checked ? <div>
-              <div>Decide by {date(item.cleanup.deadline)}. Deletion removes the document from Cognee after backup.</div>
-              <button disabled={busy} onClick={() => decide(p.dataset,item,"keep")}>Keep in memory</button>
-              <button disabled={busy} onClick={() => decide(p.dataset,item,"approve_delete")}>Approve deletion</button>
-            </div> : <div>Deadline passed. Awaiting a final model decision.</div>
-          ) : item.cleanup?.state === "approved" ? <div>Deletion approved. Waiting for backup and cleanup.</div> :
-          <div style={{display:"flex", gap:14, flexWrap:"wrap"}}>
-            {["disputed","stale"].includes(item.status) &&
-              <button disabled={busy} onClick={() => decide(p.dataset,item,"verify")}>Approve original</button>}
-            {["verified","corrected"].includes(item.status) &&
-              <button disabled={busy} onClick={() => decide(p.dataset,item,"hold")}>Hold for review</button>}
-            {item.status !== "archived" &&
-              <button disabled={busy} onClick={() => decide(p.dataset,item,"archive")}>Archive</button>}
-            {item.action !== "scan" &&
-              <button disabled={busy} onClick={() => decide(p.dataset,item,"undo")}>Undo decision</button>}
-          </div>}
+          {cleanupPanel(p, item)}
           <details><summary>History · {item.id}</summary>
             {item.history.map(h => <div key={h.revision}>{date(h.at)} · {h.action} · {h.status} · {h.reason} {h.replacement}</div>)}
           </details>

@@ -101,7 +101,8 @@ def test_enqueues_fixed_task_without_untrusted_content_and_signals_storage_failu
     meta = config['_workflow']
     assert meta['github']['url'] == 'https://github.com/owner/project/pull/12'
     assert 'UNTRUSTED' not in str(config)
-    assert meta['phase'] == 'queued' and meta['turns'] == 0
+    assert meta['phase'] == 'queued'
+    assert meta['turns'] == 0
     resumed = continue_run(POLICY, {**meta, 'checkpoint': {}, 'outcome': {'reason': 'workflow_no_progress'}}, set())
     assert resumed.meta['github'] == meta['github']
     assert ax._workflow_recover_at == 0
@@ -125,7 +126,8 @@ def test_label_on_issue_and_optional_same_repo_ci_and_reviews():
     for event, body in [('workflow_run', failed), ('pull_request_review_comment', review)]:
         assert webhook.task(event, body, REPO, {'owner'}, False) is None
         role, message, _ = webhook.task(event, body, REPO, {'owner'}, True)
-        assert role == 'qa_engineer' and SHA in message
+        assert role == 'qa_engineer'
+        assert SHA in message
         assert ('123' if event == 'workflow_run' else '87') in message
     for changes in [{'head_repository': {'id': 5}}, {'conclusion': 'success'}, {'head_sha': 'b' * 40},
                     {'pull_requests': []}, {'event': 'push'}]:
@@ -148,7 +150,8 @@ def test_automatic_assessment_cannot_start_writers_or_shell(listener):
     _, _, role, restricted = ax.store.enqueue_github.call_args.args
     assert role == 'qa_engineer'
     config = ax.roles[role]
-    assert restricted['_disable_delegation'] and not restricted['allowed_roles']
+    assert restricted['_disable_delegation']
+    assert not restricted['allowed_roles']
     assert not restricted['permissions']['shell']
     assert restricted['tools'] == ['pr_readiness']
     assert restricted['mcpServers']['github']['url'].endswith('/readonly')
@@ -169,7 +172,8 @@ def test_parallel_redeliveries_create_one_durable_task_across_restart(listener):
     try:
         ax.store = PostgresSessionStore()
         meta, _ = resume(ax.store, sid)
-        assert meta['github']['delivery'] == delivery and meta['turns'] == 1
+        assert meta['github']['delivery'] == delivery
+        assert meta['turns'] == 1
         summary = next(row for row in ax.store.chat_summaries() if row['sessionId'] == sid)
         assert public_workflow(summary)['github'] == meta['github']
         assert send(data) == (200, {'status': 'duplicate', 'sessionId': sid})

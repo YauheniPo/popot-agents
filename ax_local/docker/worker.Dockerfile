@@ -59,6 +59,7 @@ COPY memory/config.json /app/memory/config.json
 COPY config/prompts /app/config/prompts
 COPY evals/__init__.py evals/runtime.py evals/metrics.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
 COPY --from=cognee-base /app/.venv/bin/enola /usr/local/bin/enola
-RUN ENOLA_NO_UPDATE_CHECK=1 enola --version && python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint; from evals.metrics import request_diagnostics'
+RUN ENOLA_NO_UPDATE_CHECK=1 enola --version \
+    && python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint; from evals.metrics import request_diagnostics'
 ENV PYTHONPATH=/app
 ENTRYPOINT ["python", "-u", "-m", "ax_local.worker.entrypoint"]
