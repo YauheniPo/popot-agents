@@ -275,6 +275,13 @@ def test_workflow_routes_are_read_only_and_require_dashboard_and_owned_turn(monk
         api.get_session_row = AsyncMock(return_value=None)
         api._workflow_request = Mock(return_value=(200, {'rows': []}))
         sid = 'popot-' + 'a' * 16 + '-' + 'b' * 16
+        summary = Mock(return_value={'turns': {}, 'completed': 0, 'failed': 0})
+        monkeypatch.setitem(sys.modules, 'turn_status', SimpleNamespace(summary=summary))
+        monkeypatch.setenv('SYSTEM_ROOT_DIRECTORY', '/fixture')
+        pending = api.turn_status(request, '24h', user)
+        with pytest.raises(HTTPException):
+            asyncio.run(pending)
+        summary.assert_not_called()
         assert not hasattr(api, 'continue_workflow')
         assert not hasattr(api, 'approve_workflow_publication')
 
@@ -286,6 +293,9 @@ def test_workflow_routes_are_read_only_and_require_dashboard_and_owned_turn(monk
         request.headers['origin'] = 'http://localhost:3001'
         with pytest.raises(HTTPException):
             submit()
+        response = asyncio.run(api.turn_status(request, '7d', user))
+        assert response.headers['cache-control'] == 'no-store'
+        summary.assert_called_once_with(Path('/fixture/databases'), 'user', '7d', api._workflow_request)
         api.get_session_row.assert_awaited_once_with(session_id=sid, user_id='user')
         api.get_session_row.return_value = SimpleNamespace(started_at=datetime.fromtimestamp(100, timezone.utc))
         request.client.host = 'worker'

@@ -64,9 +64,45 @@ for opacity, count in (('0.25', 1), ('0.35', 9), ('0.45', 5)):
     replace(sessions, f'rgba(237,236,234,{opacity})', 'rgba(237,236,234,0.68)', count=count)
 replace(sessions, 'rgba(188,155,255,0.60)', '#D3BAFF')
 replace(sessions, 'import { TrackPageView }',
-        'import styles from "./sessions.module.css";\nimport MemoryHealth from "./MemoryHealth";\nimport MemoryActivity from "./MemoryActivity";\nimport ProviderDiagnostics from "./ProviderDiagnostics";\nimport { sessionDiagnostics, workerObservation } from "./sessionDiagnostics";\nimport { TrackPageView }')
+        'import styles from "./sessions.module.css";\nimport MemoryHealth from "./MemoryHealth";\nimport MemoryActivity from "./MemoryActivity";\nimport ProviderDiagnostics from "./ProviderDiagnostics";\nimport { sessionDiagnostics, workerObservation, turnRate } from "./sessionDiagnostics";\nimport { TrackPageView }')
 replace(sessions, 'Agent runs that wrote to your memory',
-        'Success tracks agent turns. Open an AX turn to see memory reads and writes.')
+        'AX success counts completed and failed attempts with retained traces. Other outcomes are shown separately.')
+replace(sessions, '    case "completed":', '''    case "waiting approval":
+    case "waiting user": return "#FACC15";
+    case "partial": return "#93C5FD";
+    case "blocked": return "#FB923C";
+    case "recovered": return "#5EEAD4";
+    case "completed":''')
+refresh = '  const [refreshNonce, setRefreshNonce] = useState(0);'
+replace(sessions, refresh, refresh + '''
+  const [summary, setSummary] = useState<{
+    turns: Record<string, {status: string; task?: string}>; completed: number; failed: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!cogniInstance) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setSummary(null);
+    cogniInstance.fetch("/v1/popot/turn-status?range=" + range, { signal })
+      .then(response => response.ok ? response.json() : null)
+      .then(data => { if (!signal.aborted) setSummary(data); })
+      .catch(() => { if (!signal.aborted) setSummary(null); });
+    return () => controller.abort();
+  }, [cogniInstance, range, refreshNonce]);
+  const rate = turnRate(summary);
+''')
+replace(sessions, '${Math.round(stats.success_rate * 100)}% success', '${rate}')
+replace(sessions, 'const active = s.session_id === selectedId;', '''const active = s.session_id === selectedId;
+                const turn = summary?.turns[s.session_id];
+                const label = turn?.status ?? statusLabel(s);''')
+replace(sessions, 'statusColor(s.effective_status || s.status)', 'statusColor(label)')
+replace(sessions, '<StatusBadge status={statusLabel(s)} />', '<StatusBadge status={label} />')
+replace(sessions, '{shortId(s.session_id)}</span>', '''{shortId(s.session_id)}</span>
+                      {turn?.task && <div style={{ fontSize: 11, color: "#DEDCE6" }}>Task · {turn.task}</div>}''')
+replace(sessions, 'function SessionDetailPanel({ detail, refreshNonce }: {',
+        'function SessionDetailPanel({ detail, refreshNonce, turn }: { turn?: {status: string; task?: string};')
+replace(sessions, '<SessionDetailPanel detail={detail}',
+        '<SessionDetailPanel turn={summary?.turns[detail.session_id]} detail={detail}')
 improvement = sessions.parent / 'partials/SelfImprovementCard.tsx'
 replace(sessions, '<SelfImprovementCard datasetId=',
         '<SelfImprovementCard isAx={detail.session_id.startsWith("popot-")} datasetId=')
@@ -82,7 +118,9 @@ replace(improvement, 'color: "rgba(237,236,234,0.55)", lineHeight: 1.5',
 replace(sessions, '  const dur = durationSeconds(detail);',
         '  const diagnostics = sessionDiagnostics(detail.traces ?? []);\n  const dur = durationSeconds(detail);')
 replace(sessions, '          {detail.last_model &&', '''          {detail.session_id.startsWith("popot-") && <div className={styles.diagnostics}>
-            <MetaRow label="AX outcome" value={diagnostics?.outcome ?? "Not recorded"} />
+            {turn?.task && <MetaRow label="Task outcome" value={turn.task} />}
+            {turn && <MetaRow label="Attempt" value={turn.status} />}
+            <MetaRow label="Original AX outcome" value={diagnostics?.outcome ?? "Not recorded"} />
             {diagnostics?.reason && <MetaRow label="Reason" value={diagnostics.reason} />}
             {!!diagnostics?.taskErrors.length && <details>
               <summary>AX errors ({diagnostics.taskErrors.length})</summary>

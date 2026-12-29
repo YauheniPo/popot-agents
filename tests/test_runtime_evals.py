@@ -42,6 +42,22 @@ class RuntimeEvalTests(unittest.TestCase):
         self.assertEqual(evaluate_span(missing)['harness.usage_complete'], 0)
         self.assertNotIn('harness.tokens_total', evaluate_span(missing))
 
+    def test_operator_wait_does_not_skew_runtime_reliability(self):
+        from evals.runtime import evaluate_span, metrics
+
+        waiting = span('AGENT', **{'popot.outcome': 'blocked',
+                                  'popot.outcome_reason': 'publication_approval_required'})
+        waiting['status_code'] = 'ERROR'
+        self.assertNotIn('harness.runtime_ok', evaluate_span(waiting))
+        self.assertNotIn('harness.declared_completed', evaluate_span(waiting))
+        self.assertIsNone(metrics([waiting])['runtime_error_rate'])
+        failed = span('AGENT', **{'popot.outcome': 'failed'})
+        failed['status_code'] = 'ERROR'
+        self.assertEqual(metrics([waiting, failed, span()])['runtime_error_rate'], 0.5)
+        self.assertEqual(metrics([waiting])['statuses'], {'WAITING': 1})
+        waiting['attributes']['popot.execution_state'] = 'TASK_STATE_FAILED'
+        self.assertEqual(metrics([waiting])['runtime_error_rate'], 1.0)
+
     def test_declared_completed_is_not_functional_success(self):
         from evals.runtime import build_report, evaluate_span
         completed = span('AGENT', **{'popot.outcome': 'completed'})

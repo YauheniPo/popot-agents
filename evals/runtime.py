@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib import error, parse, request
 
 from evals import save
+from popot_agents.workflow_config import INPUT_REASONS
 
 
 VERSION = 'harness-traces-v2'
@@ -182,13 +183,23 @@ def valid_tokens(value):
     return type(value) is int and value >= 0
 
 
+def _runtime_status(span):
+    attrs = span.get('attributes', {})
+    if (span['span_kind'] == 'AGENT' and attrs.get('popot.outcome') in ('partial', 'blocked')
+            and attrs.get('popot.outcome_reason') in INPUT_REASONS
+            and attrs.get('popot.execution_state') not in ('TASK_STATE_FAILED', 'failed')):
+        return 'WAITING'
+    return span['status_code']
+
+
 def evaluate_span(span):
     attrs, kind = span.get('attributes', {}), span['span_kind']
     root = attrs.get('popot.root_session_id')
     scores = {'harness.session_link_ok': int(bool(root) and attrs.get('session.id') == root),
               'harness.agent_identity_present': int(bool(agent_id(span)))}
-    if span['status_code'] in {'OK', 'ERROR'}:
-        scores['harness.runtime_ok'] = int(span['status_code'] == 'OK')
+    status = _runtime_status(span)
+    if status in {'OK', 'ERROR'}:
+        scores['harness.runtime_ok'] = int(status == 'OK')
     elapsed = duration(span)
     if elapsed is not None:
         scores['harness.duration_seconds'] = elapsed
@@ -201,7 +212,7 @@ def evaluate_span(span):
                 scores['harness.tokens_' + key] = value
     elif kind == 'TOOL':
         scores['harness.tool_finished'] = int(attrs.get('popot.incomplete') is not True)
-    elif kind == 'AGENT' and attrs.get('popot.outcome') in {'completed', 'failed', 'blocked', 'partial', 'interrupted'}:
+    elif kind == 'AGENT' and status != 'WAITING' and attrs.get('popot.outcome') in {'completed', 'failed', 'blocked', 'partial', 'interrupted'}:
         scores['harness.declared_completed'] = int(attrs['popot.outcome'] == 'completed')
     if kind in {'LLM', 'TOOL'} and attrs.get('popot.telemetry.version') == 'popot-telemetry-v2':
         for side in ('input', 'output'):
@@ -221,7 +232,7 @@ def metrics(spans):
     llm = [s for s in spans if s['span_kind'] == 'LLM']
     known = [s['attributes']['llm.token_count.total'] for s in llm
              if valid_tokens(s['attributes'].get('llm.token_count.total'))]
-    statuses = Counter(s['status_code'] for s in spans)
+    statuses = Counter(_runtime_status(s) for s in spans)
     terminal = statuses['OK'] + statuses['ERROR']
     return {'spans': len(spans), 'statuses': dict(statuses),
             'runtime_error_rate': statuses['ERROR'] / terminal if terminal else None,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sessionDiagnostics } from '../memory/ui/sessionDiagnostics.ts';
+import { sessionDiagnostics, turnRate } from '../memory/ui/sessionDiagnostics.ts';
 
 test('AX turn outcome and memory health are independent, including historical turns', () => {
   const traces = [
@@ -217,4 +217,10 @@ test('diagnostic labels and memory states cover every recorded fallback', async 
   assert.equal(memoryActivity({ active: false, write: '', inspection: {
     attempts: 0, with_memory: 0, results: [{ decision: 'selected' }],
   } }, null).read, '1 found · 1 selected · no model requests recorded');
+});
+
+test('AX success only counts attempts with terminal evidence', () => {
+  assert.equal(turnRate(null), 'AX success —');
+  assert.equal(turnRate({completed: 0, failed: 0}), 'No terminal AX outcomes');
+  assert.equal(turnRate({completed: 2, failed: 1, partial: 8}), '67% AX success (2/3)');
 });

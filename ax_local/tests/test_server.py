@@ -587,6 +587,14 @@ def test_model_route_listener_is_started_and_closed_with_ax(monkeypatch):
             listener.server_close.assert_called_once()
 
 
+def test_github_webhook_is_closed_with_the_api():
+    server = FakeServer()
+    server.github_webhook = Mock()
+    server_module._close_server_components(server, None, None, None)
+    server.github_webhook.shutdown.assert_called_once()
+    server.github_webhook.server_close.assert_called_once()
+
+
 def test_unknown_primary_profile_is_rejected(monkeypatch):
     import pytest
 

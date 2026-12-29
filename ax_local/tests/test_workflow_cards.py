@@ -312,3 +312,29 @@ def test_expired_network_wait_visible_for_manual_recovery(api, tmp_path, monkeyp
         assert [row['root'] for row in rows] == [ROOT]
         assert can_continue(meta)
         assert not continue_run(POLICY, meta, set()).meta.get('networkWaitSeconds')
+
+
+def test_dashboard_links_old_approval_after_worker_moved_to_resumed_run(api, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    old = api.store.get(ROOT)['roleConfig']['_workflow']
+    current = {'run_id': 'new', 'publication_scope': RUN, 'state': 'completed',
+               'started_at': '2025-12-02T00:00:00+00:00'}
+    api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow': current, '_workflow_runs': [old]})
+    api.store.save(CHILD, 'fixture', [], 'qa_engineer', {'_ax_delegation': {
+        'root_session_id': ROOT, 'run_id': 'new'}})
+    op = dict(requestedRun=RUN, requester=CHILD, state='confirmed')
+    api.store.run_details(ROOT, RUN, lambda details: details.update(publications={'a': op}))
+    with WorkflowCards('dashboard.sock', api, dashboard=True) as server:
+        args = dict(worker='turns', at=[[CHILD, AT, True], [OTHER, AT, False], [ROOT, 1, False]])
+        code, rows = server.dispatch(**args)
+        assert code == 200
+        assert rows == [{'scope': RUN, 'task': 'completed', 'confirmed': True}, None, None]
+        current.update(state='blocked', outcome={'reason': 'user_input_required'})
+        api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow': current, '_workflow_runs': [old]})
+        assert server.dispatch(**args)[1][0]['task'] == 'waiting user'
+        assert server.dispatch(**args, resume=True)[0] == 403
+        assert server.dispatch(worker='turns', at=[[ROOT, AT]] * 501)[0] == 400
+        assert server.dispatch(worker='turns', at=[['bad', 1]])[0] == 400
+        op['state'] = 'approved'
+        api.store.run_details(ROOT, RUN, lambda details: details.update(publications={'a': op}))
+        assert not server.dispatch(**args)[1][0]['confirmed']

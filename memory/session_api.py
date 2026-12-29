@@ -250,6 +250,21 @@ async def _workflow(session_id, request, user, *, artifact=None):
     return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
 
 
+@app.get('/api/v1/popot/turn-status')
+async def turn_status(request: Request, range: Literal['24h', '7d', '30d', 'all'] = '30d',
+                      user: User = _AUTHENTICATED_USER):
+    from pathlib import Path
+    from fastapi import HTTPException
+    from starlette.responses import JSONResponse
+    from turn_status import summary
+
+    if user.email != DEFAULT_USER_EMAIL or not await asyncio.to_thread(_local_dashboard, request):
+        raise HTTPException(404, AX_SESSION_NOT_FOUND)
+    directory = Path(os.environ['SYSTEM_ROOT_DIRECTORY']) / 'databases'
+    data = await asyncio.to_thread(summary, directory, user.id, range, _workflow_request)
+    return JSONResponse(data, headers={'Cache-Control': 'no-store'})
+
+
 @app.get('/api/v1/popot/sessions/{session_id}/workflow')
 async def workflow_card(session_id: str, request: Request, user: User = _AUTHENTICATED_USER):
     return await _workflow(session_id, request, user)

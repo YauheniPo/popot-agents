@@ -31,29 +31,59 @@ def _execute_turn(execution):
     return execution.advance(result)
 
 
+def _pause_for_network(execution, spent, dependency):
+    """Persist the parked turn so a replacement worker resumes the same budget."""
+    checkpoint = execution.worker.get_checkpoint()
+    execution.workflow.meta.update(phase='waiting_for_network', waiting_for='network', checkpoint=checkpoint,
+        networkResume={'message': execution.message, 'spent': spent, 'pausedAt': time.time(),
+                       'dependency': dependency, 'setup': not checkpoint.get('network_pause')})
+    execution.save_pause()
+    execution.stage = 'waiting_for_network'
+
+
+def _send_or_pause(execution, spent):
+    started = time.monotonic()
+    result = execution.send(spent)
+    if not result.get('network_pause'):
+        return result, spent, None
+    spent += time.monotonic() - started
+    dependency = result['network_pause']
+    _pause_for_network(execution, spent, dependency)
+    return None, spent, dependency
+
+
+def _network_blocked(workflow, ready, spent):
+    """Explain the parked turn that cannot resume within its remaining budget."""
+    if ready and spent < workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
+        return None
+    reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
+    detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
+    return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
+            'remaining_work': [detail], 'errors': [], 'evidence': []}}
+
+
 def _send_with_recovery(execution):
     """Keep the original turn and tool budget while AX parks the sandbox."""
-    spent = 0
+    workflow = execution.workflow
+    pause = workflow.meta.get('networkResume') if workflow and workflow.meta.get('phase') == 'waiting_for_network' else None
+    spent = pause['spent'] if pause else 0
     while True:
-        started = time.monotonic()
-        result = execution.send(spent)
-        if not result.get('network_pause'):
-            return result
-        spent += time.monotonic() - started
+        if pause:
+            dependency = pause['dependency']
+            pause = None
+        else:
+            result, spent, dependency = _send_or_pause(execution, spent)
+            if result is not None:
+                return result
         execution.stage = 'waiting_for_network'
-        workflow = execution.workflow
-        workflow.meta.update(phase='waiting_for_network', waiting_for='network',
-                             checkpoint=execution.worker.get_checkpoint())
-        execution.save_pause()
         ready = execution.delegation.wait_for_network(
-            execution.session_id, execution.worker, result['network_pause'])
+            execution.session_id, execution.worker, dependency)
+        workflow.meta.pop('networkResume', None)
         workflow.meta.update(phase='executing', waiting_for=None)
         execution.save_pause()
-        if not ready or spent >= workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
-            reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
-            detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
-            return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
-                    'remaining_work': [detail], 'errors': [], 'evidence': []}}
+        blocked = _network_blocked(workflow, ready, spent)
+        if blocked is not None:
+            return blocked
         execution.stage = 'worker_send'
 
 
@@ -107,6 +137,9 @@ class _RootExecution:
             self.config = {**(self.config or {}), '_workflow': workflow.meta}
             self.save(self.record.messages)
             return result
+        if workflow.meta.get('phase') == 'waiting_for_network' and workflow.meta.get('networkResume'):
+            self.config = {**(self.config or {}), '_workflow': workflow.meta}
+            return None
         if workflow.remaining() < RUNTIME['timeouts']['min_turn_seconds'] or (
                 workflow.meta['turns'] >= workflow.policy['max_turns'] and not workflow.meta.get('awaiting_children')):
             result = workflow.stop({'answer': 'Autonomous workflow time budget exhausted',
@@ -362,8 +395,14 @@ def _run_root_turns(scope, execution, workflow, delegation):
 
 
 def _root_failure(execution, workflow, record, exc):
+    if (execution.stage == 'waiting_for_network' and isinstance(exc, TimeoutError)
+            and getattr(execution.delegation, 'closed', False) is True):
+        # Shutdown cancels probes. Leave the persisted pause for the next API process.
+        execution.discard_worker()
+        raise exc
     result = None
     if workflow:
+        workflow.meta.pop('networkResume', None)
         result = execution.interrupted(exc)
     if workflow or isinstance(exc, AgentRunError):
         execution.save(record.messages)

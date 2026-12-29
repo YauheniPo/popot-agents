@@ -727,7 +727,21 @@ Journal failures are logged and do not discard a successful task result.
 Session status describes the execution of one turn. Saving a checkpoint at the
 work limit (`work_budget_exhausted`) or while waiting for a child (`child_pending`)
 closes a partial turn as `completed`. Open findings remain in its AX errors.
-Blocked tasks and execution failures close as `failed`. Open a session to see
+A wait for user input or publication approval closes the SDK turn as
+`completed` while retaining the original AX `blocked` outcome and reason.
+Other blocked turns and execution failures close as `failed`.
+
+The local Sessions page reads retained lifecycle traces and the read-only AX
+dashboard socket. It shows the attempt separately from the latest task state
+in the same continuation chain. A confirmed publication must match the
+requesting worker and run. Other unsuccessful attempts become `Recovered`
+when the same worker completes a later turn in that chain. Routine checkpoints
+remain `Partial`. Without AX evidence, the page keeps the recorded outcome.
+AX success counts completed attempts divided by completed plus failed attempts.
+Waits, partial, blocked and recovered attempts are excluded. Rows without
+retained traces show the original SDK label and do not enter this ratio.
+
+Open a session to see
 the AX outcome, stop reason, and memory status (`available`, `degraded`, or
 `unused`). The detail view shows recorded memory errors with their exception
 type and capture phase when available. It lists bounded, redacted AX errors
@@ -743,8 +757,8 @@ the recorded turn. Counts and roles cover model failures across that trace. DNS 
 and closed connections appear separately. A recorded HTTP 502 with no transport
 details displays an unknown cause. Historical turns can use traces already in Phoenix.
 An already recorded tool failure is not counted again by the terminal trace.
-Repeated terminal events leave usage and traces unchanged. Existing history is
-not reclassified: older records may still label checkpoints as failures.
+Repeated terminal events leave usage and traces unchanged. The page recalculates labels on read
+without rewriting session records or trace history.
 Tool metadata is written in one ordered `popot.tools` trace containing
 `tool_batches` (up to ten lists of twenty records), followed by the lifecycle
 trace. This fits the pinned SDK's twenty-item container limit and avoids one

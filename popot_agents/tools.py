@@ -563,6 +563,21 @@ def _command_timeout(name, arguments, remaining):
     return min(requested, timeout * 1000) / 1000
 
 
+def _readiness_error(result):
+    # Only emit known diagnostic patterns. stderr may include request headers or private data.
+    problem = 'invalid JSON' if result.stdout.strip() else 'empty stdout'
+    message = f'PR readiness unavailable: exit_code={result.returncode}, {problem}'
+    for line in reversed((getattr(result, 'stderr', None) or '')[-4096:].splitlines()):
+        if re.fullmatch(r'RuntimeError: (?:api\.github\.com|api\.codecov\.io|sonarcloud\.io): HTTP [1-5]\d\d', line):
+            return message + ', ' + line
+        match = re.match(r'(TimeoutError|ConnectionError|ConnectionResetError|socket\.gaierror|'
+                         r'ssl\.SSLError|ssl\.SSLCertVerificationError|ModuleNotFoundError|'
+                         r'PermissionError|json\.decoder\.JSONDecodeError|MemoryError):', line)
+        if match:
+            return message + ', ' + match[1]
+    return message
+
+
 def execute_tool(name: str, arguments: dict, allowed: list[str],
                  *, timeout_seconds: float | None = None, check_cache: dict | None = None,
                  network_recovery: bool = False) -> str:
@@ -585,6 +600,8 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
                     k: env[k] for k in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'GITGUARDIAN_API_KEY') if k in env}},
                 capture_output=True, text=True, timeout=timeout_seconds)
             data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise ToolExecutionError(_readiness_error(result)) from None
         except (subprocess.TimeoutExpired, KeyError, ValueError, TypeError, OSError) as exc:
             raise ToolExecutionError('PR readiness unavailable: ' + type(exc).__name__) from exc
         if network_recovery and result.returncode == 3 and isinstance(data, dict) and data.get('offline'):

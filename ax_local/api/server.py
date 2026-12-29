@@ -16,6 +16,7 @@ from popot_agents.orchestrator.main import AgentProfile, create_server, load_dot
 from ax_local.config import AX_CONFIG
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.workflow_config import POLICY as WORKFLOW_POLICY, role_policy
+from . import github_webhook
 from .model_routes import LiveModelRoutes, RouteNotificationServer
 from .provider_proxy import network_address_toward, provider_reachable, resolve_provider, start_proxy
 from .ax_runner import AxAgentRunner
@@ -165,6 +166,7 @@ def make_server():
         idle_seconds=RUNTIME["sessions"]["default_idle_seconds"],
         roles=roles, store=store,
     )
+    server.roles = roles
     server.model_routes = LiveModelRoutes()
     for runner in runners.values():
         runner.model_routes = server.model_routes
@@ -240,6 +242,7 @@ def _run_server(context, kind_ip, kubeconfig):
         if server.delegation:
             a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
             server.delegation.graph.thread.start()
+        server.github_webhook = github_webhook.start(server)
         server.cron.start()
         server.workflow_cards = []
         for variable in ('AX_TERMINAL_SOCKET', 'AX_SESSIONS_SOCKET'):
@@ -256,6 +259,9 @@ def _run_server(context, kind_ip, kubeconfig):
 
 def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     """Close started components in reverse startup order; tolerate absent ones."""
+    if server is not None and (listener := getattr(server, 'github_webhook', None)):
+        listener.shutdown()
+        listener.server_close()
     if worker_pool:
         worker_pool.close()
     if a2a:

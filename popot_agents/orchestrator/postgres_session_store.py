@@ -29,6 +29,13 @@ class PostgresSessionStore:
                 )
             """)
             connection.execute("""
+                CREATE TABLE IF NOT EXISTS agent_github_deliveries (
+                    delivery uuid PRIMARY KEY,
+                    payload_hash text UNIQUE NOT NULL,
+                    session_id text NOT NULL
+                )
+            """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS agent_run_details (
                     session_id text REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
                     run_id text NOT NULL,
@@ -106,6 +113,26 @@ class PostgresSessionStore:
             """, (root_id, run_id, SESSION_RETENTION)).fetchall()
         return [self._saved(row) for row in rows]
 
+    def enqueue_github(self, delivery, payload_hash, role, config):
+        """Reserve the signed event and its runnable session in one transaction."""
+        sid = secrets.token_hex(8)
+        with self._connect() as connection:
+            inserted = connection.execute("""
+                INSERT INTO agent_github_deliveries (delivery, payload_hash, session_id)
+                VALUES (%s, %s, %s) ON CONFLICT DO NOTHING RETURNING session_id
+            """, (delivery, payload_hash, sid)).fetchone()
+            if not inserted:
+                row = connection.execute("""
+                    SELECT session_id FROM agent_github_deliveries
+                    WHERE delivery = %s OR payload_hash = %s LIMIT 1
+                """, (delivery, payload_hash)).fetchone()
+                return row[0], False
+            connection.execute("""
+                INSERT INTO agent_sessions (session_id, agent, role, role_config, messages)
+                VALUES (%s, %s, %s, %s, '[]')
+            """, (sid, config['agent'], role, Jsonb(config)))
+        return sid, True
+
     def running_workflows(self):
         with self._connect() as connection:
             return connection.execute("""
@@ -151,9 +178,10 @@ class PostgresSessionStore:
                     '_retain_history', role_config->'_retain_history',
                     '_workflow_runs', role_config->'_workflow_runs',
                     '_workflow', CASE WHEN w IS NOT NULL THEN jsonb_build_object(
-                        'state', w->'state', 'phase', w->'phase', 'turns', w->'turns',
+                        'state', w->'state', 'phase', w->'phase', 'turns', w->'turns', 'github', w->'github',
                         'run_id', w->'run_id', 'started_at', w->'started_at', 'finished_at', w->'finished_at',
                         'waiting_for', w->'waiting_for', 'deadlineAt', w->'deadlineAt',
+                        'publication_scope', w->'publication_scope',
                         'outcome', jsonb_build_object('reason', w #> '{outcome,reason}')) END,
                     '_ax_delegation', jsonb_build_object(
                         'state', d->'state', 'parent_session_id', d->'parent_session_id',

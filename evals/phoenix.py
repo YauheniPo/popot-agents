@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from evals import exclusive
+from popot_agents.workflow_config import INPUT_REASONS
 from popot_agents.telemetry import VERSION, payload_attributes, safe_value, sensitive_values
 
 
@@ -103,7 +104,11 @@ def build_spans(row, events, experiment, *, model_records=(), config=None):
         span['attributes']['popot.execution_state'] = state or 'unknown'
         span['attributes']['popot.outcome'] = outcome.get('status', 'unknown')
         span['attributes'].update(payload_attributes('output', outcome))
-        span['error'] = state in {'TASK_STATE_FAILED', 'failed'} or outcome.get('status') in {'failed', 'blocked'}
+        waiting = outcome.get('reason') in INPUT_REASONS
+        if waiting:
+            span['attributes']['popot.outcome_reason'] = outcome['reason']
+        blocked = outcome.get('status') == 'blocked' and not waiting
+        span['error'] = state in {'TASK_STATE_FAILED', 'failed'} or outcome.get('status') == 'failed' or blocked
         for key, value in (task.get('failure') or {}).items():
             if key in {'code', 'stage', 'error_type'} and isinstance(value, str):
                 span['attributes']['popot.failure.' + key] = value

@@ -14,6 +14,7 @@ from urllib import error, parse, request
 import uuid
 
 from ax_local.omniroute import NoRedirect
+from popot_agents.workflow_config import INPUT_REASONS
 from popot_agents.progress import redact_text
 from popot_agents.prompts import render_prompt
 from popot_agents.telemetry import (VERSION, decode_payload, message_attributes,
@@ -386,7 +387,8 @@ class AgentSpan(Span):
             span.finish()
         self.pending.clear()
         self.data['attributes']['popot.outcome'] = self.outcome or 'interrupted'
-        if self.outcome in {None, 'failed', 'blocked'}:
+        waiting = self.data['attributes'].get('popot.outcome_reason') in INPUT_REASONS
+        if self.outcome in {None, 'failed'} or (self.outcome == 'blocked' and not waiting):
             self.data['status_code'] = 'ERROR'
         super().finish()
 

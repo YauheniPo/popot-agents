@@ -262,6 +262,15 @@ class UpScriptTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual('compose.omniroute.yaml' in self.calls.read_text(), gateway)
 
+    def test_webhook_port_is_only_published_with_a_configured_secret(self):
+        for value in ('', 'fixture'):
+            self.calls.write_text('')
+            settings = json.dumps({'AX_GITHUB_WEBHOOK_SECRET': value})
+            result = subprocess.run(['bash', str(self.ax / 'compose.sh'), 'config'],
+                                    env={**self.env, 'TEST_API_ENV': settings}, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual('compose.github.yaml' in self.calls.read_text(), bool(value))
+
     def test_compose_wrapper_selects_omniroute_provisioning(self):
         self.prepare_local()
         result = subprocess.run(['bash', str(self.ax / 'compose.sh'), 'config'],
