@@ -774,8 +774,10 @@ def test_readiness_only_planner_selects_assessment_and_interprets_verified_resul
     join = call('await_tasks', {'session_ids': ['a' * 16]}, 'join')
     _, checkpoint, bodies = helper.run_sequence([request, join], role=role, run_context=context, delegate=delegate,
         delegation_roles=('code_reviewer', 'qa_engineer'))
-    assert bodies and checkpoint['outcome']['reason'] == 'child_pending'
-    assert delegate.call_count == 1 and delegate.call_args.args[0]['_pr_assessment']
+    assert bodies
+    assert checkpoint['outcome']['reason'] == 'child_pending'
+    assert delegate.call_count == 1
+    assert delegate.call_args.args[0]['_pr_assessment']
     assert delegate.call_args.args[0]['role'] == 'qa_engineer'
     receipt = observe_tool_result('pr_readiness', {'repository':'team/repo','number':74,'coverage_scope':'patch','minimum_coverage':100},
                                   json.dumps(check()), 'original')
@@ -786,8 +788,11 @@ def test_readiness_only_planner_selects_assessment_and_interprets_verified_resul
         'observations':[receipt], 'outcome':{'status':'completed', 'revision':SHA}}}
     answer, state, bodies = helper.run_sequence([helper.result(answer='Ready after inspection')], role=role,
                                                  state=checkpoint, run_context=context, delegate=delegate)
-    assert bodies and delegate.call_count == 1 and 'Ready after inspection' in answer
-    assert state['outcome']['status'] == 'completed' and state['outcome']['revision'] == SHA
+    assert bodies
+    assert delegate.call_count == 1
+    assert 'Ready after inspection' in answer
+    assert state['outcome']['status'] == 'completed'
+    assert state['outcome']['revision'] == SHA
     assert state['outcome']['verification_status'] == 'passed'
     assert 'sonar_open_issues=0' in state['outcome']['evidence'][0]
     assert 'sonar_open_issues=0' in str(bodies[0]['messages'])
@@ -800,7 +805,8 @@ def test_readiness_only_planner_selects_assessment_and_interprets_verified_resul
     context['pr_requirements']['readiness_only'] = False
     _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Independent review'])],
         role=role, run_context=context, delegate=delegate)
-    assert bodies and delegate.call_count == 1
+    assert bodies
+    assert delegate.call_count == 1
 
 
 @pytest.mark.parametrize('merged,changes,expected', [

@@ -1401,3 +1401,63 @@ def test_memory_save_skips_after_scope_change():
     memory.scope_changed = True
     assert memory.save({'memories': [{'kind': 'fix', 'source': 'user', 'text': 'x', 'quote': 'x'}]}) == 0
     memory.client.remember.assert_not_called()
+
+
+def test_project_dataset_ignores_empty_repo_and_invalid_role():
+    with patch.dict(os.environ, ENV, clear=True):
+        assert project_dataset([{'role': 'user', 'content': 'https://github.com/Owner/.git'}]) is None
+        for raw_role in (123, 'bad role!'):
+            memory = TurnMemory({**ROLE, '_ax_role': raw_role},
+                                [{'role': 'user', 'content': TASK}], client=Mock())
+            assert memory.role == 'agent'
+
+
+def test_record_usage_rejects_invalid_values_and_accumulates_valid():
+    with patch.dict(os.environ, ENV, clear=True):
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        for usage in ({'prompt_tokens': True, 'completion_tokens': -1, 'cost': 'bad'},
+                      {'cost': float('inf')},
+                      {'cost': -1}, {'cost': 10001}):
+            memory.record_usage({'usage': usage})
+        assert (memory.tokens_in, memory.tokens_out, memory.cost_usd, memory.cost_reported) == (0, 0, 0, False)
+        memory.record_usage({'usage': {'prompt_tokens': 2, 'completion_tokens': 3, 'cost': 1.5}})
+        assert (memory.tokens_in, memory.tokens_out, memory.cost_usd, memory.cost_reported) == (2, 3, 1.5, True)
+
+
+def test_observe_first_action_conditions_and_finish_session_error():
+    with patch.dict(os.environ, ENV, clear=True):
+        pending = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        pending.observe('call-1', 'read_file', {'path': 'src/app.py'}, '{"executed": false}')
+        assert pending.first_action_ms is None
+        executed = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        executed.observe('call-2', 'read_file', {'path': 'src/app.py'}, '{"executed": true}')
+        assert executed.first_action_ms is not None
+        malformed = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=Mock())
+        malformed.observe('call-3', 'read_file', {'path': 'src/app.py'}, '[]')
+        assert malformed.first_action_ms is not None
+        client = Mock()
+        client.session_event.side_effect = RuntimeError('session event failed')
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+        memory.session_started = True
+        memory.finish_session(False)
+        client.session_event.assert_called_once()
+
+
+def test_save_rejects_malformed_and_redacted_items_and_respects_trace_limit():
+    with patch.dict(os.environ, ENV, clear=True), patch.dict(MEMORY, {'trace_tool_limit': 1}):
+        client = Mock()
+        client.remember.return_value = {'status': 'ok'}
+        memory = TurnMemory(ROLE, [{'role': 'user', 'content': TASK}], client=client)
+        assert memory.save({'memories': 'bad'}) == 0
+        assert memory.save({'memories': [None]}) == 0
+        memory.evidence['user'] = TASK + ' private-password'
+        redacted = [
+            {'kind': 'decision', 'source': 'user', 'text': 'private-password', 'quote': 'Review'},
+            {'kind': 'decision', 'source': 'user', 'text': 'Review', 'quote': 'private-password'},
+        ]
+        assert memory.save({'memories': redacted}) == 0
+        memory.evidence['user'] = TASK
+        memory.tools = [{'name': 'existing', 'status': 'success', 'output_chars': 0}]
+        assert memory.save({'memories': [
+            {'kind': 'decision', 'source': 'user', 'text': 'Review URL', 'quote': TASK}]}) == 1
+        assert len(memory.tools) == 1

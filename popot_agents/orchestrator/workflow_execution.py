@@ -31,6 +31,37 @@ def _execute_turn(execution):
     return execution.advance(result)
 
 
+def _pause_for_network(execution, spent, dependency):
+    """Persist the parked turn so a replacement worker resumes the same budget."""
+    checkpoint = execution.worker.get_checkpoint()
+    execution.workflow.meta.update(phase='waiting_for_network', waiting_for='network', checkpoint=checkpoint,
+        networkResume={'message': execution.message, 'spent': spent, 'pausedAt': time.time(),
+                       'dependency': dependency, 'setup': not checkpoint.get('network_pause')})
+    execution.save_pause()
+    execution.stage = 'waiting_for_network'
+
+
+def _send_or_pause(execution, spent):
+    started = time.monotonic()
+    result = execution.send(spent)
+    if not result.get('network_pause'):
+        return result, spent, None
+    spent += time.monotonic() - started
+    dependency = result['network_pause']
+    _pause_for_network(execution, spent, dependency)
+    return None, spent, dependency
+
+
+def _network_blocked(workflow, ready, spent):
+    """Explain the parked turn that cannot resume within its remaining budget."""
+    if ready and spent < workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
+        return None
+    reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
+    detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
+    return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
+            'remaining_work': [detail], 'errors': [], 'evidence': []}}
+
+
 def _send_with_recovery(execution):
     """Keep the original turn and tool budget while AX parks the sandbox."""
     workflow = execution.workflow
@@ -41,28 +72,18 @@ def _send_with_recovery(execution):
             dependency = pause['dependency']
             pause = None
         else:
-            started = time.monotonic()
-            result = execution.send(spent)
-            if not result.get('network_pause'):
+            result, spent, dependency = _send_or_pause(execution, spent)
+            if result is not None:
                 return result
-            spent += time.monotonic() - started
-            dependency = result['network_pause']
-            checkpoint = execution.worker.get_checkpoint()
-            workflow.meta.update(phase='waiting_for_network', waiting_for='network', checkpoint=checkpoint,
-                networkResume={'message': execution.message, 'spent': spent, 'pausedAt': time.time(),
-                               'dependency': dependency, 'setup': not checkpoint.get('network_pause')})
-            execution.save_pause()
         execution.stage = 'waiting_for_network'
         ready = execution.delegation.wait_for_network(
             execution.session_id, execution.worker, dependency)
         workflow.meta.pop('networkResume', None)
         workflow.meta.update(phase='executing', waiting_for=None)
         execution.save_pause()
-        if not ready or spent >= workflow.policy['turn_seconds'] - RUNTIME['timeouts']['min_turn_seconds']:
-            reason = 'network_wait_expired' if not ready else 'turn_deadline_exhausted'
-            detail = 'Resume from the saved checkpoint and reconcile prior effects before continuing.'
-            return {'answer': detail, 'outcome': {'status': 'blocked', 'reason': reason,
-                    'remaining_work': [detail], 'errors': [], 'evidence': []}}
+        blocked = _network_blocked(workflow, ready, spent)
+        if blocked is not None:
+            return blocked
         execution.stage = 'worker_send'
 
 
