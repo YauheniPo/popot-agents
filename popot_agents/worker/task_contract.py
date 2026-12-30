@@ -111,6 +111,17 @@ def _clarification(result, context, answers):
     return {'clarification_required': pending}
 
 
+def _selected_target(result, candidates, target):
+    if not isinstance(result, dict) or set(result) != {'pr', 'artifacts'}:
+        raise ContractError('Invalid task criteria')
+    if len(candidates) > 1 and isinstance(result['pr'], dict):
+        index = result['pr'].pop('target_index', None)
+        if type(index) is not int or not 0 <= index < len(candidates):
+            raise ContractError('Select a supplied pull request by target_index')
+        target = candidates[index]
+    return target
+
+
 def interpret(texts, complete, *, artifacts_only=False, answers=(), clarification_context=None, assessment_roles=()):
     supplied = [*texts, *answer_texts(answers)]
     candidates = [] if artifacts_only else pull_request_candidates(
@@ -137,13 +148,7 @@ def interpret(texts, complete, *, artifacts_only=False, answers=(), clarificatio
         raise ContractError('Task criteria unavailable. No action taken.') from exc
     if isinstance(result, dict) and result.get('status') == 'clarification_required':
         return _clarification(result, clarification_context, answers)
-    if not isinstance(result, dict) or set(result) != {'pr', 'artifacts'}:
-        raise ContractError('Invalid task criteria')
-    if len(candidates) > 1 and isinstance(result['pr'], dict):
-        index = result['pr'].pop('target_index', None)
-        if type(index) is not int or not 0 <= index < len(candidates):
-            raise ContractError('Select a supplied pull request by target_index')
-        target = candidates[index]
+    target = _selected_target(result, candidates, target)
     return {'pr_requirements': _readiness(target, result['pr'], assessment_roles),
             'artifact_requirements': _artifacts(result['artifacts'], names, supplied)}
 

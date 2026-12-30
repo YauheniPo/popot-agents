@@ -365,3 +365,10 @@ def test_new_branch_diff_uses_clone_base_and_never_returns_a_truncated_patch(mon
     assert pj._push_patch('/tmp', base, SHA) is None
     command.return_value = 'exit_code=1\nprivate diagnostic'
     assert pj._push_patch('/tmp', base, SHA) is None
+
+
+def test_publication_journal_does_not_trust_a_non_success_response(monkeypatch):
+    conn = _http(monkeypatch, status=403, payload={'state': 'execute'})
+    with pytest.raises(pj.PublicationBlocked, match='rejected the operation'):
+        pj.journal({'action': 'push'})
+    conn.close.assert_called_once()

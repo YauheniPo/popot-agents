@@ -137,3 +137,10 @@ def test_stale_recovery_request_cannot_execute_a_replacement_run(tmp_path):
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_pending_child_is_not_an_unchanged_reconciliation_failure():
+    from popot_agents.orchestrator.recovery import _rejected_revisions
+
+    checkpoint = {'failed_delegations': [('task', {'pending': True, 'session_id': 'child'})]}
+    assert _rejected_revisions(checkpoint) is None

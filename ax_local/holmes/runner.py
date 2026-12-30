@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 from holmes.core.llm import DefaultLLM
 from holmes.core.tool_calling_llm import ToolCallingLLM
@@ -37,7 +38,12 @@ def main():
     toolsets = load_toolsets_from_config(json.loads(Path('/etc/popot-holmes/tools.json').read_text()))
     metrics = PrometheusToolset()
     metrics.enabled = True
-    metrics.config = {'prometheus_url': 'http://prometheus.otel-system.svc:9090',
+    endpoint = urlsplit(settings['prometheus_url'])
+    # Only the private kind service has no TLS listener.
+    if (endpoint.scheme, endpoint.netloc) != ('http', 'prometheus.otel-system.svc:9090') and (
+            endpoint.scheme != 'https' or not endpoint.hostname):
+        raise ValueError('Prometheus requires HTTPS outside the local kind service')
+    metrics.config = {'prometheus_url': settings['prometheus_url'],
                       'query_timeout_seconds_default': 5, 'query_timeout_seconds_hard_max': 15}
     metrics.tools = [tool for tool in metrics.tools if tool.name in {
         'execute_prometheus_instant_query', 'execute_prometheus_range_query'}]

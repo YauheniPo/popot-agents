@@ -104,14 +104,16 @@ def test_combined_patch_gaps_are_scoped_and_never_substitute_for_criteria(remote
             if change == 'invalid':
                 return {'baseComponent': {'key': 'other', 'pullRequest': '74'}}
             query = parse_qs(urlsplit(path).query)
-            assert query['pullRequest'] == ['74'] and query['qualifiers'] == ['FIL']
+            assert query['pullRequest'] == ['74']
+            assert query['qualifiers'] == ['FIL']
             page = int(query['p'][0])
             return {'paging': {'total': 2, 'pageSize': 1, 'pageIndex': page},
                     'baseComponent': {'key': 'team_repo', 'pullRequest': '74'},
                     'components': [{'key': 'key:1', 'path': 'app.py', 'measures': [
                         {'metric': 'new_uncovered_lines', 'periods': [{'value': str(page - 1)}]}]}]}
         if '/sources/lines?' in path:
-            assert 'pullRequest=74' in path and 'key=key%3A1' in path
+            assert 'pullRequest=74' in path
+            assert 'key=key%3A1' in path
             reads.append('lines')
             return {'sources': [{'line': 1, 'lineHits': 0, 'isNew': False},
                                 {'line': 4, 'lineHits': 0, 'isNew': True, 'code': 'private code'},
@@ -175,7 +177,8 @@ def test_sonar_and_codecov_fetch_gaps_concurrently_and_cap_large_reports(remote,
     for name in ('sonar_new_code', 'codecov_patch'):
         gaps = report['gaps'][name]
         assert gaps['state'] == 'partial'
-        assert len(gaps['files']) == 1 and gaps['files'][0]['missing_lines'] == [1, 2]
+        assert len(gaps['files']) == 1
+        assert gaps['files'][0]['missing_lines'] == [1, 2]
 
 
 def test_clean_patch_and_truncated_sonar_tree_are_distinguishable(remote, monkeypatch):
@@ -195,11 +198,13 @@ def test_clean_patch_and_truncated_sonar_tree_are_distinguishable(remote, monkey
 
     monkeypatch.setattr(pr, 'api', api)
     report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
-    assert report['ready'] and not pages
+    assert report['ready']
+    assert not pages
     assert report['gaps']['sonar_new_code'] == report['gaps']['codecov_patch'] == {'state': 'complete', 'files': []}
     remote['measures'].update(new_uncovered_lines=1, new_coverage=91.7)
     report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
-    assert len(pages) == 10 and not report['ready']
+    assert len(pages) == 10
+    assert not report['ready']
     assert report['gaps']['sonar_new_code'] == {'state': 'partial', 'files': []}
 
 
@@ -429,7 +434,8 @@ def test_ci_watch_enforces_permissions_arguments_and_deadline(monkeypatch):
             watch.collect(2)
         watch.close()
         process.kill.assert_called_once()
-        assert process.wait.call_count == 2 and watch.output.closed
+        assert process.wait.call_count == 2
+        assert watch.output.closed
 
 
 def test_native_tool_uses_role_context_and_bounded_timeout(monkeypatch):
@@ -795,7 +801,8 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
         context['pr_requirements']['assessment_role'] = role_choice
         _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Choose next step'])],
             role=role, run_context=context, delegate=delegate)
-        assert bodies and delegate.call_count == 1
+        assert bodies
+        assert delegate.call_count == 1
     context['pr_requirements']['readiness_only'] = False
     _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Independent review'])],
         role=role, run_context=context, delegate=delegate)
@@ -1334,7 +1341,8 @@ def test_closed_pr_still_allows_the_requested_report_without_claiming_repair(rem
     answer, result, requests = helper.run_sequence(
         [helper.result('blocked', answer='Report: one unresolved issue', remaining=['Need an open PR'])],
         state=state, run_context=context, role={'_ax_role': 'planner', 'tools': ['calculate']})
-    assert requests and 'one unresolved issue' in answer
+    assert requests
+    assert 'one unresolved issue' in answer
     assert ('merged' if merged else 'closed') in str(requests[0]['messages'])
     assert result['outcome']['status'] == 'blocked'
 
@@ -1355,7 +1363,8 @@ def test_merged_pr_does_not_finish_a_detailed_report_before_the_agent(remote):
     helper = AgentReliabilityTests()
     answer, result, requests = helper.run_sequence([helper.result(answer='Detailed risk report')],
         state=state, run_context=context, role={'_ax_role': 'planner', 'tools': ['calculate']})
-    assert requests and 'Detailed risk report' in answer
+    assert requests
+    assert 'Detailed risk report' in answer
     assert result['outcome']['status'] == 'completed'
 
 
@@ -1495,7 +1504,8 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
     def launch(command, **options):
         if 'popot_agents.pr_readiness' not in command:
             return original(command, **options)
-        assert '--wait-ci-seconds' in command and '--include-gaps' in command
+        assert '--wait-ci-seconds' in command
+        assert '--include-gaps' in command
         program = ('import os, time, sys\nwhile not os.path.exists(sys.argv[1]): time.sleep(.01)\n'
                    'print(sys.argv[2])\nraise SystemExit(int(sys.argv[3]))')
         output = json.dumps({'offline': 'github'}) if offline else report
@@ -1505,7 +1515,8 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
         return process
 
     def work():
-        assert len(processes) == 1 and processes[0].poll() is None
+        assert len(processes) == 1
+        assert processes[0].poll() is None
         if finish == 'budget':
             clock[0] = 100
         if finish == 'interrupt':
@@ -1538,12 +1549,14 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
                                                     run_context={'run_id': 'run', 'network_recovery': True},
                                                     delegate=delegate, timeout=180, clock=clock)
         except RuntimeError as exc:
-            assert finish == 'interrupt' and 'interrupted during other work' in str(exc)
+            assert finish == 'interrupt'
+            assert 'interrupted during other work' in str(exc)
             assert processes[0].poll() is not None
             return
         finally:
             release.touch()
-    assert len(processes) == 1 and processes[0].poll() is not None
+    assert len(processes) == 1
+    assert processes[0].poll() is not None
     pending = next(m for m in bodies[1]['messages'] if m.get('tool_call_id') == 'watch')
     assert json.loads(pending['content'])['pending'] is True
     if finish == 'budget':
@@ -1554,16 +1567,19 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
         reason = 'child_pending' if finish == 'pause' else 'waiting_for_network'
         assert state['outcome']['reason'] == reason
         statuses = [json.loads(m['content']) for m in state['messages'] if m.get('tool_call_id') in ('watch', 'again')]
-        assert statuses and all(status.get('pending') is False for status in statuses)
+        assert statuses
+        assert all(status.get('pending') is False for status in statuses)
         return
     assert any(m.get('tool_call_id') == 'other' and '4' in m['content'] for m in bodies[2]['messages'])
     results = [r for r in state['tool_evidence'] if r['kind'] == 'pr_readiness']
     if finish == 'foreign':
         assert not results
     elif finish == 'failure':
-        assert not results and 'invalid JSON' in str(bodies[-1]['messages'])
+        assert not results
+        assert 'invalid JSON' in str(bodies[-1]['messages'])
     else:
-        assert len(results) == 1 and results[0]['revision'] == SHA
+        assert len(results) == 1
+        assert results[0]['revision'] == SHA
         assert report in [m.get('content') for m in bodies[-1]['messages']]
 
 
@@ -1607,7 +1623,8 @@ def test_post_push_without_ci_is_never_described_as_a_passing_build(remote):
                                        run_context={'authorization': [INCIDENT]})
     assert state['outcome']['status'] == 'completed'
     summary = ' '.join(state['outcome']['evidence'])
-    assert 'not_configured' in summary and 'check runs passed' not in summary
+    assert 'not_configured' in summary
+    assert 'check runs passed' not in summary
 
 
 def test_tools_network_recovery_readiness_offline(monkeypatch):
@@ -1657,7 +1674,8 @@ def test_sonar_rejects_invalid_coverage_and_foreign_components():
             'key': 'other', 'pullRequest': '1', 'measures': []}}, 'project', 1)
     with patch.object(pr, 'api', side_effect=RuntimeError('broken')):
         result = pr._sonar_criteria('project', 1, 'a' * 40, 100)
-    assert result and all(value['state'] == 'unknown' for value in result.values())
+    assert result
+    assert all(value['state'] == 'unknown' for value in result.values())
 
 
 def test_pr_readiness_main_returns_offline_exit_code(monkeypatch, capsys):

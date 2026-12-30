@@ -65,14 +65,14 @@ def test_child_selection_rejects_bad_scope_unavailable_role_and_blank_task():
     bad_scope_call = SimpleNamespace(arguments={
         'role': 'backend_engineer', 'task': 'work', 'scope': 'bad'})
     with pytest.raises(ToolInputError, match='scope must be'):
-        child_tasks._select_child(base, bad_scope_call, None)
+        child_tasks._select_child(base, bad_scope_call)
     other_role_call = SimpleNamespace(arguments={'role': 'other', 'task': 'work'})
     blank_task_call = SimpleNamespace(arguments={'role': 'backend_engineer', 'task': '   '})
     with patch.object(child_tasks, 'available_roles', return_value=['backend_engineer']):
         with pytest.raises(ToolInputError, match='available specialist role'):
-            child_tasks._select_child(base, other_role_call, None)
+            child_tasks._select_child(base, other_role_call)
         with pytest.raises(ToolInputError, match='nonempty task'):
-            child_tasks._select_child(base, blank_task_call, None)
+            child_tasks._select_child(base, blank_task_call)
 
 
 def test_pending_work_cannot_be_replaced():

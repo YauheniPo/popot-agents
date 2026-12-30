@@ -141,7 +141,8 @@ def test_new_pr_requires_readback_and_ci_even_without_a_link_in_task(conclusion,
             return '[]'
         if name == 'create_pull_request':
             return '{"number":42,"html_url":"https://github.com/o/r/pull/42"}'
-        assert name == 'pull_request_read' and args['pullNumber'] == 42
+        assert name == 'pull_request_read'
+        assert args['pullNumber'] == 42
         if args['method'] == 'get':
             return json.dumps({'head': {'sha': 'd' * 40}})
         return json.dumps({'check_runs': [{'name': 'CI', 'conclusion': conclusion, 'head_sha': 'd' * 40}]})

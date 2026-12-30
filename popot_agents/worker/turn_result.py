@@ -307,8 +307,7 @@ def verified_readiness(session):
         'errors': [], 'remaining_work': []})
 
 
-def closed_pr_repair(session):
-    """A closed PR cannot be repaired by assigning another worker to its head."""
+def _closed_pr_evidence(session):
     context = session.run_context or {}
     if not session.requirements or not session.requirements.get('repair'):
         return None
@@ -323,6 +322,15 @@ def closed_pr_repair(session):
     state = evidence.get('pullRequestState')
     if state not in ('merged', 'closed'):
         return None
+    return evidence
+
+
+def closed_pr_repair(session):
+    """A closed PR cannot be repaired by assigning another worker to its head."""
+    evidence = _closed_pr_evidence(session)
+    if not evidence:
+        return None
+    state = evidence['pullRequestState']
     detail = f"{evidence['repository']}#{evidence['pullRequest']} at {evidence['revision']}: {evidence['summary']}"
     only_readiness = (session.requirements.get('readiness_only') and not session.user_updates
                       and not session.artifact_requirements and not session.child_results.failed

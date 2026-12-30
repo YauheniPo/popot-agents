@@ -55,12 +55,18 @@ def pending_assignment(arguments, identity, children):
     if not identity and (arguments.get('scope', 'subtask') != 'subtask'
                          or {'depends_on', 'repository_path'} & arguments.keys()):
         return None
+    return _pending_child(arguments, task.strip(), identity, children)
+
+
+def _pending_child(arguments, task, identity, children):
+    scoped = bool(identity and identity[0])
+    expected = identity or ()
     for key, child in children.items():
-        if key[0] != arguments['role'] or not child.get('pending') or key[2:] != (identity or ()):
+        if key[0] != arguments['role'] or not child.get('pending') or key[2:] != expected:
             continue
         if 'revision' in arguments and str(arguments['revision']).lower() != child.get('target_revision'):
             continue
-        if (identity and identity[0]) or key[1] == task.strip():
+        if scoped or key[1] == task:
             return child
     return None
 

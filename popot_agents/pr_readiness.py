@@ -377,6 +377,13 @@ def _assessment_criteria(repository, number, sha, project, scope, minimum, *,
     return criteria
 
 
+def _checks_settled(runs, combined, empty):
+    legacy = combined.get('state') if combined['total_count'] else None
+    failed = legacy in ('error', 'failure') or ci_result(runs)[0] == 'failed'
+    pending = legacy == 'pending' or any(not run.get('conclusion') for run in runs)
+    return failed or not (empty or pending)
+
+
 def _watch_checks(root, pr, sha, base, wait_seconds):
     deadline = time.monotonic() + wait_seconds
     delay = 5
@@ -393,10 +400,7 @@ def _watch_checks(root, pr, sha, base, wait_seconds):
         empty = not runs and not combined['total_count']
         if empty and previous:
             return previous
-        legacy = combined.get('state') if combined['total_count'] else None
-        failed = legacy in ('error', 'failure') or ci_result(runs)[0] == 'failed'
-        pending = legacy == 'pending' or any(not run.get('conclusion') for run in runs)
-        if failed or not (empty or pending) or time.monotonic() + delay >= deadline:
+        if _checks_settled(runs, combined, empty) or time.monotonic() + delay >= deadline:
             return runs, combined, None, guardian_seen
         previous = runs, combined, None, guardian_seen
         time.sleep(delay)
@@ -405,6 +409,23 @@ def _watch_checks(root, pr, sha, base, wait_seconds):
                 or current.get('state') == 'closed'):
             return runs, combined, current, guardian_seen
         delay = min(30, delay * 2)
+
+
+def _check_statuses(root, sha, combined, apps):
+    endpoint = f'{root}/commits/{sha}/status?per_page=100'
+    statuses = combined.get('statuses', [])
+    if combined['total_count'] > 100:
+        statuses = pages(endpoint, 'statuses', first_page=combined)
+    if any(str(item.get('context', '')).casefold().partition('/')[0] == 'codecov' for item in statuses):
+        apps.add('codecov')
+    return statuses
+
+
+def _assessment_project(root, sha, apps, project, discover_sonar_project):
+    full_assessment = bool(project or discover_sonar_project or apps & {'sonarqubecloud', 'sonarcloud'})
+    if full_assessment and not project:
+        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
+    return full_assessment, project
 
 
 def readiness(repository, number, project, scope, minimum, *, discover_sonar_project=False, wait_ci_seconds=0,
@@ -421,16 +442,9 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
                 'current': False, 'ready': False, 'minimum_coverage': minimum,
                 'criteria': {'ci': {'state': 'unknown', 'value': 'PR changed during CI. Reassess the current head.'}}}
     apps = {(run.get('app') or {}).get('slug') for run in runs}
-    full_assessment = bool(project or discover_sonar_project or apps & {'sonarqubecloud', 'sonarcloud'})
-    if full_assessment and not project:
-        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
+    full_assessment, project = _assessment_project(root, sha, apps, project, discover_sonar_project)
     guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
-    endpoint = f'{root}/commits/{sha}/status?per_page=100'
-    statuses = combined.get('statuses', [])
-    if combined['total_count'] > 100:
-        statuses = pages(endpoint, 'statuses', first_page=combined)
-    if any(str(item.get('context', '')).casefold().partition('/')[0] == 'codecov' for item in statuses):
-        apps.add('codecov')
+    statuses = _check_statuses(root, sha, combined, apps)
     criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
     if guardian_seen or full_assessment or require_gitguardian:
         criteria['gitguardian'] = _guardian_criterion(root, initial.get('base', {}), runs, statuses,
@@ -444,9 +458,11 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     current = github(pr)
     stable = current['head']['sha'] == sha and base == current.get('base', {}).get('sha')
     criteria['mergeable'] = mergeability(current)
+    if not stable:
+        gaps = {}
     return {'repository': repository, 'pull_request': number, 'revision': sha, 'current': stable,
             'base_revision': base,
-            **({'gaps': gaps if stable else {}} if include_gaps else {}),
+            **({'gaps': gaps} if include_gaps else {}),
             'minimum_coverage': minimum, 'criteria': criteria,
             'ready': stable and all(item['state'] in {'passed', 'not_configured'} for item in criteria.values())}
 

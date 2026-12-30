@@ -1,6 +1,23 @@
 """Readable evidence analysis of Phoenix workflows, separate from model matrices."""
 from evals.metrics import DIAGNOSTIC_METRICS
 
+MODEL_LABEL = 'Модель'
+METRIC_LABEL = 'Показатель'
+VALUE_LABEL = 'Значение'
+
+
+def _set_usage_warning(panel, key, usage_warnings):
+    limit = (usage_warnings or {}).get(key) if key else 1
+    defaults = panel['fieldConfig']['defaults']
+    if key == 'usd':
+        defaults['decimals'] = 6
+    if limit is not None:
+        if type(limit) not in (int, float) or not 0 < limit < float('inf'):
+            raise ValueError(f'Invalid usage warning threshold for {key}')
+        defaults['color'] = {'mode': 'thresholds'}
+        defaults['thresholds'] = {'mode': 'absolute', 'steps': [
+            {'color': 'blue', 'value': None}, {'color': 'orange', 'value': limit}]}
+
 
 def dashboard(usage_warnings=None):
     datasource = {'type': 'prometheus', 'uid': 'popot-prometheus'}
@@ -84,13 +101,13 @@ def dashboard(usage_warnings=None):
         stat(title, expression, x, 6, description=description)
 
     tasks = table('Все прогоны · нажмите сценарий для разбора', info(scope),
-        {'task_label': 'Сценарий · прогон', 'model': 'Модель', 'result': 'Результат', 'rating': 'Баллы / 100',
+        {'task_label': 'Сценарий · прогон', 'model': MODEL_LABEL, 'result': 'Результат', 'rating': 'Баллы / 100',
          'Value #B': 'Время', 'Value #C': 'Токены', 'phoenix_url': 'Phoenix'},
         0, 11, h=16, overrides=[
             override('Сценарий · прогон', links=[{'title': 'Разобрать этот прогон', 'oneClick': True,
                 'url': '/d/popot-trace-evals?${__url_time_range}&${analysis:queryparam}&${model:queryparam}'
                        '&var-workflow=${__data.fields.workflow}'}], **{'custom.width': 260}),
-            override('Модель', **{'custom.width': 140}),
+            override(MODEL_LABEL, **{'custom.width': 140}),
             override('Результат', mappings=result_mapping, **{'custom.width': 140, 'custom.cellOptions': {'type': 'color-text'}}),
             override('Баллы / 100', **{'custom.width': 125}),
             override('Время', unit='s', **{'custom.width': 85}),
@@ -125,8 +142,8 @@ def dashboard(usage_warnings=None):
     def counters(title, names, x):
         expression = ('last_over_time(popot_eval_trace_workflow{' + selected + ',metric=~"' +
                       '|'.join(names) + '"}[$__range])')
-        table(title, unique(expression), {'metric': 'Показатель', 'Value': 'Значение'}, x, 40, w=12, h=11,
-            overrides=[override('Показатель', mappings=[{'type': 'value', 'options': {
+        table(title, unique(expression), {'metric': METRIC_LABEL, 'Value': VALUE_LABEL}, x, 40, w=12, h=11,
+            overrides=[override(METRIC_LABEL, mappings=[{'type': 'value', 'options': {
                 k: {'text': v} for k, v in names.items()}}])])
     counters('Действия · объём работы', {'steps': 'Шаги агента', 'llm_requests': 'Запросы к модели',
         'tool_calls': 'Вызовы tools', 'model_retries': 'Повторные LLM-запросы',
@@ -168,20 +185,11 @@ def dashboard(usage_warnings=None):
             ('unpriced_requests', 'Запросы без цены', 'short', None)]):
         panel = stat(title, metric(name, selected), i * 6, 53, unit=unit,
                      description='Снимок Phoenix по задаче и дочерним агентам. При пропусках сумма неполная.')
-        limit = (usage_warnings or {}).get(key) if key else 1
-        defaults = panel['fieldConfig']['defaults']
-        if key == 'usd':
-            defaults['decimals'] = 6
-        if limit is not None:
-            if type(limit) not in (int, float) or not 0 < limit < float('inf'):
-                raise ValueError(f'Invalid usage warning threshold for {key}')
-            defaults['color'] = {'mode': 'thresholds'}
-            defaults['thresholds'] = {'mode': 'absolute', 'steps': [
-                {'color': 'blue', 'value': None}, {'color': 'orange', 'value': limit}]}
+        _set_usage_warning(panel, key, usage_warnings)
     table('Расход по ролям и моделям · известные значения', unique(
         'last_over_time(popot_eval_trace_usage{' + selected + '}[$__range])'),
-        {'role': 'Роль', 'agent_model': 'Модель', 'metric': 'Показатель', 'Value': 'Значение'}, 0, 58,
-        overrides=[override('Значение', decimals=6)])
+        {'role': 'Роль', 'agent_model': MODEL_LABEL, 'metric': METRIC_LABEL, 'Value': VALUE_LABEL}, 0, 58,
+        overrides=[override(VALUE_LABEL, decimals=6)])
 
     variables = []
     for name, label, query, regex, multi in [

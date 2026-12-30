@@ -12,21 +12,26 @@ def collect(read, *args):
         return {'state': 'unknown'}
 
 
+def _codecov_lines(lines, remaining):
+    missed, partials = [], []
+    for line in lines:
+        # Codecov comparison encodes hit, miss and partial as 0, 1 and 2.
+        if line['added'] and line['coverage']['head'] in (1, 2):
+            number = line['number']['head']
+            if type(number) is not int or number < 1:
+                raise ValueError('Invalid head line')
+            (missed if line['coverage']['head'] == 1 else partials).append(number)
+            if len(missed) + len(partials) >= remaining:
+                break
+    return missed, partials
+
+
 def codecov_patch(data):
     totals = data['totals']['patch']
     missing = partial = 0
     files = []
     for item in data['files']:
-        missed, partials = [], []
-        for line in item['lines']:
-            # Codecov comparison encodes hit, miss and partial as 0, 1 and 2.
-            if line['added'] and line['coverage']['head'] in (1, 2):
-                number = line['number']['head']
-                if type(number) is not int or number < 1:
-                    raise ValueError('Invalid head line')
-                (missed if line['coverage']['head'] == 1 else partials).append(number)
-                if missing + partial + len(missed) + len(partials) >= MAX_LOCATIONS:
-                    break
+        missed, partials = _codecov_lines(item['lines'], MAX_LOCATIONS - missing - partial)
         if missed or partials:
             missing += len(missed)
             partial += len(partials)

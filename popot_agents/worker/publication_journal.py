@@ -17,6 +17,9 @@ from .contracts import PublicationReceipt
 from .delegation_policy import _publication_command
 from .mcp_client import MCPToolError
 
+SUCCESS_STATUS = 'exit_code=0'
+
+
 REFS_HEADS = 'refs/heads/'
 _RECEIPT = TypeAdapter(PublicationReceipt)
 
@@ -68,7 +71,7 @@ def _git(cwd, *args):
     except (tools.ToolExecutionError, OSError) as exc:
         raise PublicationBlocked('Git check unavailable. Verify the remote revision before continuing.') from exc
     status, _, text = output.partition('\n')
-    if status != 'exit_code=0':
+    if status != SUCCESS_STATUS:
         if 'ls-remote' in args:
             detail = _git_failure(output) or 'Remote revision unavailable.'
             raise PublicationBlocked(f'Git remote check failed. {detail} Verify the branch before continuing.')
@@ -176,7 +179,7 @@ def _push_patch(cwd, base, sha):
     except (OSError, tools.ToolExecutionError, PublicationBlocked):
         return None
     status, _, text = result.partition('\n')
-    if status != 'exit_code=0' or len(text.encode()) > limit:
+    if status != SUCCESS_STATUS or len(text.encode()) > limit:
         return None
     return redact_text(f'{base}..{sha}\n{text}')
 
@@ -257,7 +260,7 @@ def _merge(arguments, execute):
         view = execute({**arguments, 'command': f'gh pr view {number} --repo {repo} --json state,headRefOid'})
         status, _, text = view.partition('\n')
         data = json.loads(text)
-        if status != 'exit_code=0' or data['state'] != 'MERGED' or data['headRefOid'] != sha:
+        if status != SUCCESS_STATUS or data['state'] != 'MERGED' or data['headRefOid'] != sha:
             raise PublicationBlocked('PR not confirmed merged at the approved revision. Check merge status.')
     except (tools.ToolExecutionError, OSError, KeyError, TypeError, ValueError) as exc:
         raise PublicationBlocked('Merge result unverified. Read back the PR state.') from exc

@@ -17,6 +17,10 @@ from popot_agents.work_evidence import executed_commands, observe_tool_result
 from .delegation_policy import _publication_command
 from .publication_journal import _git, _push_plan
 
+NPM_LOCKFILE = 'package-lock.json'
+NPM_MANIFEST = 'package.json'
+TEST_INDEX = '.testmondata.ax'
+
 
 def _checkout(arguments, commands, write):
     cwd = tools.workspace_path(arguments.get('directory', arguments.get('workdir', '.')), allow_root=True)
@@ -57,9 +61,9 @@ def _inside(directory, relative):
 def _npm_setup(directory, profile):
     for relative in profile.get('npm_ci', []):
         path = _inside(directory, relative)
-        if (path / 'node_modules').exists() or not _inside(path, 'package-lock.json').is_file():
+        if (path / 'node_modules').exists() or not _inside(path, NPM_LOCKFILE).is_file():
             continue
-        if _inside(path, 'package.json').is_file():
+        if _inside(path, NPM_MANIFEST).is_file():
             yield {'directory': str(path), 'command': [
                 'npm', 'ci', '--ignore-scripts', '--omit=optional', '--no-audit', '--no-fund']}
 
@@ -70,7 +74,7 @@ def _matches(directory, profile, stage):
     command = profile[stage]['command']
     if command[:2] == ['npm', 'run'] and len(command) > 2:
         try:
-            manifest = _inside(directory, 'package.json')
+            manifest = _inside(directory, NPM_MANIFEST)
             if not manifest.is_file() or manifest.stat().st_size > 1_000_000:
                 raise tools.ToolExecutionError('Expected package.json to be a regular file under 1 MB.')
             package = json.loads(manifest.read_text(encoding='utf-8'))
@@ -110,20 +114,29 @@ def _probe(session, checkout, command):
     return {'status': 'passed' if report['exit_code'] == 0 else 'failed', 'log': report.get('output_path')}
 
 
+def _can_share_index(directory, repo):
+    origin = _git(directory, 'config', '--local', '--get', 'remote.origin.url')
+    return (tools.same_clone_origin(origin, f'https://github.com/{repo}')
+            and _git(directory, 'check-ignore', '--', TEST_INDEX) == TEST_INDEX)
+
+
+def _restore_index(response, args):
+    content = response.read(tools.RUNTIME['limits']['request_bytes'] + 1)
+    if content and len(content) <= tools.RUNTIME['limits']['request_bytes']:
+        tools._file_action('test_index', {**args, 'content': content.decode('ascii')}, 5)
+
+
 def _share_index(session, directory, *, upload):
     url = urlsplit(os.getenv('AX_DELEGATION_URL', ''))
     token = os.getenv('AX_DELEGATION_TOKEN')
     repo = (getattr(session, 'requirements', None) or {}).get('repository')
     if not repo or not token or url.scheme != 'http' or not url.hostname:
         return
-    if not upload and (directory / '.testmondata.ax').exists():
+    if not upload and (directory / TEST_INDEX).exists():
         return
     connection = HTTPConnection(url.hostname, url.port, timeout=3)
     try:
-        origin = _git(directory, 'config', '--local', '--get', 'remote.origin.url')
-        if not tools.same_clone_origin(origin, f'https://github.com/{repo}'):
-            return
-        if _git(directory, 'check-ignore', '--', '.testmondata.ax') != '.testmondata.ax':
+        if not _can_share_index(directory, repo):
             return
         args = {'directory': str(directory)}
         body = tools._file_action('test_index', args, 5) if upload else ''
@@ -133,9 +146,7 @@ def _share_index(session, directory, *, upload):
             'Authorization': 'Bearer ' + token, 'X-Repository': repo.lower()})
         response = connection.getresponse()
         if response.status == 200 and not upload:
-            content = response.read(tools.RUNTIME['limits']['request_bytes'] + 1)
-            if content and len(content) <= tools.RUNTIME['limits']['request_bytes']:
-                tools._file_action('test_index', {**args, 'content': content.decode('ascii')}, 5)
+            _restore_index(response, args)
     except (OSError, ValueError, HTTPException, subprocess.TimeoutExpired, tools.ToolExecutionError) as exc:
         progress.trace_event('test_index_unavailable', reason=type(exc).__name__)
     finally:
@@ -190,7 +201,7 @@ class GitChecks:
             return info
         directory = tools.workspace_path(checkout, allow_root=True)
         markers = ('pyproject.toml', 'requirements.txt', 'uv.lock', 'poetry.lock', 'pytest.ini',
-                   'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'go.mod',
+                   NPM_MANIFEST, NPM_LOCKFILE, 'pnpm-lock.yaml', 'yarn.lock', 'go.mod',
                    'pom.xml', 'gradlew', 'Dockerfile', 'compose.yaml', 'docker-compose.yml',
                    '.devcontainer.json', '.devcontainer/devcontainer.json', '.github/workflows')
         found = [name for name in markers if (directory / name).exists()]
@@ -198,9 +209,9 @@ class GitChecks:
                      'tools': {name: bool(shutil.which(name)) for name in ('node', 'npm', 'go', 'java')}}
         if {'pyproject.toml', 'requirements.txt', 'pytest.ini'} & set(found):
             env['pip_check'] = _probe(session, checkout, ['python3', '-I', '-m', 'pip', 'check'])
-        if 'package.json' in found:
+        if NPM_MANIFEST in found:
             env['node_modules'] = (directory / 'node_modules').is_dir()
-            if env['node_modules'] and 'package-lock.json' in found:
+            if env['node_modules'] and NPM_LOCKFILE in found:
                 env['npm_ls'] = _probe(session, checkout, [
                     'npm', 'ls', '--depth=0', '--offline', '--ignore-scripts'])
         info['environment'] = env
