@@ -1440,7 +1440,7 @@ def test_delayed_actions_return_immediately_and_reach_the_coordinator(remote):
     assert ci['state'] == 'unknown'
     assert ci['queue_seconds'] >= 60
     assert 'CI start delayed' in ci['value']
-    assert 'githubstatus.com' in ci['value']
+    assert ci['value'].split()[-1] == 'https://www.githubstatus.com/'
     assert not report['ready']
     receipt = observe_tool_result('pr_readiness', {
         'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch',
