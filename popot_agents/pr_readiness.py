@@ -181,6 +181,13 @@ def coverage(repository, number, sha, scope, fallback=None, *, gaps=None):
         totals = data['totals']['patch'] if data['head_commit'] == sha else {}
         if gaps is not None and totals:
             gaps['codecov_patch'] = coverage_gaps.collect(coverage_gaps.codecov_patch, data)
+    return _codecov_coverage(totals)
+
+
+def _codecov_coverage(totals):
+    # A comparison can already reference this head while Codecov is still processing it.
+    if not isinstance(totals, dict):
+        return None
     hits, lines = totals.get('hits'), totals.get('lines')
     if type(hits) is int and type(lines) is int and 0 <= hits <= lines and lines > 0:
         return {'source': 'codecov', 'covered': hits, 'lines': lines, 'percent': 100 * hits / lines}

@@ -1189,6 +1189,17 @@ def test_codecov_recovers_only_a_short_explicit_throttle(status, delay, calls):
         assert result is None
 
 
+@pytest.mark.parametrize('scope', ['patch', 'project'])
+def test_pending_codecov_totals_do_not_hide_the_ci_status(remote, monkeypatch, scope):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    response = {'head_commit': SHA, 'commitid': SHA, 'totals': {'patch': None} if scope == 'patch' else None}
+    monkeypatch.setattr(pr, 'api', lambda host, path: response)
+    report = pr.readiness('team/repo', 74, '', scope, 100, include_gaps=True)
+    assert 'CI start delayed' in report['criteria']['ci']['value']
+    assert report['criteria']['coverage_' + scope]['state'] == 'unknown'
+    assert not report['ready']
+
+
 def test_full_assessment_does_not_replace_missing_codecov_with_sonar(remote, monkeypatch):
     remote['runs'].append({'app': {'slug': 'codecov'}, 'head_sha': SHA, 'conclusion': 'success'})
     read = pr.api

@@ -1,6 +1,7 @@
 """Readable evidence analysis of Phoenix workflows, separate from model matrices."""
 from evals.metrics import DIAGNOSTIC_METRICS
 
+SCENARIO_RUN_LABEL = 'Сценарий · прогон'
 MODEL_LABEL = 'Модель'
 METRIC_LABEL = 'Показатель'
 VALUE_LABEL = 'Значение'
@@ -101,10 +102,10 @@ def dashboard(usage_warnings=None):
         stat(title, expression, x, 6, description=description)
 
     tasks = table('Все прогоны · нажмите сценарий для разбора', info(scope),
-        {'task_label': 'Сценарий · прогон', 'model': MODEL_LABEL, 'result': 'Результат', 'rating': 'Баллы / 100',
+        {'task_label': SCENARIO_RUN_LABEL, 'model': MODEL_LABEL, 'result': 'Результат', 'rating': 'Баллы / 100',
          'Value #B': 'Время', 'Value #C': 'Токены', 'phoenix_url': 'Phoenix'},
         0, 11, h=16, overrides=[
-            override('Сценарий · прогон', links=[{'title': 'Разобрать этот прогон', 'oneClick': True,
+            override(SCENARIO_RUN_LABEL, links=[{'title': 'Разобрать этот прогон', 'oneClick': True,
                 'url': '/d/popot-trace-evals?${__url_time_range}&${analysis:queryparam}&${model:queryparam}'
                        '&var-workflow=${__data.fields.workflow}'}], **{'custom.width': 260}),
             override(MODEL_LABEL, **{'custom.width': 140}),
@@ -112,7 +113,7 @@ def dashboard(usage_warnings=None):
             override('Баллы / 100', **{'custom.width': 125}),
             override('Время', unit='s', **{'custom.width': 85}),
             override('Токены', unit='short', **{'custom.width': 90}), phoenix])
-    tasks['options']['sortBy'] = [{'displayName': 'Сценарий · прогон', 'desc': False}]
+    tasks['options']['sortBy'] = [{'displayName': SCENARIO_RUN_LABEL, 'desc': False}]
     tasks['description'] = ('Каждая строка — отдельный запуск; номер различает запуски одного сценария внутри снимка. '
         'Баллы — диапазон из-за неизвестных вкладов, а не статистический интервал. '
         'Успешная задача сама по себе не подтверждает допуск модели ко всем обязательным сценариям.')
