@@ -509,11 +509,13 @@ class OperatorEvalTests(unittest.TestCase):
         api = BoundedAPI('http://localhost:6006', 'viewer', max_bytes=1)
         with patch('evals.runtime.API.call', return_value={'data': [observation()]}), \
                 patch('evals.operator_tools.RuntimeEvals.run', side_effect=lambda *a: api.call('/spans')):
+            request = server.call_tool('run_runtime_evals', {'hours': 24, 'publish': False})
             with self.assertRaisesRegex(ToolError, 'payload limit.*narrow'):
-                asyncio.run(server.call_tool('run_runtime_evals', {'hours': 24, 'publish': False}))
+                asyncio.run(request)
         with patch('evals.operator_tools.RuntimeEvals.run', side_effect=RuntimeError('sensitive')):
+            request = server.call_tool('run_runtime_evals', {'publish': False})
             with self.assertRaises(ToolError) as caught:
-                asyncio.run(server.call_tool('run_runtime_evals', {'publish': False}))
+                asyncio.run(request)
             self.assertNotIn('sensitive', str(caught.exception))
 
     def operator_instructions(self, role):

@@ -105,8 +105,10 @@ def test_only_fresh_observed_oom_is_saved_and_analyzed_once(cluster):
     memory = json.loads(data)
     assert memory['project'] == 'popot-agents'
     assert memory['memories'][0]['kind'] == 'failure'
-    assert 'OOMKilled' in data and '2026-12-21T11:59:40' in data
-    assert 'private log data' not in data and 'kube_pod_container_status_last_terminated' in data
+    assert 'OOMKilled' in data
+    assert '2026-12-21T11:59:40' in data
+    assert 'private log data' not in data
+    assert 'kube_pod_container_status_last_terminated' in data
 
 
 def test_grafana_reports_observed_phases_duration_and_cost_of_holmes_jobs():
@@ -116,11 +118,14 @@ def test_grafana_reports_observed_phases_duration_and_cost_of_holmes_jobs():
     expressions = []
     for item in charts:
         expr = item['targets'][0]['expr']
-        assert 'namespace="ax-diagnostics"' in expr and 'pod=~"holmes-ax-.+"' in expr
+        assert 'namespace="ax-diagnostics"' in expr
+        assert 'pod=~"holmes-ax-.+"' in expr
         assert item['gridPos']['y'] >= 104
         expressions.append(expr)
-    assert 'kube_pod_status_phase' in expressions[0] and 'phase' in expressions[0]
-    assert 'kube_pod_completion_time' in expressions[1] and 'kube_pod_start_time' in expressions[1]
+    assert 'kube_pod_status_phase' in expressions[0]
+    assert 'phase' in expressions[0]
+    assert 'kube_pod_completion_time' in expressions[1]
+    assert 'kube_pod_start_time' in expressions[1]
     assert 'container_memory_working_set_bytes' in expressions[2]
     assert 'container_cpu_usage_seconds_total' in expressions[3]
 

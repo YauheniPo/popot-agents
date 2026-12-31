@@ -203,5 +203,14 @@ def test_diff_only_uses_the_private_request_and_waits_for_an_explicit_action(cap
     assert send.call_args_list == [call(ROOT), call(ROOT, run=RUN, diff=OP['id']),
                                     call(ROOT, run=RUN, diff=OP['id'])]
     output = capsys.readouterr().err
-    assert 'new' in output and '\x1b' not in output and '\u202e' not in output
+    assert 'new' in output
+    assert '\x1b' not in output
+    assert '\u202e' not in output
     assert 'Полный diff недоступен' in output
+
+
+def test_merge_approval_has_no_push_diff_option(capsys):
+    merge = {**OP, 'action': 'merge'}
+    send = Mock(return_value={**CARD, 'publications': [merge]})
+    assert follow(ROOT, RUN, io.StringIO('0\n'), send) == 2
+    assert 'd1' not in capsys.readouterr().err

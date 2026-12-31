@@ -98,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reply(404)
         length = self.headers.get('Content-Length', '')
         if (self.headers.get_content_type() != 'application/json' or self.headers.get('Transfer-Encoding')
-                or not re.fullmatch('[0-9]{1,8}', length) or not 0 < int(length) <= 2_000_000):
+                or not re.fullmatch(r'\d{1,8}', length, re.ASCII) or not 0 < int(length) <= 2_000_000):
             return self._reply(400)
         raw = self.rfile.read(int(length))
         signature = 'sha256=' + hmac.digest(self.server.secret, raw, 'sha256').hex()

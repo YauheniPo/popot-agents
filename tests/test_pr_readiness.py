@@ -104,14 +104,16 @@ def test_combined_patch_gaps_are_scoped_and_never_substitute_for_criteria(remote
             if change == 'invalid':
                 return {'baseComponent': {'key': 'other', 'pullRequest': '74'}}
             query = parse_qs(urlsplit(path).query)
-            assert query['pullRequest'] == ['74'] and query['qualifiers'] == ['FIL']
+            assert query['pullRequest'] == ['74']
+            assert query['qualifiers'] == ['FIL']
             page = int(query['p'][0])
             return {'paging': {'total': 2, 'pageSize': 1, 'pageIndex': page},
                     'baseComponent': {'key': 'team_repo', 'pullRequest': '74'},
                     'components': [{'key': 'key:1', 'path': 'app.py', 'measures': [
                         {'metric': 'new_uncovered_lines', 'periods': [{'value': str(page - 1)}]}]}]}
         if '/sources/lines?' in path:
-            assert 'pullRequest=74' in path and 'key=key%3A1' in path
+            assert 'pullRequest=74' in path
+            assert 'key=key%3A1' in path
             reads.append('lines')
             return {'sources': [{'line': 1, 'lineHits': 0, 'isNew': False},
                                 {'line': 4, 'lineHits': 0, 'isNew': True, 'code': 'private code'},
@@ -175,7 +177,8 @@ def test_sonar_and_codecov_fetch_gaps_concurrently_and_cap_large_reports(remote,
     for name in ('sonar_new_code', 'codecov_patch'):
         gaps = report['gaps'][name]
         assert gaps['state'] == 'partial'
-        assert len(gaps['files']) == 1 and gaps['files'][0]['missing_lines'] == [1, 2]
+        assert len(gaps['files']) == 1
+        assert gaps['files'][0]['missing_lines'] == [1, 2]
 
 
 def test_clean_patch_and_truncated_sonar_tree_are_distinguishable(remote, monkeypatch):
@@ -195,11 +198,13 @@ def test_clean_patch_and_truncated_sonar_tree_are_distinguishable(remote, monkey
 
     monkeypatch.setattr(pr, 'api', api)
     report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
-    assert report['ready'] and not pages
+    assert report['ready']
+    assert not pages
     assert report['gaps']['sonar_new_code'] == report['gaps']['codecov_patch'] == {'state': 'complete', 'files': []}
     remote['measures'].update(new_uncovered_lines=1, new_coverage=91.7)
     report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
-    assert len(pages) == 10 and not report['ready']
+    assert len(pages) == 10
+    assert not report['ready']
     assert report['gaps']['sonar_new_code'] == {'state': 'partial', 'files': []}
 
 
@@ -429,7 +434,8 @@ def test_ci_watch_enforces_permissions_arguments_and_deadline(monkeypatch):
             watch.collect(2)
         watch.close()
         process.kill.assert_called_once()
-        assert process.wait.call_count == 2 and watch.output.closed
+        assert process.wait.call_count == 2
+        assert watch.output.closed
 
 
 def test_native_tool_uses_role_context_and_bounded_timeout(monkeypatch):
@@ -774,8 +780,10 @@ def test_readiness_only_planner_selects_assessment_and_interprets_verified_resul
     join = call('await_tasks', {'session_ids': ['a' * 16]}, 'join')
     _, checkpoint, bodies = helper.run_sequence([request, join], role=role, run_context=context, delegate=delegate,
         delegation_roles=('code_reviewer', 'qa_engineer'))
-    assert bodies and checkpoint['outcome']['reason'] == 'child_pending'
-    assert delegate.call_count == 1 and delegate.call_args.args[0]['_pr_assessment']
+    assert bodies
+    assert checkpoint['outcome']['reason'] == 'child_pending'
+    assert delegate.call_count == 1
+    assert delegate.call_args.args[0]['_pr_assessment']
     assert delegate.call_args.args[0]['role'] == 'qa_engineer'
     receipt = observe_tool_result('pr_readiness', {'repository':'team/repo','number':74,'coverage_scope':'patch','minimum_coverage':100},
                                   json.dumps(check()), 'original')
@@ -786,8 +794,11 @@ def test_readiness_only_planner_selects_assessment_and_interprets_verified_resul
         'observations':[receipt], 'outcome':{'status':'completed', 'revision':SHA}}}
     answer, state, bodies = helper.run_sequence([helper.result(answer='Ready after inspection')], role=role,
                                                  state=checkpoint, run_context=context, delegate=delegate)
-    assert bodies and delegate.call_count == 1 and 'Ready after inspection' in answer
-    assert state['outcome']['status'] == 'completed' and state['outcome']['revision'] == SHA
+    assert bodies
+    assert delegate.call_count == 1
+    assert 'Ready after inspection' in answer
+    assert state['outcome']['status'] == 'completed'
+    assert state['outcome']['revision'] == SHA
     assert state['outcome']['verification_status'] == 'passed'
     assert 'sonar_open_issues=0' in state['outcome']['evidence'][0]
     assert 'sonar_open_issues=0' in str(bodies[0]['messages'])
@@ -796,11 +807,13 @@ def test_readiness_only_planner_selects_assessment_and_interprets_verified_resul
         context['pr_requirements']['assessment_role'] = role_choice
         _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Choose next step'])],
             role=role, run_context=context, delegate=delegate)
-        assert bodies and delegate.call_count == 1
+        assert bodies
+        assert delegate.call_count == 1
     context['pr_requirements']['readiness_only'] = False
     _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Independent review'])],
         role=role, run_context=context, delegate=delegate)
-    assert bodies and delegate.call_count == 1
+    assert bodies
+    assert delegate.call_count == 1
 
 
 @pytest.mark.parametrize('merged,changes,expected', [
@@ -1184,6 +1197,17 @@ def test_codecov_recovers_only_a_short_explicit_throttle(status, delay, calls):
         assert result is None
 
 
+@pytest.mark.parametrize('scope', ['patch', 'project'])
+def test_pending_codecov_totals_do_not_hide_the_ci_status(remote, monkeypatch, scope):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    response = {'head_commit': SHA, 'commitid': SHA, 'totals': {'patch': None} if scope == 'patch' else None}
+    monkeypatch.setattr(pr, 'api', lambda host, path: response)
+    report = pr.readiness('team/repo', 74, '', scope, 100, include_gaps=True)
+    assert 'CI start delayed' in report['criteria']['ci']['value']
+    assert report['criteria']['coverage_' + scope]['state'] == 'unknown'
+    assert not report['ready']
+
+
 def test_full_assessment_does_not_replace_missing_codecov_with_sonar(remote, monkeypatch):
     remote['runs'].append({'app': {'slug': 'codecov'}, 'head_sha': SHA, 'conclusion': 'success'})
     read = pr.api
@@ -1336,7 +1360,8 @@ def test_closed_pr_still_allows_the_requested_report_without_claiming_repair(rem
     answer, result, requests = helper.run_sequence(
         [helper.result('blocked', answer='Report: one unresolved issue', remaining=['Need an open PR'])],
         state=state, run_context=context, role={'_ax_role': 'planner', 'tools': ['calculate']})
-    assert requests and 'one unresolved issue' in answer
+    assert requests
+    assert 'one unresolved issue' in answer
     assert ('merged' if merged else 'closed') in str(requests[0]['messages'])
     assert result['outcome']['status'] == 'blocked'
 
@@ -1357,7 +1382,8 @@ def test_merged_pr_does_not_finish_a_detailed_report_before_the_agent(remote):
     helper = AgentReliabilityTests()
     answer, result, requests = helper.run_sequence([helper.result(answer='Detailed risk report')],
         state=state, run_context=context, role={'_ax_role': 'planner', 'tools': ['calculate']})
-    assert requests and 'Detailed risk report' in answer
+    assert requests
+    assert 'Detailed risk report' in answer
     assert result['outcome']['status'] == 'completed'
 
 
@@ -1406,6 +1432,116 @@ def test_ci_watch_stops_on_a_verdict_or_revision_change(remote, finish):
     if finish in ('failure', 'timeout', 'absent'):
         assert result['criteria']['ci']['state'] == {'failure': 'failed', 'timeout': 'unknown',
                                                      'absent': 'not_configured'}[finish]
+
+
+def _action(status='queued', started_at=None):
+    return {'name': 'Tests', 'app': {'slug': 'github-actions'}, 'head_sha': SHA,
+            'conclusion': None, 'status': status, 'started_at': started_at}
+
+
+def test_delayed_actions_return_immediately_and_reach_the_coordinator(remote):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    remote['combined'] = {'total_count': 1, 'state': 'pending', 'statuses': [{'context': 'deploy'}]}
+    with patch.object(pr.time, 'sleep', side_effect=AssertionError('already delayed')):
+        report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, wait_ci_seconds=900)
+    ci = report['criteria']['ci']
+    assert ci['state'] == 'unknown'
+    assert ci['queue_seconds'] >= 60
+    assert 'CI start delayed' in ci['value']
+    assert ci['value'].split()[-1] == 'https://www.githubstatus.com/'
+    assert not report['ready']
+    receipt = observe_tool_result('pr_readiness', {
+        'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch',
+        'sonar_project': 'team_repo', 'minimum_coverage': 100}, json.dumps(report), 'call')
+    assert 'CI start delayed' in receipt['summary']
+    assert receipt['ciState'] == 'unknown'
+
+
+@pytest.mark.parametrize('stamp', [None, 'invalid', '2999-01-01T00:00:00Z'])
+@pytest.mark.parametrize('budget', [60, 600])
+def test_queue_watch_has_a_bound_without_a_reliable_timestamp(remote, stamp, budget):
+    remote['runs'][1] = _action(started_at=stamp)
+    now = [1000]
+
+    def advance(seconds):
+        now[0] += seconds
+        assert now[0] <= 1060
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'monotonic', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=budget)
+    assert result['criteria']['ci']['queue_seconds'] == 60
+    assert 'CI start delayed' in result['criteria']['ci']['value']
+    assert not result['ready']
+
+
+def test_fresh_queue_is_identified_without_declaring_a_failure(remote):
+    remote['runs'][1] = _action()
+    report = pr.readiness('team/repo', 74, '', 'none', 0)
+    ci = report['criteria']['ci']
+    assert ci['state'] == 'unknown'
+    assert 'queued' in ci['value']
+    assert 'delayed' not in ci['value']
+    assert not report['ready']
+
+
+def test_replacement_job_does_not_inherit_the_previous_queue_time(remote):
+    remote['runs'][1] = dict(_action(started_at='1970-01-01T00:00:00Z'), id=1)
+    now = [55]
+
+    def advance(seconds):
+        now[0] += seconds
+        if remote['runs'][1]['id'] == 1:
+            remote['runs'][1] = dict(_action(), id=2)
+        else:
+            remote['runs'][1].update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        report = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert report['ready']
+    assert 'queue_seconds' not in report['criteria']['ci']
+
+
+@pytest.mark.parametrize('budget', [59, 60])
+def test_queue_watch_uses_the_final_result_at_the_deadline(remote, budget):
+    remote['runs'][1] = _action()
+    now = [0]
+
+    def advance(seconds):
+        now[0] += seconds
+        assert now[0] <= budget
+        if now[0] == budget:
+            remote['runs'][1].update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'monotonic', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        report = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=budget)
+    assert report['ready']
+    assert 'queue_seconds' not in report['criteria']['ci']
+
+
+@pytest.mark.parametrize('other', ['in_progress', 'failure', 'success'])
+def test_queue_does_not_hide_running_or_failed_actions(remote, other):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    if other == 'in_progress':
+        remote['runs'].append(_action(other))
+    elif other == 'failure':
+        remote['runs'].append(dict(_action('completed'), conclusion='failure'))
+    else:
+        remote['runs'][1] = _action()
+
+    def finish(seconds):
+        for run in remote['runs'][1:]:
+            run.update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'sleep', side_effect=finish) as pause:
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert pause.call_count == (0 if other == 'failure' else 1)
+    assert result['ready'] == (other != 'failure')
+    assert 'queue_seconds' not in result['criteria']['ci']
 
 
 def test_ci_watch_handles_delayed_registration_and_missing_results(remote):
@@ -1517,7 +1653,8 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
     def launch(command, **options):
         if 'popot_agents.pr_readiness' not in command:
             return original(command, **options)
-        assert '--wait-ci-seconds' in command and '--include-gaps' in command
+        assert '--wait-ci-seconds' in command
+        assert '--include-gaps' in command
         program = ('import os, time, sys\nwhile not os.path.exists(sys.argv[1]): time.sleep(.01)\n'
                    'print(sys.argv[2])\nraise SystemExit(int(sys.argv[3]))')
         output = json.dumps({'offline': 'github'}) if offline else report
@@ -1527,7 +1664,8 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
         return process
 
     def work():
-        assert len(processes) == 1 and processes[0].poll() is None
+        assert len(processes) == 1
+        assert processes[0].poll() is None
         if finish == 'budget':
             clock[0] = 100
         if finish == 'interrupt':
@@ -1560,12 +1698,14 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
                                                     run_context={'run_id': 'run', 'network_recovery': True},
                                                     delegate=delegate, timeout=180, clock=clock)
         except RuntimeError as exc:
-            assert finish == 'interrupt' and 'interrupted during other work' in str(exc)
+            assert finish == 'interrupt'
+            assert 'interrupted during other work' in str(exc)
             assert processes[0].poll() is not None
             return
         finally:
             release.touch()
-    assert len(processes) == 1 and processes[0].poll() is not None
+    assert len(processes) == 1
+    assert processes[0].poll() is not None
     pending = next(m for m in bodies[1]['messages'] if m.get('tool_call_id') == 'watch')
     assert json.loads(pending['content'])['pending'] is True
     if finish == 'budget':
@@ -1576,16 +1716,19 @@ def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, mo
         reason = 'child_pending' if finish == 'pause' else 'waiting_for_network'
         assert state['outcome']['reason'] == reason
         statuses = [json.loads(m['content']) for m in state['messages'] if m.get('tool_call_id') in ('watch', 'again')]
-        assert statuses and all(status.get('pending') is False for status in statuses)
+        assert statuses
+        assert all(status.get('pending') is False for status in statuses)
         return
     assert any(m.get('tool_call_id') == 'other' and '4' in m['content'] for m in bodies[2]['messages'])
     results = [r for r in state['tool_evidence'] if r['kind'] == 'pr_readiness']
     if finish == 'foreign':
         assert not results
     elif finish == 'failure':
-        assert not results and 'invalid JSON' in str(bodies[-1]['messages'])
+        assert not results
+        assert 'invalid JSON' in str(bodies[-1]['messages'])
     else:
-        assert len(results) == 1 and results[0]['revision'] == SHA
+        assert len(results) == 1
+        assert results[0]['revision'] == SHA
         assert report in [m.get('content') for m in bodies[-1]['messages']]
 
 
@@ -1629,7 +1772,8 @@ def test_post_push_without_ci_is_never_described_as_a_passing_build(remote):
                                        run_context={'authorization': [INCIDENT]})
     assert state['outcome']['status'] == 'completed'
     summary = ' '.join(state['outcome']['evidence'])
-    assert 'not_configured' in summary and 'check runs passed' not in summary
+    assert 'not_configured' in summary
+    assert 'check runs passed' not in summary
 
 
 def test_tools_network_recovery_readiness_offline(monkeypatch):
@@ -1679,7 +1823,8 @@ def test_sonar_rejects_invalid_coverage_and_foreign_components():
             'key': 'other', 'pullRequest': '1', 'measures': []}}, 'project', 1)
     with patch.object(pr, 'api', side_effect=RuntimeError('broken')):
         result = pr._sonar_criteria('project', 1, 'a' * 40, 100)
-    assert result and all(value['state'] == 'unknown' for value in result.values())
+    assert result
+    assert all(value['state'] == 'unknown' for value in result.values())
 
 
 def test_pr_readiness_main_returns_offline_exit_code(monkeypatch, capsys):

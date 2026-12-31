@@ -303,6 +303,8 @@ class PromptConfigTests(unittest.TestCase):
         scope = render_prompt('workflow/scope', scope='{}')
         pr_scope = workflow_guide('pull-requests.md')
         coordinator = pr_scope + workflow_guide('delegation.md') + workflow_guide('review.md')
+        self.assertIn('CI start delayed', pr_scope)
+        self.assertIn('instead of repeating the watch', pr_scope)
         for option in ('wait_for_ci=true', 'background=true', 'include_gaps=true', 'read_file files='):
             self.assertNotIn(option, scope)
             self.assertIn(option, pr_scope)

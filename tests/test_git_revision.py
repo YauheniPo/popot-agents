@@ -438,7 +438,7 @@ class GitRevisionTests(unittest.TestCase):
                 role=role, run_context=context)
         self.assertTrue(bodies)
         offered = {t['function']['name'] for t in bodies[1]['tools']}
-        self.assertTrue({'pr_readiness', 'read_file'} <= offered)
+        self.assertLessEqual({'pr_readiness', 'read_file'}, offered)
         self.assertFalse({'git_clone', 'bash', 'write_file'} & offered)
         self.assertIn('Fetch timed out', str(bodies[1]['messages']))
         self.assertIn('Saved diagnosis', str(bodies[2]['messages']))

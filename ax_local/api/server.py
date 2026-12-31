@@ -283,7 +283,7 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
             feedback.close()
     if incidents := getattr(server, 'incidents', None):
         incidents.close()
-    if server is not None and (listener := getattr(server, 'github_webhook', None)):
+    if listener := getattr(server, 'github_webhook', None):
         listener.shutdown()
         listener.server_close()
     if worker_pool:

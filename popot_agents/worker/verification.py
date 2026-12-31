@@ -85,7 +85,7 @@ def _fresh(receipt, reported):
 
 def pull_request_candidates(messages, *, https_only=False):
     """Keep distinct references in the order supplied by the caller."""
-    targets: dict[tuple[str, int], None] = {}
+    targets = {}
     pattern = _HTTPS_PULL_REQUEST if https_only else _PULL_REQUEST
     roles = {'user', 'assigning_agent', 'clarification'}
     for message in messages or ():
@@ -94,8 +94,9 @@ def pull_request_candidates(messages, *, https_only=False):
         content = message.get('content')
         if isinstance(content, str):
             for owner, repo, number in pattern.findall(content):
-                targets[(owner.lower() + '/' + repo.lower(), int(number))] = None
-    return [{'repository': repo, 'pullRequest': number} for repo, number in targets]
+                repository = owner.lower() + '/' + repo.lower()
+                targets[repository, int(number)] = {'repository': repository, 'pullRequest': int(number)}
+    return list(targets.values())
 
 
 def requested_pull_request(messages, *, https_only=False, selected=None):

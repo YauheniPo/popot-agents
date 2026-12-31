@@ -722,9 +722,12 @@ def test_planner_can_watch_ci_alongside_disjoint_repairs_and_join_only_the_fixes
     assert plan['parameters']['properties']['steps']['items']['properties']['stage']['description'] == description
     assert 'subtask' in description and 'independent' in description and 'no shell' in description
     first, parser, writer, join = [c.args[0] for c in delegate.call_args_list]
-    assert first['_pr_assessment'] and first['_scope_revision'] == 'a' * 40
-    assert 'depends_on' not in parser and 'depends_on' not in writer
-    assert join['depends_on'] == ['b' * 16, 'c' * 16] and join['integration_owner']
+    assert first['_pr_assessment']
+    assert first['_scope_revision'] == 'a' * 40
+    assert 'depends_on' not in parser
+    assert 'depends_on' not in writer
+    assert join['depends_on'] == ['b' * 16, 'c' * 16]
+    assert join['integration_owner']
     assert state['await_tasks']['wait_for'] == 'any'
     assert set(state['await_tasks']['session_ids']) == {c * 16 for c in 'abcd'}
 
@@ -759,7 +762,8 @@ def test_plan_wait_any_delivers_an_already_finished_step_before_waiting_for_othe
                call('await_tasks', {'session_ids': ['a' * 16]}, 'late')]
     _, state, bodies = helper.run_sequence(actions, role={'_ax_role': 'planner', 'tools': []}, delegate=delegate,
                                            run_context={'run_id': 'example', 'authorization': ['Compare']})
-    assert len(bodies) == 2 and 'Ready' in str(bodies[1]['messages'])
+    assert len(bodies) == 2
+    assert 'Ready' in str(bodies[1]['messages'])
     assert state['await_tasks'] == {'session_ids': ['a' * 16], 'wait_for': 'all'}
 
 

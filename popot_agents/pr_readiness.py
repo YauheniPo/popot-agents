@@ -1,6 +1,7 @@
 """Read-only PR acceptance report. Run python -m popot_agents.pr_readiness --help."""
 import argparse
 import base64
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPSConnection
 import json
@@ -17,6 +18,7 @@ from popot_agents.pr_checks import SONAR_CRITERIA, ci_result, finding_count, gua
 
 
 CODECOV_HOST = 'api.codecov.io'
+CI_START_GRACE_SECONDS = 60
 
 
 class OfflineRead(Exception):
@@ -179,6 +181,13 @@ def coverage(repository, number, sha, scope, fallback=None, *, gaps=None):
         totals = data['totals']['patch'] if data['head_commit'] == sha else {}
         if gaps is not None and totals:
             gaps['codecov_patch'] = coverage_gaps.collect(coverage_gaps.codecov_patch, data)
+    return _codecov_coverage(totals)
+
+
+def _codecov_coverage(totals):
+    # A comparison can already reference this head while Codecov is still processing it.
+    if not isinstance(totals, dict):
+        return None
     hits, lines = totals.get('hits'), totals.get('lines')
     if type(hits) is int and type(lines) is int and 0 <= hits <= lines and lines > 0:
         return {'source': 'codecov', 'covered': hits, 'lines': lines, 'percent': 100 * hits / lines}
@@ -265,7 +274,7 @@ def criterion(read, passes):
         return {'state': 'unknown', 'error': type(exc).__name__}
 
 
-def ci_criterion(runs, guardian, combined, basic):
+def ci_criterion(runs, guardian, combined, basic, queue_seconds=None):
     ci, detail = ci_result([r for r in runs if r not in guardian])
     if not runs and combined.get('state') == 'success' and combined['total_count']:
         ci, detail = 'passed', 'GitHub commit statuses passed'
@@ -276,6 +285,12 @@ def ci_criterion(runs, guardian, combined, basic):
         elif legacy != 'success' and ci != 'failed':
             ci, detail = 'observed', 'A GitHub commit status is pending'
 
+    if ci == 'observed' and queue_seconds is not None:
+        detail = 'GitHub Actions jobs queued. Waiting for a runner.'
+        if queue_seconds >= CI_START_GRACE_SECONDS:
+            detail = ('CI start delayed. GitHub Actions jobs queued. '
+                      'Check runner availability and https://www.githubstatus.com/')
+        return {'state': 'unknown', 'value': detail, 'queue_seconds': queue_seconds}
     if not runs and not combined['total_count'] and basic:
         return {'state': 'not_configured', 'value': 'No GitHub checks or statuses were reported'}
     return {'state': 'unknown' if ci == 'observed' else ci, 'value': detail}
@@ -377,34 +392,88 @@ def _assessment_criteria(repository, number, sha, project, scope, minimum, *,
     return criteria
 
 
+def _checks_settled(runs, combined, empty):
+    legacy = combined.get('state') if combined['total_count'] else None
+    failed = legacy in ('error', 'failure') or ci_result(runs)[0] == 'failed'
+    pending = legacy == 'pending' or any(not run.get('conclusion') for run in runs)
+    return failed or not (empty or pending)
+
+
+def _queued_at(run, now, fallback):
+    # The Checks API can report started_at before a runner starts executing.
+    try:
+        stamp = calendar.timegm(time.strptime(run.get('started_at'), '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return fallback
+    return stamp if stamp <= now else fallback
+
+
+def _actions_queue_start(runs, first_seen):
+    unfinished = [run for run in runs if not run.get('conclusion')
+                  and (run.get('app') or {}).get('slug') == 'github-actions']
+    now = time.time()
+    starts = []
+    for run in unfinished:
+        if run.get('status') == 'queued':
+            observed = first_seen.setdefault(run.get('id', run.get('name')), now)
+            starts.append(_queued_at(run, now, observed))
+    return min(starts) if starts and len(starts) == len(unfinished) else None
+
+
+def _read_checks(root, sha):
+    runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
+    if any(run.get('head_sha') != sha for run in runs):
+        raise RuntimeError('Check run revision differs from PR head')
+    return runs, github(f'{root}/commits/{sha}/status?per_page=100')
+
+
 def _watch_checks(root, pr, sha, base, wait_seconds):
     deadline = time.monotonic() + wait_seconds
     delay = 5
     previous = None
     guardian_seen = False
+    first_seen = {}
     while True:
-        runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
-        if any(run.get('head_sha') != sha for run in runs):
-            raise RuntimeError('Check run revision differs from PR head')
-        combined = github(f'{root}/commits/{sha}/status?per_page=100')
+        runs, combined = _read_checks(root, sha)
         guardian_seen = guardian_seen or any(guardian_check(run) for run in runs)
         # CI may register shortly after a push. Confirm an empty first read
         # once, and never turn a disappearing pending check into "no CI".
         empty = not runs and not combined['total_count']
         if empty and previous:
             return previous
-        legacy = combined.get('state') if combined['total_count'] else None
-        failed = legacy in ('error', 'failure') or ci_result(runs)[0] == 'failed'
-        pending = legacy == 'pending' or any(not run.get('conclusion') for run in runs)
-        if failed or not (empty or pending) or time.monotonic() + delay >= deadline:
-            return runs, combined, None, guardian_seen
-        previous = runs, combined, None, guardian_seen
+        queued_at = _actions_queue_start(runs, first_seen)
+        queue_seconds = None
+        remaining = deadline - time.monotonic()
+        if queued_at is not None:
+            elapsed = time.time() - queued_at
+            queue_seconds = int(elapsed)
+            delay = min(delay, CI_START_GRACE_SECONDS - elapsed, remaining)
+        previous = runs, combined, None, guardian_seen, queue_seconds
+        if _checks_settled(runs, combined, empty) or not 0 < delay <= remaining:
+            return previous
         time.sleep(delay)
         current = github(pr)
         if (current['head']['sha'] != sha or current.get('base', {}).get('sha') != base
                 or current.get('state') == 'closed'):
-            return runs, combined, current, guardian_seen
+            return runs, combined, current, guardian_seen, None
         delay = min(30, delay * 2)
+
+
+def _check_statuses(root, sha, combined, apps):
+    endpoint = f'{root}/commits/{sha}/status?per_page=100'
+    statuses = combined.get('statuses', [])
+    if combined['total_count'] > 100:
+        statuses = pages(endpoint, 'statuses', first_page=combined)
+    if any(str(item.get('context', '')).casefold().partition('/')[0] == 'codecov' for item in statuses):
+        apps.add('codecov')
+    return statuses
+
+
+def _assessment_project(root, sha, apps, project, discover_sonar_project):
+    full_assessment = bool(project or discover_sonar_project or apps & {'sonarqubecloud', 'sonarcloud'})
+    if full_assessment and not project:
+        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
+    return full_assessment, project
 
 
 def readiness(repository, number, project, scope, minimum, *, discover_sonar_project=False, wait_ci_seconds=0,
@@ -414,24 +483,18 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     initial = github(pr)
     sha = initial['head']['sha']
     base = initial.get('base', {}).get('sha')
-    runs, combined, moved, guardian_seen = _watch_checks(
+    runs, combined, moved, guardian_seen, queue_seconds = _watch_checks(
         root, pr, sha, base, wait_ci_seconds if initial.get('state') == 'open' else 0)
     if moved:
         return {'repository': repository, 'pull_request': number, 'revision': sha, 'base_revision': base,
                 'current': False, 'ready': False, 'minimum_coverage': minimum,
                 'criteria': {'ci': {'state': 'unknown', 'value': 'PR changed during CI. Reassess the current head.'}}}
     apps = {(run.get('app') or {}).get('slug') for run in runs}
-    full_assessment = bool(project or discover_sonar_project or apps & {'sonarqubecloud', 'sonarcloud'})
-    if full_assessment and not project:
-        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
+    full_assessment, project = _assessment_project(root, sha, apps, project, discover_sonar_project)
     guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
-    endpoint = f'{root}/commits/{sha}/status?per_page=100'
-    statuses = combined.get('statuses', [])
-    if combined['total_count'] > 100:
-        statuses = pages(endpoint, 'statuses', first_page=combined)
-    if any(str(item.get('context', '')).casefold().partition('/')[0] == 'codecov' for item in statuses):
-        apps.add('codecov')
-    criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
+    statuses = _check_statuses(root, sha, combined, apps)
+    basic = scope == 'none' and not full_assessment
+    criteria = {'ci': ci_criterion(runs, guardian, combined, basic, queue_seconds)}
     if guardian_seen or full_assessment or require_gitguardian:
         criteria['gitguardian'] = _guardian_criterion(root, initial.get('base', {}), runs, statuses,
                                                       guardian, require_gitguardian or guardian_seen
@@ -444,9 +507,11 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     current = github(pr)
     stable = current['head']['sha'] == sha and base == current.get('base', {}).get('sha')
     criteria['mergeable'] = mergeability(current)
+    if not stable:
+        gaps = {}
     return {'repository': repository, 'pull_request': number, 'revision': sha, 'current': stable,
             'base_revision': base,
-            **({'gaps': gaps if stable else {}} if include_gaps else {}),
+            **({'gaps': gaps} if include_gaps else {}),
             'minimum_coverage': minimum, 'criteria': criteria,
             'ready': stable and all(item['state'] in {'passed', 'not_configured'} for item in criteria.values())}
 

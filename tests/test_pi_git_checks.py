@@ -79,7 +79,8 @@ def test_pi_reports_pre_commit_failure_then_allows_a_fixed_commit(repo):
     (repo / 'feature').write_text('change')
     git(repo, 'add', 'feature')
     _, results = run_pi('git commit -m wrong', 'rm ../bad', 'git commit -m fixed')
-    assert 'fix this failure' in results[0] and 'before_commit' in results[0]
+    assert 'fix this failure' in results[0]
+    assert 'before_commit' in results[0]
     assert git(repo, 'log', '--format=%s') == 'fixed\nbase'
     assert (repo.parent / 'checks.log').read_text().splitlines() == ['--fast', '--fast']
 
@@ -103,7 +104,8 @@ def test_failed_full_check_never_claims_publication(repo, monkeypatch, local_che
     monkeypatch.setattr(journal, '_remote_head', lambda *args: None)
     monkeypatch.setattr(journal, 'journal', lambda *args, **kwargs: pytest.fail('unexpected claim'))
     _, results = run_pi('git push origin HEAD:feature', journal=True)
-    assert 'before_push' in results[0] and 'fix this failure' in results[0]
+    assert 'before_push' in results[0]
+    assert 'fix this failure' in results[0]
     assert (repo.parent / 'checks.log').read_text() == '--full\n'
 
 
@@ -124,7 +126,8 @@ def test_push_reuses_same_clean_check_but_rechecks_new_revision(repo, local_chec
     push = 'git push origin HEAD:feature'
     run_pi(['bash', 'scripts/check.sh', '--full'], push, 'git commit --allow-empty -m next', push, journal=True)
     head = git(repo, 'rev-parse', 'HEAD')
-    assert head != prior and git(remote, 'rev-parse', 'refs/heads/feature') == head
+    assert head != prior
+    assert git(remote, 'rev-parse', 'refs/heads/feature') == head
     assert claims == [('claim', prior), ('confirm', prior), ('claim', head), ('confirm', head)]
     assert (repo.parent / 'checks.log').read_text().splitlines() == ['--full', '--fast', '--full']
 
@@ -192,14 +195,19 @@ def test_repair_sees_configured_checks_after_requesting_assigned_checkout(repo, 
     assert 'git_checks' not in {tool['function']['name'] for tool in bodies[0]['tools']}
     assert 'before_push' not in str(bodies[0]['messages'])
     messages = str(bodies[1]['messages'])
-    assert 'before_commit' in messages and 'before_push' in messages
-    assert 'pip_check' in messages and 'package-lock.json' in messages
-    assert '.devcontainer.json' in messages and 'node_modules' in messages and 'npm_ls' in messages
+    assert 'before_commit' in messages
+    assert 'before_push' in messages
+    assert 'pip_check' in messages
+    assert 'package-lock.json' in messages
+    assert '.devcontainer.json' in messages
+    assert 'node_modules' in messages
+    assert 'npm_ls' in messages
     role['project_diagnostics'] = False
     _, _, disabled = helper.run_sequence([clone, helper.result()], role=role, run_context=context)
     assert 'pip_check' not in str(disabled[1]['messages'])
     assert 'before_push' in str(disabled[1]['messages'])
-    assert 'postCreateCommand' not in messages and not (repo / 'executed').exists()
+    assert 'postCreateCommand' not in messages
+    assert not (repo / 'executed').exists()
     assert not (repo.parent / 'checks.log').exists()
 
 
@@ -216,7 +224,9 @@ def test_pi_clone_reports_environment_without_running_project_commands(repo):
     helper = AgentReliabilityTests()
     _, _, bodies = helper.run_sequence([clone, helper.result()], role=role)
     output, = [m['content'] for m in bodies[-1]['messages'] if m['role'] == 'tool']
-    assert 'reused checkout' in output and 'go.mod' in output and 'before_commit' in output
+    assert 'reused checkout' in output
+    assert 'go.mod' in output
+    assert 'before_commit' in output
     assert not (repo.parent / 'checks.log').exists()
 
 
@@ -399,7 +409,8 @@ def test_adaptive_checks_use_one_full_run_to_select_tests_and_fall_back_on_incom
     import coverage
     data = coverage.CoverageData(basename=str(repo / '.coverage'))
     data.read()
-    assert data.has_arcs() and (2, 3) in data.arcs(str(repo / 'alpha.py'))
+    assert data.has_arcs()
+    assert (2, 3) in data.arcs(str(repo / 'alpha.py'))
     log = repo.parent / 'ran'
     assert sorted(log.read_text().splitlines()) == ['alpha', 'beta']
     log.write_text('')

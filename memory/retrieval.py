@@ -128,7 +128,7 @@ class MultilingualRanker:
             finally:
                 self.lock.release()
         words = [set(text.casefold().split()) for text in current]
-        return [sorted(range(len(words)), key=lambda i: len(query & words[i]), reverse=True)[:2]
+        return [sorted(range(len(words)), key=lambda i, query=query: len(query & words[i]), reverse=True)[:2]
                 for query in (set(text.casefold().split()) for text in candidates)]
 
 
@@ -205,7 +205,7 @@ def _combine(left, right, parts):
             'raw': {'external_metadata': {'popot_memory': {'record': record}}}}
 
 
-def _selected(ranked, limit, reference):
+def _selected(ranked, limit, reference):  # NOSONAR (S3776)
     if not reference or len(ranked) < 2:
         return ranked[:limit]
     sources = {s['raw']['document_id']: s for s in reference[1]

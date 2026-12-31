@@ -57,6 +57,15 @@ class RuntimeConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'default_role'):
                         load_runtime_config(path)
 
+    def test_temperature_requires_a_number_between_zero_and_two(self):
+        from popot_agents.runtime_config import validate_model_parameters
+
+        for value in (0, 0.5, 2):
+            self.assertEqual(validate_model_parameters({'temperature': value}), {'temperature': value})
+        for value in (-0.1, 2.1, None, True, '1'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'temperature'):
+                validate_model_parameters({'temperature': value})
+
     def test_native_reasoning_effort_is_validated(self):
         from popot_agents.runtime_config import validate_model_parameters
 

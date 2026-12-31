@@ -428,6 +428,29 @@ def _child_progress(children):
     return sorted(keys)
 
 
+def _tool_messages(messages):
+    calls = {call.get('id'): call.get('function', {}) for item in messages
+             if isinstance(item, dict) and item.get('role') == 'assistant'
+             for call in item.get('tool_calls') or [] if isinstance(call, dict)}
+    for item in messages:
+        if not isinstance(item, dict) or item.get('role') != 'tool':
+            continue
+        operation = calls.get(item.get('tool_call_id')) or {}
+        yield item, operation
+
+
+def _progress_receipt(item, operation, repair):
+    name = operation.get('name')
+    if name in {'delegate_task', 'delegate_plan', 'await_tasks', 'utc_time', 'read_skill'}:
+        return None
+    receipt = _tool_message_receipt(item, operation or None)
+    if repair and receipt and receipt[0] != 'inspection' and name not in {
+            'read_file', 'read_child_artifact', 'read_tool_output', 'project_inspect'}:
+        # Other commands and CI polls have normalized, revision-bound receipts below.
+        return None
+    return receipt
+
+
 def _progress_material(checkpoint, outcome, authorization, observed=None, *, repair=False):
     """Material that decides whether this checkpoint made new progress."""
     material = {key: sorted(outcome[key]) for key in ('evidence', 'remaining_work', 'errors')}
@@ -436,23 +459,10 @@ def _progress_material(checkpoint, outcome, authorization, observed=None, *, rep
     failures = set(observed.get('failed_observations', ()))
     used_tools = bool(receipts or failures)
     messages = checkpoint.get('messages', [])
-    calls = {call.get('id'): call.get('function', {}) for item in messages
-             if isinstance(item, dict) and item.get('role') == 'assistant'
-             for call in item.get('tool_calls') or [] if isinstance(call, dict)}
-    for item in messages:
-        if not isinstance(item, dict) or item.get('role') != 'tool':
-            continue
+    for item, operation in _tool_messages(messages):
         used_tools = True
-        operation = calls.get(item.get('tool_call_id')) or {}
-        name = operation.get('name')
-        if name in {'delegate_task', 'delegate_plan', 'await_tasks', 'utc_time', 'read_skill'}:
-            continue
-        receipt = _tool_message_receipt(item, operation or None)
+        receipt = _progress_receipt(item, operation, repair)
         if receipt is None:
-            continue
-        if repair and receipt[0] != 'inspection' and name not in {
-                'read_file', 'read_child_artifact', 'read_tool_output', 'project_inspect'}:
-            # Other commands and CI polls have normalized, revision-bound receipts below.
             continue
         kind, value = receipt
         if kind == 'failure':
