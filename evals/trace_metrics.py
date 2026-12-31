@@ -72,6 +72,16 @@ def capture_experiment(directory, endpoint, key):
         return output / 'report.json'
 
 
+def _usage_metrics(usage):
+    if not usage:
+        return {}
+    values = {key: usage[key] for key in ('unknown_token_requests', 'unpriced_requests', 'requests')}
+    for metric, missing in [('tokens_known', 'unknown_token_requests'), ('cost_usd_known', 'unpriced_requests')]:
+        if usage[missing] < usage['requests']:
+            values[metric] = usage[metric]
+    return values
+
+
 def publish(report):
     provenance = report['provenance']
     analysis = digest({'snapshot': provenance.get('snapshot_sha256', digest(provenance)),
@@ -100,7 +110,11 @@ def publish(report):
         labels = {'analysis': analysis, 'project': str(provenance.get('project', 'unknown')),
                   'workflow': row['id'], 'model': ', '.join(row['models']) or 'unknown',
                   'policy_hash': policy}
-        add(labels, {**row['metrics'], 'quality': row['quality'],
+        usage = row.get('usage') or {}
+        for entry in usage.get('by_role_model', []):
+            add({**labels, 'role': entry['role'], 'agent_model': entry['model']},
+                _usage_metrics(entry), 'trace_usage')
+        add(labels, {**row['metrics'], **_usage_metrics(usage), 'quality': row['quality'],
                      'false_completion': int(row['false_completion']) if row['false_completion'] is not None else None,
                      'score_lower': row['lower'], 'score_upper': row['upper'],
                      'telemetry_complete': int(row['telemetry_complete'])}, 'trace_workflow')

@@ -25,6 +25,39 @@ class OperatorBoundaryTests(unittest.TestCase):
         self.actor = '1111111111111111'
         self.environment = self.service.worker_environment(self.actor, self.roles['project_operator'])
 
+    def test_operator_resumes_holmes_job_with_fresh_status_and_keeps_distinct_questions(self):
+        from ax_local.worker.project_tools import make_tools
+        from popot_agents.worker.pi_session import run_session
+        from tests.test_harness_loops import tool_call
+        extra = make_tools(self.environment)
+        history, requests, state = [], [], {}
+        def inspect(args, **kwargs):
+            params = args['parameters']
+            history.append(params)
+            job = 'holmes-ax-new' if params.get('question') == 'Other issue' else 'holmes-ax-saved'
+            return json.dumps({'job': job, 'status': {'succeeded': 1} if 'job' in params else {'active': 1}})
+        extra['project_inspect']['call'] = inspect
+        def respond(req, **kwargs):
+            requests.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({'choices': [{'message': replies.pop(0)}]}).encode())
+        def question(name, text):
+            return {'tool_calls': [tool_call(name, 'project_inspect',
+                    {'kind': 'holmes', 'parameters': {'question': text}})]}
+        def end(status):
+            return {'content': json.dumps({'status': status, 'answer': 'Observed Holmes',
+                    'evidence': ['job'], 'errors': [], 'remaining_work': []})}
+        with patch.dict('os.environ', {'HARNESS_BASE_URL': 'http://fake', 'HARNESS_MODEL': 'fake'}, clear=True), \
+                patch('popot_agents.worker.model_transport.request.urlopen', side_effect=respond):
+            for replies in ([question('one', 'Check pods'), end('partial')],
+                            [question('two', 'Check pods'), question('three', 'Other issue'),
+                             question('fresh', 'Check pods'), end('completed')]):
+                run_session('Inspect pods', self.roles['project_operator'], extra_tools=extra, state=state,
+                            run_context={'run_id': 'same'})
+        self.assertEqual(history, [{'question': 'Check pods'}, {'job': 'holmes-ax-saved'},
+                                   {'question': 'Other issue'}, {'question': 'Check pods'}])
+        self.assertIn('holmes-ax-saved', json.dumps(requests[2]['messages']))
+        self.assertIn('succeeded', json.dumps(requests[3]['messages']))
+
     def test_only_operator_receives_operation_capability_and_only_during_its_turn(self):
         self.assertEqual(self.environment['AX_DELEGATION_OPERATOR'], '1')
         token = self.environment['AX_DELEGATION_TOKEN']

@@ -795,3 +795,14 @@ def test_bounded_evidence_transcript_stops_at_the_first_receipt_that_does_not_fi
     bounded = evidence_transcript(messages, budget_chars=600)
     assert [item['call_id'] for item in bounded if 'call_id' in item] == ['new']
     assert bounded[0]['content'] == 'scope'
+
+
+def test_bounded_transcript_skips_observations_that_do_not_fit():
+    from popot_agents.worker.final_result import _bounded_transcript
+
+    scope = [{'role': 'user', 'content': 'task'}]
+    recorded = [{'source': 'recorded_tool_result', 'content': 'x' * 500}]
+    result = _bounded_transcript([recorded[0]], scope, [], 10, recorded)
+    assert result[0] == {**scope[0], 'source': 'scope_or_context_not_execution_evidence'}
+    assert [entry['source'] for entry in result[1:]] == ['runtime_notice']
+    assert recorded[0] not in result

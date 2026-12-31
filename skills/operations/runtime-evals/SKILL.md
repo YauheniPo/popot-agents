@@ -5,16 +5,21 @@ description: Run and analyze Phoenix runtime evaluations, audit trace completene
 
 # Runtime evaluations
 
-For a request to run evals on current traces, call
-`mcp__evals__run_runtime_evals(hours=12, publish=true)` once. The versioned
+For read-only diagnostics, call `mcp__evals__run_runtime_evals` once with
+`publish=false` and the requested window in hours. For a request to run and
+publish evals on current traces, use `hours=12, publish=true` unless the user
+specifies another window. The versioned
 evaluator runs inside your worker and connects directly to Phoenix with your
 own `PHOENIX_API_KEY`. It uses the configured endpoint and project, fixes the
 time window before pagination, and returns a run_id and report artifacts.
 Use `end` as a timezone-aware ISO timestamp for an exact historical cutoff.
 The evaluator allows a window of up to 168 hours, with capture limits of 20,000
-spans and 128 MiB of read payloads. Phoenix API calls share a 90-second budget.
-Narrow the window if a capture limit or deadline is exceeded.
-Use publish=false for a read-only request. An explicit end reuses the same
+spans and 128 MiB after compaction. Phoenix API calls share a 90-second budget.
+If a read hits a limit or deadline, try a smaller window only when useful.
+Report the actual window and uncovered period. If evals are unavailable,
+continue independent diagnostics using bounded Phoenix queries and other
+available sources. Report missing evidence and never infer zero failures
+or zero usage from missing data. An explicit end reuses the same
 saved snapshot for the same window and evaluator version; confirmed publication
 is reused as well. A publication failure returns the saved run_id with
 status=failed_or_unknown and unknown annotation count for inspection/retry.
@@ -27,6 +32,8 @@ Inspect the `publication` receipt before reporting confirmed publication.
 Treat a failed write as unconfirmed; partial batches may already exist.
 
 Read the returned run with `mcp__evals__read_eval_report(run_id, section)`.
+Use `summary.window` for token usage, errors and latency in the requested
+period. Overall totals include related session history outside that period.
 Begin with `audit` and `limitations`, then use `by_kind`, `by_role`, `by_model`,
 `by_tool` and `sessions` as needed. Read `workflows` for evidence, findings,
 score contributions and risks; `cohorts` for repetitions of the same task and
@@ -66,8 +73,9 @@ read's arguments against the returned run_id, rather than creating another run.
   `popot.input/output.truncated` marks bounded captures. Earlier blocks of 64
   control events are CHAIN spans named Harness events; include them in counts.
   Legacy AGENT spans retain only the last 64 events. A time window or crash can
-  still omit events. The private snapshot retains payloads and structured
-  events; reports contain derived findings and evidence span IDs. Inspect those
+  still omit events. The operator snapshot retains a digest of each available
+  LLM input, tool payloads and structured events. Reports contain derived
+  findings and evidence span IDs. Inspect those
   original Phoenix spans for content. Missing/truncated data stays unknown.
   Full payload capture covers agent requests and executed tools. MCP discovery
   has metadata only; the independent judge has separate scores, explanations,

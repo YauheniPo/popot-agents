@@ -41,12 +41,19 @@ class HolmesRunnerTests(unittest.TestCase):
         modules['holmes.core.tool_calling_llm'].ToolCallingLLM = self.agent
         modules['holmes.core.tools_utils.tool_executor'].ToolExecutor = self.executor
         modules['holmes.plugins.toolsets'].load_toolsets_from_config = self.load_tools
+        self.metrics = Mock()
+        self.metrics.tools = [SimpleNamespace(name=name) for name in (
+            'execute_prometheus_instant_query', 'execute_prometheus_range_query', 'unrelated_tool')]
+        module = 'holmes.plugins.toolsets.prometheus.prometheus'
+        modules[module] = ModuleType(module)
+        modules[module].PrometheusToolset = Mock(return_value=self.metrics)
         self.modules = modules
 
-    def run_runner(self):
+    def run_runner(self, **overrides):
         output = io.StringIO()
         from popot_agents.prompts import render_prompt
         settings = json.loads((RUNNER.parents[2] / 'config/holmes.json').read_text())
+        settings.update(overrides)
         settings['prompts'] = {name: render_prompt('holmes/' + name)
                               for name in ('diagnosis', 'final_report')}
         settings = json.dumps(settings)
@@ -59,6 +66,16 @@ class HolmesRunnerTests(unittest.TestCase):
              contextlib.redirect_stdout(output):
             runpy.run_path(str(RUNNER), run_name='__main__')
         return output.getvalue()
+
+    def test_prometheus_accepts_custom_https_endpoint(self):
+        endpoint = 'https://metrics.example.org'
+        self.run_runner(prometheus_url=endpoint)
+        self.assertEqual(self.metrics.config['prometheus_url'], endpoint)
+
+    def test_prometheus_rejects_plaintext_outside_the_local_service(self):
+        with self.assertRaisesRegex(ValueError, 'HTTPS'):
+            self.run_runner(prometheus_url='http://prometheus.otel-system.svc.example.org:9090')
+        self.metrics.check_prerequisites.assert_not_called()
 
     def test_diagnosis_uses_only_configured_tools_and_removes_temporary_results(self):
         temporary = tempfile.TemporaryDirectory
@@ -73,7 +90,11 @@ class HolmesRunnerTests(unittest.TestCase):
             output = self.run_runner()
         self.load_tools.assert_called_once_with({'ax/pods': {'enabled': True}})
         self.toolset.check_prerequisites.assert_called_once_with()
-        self.executor.assert_called_once_with([self.toolset])
+        self.executor.assert_called_once_with([self.toolset, self.metrics])
+        self.metrics.check_prerequisites.assert_called_once_with()
+        self.assertEqual(self.metrics.config['prometheus_url'], 'http://prometheus.otel-system.svc:9090')
+        self.assertEqual([tool.name for tool in self.metrics.tools],
+                         ['execute_prometheus_instant_query', 'execute_prometheus_range_query'])
         self.llm.assert_called_once_with(
             model='openai/diagnostic-model', api_key='test-provider-secret',
             api_base='http://gateway/v1',

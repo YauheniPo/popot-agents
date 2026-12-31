@@ -169,6 +169,7 @@ def workflow_usage(spans):
 
     total = counters()
     roles = defaultdict(counters)
+    models = defaultdict(counters)
     session_roles = {}
     for span in spans:
         attrs = attributes(span)
@@ -195,10 +196,14 @@ def workflow_usage(spans):
             role = 'unknown'
         attempts = attrs.get('baseline.gateway_attempts')
         attempts = attempts if type(attempts) is int and attempts > 0 else 1
-        for count in (total, roles[role]):
+        model = attrs.get('llm.model_name')
+        if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9._:/-]{1,160}', model):
+            model = 'unknown'
+        for count in (total, roles[role], models[role, model]):
             count['requests'] += attempts
             if type(tokens) is int and tokens >= 0:
                 count['tokens_known'] += tokens
+                count['unknown_token_requests'] += attempts - 1
             else:
                 count['unknown_token_requests'] += attempts
             if number(cost):
@@ -206,7 +211,8 @@ def workflow_usage(spans):
                 count['unpriced_requests'] += attempts - 1
             else:
                 count['unpriced_requests'] += attempts
-    return {**total, 'by_role': dict(roles)}
+    return {**total, 'by_role': dict(roles), 'by_role_model': [
+        {'role': role, 'model': model, **counts} for (role, model), counts in sorted(models.items())]}
 
 
 def _metrics(spans, observation):
@@ -215,11 +221,12 @@ def _metrics(spans, observation):
 
     llm = [s for s in spans if s['span_kind'] == 'LLM']
     tools = [s for s in spans if s['span_kind'] == 'TOOL' and attributes(s).get('popot.phase') != 'mcp_discovery']
+    failed_tools = Counter(attributes(s).get('tool.name') or s['name'] for s in tools if s.get('status_code') == 'ERROR')
     timed = [s for s in spans if duration(s) is not None]
     result = {'latency_seconds': (max(timestamp(s['end_time']) for s in timed) -
                                  min(timestamp(s['start_time']) for s in timed)).total_seconds() if timed else None,
               'llm_requests': len(llm), 'tool_calls': len(tools),
-              'tool_errors': sum(s.get('status_code') == 'ERROR' for s in tools),
+              'tool_errors': sum(failed_tools.values()), 'tool_errors_by_name': dict(failed_tools),
               'request_errors': sum(s.get('status_code') == 'ERROR' for s in llm),
               'format_errors': observation['format_errors']}
     for source, target in [('total', 'total_tokens'), ('prompt', 'prompt_tokens'), ('completion', 'completion_tokens')]:
@@ -240,6 +247,16 @@ def _metrics(spans, observation):
     result['repeated_tool_inputs'] = sum(count - 1 for count in signatures.values())
     result['failed_commands'] = sum(f['kind'] == 'failed_command' for f in _findings(spans))
     return result
+
+
+def _complete_payloads(span, provenance):
+    attrs = attributes(span)
+    if attrs.get('popot.input.truncated') or attrs.get('popot.output.truncated') or 'output.value' not in attrs:
+        return False
+    if 'input.value' in attrs:
+        return True
+    return (span['span_kind'] == 'LLM' and provenance.get('snapshot_mode') == 'llm_input_sha256'
+            and bool(re.fullmatch(r'[0-9a-f]{64}', str(attrs.get('popot.eval.input_sha256')))))
 
 
 def _workflow(key, spans, provenance, rules):
@@ -287,9 +304,8 @@ def _workflow(key, spans, provenance, rules):
         task = next(iter(stable['baseline.task_sha256']))
         config = {'controlled_environment_sha256': [next(iter(stable['baseline.environment_sha256']))]}
         parameters = [next(iter(stable['baseline.parameters_sha256']))]
-    complete_payloads = all(not attributes(s).get('popot.' + side + '.truncated') and side + '.value' in attributes(s)
-                            for s in spans if s['span_kind'] in {'LLM', 'TOOL'}
-                            and attributes(s).get('popot.phase') != 'mcp_discovery' for side in ('input', 'output'))
+    complete_payloads = all(_complete_payloads(s, provenance) for s in spans
+                            if s['span_kind'] in {'LLM', 'TOOL'} and attributes(s).get('popot.phase') != 'mcp_discovery')
     row = {'id': digest(key)[:16], 'root_session_id': next((attributes(s).get('popot.root_session_id') for s in spans
                  if attributes(s).get('popot.root_session_id')), None),
            'run_id': key[1] if key[0] != 'trace' else None,

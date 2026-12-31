@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib import request
 
@@ -486,7 +487,7 @@ def test_push_preview_and_rejection_without_tracking_ref(tmp_path, monkeypatch):
     git('push', str(remote), 'HEAD:feature')
     git('remote', 'add', 'origin', str(remote))
     for filename in ('early.txt', 'late.txt'):
-        (root / filename).write_text('private content')
+        (root / filename).write_text('private content\ntoken=sensitive-fixture\n')
         git('add', filename)
         git('commit', '-m', filename)
     head = git('rev-parse', 'HEAD')
@@ -501,7 +502,21 @@ def test_push_preview_and_rejection_without_tracking_ref(tmp_path, monkeypatch):
         assert base in item['preview']
         assert 'early.txt' in item['preview']
         assert 'late.txt' in item['preview']
-        assert 'private content' not in item['preview']
+        from ax_local.terminal_input import choose
+
+        assert 'private content' not in str(item)
+        run_id = first['inputRunId']
+        assert cards.dispatch(sid, diff=item['id'], run='stale')[0] == 409
+        assert cards.dispatch(sid, approve=item['id'], run=run_id, base='f' * 40)[0] == 409
+        assert cards.dispatch(sid, diff=item['id'], run=run_id, approve=item['id'])[0] == 409
+        assert cards.dispatch(sid, diff=item['id'], run=run_id, at=time.time())[0] == 403
+        with patch('ax_local.terminal_input.show') as display:
+            assert choose(cards.dispatch(sid)[1], io.StringIO('d1\n0\n'),
+                          lambda root, **kw: cards.dispatch(root, **kw)[1]) is None
+            output = ' '.join(call.args[0] for call in display.call_args_list)
+            assert output.count('+private content') == 2
+            assert 'sensitive-fixture' not in output
+        assert cards.dispatch(sid)[1]['publications'][0]['state'] == 'pending_approval'
         assert not (remote / 'attempts').exists()
 
         def approve_and_continue(run):
@@ -663,3 +678,21 @@ def test_manual_resume_retries_only_a_transient_probe(tmp_path, monkeypatch, ope
             assert 'private diagnostic' not in str(card)
             assert worker.resume.call_count == 1
             assert not requests
+
+
+def test_publications_chain_and_repair_skip_paths():
+    from ax_local.api import publications
+
+    assert publications._confirmed_chain({}, 'actor', 'run', 'owner/repo', 'base', 'head', approval_revision='head') is False
+    records = {'push': {'action': 'push', 'actor': 'actor', 'claimedRun': 'run', 'repo': 'owner/repo',
+                        'updated': '2026-01-01', 'target': 'topic', 'state': 'confirmed',
+                        'sha': 'head', 'base': 'other'}}
+    assert publications._confirmed_chain(records, 'actor', 'run', 'owner/repo', 'base', 'head', approval_revision='head') is False
+
+    receipt = {'sessionId': 'worker', 'role': 'backend_engineer',
+               'outcome': {'status': 'completed'}, 'observations': []}
+    run = SimpleNamespace(metadata={'publication_owner': 'worker', 'run_id': 'run-1',
+                                    'pr_requirements': {'repair': True}}, root_id='root')
+    checkpoint = {'failed_delegations': [('key', {'session_id': 'other'})]}
+    assert publications.reconcile_repair(SimpleNamespace(), run, checkpoint, receipt,
+                                         {'run_id': 'run-1'}) is None

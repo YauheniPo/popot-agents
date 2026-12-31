@@ -8,7 +8,7 @@ from pathlib import Path
 from socketserver import StreamRequestHandler, ThreadingUnixStreamServer
 from threading import Lock, Thread
 
-from ax_local.api.publications import approve_publication
+from ax_local.api.publications import approve_publication, pending_patch
 from popot_agents.artifacts import validate_artifacts
 from popot_agents.orchestrator.recovery import can_continue, child_action, valid_answers
 from popot_agents.progress import redact_text
@@ -210,14 +210,21 @@ class WorkflowCards(ThreadingUnixStreamServer):
         if self.path.is_socket():
             self.path.unlink()
 
-    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None):  # NOSONAR (S3776)
+    def dispatch(self, worker, at=None, resume=None, artifact=None, approve=None, run=None, answers=None, diff=None, base=None):  # NOSONAR (S3776)
+        if base is not None and approve is None:
+            return 409, {}
+        if diff is not None:
+            if self.dashboard or at is not None:
+                return 403, {}
+            if any(value is not None for value in (resume, approve, answers, artifact)):
+                return 409, {}
         if self.dashboard and at is None:
             return 403, {}
         if at is not None and any(v is not None for v in (resume, approve, run, answers)):
             return 403, {}
         if self.dashboard and worker == 'turns' and artifact is None:
             return _turn_summaries(self.api.store, at)
-        if worker == 'pending' and all(v is None for v in (at, resume, artifact, approve, run, answers)):
+        if worker == 'pending' and all(v is None for v in (at, resume, artifact, approve, run, answers, diff)):
             rows = []
             for item in self.api.store.list_chats():
                 meta = _config(item).get('_workflow') or {}
@@ -240,6 +247,14 @@ class WorkflowCards(ThreadingUnixStreamServer):
                 return 409, {}
         elif answers is not None:
             return 409, {}
+        if diff is not None:
+            if reason != 'publication_approval_required' or not card['canContinue'] or card['run'] != run:
+                return 409, {}
+            for item in card['publications']:
+                if (item['id'] == diff and item.get('requestedRun') == run
+                        and item['state'] == 'pending_approval' and item['action'] == 'push'):
+                    return 200, {'patch': pending_patch(root, item)}
+            return 409, {}
         if approve is not None and reason != 'publication_approval_required':
             return 409, {}
         if reason == 'publication_approval_required':
@@ -252,7 +267,7 @@ class WorkflowCards(ThreadingUnixStreamServer):
             if not card['canContinue'] or card['run'] != run or resume is not None:
                 return 409, {}
             with self.api.session_lock(root):
-                if approve_publication(self.api.store, root, run, approve):
+                if approve_publication(self.api.store, root, run, approve, base=base):
                     return 200, {'status': 'approved'}
             return 409, {}
         with self.lock:

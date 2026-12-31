@@ -121,3 +121,68 @@ def test_harness_reconciles_create_using_only_discovered_tools(can_list):
         assert any('github.com/o/r/pull/42' in str(m) for m in bodies[-1]['messages'])
     else:
         rpc.assert_not_called()
+
+
+@pytest.mark.parametrize('conclusion,expected', [(None, 'partial'), ('failure', 'partial'), ('success', 'completed')])
+def test_new_pr_requires_readback_and_ci_even_without_a_link_in_task(conclusion, expected):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from unittest.mock import patch
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    tools = {}
+    for native in ('create_pull_request', 'list_pull_requests', 'pull_request_read'):
+        key = 'mcp__github__' + native
+        tools[key] = {'server': 'github', 'native_name': native, 'schema': {'type': 'function',
+                      'function': {'name': key, 'parameters': {'type': 'object'}}}}
+
+    def remote(server, name, args, **kwargs):
+        if name == 'list_pull_requests':
+            return '[]'
+        if name == 'create_pull_request':
+            return '{"number":42,"html_url":"https://github.com/o/r/pull/42"}'
+        assert name == 'pull_request_read'
+        assert args['pullNumber'] == 42
+        if args['method'] == 'get':
+            return json.dumps({'head': {'sha': 'd' * 40}})
+        return json.dumps({'check_runs': [{'name': 'CI', 'conclusion': conclusion, 'head_sha': 'd' * 40}]})
+
+    create = call('mcp__github__create_pull_request', dict(owner='o', repo='r', head='f', base='main', title='feature'))
+    with patch.object(mcp_client, 'discover_tools', return_value=tools), patch.object(mcp_client, 'call_tool', side_effect=remote):
+        _, state, _ = helper.run_sequence([create, helper.result()], role={'tools': [], 'mcpServers': {'github': {}}},
+                                          run_context={'run_id': 'run', 'authorization': ['Open a PR and check CI']})
+    assert state['outcome']['status'] == expected
+    assert state['outcome']['revision'] == 'd' * 40
+    if conclusion == 'failure':
+        assert state['outcome']['verification_status'] == 'failed'
+
+
+def test_agent_sees_current_ci_after_work_between_checks():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+    from popot_agents.work_evidence import observe_tool_result
+    from unittest.mock import patch
+
+    helper = AgentReliabilityTests()
+    task = 'Fix https://github.com/o/r/pull/42'
+    push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                               'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> topic', 'push')
+    state = {'run_id': 'run', 'messages': [{'role': 'user', 'content': task}],
+             'tool_evidence': [push], 'outcome': {'status': 'partial'}}
+    name = 'mcp__github__pull_request_read'
+    schema = {'server': 'github', 'native_name': 'pull_request_read', 'schema': {'type': 'function',
+              'function': {'name': name, 'parameters': {'type': 'object'}}}}
+    replies = [json.dumps({'head': {'sha': 'b' * 40}})] + [
+        json.dumps({'check_runs': [{'name': 'CI', 'conclusion': status, 'head_sha': 'b' * 40}]})
+        for status in (None, 'success')]
+    checks = {'owner': 'o', 'repo': 'r', 'pullNumber': 42, 'method': 'get_check_runs'}
+    actions = [call('calculate', {'expression': '2+2'}, 'own'), call(name, checks, 'fresh'), helper.result()]
+    with patch.object(mcp_client, 'discover_tools', return_value={name: schema}), \
+            patch.object(mcp_client, 'call_tool', side_effect=replies):
+        _, state, bodies = helper.run_sequence(actions, role={'tools': ['calculate'], 'mcpServers': {'github': {}}},
+            state=state, run_context={'run_id': 'run', 'authorization': [task]})
+    assert state['outcome']['status'] == 'completed'
+    for body, status in zip(bodies, ['observed', 'observed', 'passed'], strict=True):
+        current, = [m['content'] for m in body['messages'] if m['role'] == 'system'
+                    and 'Post-push PR observation:' in m['content']]
+        assert '"check_runs": "' + status + '"' in current

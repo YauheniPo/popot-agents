@@ -176,7 +176,7 @@ def test_dependency_suite_reused_only_for_an_identical_clean_checkout(tmp_path, 
     assert (tmp_path / 'count').read_text() == 'xxxx'
 
 
-def test_partial_turn_reuses_only_its_last_uninvalidated_suite(tmp_path):
+def test_partial_turn_reuses_only_its_last_uninvalidated_suite(tmp_path, monkeypatch):
     from tests.test_agent_reliability import AgentReliabilityTests
     from tests.test_harness_loops import tool_call
 
@@ -189,18 +189,26 @@ def test_partial_turn_reuses_only_its_last_uninvalidated_suite(tmp_path):
     script.chmod(0o700)
     helper = AgentReliabilityTests()
     state = {}
-    def step(tag, invalidate=False):
+    monkeypatch.setattr(tools, '_readiness_request', lambda *_: (
+        [sys.executable, '-c', """print('{"ready":true,"current":true}')"""], {}))
+
+    def step(tag, after=None):
         call = tool_call(tag, 'run_checks', {'directory': 'repo', 'command': ['pytest', '-q']})
-        calls = [call, tool_call('shell', 'bash', {'command': 'pwd'})] if invalidate else [call]
+        calls = [call, after] if after else [call]
         _, _, bodies = helper.run_sequence([{'tool_calls': calls}, helper.result('partial', remaining=['Review'])],
-            role={'tools': ['run_checks', 'bash'], 'permissions': {'shell': True, 'workspace': 'persistent'}},
+            role={'tools': ['run_checks', 'bash', 'utc_time', 'pr_readiness'], 'permissions': {'shell': True, 'workspace': 'persistent'}},
             state=state, env={'PATH': str(tmp_path) + ':' + os.environ['PATH']},
             run_context={'run_id': 'r', 'session_id': 'a'*16})
-        return json.loads(next(m['content'] for m in bodies[-1]['messages'] if m.get('tool_call_id') == tag))
+        outputs = {m['tool_call_id']: m['content'] for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
+        if tag == 'second':
+            assert json.loads(outputs['read'])['ready']
+        return json.loads(outputs[tag])
 
-    assert not step('first').get('reused')
-    assert step('second')['reused']
-    assert step('third', invalidate=True)['reused']
+    assert not step('first', tool_call('clock', 'utc_time', {})).get('reused')
+    assert step('second', tool_call('read', 'pr_readiness', {
+        'repository': 'team/repo', 'number': 7, 'sonar_project': '', 'minimum_coverage': 0,
+        'coverage_scope': 'none'}))['reused']
+    assert step('third', tool_call('shell', 'bash', {'command': 'pwd'}))['reused']
     assert not step('fourth').get('reused')
 
 
@@ -432,10 +440,11 @@ def test_run_checks_replaces_shared_cache_only_with_fresh_reports(monkeypatch):
             return self.stdout, ''
 
     cache = {'stale': {'cache_key': 'stale'}}
+    fresh = {'cache_key': 'fresh', 'reused': False, 'exit_code': 0}
     cases = [
-        ({'cache_key': 'fresh', 'reused': False}, {'fresh': {'cache_key': 'fresh', 'reused': False}}),
-        ({'cache_key': 'ignored', 'reused': True}, {'fresh': {'cache_key': 'fresh', 'reused': False}}),
-        ({'reused': False}, {}),
+        (fresh, {'fresh': fresh}),
+        ({'cache_key': 'ignored', 'reused': True, 'exit_code': 0}, {'fresh': fresh}),
+        ({'reused': False, 'exit_code': 0}, {}),
     ]
     for report, expected in cases:
         process = Process(report)
@@ -445,6 +454,16 @@ def test_run_checks_replaces_shared_cache_only_with_fresh_reports(monkeypatch):
             timeout_seconds=5, check_cache=cache))
         assert result == report
         assert cache == expected
+
+    cache['previous'] = {'cache_key': 'previous'}
+    for stdout, message in [('{"exit_code":"0"}', 'exit_code'), ('{truncated', 'Invalid check runner JSON')]:
+        process = Process({})
+        process.stdout = stdout
+        monkeypatch.setattr(tools.subprocess, 'Popen', lambda *args, _process=process, **kwargs: _process)
+        with pytest.raises(tools.ToolExecutionError, match=message):
+            tools.execute_tool('run_checks', {'directory': 'repo', 'command': ['true']},
+                               ['run_checks'], check_cache=cache)
+        assert 'previous' in cache
 
 
 @pytest.mark.parametrize('command', [

@@ -1,13 +1,17 @@
-import json
 import asyncio
+import io
+import json
+import ssl
 import threading
 import unittest
-import io
-from unittest.mock import patch
 from email.parser import BytesParser
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+from urllib.error import URLError
 from urllib.parse import parse_qs
+
+import pytest
 
 from popot_agents.worker.cognee_memory import CogneeMemory, MemoryServiceError
 
@@ -223,6 +227,18 @@ class CogneeMemoryTests(unittest.TestCase):
         self.assertIn('query', recall.input_schema['properties'])
         self.assertEqual(recall.input_schema['properties']['mode']['enum'],
                          ['CHUNKS', 'GRAPH_COMPLETION', 'HYBRID'])
+
+
+def test_cognee_request_tls_and_connection_errors():
+    from popot_agents.worker.cognee_memory import CogneeMemory, MemoryConnectionError, MemoryServiceError
+
+    memory = CogneeMemory('http://fixture.invalid', 'password')
+    with patch.object(memory.opener, 'open', side_effect=URLError(ssl.SSLError('bad'))):
+        with pytest.raises(MemoryServiceError, match='TLS failure'):
+            memory._request('/api/v1/auth/login', login=True)
+    with patch.object(memory.opener, 'open', side_effect=URLError(ConnectionRefusedError('down'))):
+        with pytest.raises(MemoryConnectionError, match='dataset lookup'):
+            memory._request('/api/v1/datasets', login=True)
 
 
 if __name__ == '__main__':

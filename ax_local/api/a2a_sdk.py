@@ -10,7 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 import uvicorn
 from google.protobuf.json_format import MessageToDict, ParseDict
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from a2a.server.request_handlers.request_handler import RequestHandler, validate_request_params
@@ -101,7 +101,7 @@ class DelegationBoundary:
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         operator = scope['path'] == '/operations'
-        interventions = scope['path'] in {'/interventions', '/publications'}
+        interventions = scope['path'] in {'/interventions', '/publications', '/test-index'}
         role = scope["path"].removeprefix("/a2a/")
         if not operator and not interventions and (scope["path"] != f"/a2a/{role}" or role not in self.service.roles):
             return await JSONResponse({}, status_code=404)(scope, receive, send)
@@ -200,7 +200,33 @@ async def _operations_handler(service, call):
                              'error':'Project operation failed; inspect service health'},status_code=502)
 
 
+async def _test_index(service, call):
+    """Opaque data only, scoped to the server's PR assignment. Never open a worker database here."""
+    body = await call.body()
+    try:
+        grant = service.authorized_interventions(call.headers.get('authorization', '')[7:])
+    except A2AError:
+        return Response(status_code=403)
+    run = grant.run
+    repository = run and (run.metadata.get('pr_requirements') or {}).get('repository')
+    if (not repository or 'popot_adaptive' not in grant.config.get('git_checks', [])
+            or call.headers.get('x-repository') != repository.lower()):
+        return Response(status_code=403)
+    key = repository.lower()
+    with service.lock:
+        if body:
+            service.test_indexes.pop(key, None)
+            service.test_indexes[key] = body
+            if len(service.test_indexes) > 4:
+                service.test_indexes.pop(next(iter(service.test_indexes)))
+            return Response(status_code=204)
+        return Response(service.test_indexes.get(key, b''))
+
+
 def create_a2a_app(service):
+    async def test_index(call):
+        return await _test_index(service, call)
+
     async def interventions(call):
         return await _interventions_handler(service, call)
 
@@ -220,6 +246,7 @@ def create_a2a_app(service):
         return await _operations_handler(service, call)
 
     routes = [Route('/operations', operations, methods=['POST']),
+              Route('/test-index', test_index, methods=['POST']),
               Route('/publications', publications, methods=['POST']),
               Route('/interventions', interventions, methods=['POST'])]
     for role in service.roles:

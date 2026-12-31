@@ -1,15 +1,18 @@
 """Bind reported repository verification to an observed immutable revision."""
+from __future__ import annotations
+
 import re
 from datetime import datetime, timezone
 from itertools import chain
+from typing import TYPE_CHECKING, TypeGuard
+
+if TYPE_CHECKING:
+    from .contracts import AgentOutcome, DelegationResult, VerificationEvidence
 
 _PULL_REQUEST = re.compile(r'github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)',
                           re.IGNORECASE)
 _HTTPS_PULL_REQUEST = re.compile(r'(?<![\w./:@-])https://(?:www\.)?' + _PULL_REQUEST.pattern + r'(?![\w-])',
                                  re.IGNORECASE)
-_GITHUB_REPOSITORY_REFERENCE = re.compile(r'github\.com/([\w.-]+/[\w.-]+)', re.IGNORECASE)
-_GITHUB_REPOSITORY_READS = {'get_commit', 'actions_list', 'list_branches', 'get_code_scanning_alert',
-                            'list_code_scanning_alerts'}
 # Several requested pull requests: acceptance must not trust any pr_head receipt.
 COMMIT_SHA = re.compile(r'[a-f0-9]{40}')
 AMBIGUOUS = object()
@@ -78,9 +81,9 @@ def _fresh(receipt, reported):
     return reported is None or observed > reported
 
 
-def requested_pull_request(messages, *, https_only=False):
-    """Find the PR identified by the user or the delegated assignment."""
-    targets = set()
+def pull_request_candidates(messages, *, https_only=False):
+    """Keep distinct references in the order supplied by the caller."""
+    targets = {}
     pattern = _HTTPS_PULL_REQUEST if https_only else _PULL_REQUEST
     roles = {'user', 'assigning_agent', 'clarification'}
     for message in messages or ():
@@ -88,107 +91,30 @@ def requested_pull_request(messages, *, https_only=False):
             continue
         content = message.get('content')
         if isinstance(content, str):
-            targets.update((owner.lower(), repo.lower(), int(number))
-                           for owner, repo, number in pattern.findall(content))
+            for owner, repo, number in pattern.findall(content):
+                repository = owner.lower() + '/' + repo.lower()
+                targets[repository, int(number)] = {'repository': repository, 'pullRequest': int(number)}
+    return list(targets.values())
+
+
+def requested_pull_request(messages, *, https_only=False, selected=None):
+    """A model selection can disambiguate a supplied target, never create one."""
+    targets = pull_request_candidates(messages, https_only=https_only)
     if not targets:
         return None
     if len(targets) != 1:
-        return AMBIGUOUS
-    owner, repo, number = targets.pop()
-    return {'repository': f'{owner}/{repo}', 'pullRequest': number}
+        return next((t for t in targets if selected and t.items() <= selected.items()), AMBIGUOUS)
+    return targets[0]
 
 
-def _mentions_other_repository(messages, expected):
-    for message in messages:
-        if not isinstance(message, dict) or message.get('role') not in {'user', 'assigning_agent'}:
-            continue
-        content = message.get('content')
-        if not isinstance(content, str):
-            continue
-        if _content_names_other_repository(content, expected):
-            return True
-    return False
+def _is_revision(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and COMMIT_SHA.fullmatch(value) is not None
 
 
-def _content_names_other_repository(content, expected):
-    """Report whether one message body links a different GitHub repository."""
-    for match in _GITHUB_REPOSITORY_REFERENCE.finditer(content):
-        reference = match[1].lower()
-        if reference == expected:
-            continue
-        # A bare link can end a sentence. Preserve dots inside explicit URL paths.
-        if (match.end() == len(content) or content[match.end()].isspace()) \
-                and reference.rstrip('.') == expected:
-            continue
-        return True
-    return False
-
-
-def _scoped_repository_names(arguments, target):
-    """Return the requested repository name and the expected one for a well-formed scoped read."""
-    expected_owner, expected_repo = target['repository'].split('/')
-    owner, repo = arguments.get('owner'), arguments.get('repo')
-    if (not isinstance(owner, str) or owner.lower() != expected_owner or expected_owner in {'.', '..'}
-            or not isinstance(repo, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', repo)
-            or expected_repo in {'.', '..'}):
-        return None, expected_repo
-    return repo.lower(), expected_repo
-
-
-def _has_observed_head(receipts, target):
-    """Report whether this turn already observed the scoped pull request head."""
-    return any(
-        r.get('source') == 'tool_result' and r.get('tool') == 'mcp__github__pull_request_read'
-        and _observed_pr_head(r, r.get('revision')) and r.get('repository') == target['repository']
-        and r.get('pullRequest') == target['pullRequest'] for r in receipts)
-
-
-def _matching_pull_number(arguments, expected):
-    """Report whether the scoped read names a positive pull request number that matches."""
-    number = arguments.get('pullNumber')
-    return type(number) is int and number == expected and number > 0
-
-
-def github_read_repository_correction(native_tool, arguments, messages, *, receipts=None):
-    """Resolve a close typo in a scoped read. Before dispatch, require an observed PR head."""
-    if native_tool != 'pull_request_read' and native_tool not in _GITHUB_REPOSITORY_READS:
-        return None
-    target = requested_pull_request(messages, https_only=True)
-    if not isinstance(target, dict):
-        return None
-    repo, expected_repo = _scoped_repository_names(arguments, target)
-    if repo is None or repo == expected_repo:
-        return None
-    if receipts is not None and not _has_observed_head(receipts, target):
-        return None
-    if native_tool == 'pull_request_read' and not _matching_pull_number(arguments, target['pullRequest']):
-        return None
-    if (native_tool != 'pull_request_read' or receipts is not None) \
-            and _mentions_other_repository(messages, target['repository']):
-        return None
-    if _is_repository_typo(repo, expected_repo):
-        return expected_repo
-    return None
-
-
-
-
-def _is_repository_typo(repo, expected_repo):
-    """Report whether a scoped read names a close typo of the expected repository."""
-    if len(repo) != len(expected_repo):
-        shorter, longer = sorted((repo, expected_repo), key=len)
-        extra = len(longer) - len(shorter)
-        start = next((i for i, (a, b) in enumerate(zip(shorter, longer)) if a != b), len(shorter))
-        prefix, repeated, suffix = longer[:start], longer[start:start + extra], longer[start + extra:]
-        return prefix + suffix == shorter and (extra == 1 or extra == 2 and prefix.endswith(repeated))
-    differences = [(actual, expected) for actual, expected in zip(repo, expected_repo)
-                   if actual != expected]
-    return len(differences) == 1 or len(differences) == 2 and differences[0] == differences[1][::-1]
-
-
-def observed_revision(report, receipts, target=None):
-    observed = [r['revision'] for r in receipts if COMMIT_SHA.fullmatch(r.get('revision',''))
-                and r.get('status') not in {'failed','unknown'}]
+def observed_revision(report: AgentOutcome | None, receipts: list[VerificationEvidence],
+                      target: str | None = None) -> str | None:
+    observed = [sha for r in receipts if _is_revision(sha := r.get('revision'))
+                and r.get('status') not in {'failed', 'unknown'}]
     requested = (report or {}).get('revision') or target
     if requested:
         return requested if requested in observed else None
@@ -211,7 +137,9 @@ def published_pr_state(receipts, target):
     # An unscoped push from an older checkpoint can invalidate a cached head,
     # but only a read of the requested PR can establish the new revision.
     push = max((r for r in receipts if r.get('kind') == 'publication' and r.get('source') == 'tool_result'
-                and r.get('tool') == 'bash' and r.get('exitCode') == 0 and r.get('status') == 'observed'
+                and (r.get('tool') == 'bash' and r.get('exitCode') == 0
+                     or r.get('tool') == 'mcp__github__create_pull_request' and matches(r))
+                and r.get('status') == 'observed'
                 and (not r.get('repository') or matches(r)) and _moment(r.get('observedAt'))),
                key=lambda r: _moment(r['observedAt']), default=None)
     if not push:
@@ -224,7 +152,7 @@ def published_pr_state(receipts, target):
 
 def _observed_pr_head(receipt, sha):
     return (receipt.get('revisionSource') == 'pr_head' and receipt.get('status') == 'observed'
-            and COMMIT_SHA.fullmatch(sha or ''))
+            and _is_revision(sha))
 
 
 def _record_pinned_check(checks_by_sha, receipt, sha):
@@ -250,10 +178,10 @@ def _selected_checks(checks_by_sha, head, unpinned_checks):
 
 def _match_pr_checks(receipts):
     head = unpinned_checks = None
-    checks_by_sha = {}
+    checks_by_sha: dict[str, VerificationEvidence] = {}
     for r in receipts:
         sha = r.get('revision')
-        if _current_pr_assessment(r) and COMMIT_SHA.fullmatch(sha or ''):
+        if _current_pr_assessment(r) and _is_revision(sha):
             head, unpinned_checks = r, None
             _record_pinned_check(checks_by_sha, r, sha)
         elif _observed_pr_head(r, sha):
@@ -269,7 +197,7 @@ def _match_pr_checks(receipts):
 
 def _fresh_revision_receipt(receipt, reported, target):
     """True when this receipt can pin the accepted revision for the given target."""
-    if not COMMIT_SHA.fullmatch(receipt.get('revision', '')) or not _fresh(receipt, reported):
+    if not _is_revision(receipt.get('revision')) or not _fresh(receipt, reported):
         return False
     if not (_current_pr_assessment(receipt)
             or receipt.get('revisionSource') == 'pr_head' and receipt.get('status') not in {'failed', 'unknown'}):
@@ -280,11 +208,18 @@ def _fresh_revision_receipt(receipt, reported, target):
             and receipt.get('pullRequest') == target['pullRequest'])
 
 
+def requires_implementation_checks(child: DelegationResult) -> bool:
+    # A missing marker on an older report cannot prove read-only execution.
+    return (child.get('stage') not in ('pr_readiness', 'consultation')
+            and child.get('role') in {'backend_engineer', 'frontend_engineer'}
+            and (child.get('outcome') or {}).get('implementation_possible') is not False)
+
+
 def acceptance_revision(children, receipts, target=None):
     children = list(children)
-    implementations = [c for c in children if c.get('stage') != 'pr_readiness' and c.get('role') in {'backend_engineer','frontend_engineer'}]
+    implementations: list[DelegationResult] = [c for c in children if requires_implementation_checks(c)]
     # Reversing keeps the last report when timestamps tie, as the stable sort did.
-    latest = max(reversed(implementations), key=lambda c:c.get('reportedAt',''), default={})
+    latest: DelegationResult = max(reversed(implementations), key=lambda c: c.get('reportedAt', '')) if implementations else {}
     revision = latest.get('outcome',{}).get('revision')
     reported = _moment(latest.get('reportedAt'))
     if target is AMBIGUOUS:
@@ -308,21 +243,24 @@ def acceptance_revision(children, receipts, target=None):
 
 
 def latest_verification(children, target):
-    """A later verdict supersedes earlier verification of the same revision."""
+    """Only a recheck of the same assignment on the same revision supersedes a verdict."""
     latest = {}
-    for child in sorted(children, key=lambda c: _moment(c.get('reportedAt')) or _EPOCH):
-        if child.get('stage') != 'pr_readiness' and child.get('role') and (
-                target is None or child.get('outcome', {}).get('revision') == target):
-            latest[child['role']] = child
+    for index, child in enumerate(sorted(children, key=lambda c: _moment(c.get('reportedAt')) or _EPOCH)):
+        revision = (child.get('outcome') or {}).get('revision')
+        if child.get('stage') != 'pr_readiness' and child.get('role') and (target is None or revision == target):
+            key = child.get('work_key')
+            identity = ('work', key) if isinstance(key, str) and key else ('session', child.get('sessionId') or index)
+            latest[child['role'], revision if isinstance(revision, str) else None, identity] = child
     return list(latest.values())
 
 
 def verified_roles(children, target, *, require_findings=False):
-    return {c.get('role') for c in latest_verification(children, target)
-        if c.get('outcome',{}).get('status') == 'completed' and c.get('outcome',{}).get('evidence')
-        and not verification_failed(c.get('outcome', {}))
-        and (not require_findings or c.get('role') not in {'code_reviewer', 'qa_engineer'}
-             or 'findings' in c.get('outcome', {}))}
+    checks = latest_verification(children, target)
+    rejected = {c['role'] for c in checks if verification_failed(c.get('outcome', {}))}
+    return {c['role'] for c in checks if c['role'] not in rejected
+            and c.get('outcome', {}).get('status') == 'completed' and c['outcome'].get('evidence')
+            and (not require_findings or c['role'] not in {'code_reviewer', 'qa_engineer'}
+                 or 'findings' in c['outcome'])}
 
 
 def _readiness_receipts(receipts, target):
@@ -370,6 +308,8 @@ def readiness_observation(receipts, target, head, requirement, *, issues=False):
                 and (r.get('revision') != latest.get('revision') or
                      r.get('baseRevision') and r['baseRevision'] != latest.get('baseRevision'))):
             return None
+    if target.get('require_gitguardian') and latest.get('gitGuardianState') not in {'passed', 'failed', 'unknown'}:
+        return None
     if issues and latest.get('issuesChecked') is not True:
         return None
     if requirement and not _requirement_matches(latest, requirement):
@@ -383,10 +323,14 @@ def reusable_assessment(session, revision):
         return None
     receipts = [*session.tool_evidence, *session.child_results.observations()]
     item = session.scoped_assessment(receipts, revision)
-    if (not item or item.get('runId') != session.run_id or item.get('status') != 'passed'
+    return recent_assessment(item, session.run_id, session.requirements)
+
+
+def recent_assessment(item, run_id, requirements):
+    if (not item or item.get('runId') != run_id or item.get('status') != 'passed'
             or item.get('revisionSource') != 'pr_assessment' or not item.get('baseRevision')
-            or item.get('coverageScope') != session.requirements['coverage_scope']
-            or item.get('minimumCoverage') != session.requirements['minimum_coverage']):
+            or item.get('coverageScope') != requirements['coverage_scope']
+            or item.get('minimumCoverage') != requirements['minimum_coverage']):
         return None
     age = (datetime.now(timezone.utc) - _moment(item['observedAt'])).total_seconds()
     if 0 <= age <= 60:

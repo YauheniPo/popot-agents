@@ -2,13 +2,21 @@ import { Readable } from 'node:stream';
 
 const BRIDGE_URL = new URL('../../popot_agents/worker/pi/bridge.mjs', import.meta.url).href;
 
-export async function driveBridge(replies) {
+export async function driveBridge(replies, { backpressure = false } = {}) {
+  let writesAtDrain;
   const writes = [];
   const originalWrite = process.stdout.write;
   process.stdout.write = (data, ...args) => {
     // The test runner writes binary frames to the same stream.
     if (typeof data !== 'string') return originalWrite.call(process.stdout, data, ...args);
     writes.push(JSON.parse(data));
+    if (backpressure && writes.length === 1) {
+      setImmediate(() => {
+        writesAtDrain = writes.length;
+        process.stdout.emit('drain');
+      });
+      return false;
+    }
     return true;
   };
   const stdin = Readable.from(replies.map((reply) => JSON.stringify(reply) + '\n'));
@@ -32,6 +40,7 @@ export async function driveBridge(replies) {
   }
   return {
     actions: writes,
+    writesAtDrain,
     destroyed,
     error,
   };

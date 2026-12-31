@@ -17,15 +17,15 @@ POLICY = {**execution.POLICY, 'total_seconds': 3600, 'turn_seconds': 900,
           'verification_reserve_seconds': 900}
 
 
-def test_workflow_reserves_verification_time_from_configured_budget():
+def test_workflow_reports_verification_estimate_without_forcing_a_phase():
     policy = role_policy({})
     with patch('time.time', return_value=1000):
         run = WorkflowRun(policy, 'prepare PR')
     total = RUNTIME['workflow']['total_seconds']
-    reserve = min(RUNTIME['workflow']['verification_reserve_seconds'], total / 4)
+    reserve = min(RUNTIME['workflow']['verification_reserve_seconds'], total)
     assert run.meta['deadlineAt'] == 1000 + total
     assert run.meta['verificationReserveSeconds'] == reserve
-    assert run.meta['implementationDeadlineAt'] == 1000 + total - reserve
+    assert 'implementationDeadlineAt' not in run.meta
 
 
 @pytest.mark.parametrize('reserve', [0, -1, True, 1.5])
@@ -39,7 +39,9 @@ def test_absolute_implementation_cutoff_survives_restore(duration, reserve):
     policy = {**POLICY, 'total_seconds': duration, 'turn_seconds': min(duration, 900)}
     with patch('time.time', return_value=1000), patch('time.monotonic', return_value=100):
         first = WorkflowRun(policy, 'prepare PR')
-    assert first.meta['implementationDeadlineAt'] == 1000 + duration - reserve
+    # Legacy checkpoints already have an explicit implementation cutoff.
+    first.meta.update(implementationDeadlineAt=1000 + duration - reserve,
+                      verificationReserveSeconds=reserve)
     assert first.meta['verificationReserveSeconds'] == reserve
     with patch('time.time', return_value=1100), patch('time.monotonic', return_value=200):
         restored = WorkflowRun(policy, '', first.meta)

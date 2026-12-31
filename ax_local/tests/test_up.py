@@ -74,6 +74,9 @@ class UpScriptTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.ax = self.root / "ax_local"
         self.ax.mkdir()
+        (self.ax / "preflight.py").write_text(
+            'import os, sys\nassert sys.argv[1:] == ["--startup"]\n'
+            'sys.exit(int(os.environ.get("PREFLIGHT_FAIL", "0")))\n')
         memory = self.root / 'memory'
         memory.mkdir()
         (memory / 'up.sh').write_text(
@@ -173,6 +176,11 @@ class UpScriptTests(unittest.TestCase):
     def run_up(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(self.ax / "up.sh")], env=self.env,
                               text=True, capture_output=True, check=False)
+
+    def test_preflight_failure_stops_before_starting_any_service(self):
+        self.env['PREFLIGHT_FAIL'] = '7'
+        self.assertEqual(self.run_up().returncode, 7)
+        self.assertFalse(self.calls.exists() and self.calls.read_text())
 
     def prepare_local(self) -> None:
         local = self.ax / ".local/ax04"

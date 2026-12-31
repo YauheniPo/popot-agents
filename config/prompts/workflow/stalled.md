@@ -1,0 +1,1 @@
+The recorded evidence is unchanged. Decide whether further work can advance the task. Choose a different approach, obtain a new observation, or report a concrete blocker. Repeating the same results can stop this run. Preserve prior work and reconcile uncertain writes first.

@@ -4,6 +4,7 @@ import hashlib
 import json
 import posixpath
 import re
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -24,10 +25,11 @@ from popot_agents.tools import (
 )
 from popot_agents.work_evidence import (
     comparable_tool_output,
+    file_read_command,
     observe_tool_result,
 )
 
-from . import child_tasks, mcp_client, turn_result
+from . import child_tasks, mcp_client, operator_progress, turn_result
 from .child_tasks import _LOOP_REASONS, _ChildRecoveryDenied
 from .context import model_tool_output
 from .delegation_policy import check_publication_owner
@@ -41,22 +43,38 @@ from .publication_journal import (
 )
 from .review_progress import NAME as REVIEW_CHECKPOINT
 from .sonar_report import capture_page
-from .verification import github_read_repository_correction
+from .verification import requested_pull_request
+
+# Only known reads are exempt. Shell and check commands can change a checkout.
+_READ_ONLY_TOOLS = {
+    'calculate', 'utc_time', 'read_file', 'read_tool_output', 'read_child_artifact', 'pr_readiness',
+    'mcp__git__git_status', 'mcp__git__git_diff_unstaged', 'delegate_task', 'await_tasks',
+}
 
 _INSPECTION_TOOLS = {
-    'read_file', 'read_tool_output', 'read_child_artifact',
+    'read_file', 'read_tool_output', 'read_child_artifact', 'pr_readiness',
     'mcp__git__git_status', 'mcp__git__git_diff_unstaged',
     'mcp__github__get_commit', 'mcp__github__get_file_contents',
     'mcp__github__get_code_scanning_alert', 'mcp__github__list_code_scanning_alerts',
     'mcp__github__list_dependabot_alerts', 'mcp__github__list_secret_scanning_alerts',
     'mcp__sonarqube__search_security_hotspots', 'mcp__sonarqube__search_sonar_issues_in_projects',
+    'mcp__sonarqube__get_project_quality_gate_status',
 }
+
+
+def _system_file_read(arguments):
+    if not (reader := file_read_command(arguments)):
+        return False
+    path = tools.command_env()['PATH']
+    return all(shutil.which(name, path=path) in {'/bin/' + name, '/usr/bin/' + name}
+               for name in ('bash', reader))
 
 
 def _observation_digest(name, arguments, output):
     """Compare visible output for guidance only. Never infer shell effects or skip calls."""
     if name not in _INSPECTION_TOOLS and name != 'bash' and not (
-            name == 'mcp__github__pull_request_read' and arguments.get('method') == 'get'):
+            name == 'mcp__github__pull_request_read' and arguments.get('method') in (
+                'get', 'get_check_runs', 'get_comments', 'get_review_comments', 'get_reviews')):
         return None
     content = comparable_tool_output(name, output)
     if name != 'bash' or content.strip() in {'', 'exit_code=0'}:
@@ -173,8 +191,7 @@ class ToolBatch:
         self.prior_recovery_denials = set(session.child_recovery_errors)
         self.denied_recovery_calls = 0
         self.repeated_recovery_denial = False
-        self.unavailable_blocker = None
-        self.unavailable_calls = 0
+        self.exhausted_inputs = []
 
     def execute(self, reply, calls):  # NOSONAR (S3776)
         session = self.session
@@ -218,6 +235,7 @@ class ToolBatch:
     def invoke(self, tool_call, rejected):  # NOSONAR (S3776)
         session = self.session
         call = ToolCall()
+        may_write = system_reader = False
         tool_started_at = time.monotonic()
         try:
             function = tool_call["function"]
@@ -225,15 +243,10 @@ class ToolBatch:
             call.call_id = tool_call["id"]
             if not isinstance(call.name, str) or not isinstance(call.call_id, str) or not call.call_id:
                 raise ValueError("tool name and call ID must be nonempty strings")
-            if session.review_progress and session.review_progress.finished:
-                raise ToolInputError('Review work ended at its checkpoint. Return the final answer.')
-            if session.delegated_work_finished:
-                raise ToolInputError('The whole delegated task completed. Return the final answer.')
             if self.plan_error:
                 raise self.plan_error
             if call.name not in session.extra_tools and call.name not in session.mcp_tools and call.name not in session.allowed:
                 call.unavailable_tool = True
-                self.unavailable_calls += 1
                 call.names = sorted(set(session.extra_tools) | set(session.mcp_tools) | set(session.allowed))
                 raise ToolInputError(f"tool is not allowed: {call.name}. Available tools: {', '.join(call.names)}")
             try:
@@ -244,6 +257,8 @@ class ToolBatch:
                 raise ToolInputError("tool arguments must be an object")
             if rejected:
                 raise ToolInputError('Pi rejected the tool call before execution.')
+            if call.name == 'project_inspect' and session.role_config.get('_ax_role') == 'project_operator':
+                call.arguments = operator_progress.holmes_request(session, call.arguments)
             if self.plan:
                 self.plan.resolve(call.arguments)
                 function['arguments'] = json.dumps(call.arguments, ensure_ascii=False)
@@ -266,10 +281,13 @@ class ToolBatch:
                    call_id=tool_call["id"],
                    arguments=_trace_arguments(call.name, call.arguments),
                    **_trace_payload('input', call.arguments))
-            if call.name not in {'run_checks', 'read_file', 'read_tool_output', 'read_child_artifact', 'calculate'}:
-                session.check_cache.clear()
+            # Resolve the executable before a workspace command can change its own path.
+            system_reader = call.name == 'bash' and _system_file_read(call.arguments)
+            may_write = call.name not in _READ_ONLY_TOOLS and not mcp_client.resumable_read(session.mcp_tools.get(call.name))
             if call.name in session.extra_tools:
                 output = child_tasks.invoke(session, call)
+                if call.name == 'project_inspect' and session.role_config.get('_ax_role') == 'project_operator':
+                    operator_progress.record_holmes(session, call.arguments, output)
             elif call.name in session.mcp_tools:
                 output = self.call_mcp(call)
             else:
@@ -296,6 +314,10 @@ class ToolBatch:
                    call_id=call.call_id,
                    error_type=type(exc).__name__)
             raise
+        if may_write and not (system_reader and output.startswith('exit_code=0\n')):
+            if call.name != 'run_checks':
+                session.check_cache.clear()
+            session.implementation_possible = True
         if self.plan and call.identity:
             self.plan.record(call.identity[0], output)
         if call.delegation_key is not None:
@@ -312,15 +334,6 @@ class ToolBatch:
                 progress.trace_event('child_reconciled', session_id=resolution['session_id'], revision=resolution['revision'])
         if call.delegation_succeeded:
             session.reconciliation_requested = False
-        if (call.name == 'delegate_task' and call.delegation_scope == 'whole_task' and call.delegation_succeeded
-                and not session.child_results.failed
-                and isinstance(call.completed_child.get('outcome'), dict)
-                and call.completed_child['outcome'].get('status') == 'completed'
-                and isinstance(call.completed_child['outcome'].get('evidence'), list)
-                and any(isinstance(item, str) and item.strip()
-                        for item in call.completed_child['outcome']['evidence'])):
-            session.delegated_work_finished = True
-            progress.trace_event('delegated_work_completed', session_id=call.completed_child['sessionId'])
         result_fields = {**_trace_payload('output', output, sensitive_values(call.arguments)),
                          'output_chars': len(output)}
         progress.trace_event("tool_result", round=self.round_number, name=call.name, call_id=call.call_id,
@@ -331,9 +344,14 @@ class ToolBatch:
         session.messages.append({"role": "tool", "tool_call_id": call.call_id, "content": model_output})
         receipt = observe_tool_result(call.name, call.arguments, output, call.call_id)
         if receipt:
+            if call.name == 'run_checks':
+                session.git_checks.bind_receipt(receipt, call.arguments)
             session.record_receipt(receipt)
         session.memory.checkout_directory = (getattr(session, 'checkout', None) or {}).get('directory')
         session.memory.observe(call.call_id, call.name, call.arguments, model_output)
+        if call.name == 'utc_time':
+            # Reading the clock neither advances nor repeats an inspection.
+            return model_output
         digest = _observation_digest(call.name, call.arguments, output)
         if digest is None:
             session.read_results.clear()
@@ -376,67 +394,65 @@ class ToolBatch:
             call.arguments['dataset_name'] = session.memory.dataset
             if selected['native_name'] == 'recall':
                 session.memory.memory_progress(tool_read='requesting')
-        if selected['server'] == 'github' and (repo := github_read_repository_correction(
-                selected['native_name'], call.arguments, session.user_context, receipts=session.tool_evidence)):
-            progress.trace_event('github_pr_read_repository_reused', call_id=call.call_id,
-                   owner=call.arguments['owner'], repo=repo, tool=call.name)
-            call.arguments = {**call.arguments, 'repo': repo}
-        while True:
-            mcp_request = (call.name, json.dumps(call.arguments, sort_keys=True))
-            if mcp_request in self.round_mcp_errors:
-                raise mcp_client.MCPToolError(
-                    'Identical MCP call already failed in this batch; not executed again: '
-                    + self.round_mcp_errors[mcp_request])
-            try:
-                def call_native(native, params):
-                    if call.name == 'mcp__sonarqube__search_sonar_issues_in_projects':
-                        return mcp_client.call_tool(session.mcp_servers[selected['server']], native, params,
-                            timeout_seconds=session.tool_seconds(),
-                            on_result=lambda args, raw: capture_page(session.sonar_report, args, raw))
-                    if (selected['server'] == 'github' and selected['native_name'] in GITHUB_WRITES
-                            and native in {'get_commit', 'pull_request_read', 'list_pull_requests'}
-                            and (session.run_context or {}).get('publication_journal')):
-                        # Internal lookups must parse the complete JSON before tool output clipping.
-                        captured = ""
-                        def capture_result(_, raw):
-                            nonlocal captured
-                            captured = raw
-                        mcp_client.call_tool(session.mcp_servers['github'], native, params,
-                            timeout_seconds=session.tool_seconds(), on_result=capture_result)
-                        return captured
+        mcp_request = (call.name, json.dumps(call.arguments, sort_keys=True))
+        digest = hashlib.sha256(mcp_request[1].encode()).hexdigest()
+        failure, count = session.input_errors.get((call.name, 'MCPToolError', digest), (None, 0))
+        if count >= RUNTIME['workflow']['max_no_progress']:
+            # Another decision is allowed, but do not resend a rejected external operation.
+            progress.trace_event('tool_skipped', round=self.round_number, call_id=call.call_id,
+                                 reason='repeated_mcp_error')
+            raise mcp_client.MCPToolError(failure)
+        if mcp_request in self.round_mcp_errors:
+            raise mcp_client.MCPToolError(
+                'Identical MCP call already failed in this batch; not executed again: '
+                + self.round_mcp_errors[mcp_request])
+        try:
+            def call_native(native, params):
+                if (session.role_config.get('_ax_role') == 'project_operator'
+                        and call.name in {'mcp__evals__run_runtime_evals', 'mcp__evals__read_eval_report'}):
+                    return operator_progress.call(session, native, params)
+                if call.name == 'mcp__sonarqube__search_sonar_issues_in_projects':
                     return mcp_client.call_tool(session.mcp_servers[selected['server']], native, params,
-                                                timeout_seconds=session.tool_seconds())
-
-                if (call.name == 'mcp__github__create_pull_request'
-                        and 'mcp__github__list_pull_requests' not in session.mcp_tools):
-                    raise ToolInputError('PR creation needs list_pull_requests to verify its remote result')
+                        timeout_seconds=session.tool_seconds(),
+                        on_result=lambda args, raw: capture_page(session.sonar_report, args, raw))
                 if (selected['server'] == 'github' and selected['native_name'] in GITHUB_WRITES
+                        and native in {'get_commit', 'pull_request_read', 'list_pull_requests'}
                         and (session.run_context or {}).get('publication_journal')):
-                    github_tools = {v['native_name'] for v in session.mcp_tools.values() if v['server'] == 'github'}
-                    output = github_publication(selected['native_name'], call.arguments, call_native, github_tools)
-                elif call.name == 'mcp__github__create_pull_request':
-                    output = create_or_find(call.arguments, call_native)
-                else:
-                    output = call_native(selected['native_name'], call.arguments)
-                break
-            except RuntimeError as exc:
-                if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):
-                    self.round_mcp_errors[mcp_request] = str(exc)
-                    if (selected['server'] == 'github'
-                            and re.search(r'\b404\s+not found\b', str(exc), re.IGNORECASE)
-                            and session.tool_seconds() > 0
-                            and (repo := github_read_repository_correction(
-                                selected['native_name'], call.arguments, session.user_context))):
-                        progress.trace_event('github_pr_read_retry', call_id=call.call_id,
-                               owner=call.arguments['owner'], repo=repo, tool=call.name)
-                        call.arguments = {**call.arguments, 'repo': repo}
-                        continue
-                else:
-                    session.discovery_cache.invalidate(selected['server'])
-                if selected['server'] != 'cognee':
-                    raise
-                raise mcp_client.MCPToolError(
-                    'Project memory is unavailable; continue using current sources.') from None
+                    # Internal lookups must parse the complete JSON before tool output clipping.
+                    captured = ""
+                    def capture_result(_, raw):
+                        nonlocal captured
+                        captured = raw
+                    mcp_client.call_tool(session.mcp_servers['github'], native, params,
+                        timeout_seconds=session.tool_seconds(), on_result=capture_result)
+                    return captured
+                return mcp_client.call_tool(session.mcp_servers[selected['server']], native, params,
+                                            timeout_seconds=session.tool_seconds())
+
+            if (call.name == 'mcp__github__create_pull_request'
+                    and 'mcp__github__list_pull_requests' not in session.mcp_tools):
+                raise ToolInputError('PR creation needs list_pull_requests to verify its remote result')
+            if (selected['server'] == 'github' and selected['native_name'] in GITHUB_WRITES
+                    and (session.run_context or {}).get('publication_journal')):
+                github_tools = {v['native_name'] for v in session.mcp_tools.values() if v['server'] == 'github'}
+                output = github_publication(selected['native_name'], call.arguments, call_native, github_tools)
+            elif call.name == 'mcp__github__create_pull_request':
+                output = create_or_find(call.arguments, call_native)
+            else:
+                output = call_native(selected['native_name'], call.arguments)
+        except RuntimeError as exc:
+            if isinstance(exc, mcp_client.MCPToolError) and not isinstance(exc, mcp_client.MCPTransportError):
+                self.round_mcp_errors[mcp_request] = str(exc)
+            else:
+                session.discovery_cache.invalidate(selected['server'])
+            if selected['server'] != 'cognee':
+                raise
+            raise mcp_client.MCPToolError(
+                'Project memory is unavailable; continue using current sources.') from None
+        for key in session.input_errors.copy():
+            if key[0] == call.name:
+                del session.input_errors[key]
+                self.round_input_errors.discard(key)
         return output
 
     def read_workspace(self, call):
@@ -466,6 +482,8 @@ class ToolBatch:
 
     def call_local(self, call):  # NOSONAR (S3776)
         session = self.session
+        if call.name == 'bash':
+            session.git_checks.before_shell(session, call)
         exported = (re.fullmatch(r'(?:/workspace/)?artifacts/([A-Za-z0-9][A-Za-z0-9._-]{0,199})',
                                 call.arguments['path'])
                     if call.name == 'read_tool_output' and isinstance(call.arguments.get('path'), str) else None)
@@ -478,10 +496,27 @@ class ToolBatch:
             return self.read_workspace(call)
         elif call.name == 'bash' and (session.run_context or {}).get('publication_journal'):
             output = shell_publication(call.arguments, lambda params: tools.execute_tool(
-                'bash', params, session.allowed, timeout_seconds=session.tool_seconds()))
-        elif call.name == 'pr_readiness' and (session.run_context or {}).get('network_recovery'):
+                'bash', params, session.allowed, timeout_seconds=session.tool_seconds()),
+                before_push=lambda cwd, sha: session.git_checks.before_push(session, call.call_id, cwd, sha))
+        elif call.name == 'pr_readiness':
+            if (session.requirements or {}).get('require_gitguardian'):
+                call.arguments['require_gitguardian'] = True
+            recovery = bool((session.run_context or {}).get('network_recovery'))
+            watch = getattr(session, 'ci_watch', None)
+            if call.arguments.get('background') is True:
+                if watch and not watch.matches(call.arguments):
+                    raise ToolInputError('Join the active CI watch before starting a different one')
+                if not watch:
+                    session.ci_watch = tools.ReadinessWatch(call.call_id, call.arguments, session.allowed,
+                                                            session.tool_seconds(), recovery)
+                return session.ci_watch.pending
+            if watch and call.arguments.get('wait_for_ci') is True and watch.matches(call.arguments):
+                try:
+                    return watch.collect(session.tool_seconds())
+                finally:
+                    session.release_ci()
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds(),
-                                        network_recovery=True)
+                                        network_recovery=recovery)
         elif call.name == 'run_checks':
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds(),
                                         check_cache=session.check_cache)
@@ -489,6 +524,9 @@ class ToolBatch:
                 session.memory.corrections += 1
         else:
             output = tools.execute_tool(call.name, call.arguments, session.allowed, timeout_seconds=session.tool_seconds())
+            if call.name == 'git_clone' and session.git_checks.profiles:
+                if info := session.git_checks.inspect_checkout(session, call.arguments['directory']):
+                    output += '\n' + json.dumps(info)
             if call.name in {'git_clone', 'write_file'}:
                 session.repository_context = ''
             if session.checkout and call.name == 'write_file':
@@ -581,6 +619,12 @@ class ToolBatch:
         error_payload: dict[str, object] = {
             "isError": True, "error": str(exc),
         }
+        selected = session.mcp_tools.get(call.name)
+        if (isinstance(exc, mcp_client.MCPToolError) and selected and selected['server'] == 'github'
+                and mcp_client.resumable_read(selected)):
+            target = requested_pull_request(session.user_context, https_only=True, selected=session.requirements)
+            if isinstance(target, dict):
+                error_payload['requested_pull_request'] = target
         if invalid_review_checkpoint:
             error_payload["code"] = "invalid_review_checkpoint"
             error_payload["executed"] = False
@@ -627,7 +671,6 @@ class ToolBatch:
         if copy_options:
             error_payload["copyable_child_artifacts"] = copy_options
         error_payload["next_step"] = next_step
-        output = json.dumps(error_payload, ensure_ascii=False)
         optional_mcp = call.name in session.mcp_tools and (session.mcp_tools[call.name]['server'] == 'cognee'
             or session.mcp_servers[session.mcp_tools[call.name]['server']].get('optional', False))
         if recovery_denied:
@@ -641,22 +684,30 @@ class ToolBatch:
             detail = str(exc)[:400]
             if missing_output:
                 detail = call.arguments['path']
-            fingerprint = (call.name, type(exc).__name__, detail)
+            # Different arguments can share the same diagnostic. Count each operation once per round.
+            digest = None if missing_output else hashlib.sha256(
+                json.dumps(call.arguments, sort_keys=True).encode()).hexdigest()
+            fingerprint = (call.name, type(exc).__name__, detail if missing_output else digest)
+            previous, count = session.input_errors.get(fingerprint, (None, 0))
             if fingerprint not in self.round_input_errors:
-                session.input_errors[fingerprint] = session.input_errors.get(fingerprint,0)+1
+                count = count + 1 if previous == detail else 1
+                session.input_errors[fingerprint] = detail, count
                 self.round_input_errors.add(fingerprint)
-            if (getattr(exc, 'retryable', None) is not False
-                    and call.name in {'read_tool_output', 'read_child_artifact'}
-                    and session.input_errors[fingerprint] >= RUNTIME['workflow']['max_no_progress']):
-                session.output_read_loop = str(exc)
-                progress.trace_event('tool_loop_detected', reason='output_read_errors', name=call.name)
-            elif getattr(exc,'retryable',None) is False or session.input_errors[fingerprint] >= RUNTIME['workflow']['max_no_progress']:
-                if call.unavailable_tool:
-                    if not session.child_results.failed or session.input_errors[fingerprint] > RUNTIME['workflow']['max_no_progress']:
-                        self.unavailable_blocker = str(exc)
+            limit = RUNTIME['workflow']['max_no_progress']
+            if getattr(exc, 'retryable', None) is False:
+                session.structural_blocker = str(exc)
+            elif count >= limit:
+                if call.name in {'read_tool_output', 'read_child_artifact'} and (
+                        count > limit or not (session.mcp_tools or 'delegate_task' in session.extra_tools
+                                             or set(session.allowed) - {'read_tool_output', 'write_file'})):
+                    session.output_read_loop = str(exc)
+                    progress.trace_event('tool_loop_detected', reason='output_read_errors', name=call.name)
+                elif count > limit or self.round_number >= session.max_tool_rounds:
+                    self.exhausted_inputs.append(str(exc))
                 else:
-                    session.structural_blocker = str(exc)
-        return output
+                    error_payload['next_step'] = ('Repeated failure. Change the arguments or use a different '
+                                                  'permitted action. ' + next_step)
+        return json.dumps(error_payload, ensure_ascii=False)
 
     def finish(self, calls):  # NOSONAR (S3776)
         session = self.session
@@ -672,9 +723,14 @@ class ToolBatch:
                 'errors': [str(self.publication_stop)], 'remaining_work': [str(self.publication_stop)]})
         if self.offline:
             return turn_result.wait_for_network(session, self.round_number + 1, *self.offline)
-        blocker = session.structural_blocker or (self.unavailable_blocker if self.unavailable_calls == len(calls) else None)
-        if self.plan and any(v.get('pending') for v in session.child_results.failed.values()):
-            return turn_result.wait_for_children(session)
+        blocker = session.structural_blocker
+        if self.exhausted_inputs and len(self.exhausted_inputs) == len(calls):
+            blocker = self.exhausted_inputs[0]
+        if self.plan and self.plan.wait_for != 'none':
+            pending = {v['session_id'] for v in session.child_results.failed.values() if v.get('pending')}
+            selected = list(dict.fromkeys(sid for sid in self.plan.sessions.values() if sid in pending))
+            if selected and (self.plan.wait_for == 'all' or len(selected) == len(self.plan.steps)):
+                session.requested_wait = {'session_ids': selected, 'wait_for': self.plan.wait_for}
         if session.requested_wait:
             return turn_result.wait_for_children(session, report={'errors': [blocker]} if blocker else None)
         if session.output_read_loop and any(value.get('pending') for value in session.child_results.failed.values()):

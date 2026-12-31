@@ -1,0 +1,1 @@
+AX verified the merged PR checks at {{revision}}. Stop repair and publication for this closed PR. Review the original instructions and finish all remaining deliverables, including any requested analysis or files, before reporting success.

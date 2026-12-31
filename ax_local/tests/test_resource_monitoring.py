@@ -1,13 +1,20 @@
-import unittest
-import subprocess
 import json
-from pathlib import Path
+import subprocess
 import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from ax_local.cluster import resource_monitoring as monitoring
 
-from ax_local.cluster.resource_monitoring import extend_prometheus_config, local_context, migrate_prometheus_storage
+import pytest
+
+from ax_local.cluster import resource_monitoring as monitoring
 from ax_local.cluster.resource_dashboard import dashboard
+from ax_local.cluster.resource_monitoring import (
+    extend_prometheus_config,
+    local_context,
+    migrate_prometheus_storage,
+)
 
 
 class ResourceMonitoringTests(unittest.TestCase):
@@ -489,6 +496,28 @@ class ResourceMonitoringTests(unittest.TestCase):
         self.assertEqual(len(charts), 3)
         self.assertTrue(all('sampled_at_seconds' in p['targets'][0]['expr'] for p in charts))
         self.assertTrue(all('< 20' in p['targets'][0]['expr'] for p in charts))
+
+
+def test_resource_forward_runs_loop_once_and_stops(monkeypatch, tmp_path):
+    from ax_local.cluster import resource_monitoring
+
+    class Child:
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(resource_monitoring, 'LOCAL', tmp_path)
+    monkeypatch.setattr(resource_monitoring, 'Cluster', lambda: SimpleNamespace(command=['kubectl']))
+    monkeypatch.setattr(resource_monitoring.fcntl, 'flock', lambda *args: None)
+    with patch.object(resource_monitoring.signal, 'signal'), \
+         patch.object(resource_monitoring.subprocess, 'Popen', return_value=Child()) as launch, \
+         patch.object(resource_monitoring.time, 'sleep', side_effect=SystemExit(0)):
+        with pytest.raises(SystemExit) as stopped:
+            resource_monitoring.forward()
+    assert stopped.value.code == 0
+    launch.assert_called_once_with(['kubectl', *resource_monitoring.FORWARD_ARGS], stdout=subprocess.DEVNULL)
 
 
 if __name__ == '__main__':

@@ -180,7 +180,8 @@ class AxAgentRunner:
         return {"command": ["python", "-u", "-m", "ax_local.worker.entrypoint"], "env": env}
 
     def _worker_role(self, role_config: dict) -> dict:
-        if self.tool_mode is False and not role_config.get('_ax_harness2_probe'):
+        if (self.tool_mode is False and not role_config.get('_ax_harness2_probe')
+                and not role_config.get('_ax_delegation', {}).get('consultation')):
             role_config = {**role_config, 'tools': expand_local_tools(role_config)}
         # Server bookkeeping can exceed AX's 32 KiB per-env-value limit. The
         # worker receives its task/checkpoint over the control socket instead.
@@ -993,14 +994,26 @@ class AxChat:
             texts = metadata.get('authorization', [metadata.get('original_task', '')])
             criteria = model_contract(texts, base_url=self.runner.base_url,
                                       model=self.runner.model, parameters=self.runner.model_parameters,
-                                      headers=headers, timeout=timeout, answers=metadata.get('user_answers', []))
+                                      headers=headers, timeout=timeout, answers=metadata.get('user_answers', []),
+                                      clarification_context=getattr(run, 'clarification_context', None),
+                                      assessment_roles=getattr(run, 'assessment_roles', ()))
         except ContractError as exc:
             self._retain_setup_checkpoint(run)
             if exc.offline and 'X-Popot-Network-Wait' in headers:
                 return {'network_pause': True}
             if exc.rate_limited:
                 return rate_limit_result(self._checkpoint)
-            raise AgentRunError(str(exc)) from None
+            if exc.transport_failure:
+                raise AgentRunError(str(exc)) from None
+            return {'answer': str(exc), 'outcome': {
+                'status': 'blocked', 'reason': 'task_interpretation_failed', 'errors': [str(exc)],
+                'remaining_work': ['Review the task instructions and answers before retrying.'], 'evidence': []}}
+        if questions := criteria.get('clarification_required'):
+            self._retain_setup_checkpoint(run)
+            prompts = [item['question'] for item in questions]
+            return {'answer': '\n'.join(prompts), 'outcome': {
+                'status': 'blocked', 'reason': 'user_input_required', 'stage': 'task_interpretation',
+                'questions': questions, 'remaining_work': prompts, 'errors': [], 'evidence': []}}
         metadata.update(criteria)
 
     def send(self, message: str, *, timeout_seconds: float | None = None) -> dict[str, str]:  # NOSONAR (S3776)

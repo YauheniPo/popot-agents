@@ -1,6 +1,7 @@
 """Read-only PR acceptance report. Run python -m popot_agents.pr_readiness --help."""
 import argparse
 import base64
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPSConnection
 import json
@@ -11,11 +12,13 @@ import subprocess
 import time
 from urllib.parse import quote, urlencode
 
+from popot_agents import coverage_gaps
 from popot_agents.network import READINESS_URLS, reachable
 from popot_agents.pr_checks import SONAR_CRITERIA, ci_result, finding_count, guardian_check, guardian_status
 
 
 CODECOV_HOST = 'api.codecov.io'
+CI_START_GRACE_SECONDS = 60
 
 
 class OfflineRead(Exception):
@@ -160,13 +163,15 @@ def _meets_target(value, minimum):
             value['covered'] * 100 >= minimum * value['lines_and_conditions'])
 
 
-def coverage(repository, number, sha, scope, fallback=None):
+def coverage(repository, number, sha, scope, fallback=None, *, gaps=None):
     owner, repo = repository.split('/')
     path = f'/api/v2/github/{owner}/repos/{repo}'
     if scope == 'project':
         data = api(CODECOV_HOST, path + '/commits/' + sha)
         totals = data['totals'] if data['commitid'] == sha else {}
     else:
+        if gaps is not None:
+            gaps['codecov_patch'] = {'state': 'unknown'}
         try:
             data = api(CODECOV_HOST, path + f'/compare/?pullid={number}')
         except (OSError, RuntimeError):
@@ -174,6 +179,15 @@ def coverage(repository, number, sha, scope, fallback=None):
             # separately, with a denominator including both lines and conditions.
             return fallback
         totals = data['totals']['patch'] if data['head_commit'] == sha else {}
+        if gaps is not None and totals:
+            gaps['codecov_patch'] = coverage_gaps.collect(coverage_gaps.codecov_patch, data)
+    return _codecov_coverage(totals)
+
+
+def _codecov_coverage(totals):
+    # A comparison can already reference this head while Codecov is still processing it.
+    if not isinstance(totals, dict):
+        return None
     hits, lines = totals.get('hits'), totals.get('lines')
     if type(hits) is int and type(lines) is int and 0 <= hits <= lines and lines > 0:
         return {'source': 'codecov', 'covered': hits, 'lines': lines, 'percent': 100 * hits / lines}
@@ -195,7 +209,7 @@ def _sonar_measures(read, project, number):
     return {item['metric']: item['periods'][0]['value'] for item in component['measures']}
 
 
-def _sonar_criteria(project, number, sha, minimum):
+def _sonar_criteria(project, number, sha, minimum, gaps=None):
     """Bind all Sonar endpoints to one PR analysis, including concurrent rescans."""
     def read(endpoint, **params):
         query = urlencode({**params, 'pullRequest': number})
@@ -216,6 +230,9 @@ def _sonar_criteria(project, number, sha, minimum):
         status = read('qualitygates/project_status', projectKey=project)['projectStatus']['status']
         return status if status in ('OK', 'ERROR', 'WARN') else None
 
+    detail = {'state': 'unknown'}
+    if gaps is not None:
+        gaps['sonar_new_code'] = detail
     if not project:
         return unknown('Sonar project key unavailable')
     try:
@@ -230,6 +247,8 @@ def _sonar_criteria(project, number, sha, minimum):
         measures = criterion(lambda: _sonar_measures(read, project, number), bool)
         if measures['state'] == 'passed':
             values = measures['value']
+            if gaps is not None:
+                detail = coverage_gaps.collect(coverage_gaps.sonar_new_code, read, project, number, values)
             result['sonar_new_vulnerabilities'] = criterion(
                 lambda: _count(values['new_vulnerabilities']), lambda n: n == 0)
             result['sonar_new_coverage'] = criterion(
@@ -238,6 +257,8 @@ def _sonar_criteria(project, number, sha, minimum):
             result.update(sonar_new_coverage=measures, sonar_new_vulnerabilities=measures)
         if _sonar_revision(project, number) != analysis:
             return unknown('Sonar analysis changed during assessment')
+        if gaps is not None:
+            gaps['sonar_new_code'] = detail
         return result
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         return unknown(type(exc).__name__)
@@ -253,7 +274,7 @@ def criterion(read, passes):
         return {'state': 'unknown', 'error': type(exc).__name__}
 
 
-def ci_criterion(runs, guardian, combined, basic):
+def ci_criterion(runs, guardian, combined, basic, queue_seconds=None):
     ci, detail = ci_result([r for r in runs if r not in guardian])
     if not runs and combined.get('state') == 'success' and combined['total_count']:
         ci, detail = 'passed', 'GitHub commit statuses passed'
@@ -264,6 +285,12 @@ def ci_criterion(runs, guardian, combined, basic):
         elif legacy != 'success' and ci != 'failed':
             ci, detail = 'observed', 'A GitHub commit status is pending'
 
+    if ci == 'observed' and queue_seconds is not None:
+        detail = 'GitHub Actions jobs queued. Waiting for a runner.'
+        if queue_seconds >= CI_START_GRACE_SECONDS:
+            detail = ('CI start delayed. GitHub Actions jobs queued. '
+                      'Check runner availability and https://www.githubstatus.com/')
+        return {'state': 'unknown', 'value': detail, 'queue_seconds': queue_seconds}
     if not runs and not combined['total_count'] and basic:
         return {'state': 'not_configured', 'value': 'No GitHub checks or statuses were reported'}
     return {'state': 'unknown' if ci == 'observed' else ci, 'value': detail}
@@ -308,62 +335,179 @@ def sonar_project_at(root, sha):
     return keys[0] if len(keys) == 1 else None
 
 
+def _scanner_signal(name):
+    return any(label in str(name).casefold() for label in ('gitguardian', 'ggshield'))
+
+
+def _missing_guardian(root, base, runs, statuses):
+    """Missing results are inconclusive when the integration is expected or cannot be checked."""
+    if any(_scanner_signal(r.get('name')) for r in runs) or any(_scanner_signal(s['context']) for s in statuses):
+        return None
+    ref = quote(base['ref'], safe='')
+    rules = pages(f'{root}/rules/branches/{ref}?per_page=100')
+    for rule in rules:
+        if rule['type'] == 'required_status_checks' and any(
+                _scanner_signal(check['context']) for check in rule['parameters']['required_status_checks']):
+            return None
+    sha = base['sha']
+    previous = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
+    if any(r['head_sha'] != sha or guardian_check(r) or _scanner_signal(r.get('name')) for r in previous):
+        return None
+    return 'not_configured'
+
+
+def _guardian_criterion(root, base, runs, statuses, guardian, required):
+    if guardian or required:
+        return criterion(lambda: security_result(guardian), lambda clean: clean is True)
+    assessment = criterion(lambda: _missing_guardian(root, base, runs, statuses), bool)
+    if assessment.get('value') == 'not_configured':
+        return {'state': 'not_configured', 'value': 'No matching check on head or base, or required status in active rules'}
+    return assessment
+
+
 def _assessment_criteria(repository, number, sha, project, scope, minimum, *,
-                         full_assessment, guardian, root, revisions, apps):
+                         full_assessment, root, revisions, apps, gaps):
     """Build the optional readiness criteria around the CI verdict."""
     criteria = {}
-    if guardian or full_assessment:
-        criteria['gitguardian'] = criterion(lambda: security_result(guardian), lambda clean: clean is True)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         threads = pool.submit(criterion, lambda: remaining_threads(repository, number), lambda n: n == 0)
         alerts = None
         if full_assessment or 'github-advanced-security' in apps:
             alerts = pool.submit(criterion, lambda: scan_alerts(root, number, revisions, sha), lambda n: n == 0)
+        patch = None
+        if 'codecov' in apps:
+            passes = (lambda v: v['percent'] >= minimum) if scope == 'patch' else bool
+            patch = pool.submit(criterion, lambda: coverage(repository, number, sha, 'patch', gaps=gaps), passes)
         if full_assessment:
-            criteria.update(_sonar_criteria(project, number, sha, minimum if scope == 'patch' else 0))
-        codecov = 'codecov' in apps
-        if scope != 'none':
-            fallback = criteria.get('sonar_new_coverage', {}).get('value') if not codecov else None
+            criteria.update(_sonar_criteria(project, number, sha, minimum if scope == 'patch' else 0, gaps))
+        if scope == 'project' or (scope == 'patch' and not patch):
+            fallback = criteria.get('sonar_new_coverage', {}).get('value')
             criteria['coverage_' + scope] = criterion(
-                lambda: coverage(repository, number, sha, scope, fallback), lambda v: v['percent'] >= minimum)
-        if codecov and scope != 'patch':
-            criteria['coverage_patch'] = criterion(lambda: coverage(repository, number, sha, 'patch'), bool)
+                lambda: coverage(repository, number, sha, scope, fallback, gaps=gaps), lambda v: v['percent'] >= minimum)
+        if patch:
+            criteria['coverage_patch'] = patch.result()
         criteria['open_review_threads'] = threads.result()
         if alerts:
             criteria['code_scanning_alerts'] = alerts.result()
     return criteria
 
 
-def readiness(repository, number, project, scope, minimum, *, discover_sonar_project=False):
-    root = 'repos/' + repository
-    pr = f'{root}/pulls/{number}'
-    initial = github(pr)
-    sha = initial['head']['sha']
+def _checks_settled(runs, combined, empty):
+    legacy = combined.get('state') if combined['total_count'] else None
+    failed = legacy in ('error', 'failure') or ci_result(runs)[0] == 'failed'
+    pending = legacy == 'pending' or any(not run.get('conclusion') for run in runs)
+    return failed or not (empty or pending)
+
+
+def _queued_at(run, now, fallback):
+    # The Checks API can report started_at before a runner starts executing.
+    try:
+        stamp = calendar.timegm(time.strptime(run.get('started_at'), '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return fallback
+    return stamp if stamp <= now else fallback
+
+
+def _actions_queue_start(runs, observed):
+    unfinished = [run for run in runs if not run.get('conclusion')
+                  and (run.get('app') or {}).get('slug') == 'github-actions']
+    if not unfinished or any(run.get('status') != 'queued' for run in unfinished):
+        return None
+    now = time.time()
+    fallback = observed if observed is not None else now
+    return min(_queued_at(run, now, fallback) for run in unfinished)
+
+
+def _read_checks(root, sha):
     runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
     if any(run.get('head_sha') != sha for run in runs):
         raise RuntimeError('Check run revision differs from PR head')
-    apps = {(run.get('app') or {}).get('slug') for run in runs}
-    full_assessment = bool(project or discover_sonar_project or apps & {'sonarqubecloud', 'sonarcloud'})
-    if full_assessment and not project:
-        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
-    guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
+    return runs, github(f'{root}/commits/{sha}/status?per_page=100')
+
+
+def _watch_checks(root, pr, sha, base, wait_seconds):
+    deadline = time.monotonic() + wait_seconds
+    delay = 5
+    previous = None
+    guardian_seen = False
+    queued_at = None
+    while True:
+        runs, combined = _read_checks(root, sha)
+        guardian_seen = guardian_seen or any(guardian_check(run) for run in runs)
+        # CI may register shortly after a push. Confirm an empty first read
+        # once, and never turn a disappearing pending check into "no CI".
+        empty = not runs and not combined['total_count']
+        if empty and previous:
+            return previous
+        queued_at = _actions_queue_start(runs, queued_at)
+        queue_seconds = None
+        if queued_at is not None:
+            queue_seconds = int(time.time() - queued_at)
+            delay = min(delay, CI_START_GRACE_SECONDS - queue_seconds)
+        previous = runs, combined, None, guardian_seen, queue_seconds
+        if _checks_settled(runs, combined, empty) or delay <= 0 or time.monotonic() + delay >= deadline:
+            return previous
+        time.sleep(delay)
+        current = github(pr)
+        if (current['head']['sha'] != sha or current.get('base', {}).get('sha') != base
+                or current.get('state') == 'closed'):
+            return runs, combined, current, guardian_seen, None
+        delay = min(30, delay * 2)
+
+
+def _check_statuses(root, sha, combined, apps):
     endpoint = f'{root}/commits/{sha}/status?per_page=100'
-    combined = github(endpoint)
     statuses = combined.get('statuses', [])
     if combined['total_count'] > 100:
         statuses = pages(endpoint, 'statuses', first_page=combined)
     if any(str(item.get('context', '')).casefold().partition('/')[0] == 'codecov' for item in statuses):
         apps.add('codecov')
-    criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
+    return statuses
+
+
+def _assessment_project(root, sha, apps, project, discover_sonar_project):
+    full_assessment = bool(project or discover_sonar_project or apps & {'sonarqubecloud', 'sonarcloud'})
+    if full_assessment and not project:
+        project = criterion(lambda: sonar_project_at(root, sha), bool).get('value')
+    return full_assessment, project
+
+
+def readiness(repository, number, project, scope, minimum, *, discover_sonar_project=False, wait_ci_seconds=0,
+              include_gaps=False, require_gitguardian=False):
+    root = 'repos/' + repository
+    pr = f'{root}/pulls/{number}'
+    initial = github(pr)
+    sha = initial['head']['sha']
+    base = initial.get('base', {}).get('sha')
+    runs, combined, moved, guardian_seen, queue_seconds = _watch_checks(
+        root, pr, sha, base, wait_ci_seconds if initial.get('state') == 'open' else 0)
+    if moved:
+        return {'repository': repository, 'pull_request': number, 'revision': sha, 'base_revision': base,
+                'current': False, 'ready': False, 'minimum_coverage': minimum,
+                'criteria': {'ci': {'state': 'unknown', 'value': 'PR changed during CI. Reassess the current head.'}}}
+    apps = {(run.get('app') or {}).get('slug') for run in runs}
+    full_assessment, project = _assessment_project(root, sha, apps, project, discover_sonar_project)
+    guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
+    statuses = _check_statuses(root, sha, combined, apps)
+    basic = scope == 'none' and not full_assessment
+    criteria = {'ci': ci_criterion(runs, guardian, combined, basic, queue_seconds)}
+    if guardian_seen or full_assessment or require_gitguardian:
+        criteria['gitguardian'] = _guardian_criterion(root, initial.get('base', {}), runs, statuses,
+                                                      guardian, require_gitguardian or guardian_seen
+                                                      or len(statuses) != combined['total_count'])
     revisions = {sha, initial.get('merge_commit_sha')} - {None}
+    gaps = {} if include_gaps else None
     criteria.update(_assessment_criteria(repository, number, sha, project, scope, minimum,
-                                         full_assessment=full_assessment, guardian=guardian,
-                                         root=root, revisions=revisions, apps=apps))
+                                         full_assessment=full_assessment,
+                                         root=root, revisions=revisions, apps=apps, gaps=gaps))
     current = github(pr)
-    stable = (current['head']['sha'] == sha and initial.get('base', {}).get('sha') == current.get('base', {}).get('sha'))
+    stable = current['head']['sha'] == sha and base == current.get('base', {}).get('sha')
     criteria['mergeable'] = mergeability(current)
+    if not stable:
+        gaps = {}
     return {'repository': repository, 'pull_request': number, 'revision': sha, 'current': stable,
-            'base_revision': initial.get('base', {}).get('sha'),
+            'base_revision': base,
+            **({'gaps': gaps} if include_gaps else {}),
             'minimum_coverage': minimum, 'criteria': criteria,
             'ready': stable and all(item['state'] in {'passed', 'not_configured'} for item in criteria.values())}
 
@@ -376,12 +520,16 @@ def main():
     parser.add_argument('--discover-sonar-project', action='store_true')
     parser.add_argument('--coverage-scope', required=True, choices=['none', 'patch', 'project'])
     parser.add_argument('--minimum-coverage', type=float, default=100)
+    parser.add_argument('--include-gaps', action='store_true')
+    parser.add_argument('--require-gitguardian', action='store_true')
+    parser.add_argument('--wait-ci-seconds', type=int, default=0)
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', args.repository) or args.number <= 0 or not 0 <= args.minimum_coverage <= 100:
         parser.error('Invalid repository, PR number or coverage threshold')
     try:
         report = readiness(args.repository, args.number, args.sonar_project, args.coverage_scope, args.minimum_coverage,
-                           discover_sonar_project=args.discover_sonar_project)
+                           discover_sonar_project=args.discover_sonar_project, wait_ci_seconds=args.wait_ci_seconds,
+                           include_gaps=args.include_gaps, require_gitguardian=args.require_gitguardian)
     except OfflineRead as exc:
         print(json.dumps({'offline': exc.args[0]}))
         return 3

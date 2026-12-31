@@ -3,6 +3,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.testmondata*
 .mypy_cache/
 .ruff_cache/
 /popot_agents/worker/pi/node_modules/
@@ -25,3 +26,5 @@ htmlcov/
 .idea/
 .DS_Store
 .tool-results/
+
+/scripts/node_modules/

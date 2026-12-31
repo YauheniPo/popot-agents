@@ -345,3 +345,30 @@ def test_github_publication_uncertain_and_attempted(monkeypatch):
     module.create_or_find = lambda args, send: send('create_pull_request', args)
     assert pj.github_publication('create_pull_request', {}, call, set()) == 'created'
     assert journals == ['claim', 'confirm']
+
+
+def test_malformed_publication_state_blocks_without_exposing_response(monkeypatch):
+    _http(monkeypatch, status=200, payload={'state': ['private-value']})
+    with pytest.raises(pj.PublicationBlocked, match='Reconcile remote state') as error:
+        pj.journal({'action': 'push'})
+    assert 'private-value' not in str(error.value)
+
+
+def test_new_branch_diff_uses_clone_base_and_never_returns_a_truncated_patch(monkeypatch):
+    base = 'b' * 40
+    monkeypatch.setattr(pj, '_git', lambda *args: base)
+    command = Mock(return_value='exit_code=0\n+new line\n')
+    monkeypatch.setattr(pj.tools, '_run_command', command)
+    assert pj._push_patch('/tmp', '', SHA) == f'{base}..{SHA}\n+new line\n'
+    assert command.call_args.args[0][-3:] == [base, SHA, '--']
+    command.return_value = 'exit_code=0\n' + 'э' * (300 * 1024)
+    assert pj._push_patch('/tmp', base, SHA) is None
+    command.return_value = 'exit_code=1\nprivate diagnostic'
+    assert pj._push_patch('/tmp', base, SHA) is None
+
+
+def test_publication_journal_does_not_trust_a_non_success_response(monkeypatch):
+    conn = _http(monkeypatch, status=403, payload={'state': 'execute'})
+    with pytest.raises(pj.PublicationBlocked, match='rejected the operation'):
+        pj.journal({'action': 'push'})
+    conn.close.assert_called_once()

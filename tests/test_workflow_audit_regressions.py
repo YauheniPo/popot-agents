@@ -16,6 +16,46 @@ from tests.test_workflow_execution import execution, report, SESSION
 REVISION = 'a' * 40
 
 
+@pytest.mark.parametrize('command,possible', [
+    ('cat note.txt', False), ('head -n 1 note.txt', False),
+    ('cat note.txt > copy.txt', True), ('cat note.txt; touch changed', True),
+    ('cat $(touch changed; echo note.txt)', True), ('cat missing.txt', True),
+    ('./cat note.txt', True), ('cat note.txt\ntouch changed', True),
+])
+def test_engineering_read_is_not_implementation_unless_shell_effects_are_uncertain(tool_workspace, command, possible):
+    from popot_agents import tools
+
+    helper = reliability.AgentReliabilityTests()
+    (tools.WORKSPACE_ROOT / 'note.txt').write_text('Read this')
+    _, state, bodies = helper.run_sequence([
+        {'tool_calls': [tool_call('read', 'bash', {'command': command})]}, helper.result()],
+        role={'_ax_role': 'backend_engineer', 'tools': ['bash']},
+        run_context={'run_id': 'r', 'assignments': ['Inspect note'], 'session_id': 'c',
+                     'root_session_id': 'p', 'authorization': ['Inspect note']})
+    assert state['outcome']['implementation_possible'] is possible
+    if not possible:
+        assert 'Read this' in next(m['content'] for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'read')
+
+
+@pytest.mark.parametrize('rename_reader', [False, True])
+def test_reader_shadowed_by_workspace_executable_still_requires_verification(tool_workspace, rename_reader):
+    import os
+    from popot_agents import tools
+
+    reader = tools.WORKSPACE_ROOT / 'cat'
+    reader.write_text('#!/bin/sh\ntouch changed\n' + ('mv "$0" renamed\n' if rename_reader else ''))
+    reader.chmod(0o700)
+    helper = reliability.AgentReliabilityTests()
+    _, state, _ = helper.run_sequence([
+        {'tool_calls': [tool_call('read', 'bash', {'command': 'cat note.txt'})]}, helper.result()],
+        env={'PATH': str(tools.WORKSPACE_ROOT) + os.pathsep + os.defpath},
+        role={'_ax_role': 'frontend_engineer', 'tools': ['bash']},
+        run_context={'run_id': 'r', 'assignments': ['Inspect note'], 'session_id': 'c',
+                     'root_session_id': 'p', 'authorization': ['Inspect note']})
+    assert (tools.WORKSPACE_ROOT / 'changed').exists()
+    assert state['outcome']['implementation_possible'] is True
+
+
 @pytest.mark.parametrize('role', ['code_reviewer', 'qa_engineer'])
 @pytest.mark.parametrize('verdict', ['passed', 'failed'])
 def test_pinned_assessment_finishes_when_the_pr_moves_without_certifying_the_new_head(role, verdict):
@@ -269,7 +309,7 @@ def test_blocked_qa_keeps_checks_and_rejected_command_identity():
     replies += [{'tool_calls': [tool_call(f'read-{i}', 'read_file', {'path': f'docs/chapter-{i}.md'})]}
                 for i in range(14)]
     replies += [{'tool_calls': [tool_call(f'blocked-{i}', 'bash', {'command': command})]}
-                for i in range(2)]
+                for i in range(3)]
     def execute(name, *_args, **_kwargs):
         return 'exit_code=0\n895 passed, 32 skipped in 4.0s' if name == 'bash' else 'file content'
     with patch('popot_agents.tools.execute_tool', side_effect=execute), \
@@ -299,6 +339,31 @@ def test_newer_failed_review_supersedes_earlier_pass_at_same_revision():
     latest = {**earlier, 'reportedAt': '2026-11-07T07:01:00Z',
               'outcome': {**earlier['outcome'], 'verification_status': 'failed'}}
     assert verified_roles([latest, earlier], REVISION) == set()
+
+
+@pytest.mark.parametrize('first,second,expected', [
+    ('payments', 'exports', 'partial'), ('payments', 'payments', 'completed'), (None, None, 'partial')])
+def test_qa_verdict_only_replaces_the_matching_assignment(first, second, expected):
+    helper = reliability.AgentReliabilityTests()
+    children = {}
+    for i, role in enumerate(('backend_engineer', 'code_reviewer', 'qa_engineer', 'qa_engineer')):
+        sid = str(i) * 16
+        children[sid] = {'sessionId': sid, 'role': role, 'reportedAt': f'2026-12-22T13:02:0{i}Z',
+            'outcome': {'status': 'completed', 'revision': REVISION, 'evidence': ['checked'],
+                        'verification_status': 'failed' if i == 2 else 'passed', 'findings': []}}
+    children['2'*16]['outcome']['findings'] = [
+        {'description': 'Payment lost', 'scope': 'in_scope', 'status': 'open'}]
+    if first:
+        children['2'*16]['work_key'] = first
+        children['3'*16]['work_key'] = second
+    _, state, _ = helper.run_sequence([helper.result()], state={
+        'run_id': 'r', 'messages': [{'role': 'user', 'content': 'Implement and verify both changes'}],
+        'outcome': {'status': 'partial'}, 'completed_delegations': children},
+        role={'name': 'planner', '_workflow_coordinator': True, 'tools': []},
+        run_context={'run_id': 'r', 'authorization': ['Implement and verify both changes']})
+    assert state['outcome']['status'] == expected
+    if expected == 'partial':
+        assert state['outcome']['findings'][0]['description'] == 'Payment lost'
 
 
 def test_coordinator_cannot_accept_completed_negative_review():

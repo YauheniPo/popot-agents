@@ -348,3 +348,11 @@ def test_review_rejects_changed_scope_and_timestamp(tmp_path):
         store.scan('u', field, 'project', docs)
         assert store.apply_review('u', field, batch, [('a', 'b')]) == 0
         assert not store.archived('u', field)
+
+
+def test_oversized_document_is_not_archived_by_curation(tmp_path):
+    store = HealthStore(tmp_path / 'health.db')
+    big = capture('big', 'x' * 2600)
+    store.scan('user', 'ds', 'project', [big])
+    store.curate('user', 'ds', [big])
+    assert not store.archived('user', 'ds')

@@ -16,6 +16,7 @@
 !popot_agents/worker/**
 !config/
 !config/runtime.json
+!config/git_checks.json
 !memory/
 !memory/config.json
 !config/prompts/
@@ -23,6 +24,7 @@
 !evals/
 !evals/__init__.py
 !evals/runtime.py
+!evals/metrics.py
 !evals/trace_analysis.py
 !evals/rating_policy.py
 !evals/rating-policy.json

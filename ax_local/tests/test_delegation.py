@@ -8,13 +8,16 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from contextlib import redirect_stderr
 from email.message import Message
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from ax_local.api.delegation import A2AError, DelegationService, start_a2a_server
+import pytest
+
 from ax_local.api.ax_runner import AxAgentRunner, AxChat
+from ax_local.api.delegation import A2AError, DelegationService, start_a2a_server
 from ax_local.tests.test_worker_queue import wait_for
 from popot_agents.child_results import ChildResults
 from popot_agents.orchestrator.main import create_server
@@ -407,6 +410,45 @@ class DelegationTests(unittest.TestCase):
             self.assertEqual(resumed_task['status']['state'], 'TASK_STATE_COMPLETED')
             self.assertEqual(resumed_task['metadata']['outcome']['status'], 'completed')
 
+    def test_consultation_cannot_edit_publish_or_delegate(self):
+        from ax_local.worker.delegation import make_tools
+        self.sdk_server()
+        env = self.service.worker_environment(self.parent, self.roles['tech_lead'])
+        delegate = make_tools(env)['delegate_task']['call']
+        self.runner.callback = lambda chat, task: {'answer': 'Advice', 'outcome': {'status': 'completed'}}
+        self.roles['backend_engineer'].update(tools=['bash', 'write_file', 'read_file', 'calculate'],
+            allowed_roles=['qa_engineer'], permissions={'shell': True},
+            mcpServers={'github': {'tools': ['get_file_contents', 'create_pull_request']}})
+        metadata = {'run_id': 'run'}
+        with self.service.workflow(self.parent, time.monotonic() + 900, max_turns=4, metadata=metadata), \
+                self.service.turn(self.parent, 5):
+            task = json.loads(delegate({'role': 'backend_engineer', 'stage': 'consultation',
+                                        'task': 'Explain the deployment'}, timeout_seconds=3, call_id='one'))
+            sid = task['sessionId']
+            self.assertEqual(task['stage'], 'consultation')
+            parent = SimpleNamespace(restore=Mock(), get_checkpoint=lambda: {
+                'failed_delegations': [[['backend_engineer', 'Explain'], {'session_id': sid, 'pending': True}]]})
+            self.service.await_children(self.parent, parent, [], time.monotonic() + 3)
+            completed = parent.restore.call_args.kwargs['checkpoint']['completed_delegations']
+            self.assertEqual(completed[sid]['stage'], 'consultation')
+            self.assertIsNone(metadata['publication_owner'])
+            config = self.store.get(sid)['roleConfig']
+            self.assertEqual(config['tools'], ['read_file', 'calculate'])
+            self.assertFalse(config['permissions']['shell'])
+            self.assertTrue(config['_disable_delegation'])
+            self.assertEqual(config['mcpServers']['github']['tools'], ['get_file_contents'])
+            self.assertIn('bash', self.roles['backend_engineer']['tools'])
+            with self.assertRaisesRegex(A2AError, 'preserve the consultation'):
+                self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': {
+                    'messageId': 'two', 'role': 'ROLE_USER', 'taskId': sid, 'parts': [{'text': 'Publish'}]}})
+
+    def test_api_rejects_consultation_for_qa(self):
+        self.roles['tech_lead']['allowed_roles'].append('qa_engineer')
+        with self.service.turn(self.parent, 5), self.assertRaisesRegex(A2AError, 'implementation specialist'):
+            self.service.dispatch(self.token, 'qa_engineer', 'SendMessage', {'message': {
+                'messageId': 'one', 'role': 'ROLE_USER', 'parts': [{'text': 'Verify'}],
+                'metadata': {'stage': 'consultation'}}})
+
     def test_active_pr_assessment_reuses_worker_and_retry_after_completion(self):
         finish = threading.Event()
         self.runner.callback = lambda chat, task: finish.wait(3)
@@ -425,6 +467,17 @@ class DelegationTests(unittest.TestCase):
                 first = submit('one', 'Assess CI', 'a' * 40)
                 self.assertTrue(self.runner.entered.wait(1))
                 self.assertEqual(self.service.turn_context(first['id'])['stage'], 'pr_readiness')
+                # During recovery the root contract may be reloaded after the child.
+                metadata.pop('pr_requirements')
+                context = self.service.turn_context(first['id'])
+                self.assertEqual(context['pr_requirements'], requirements)
+                self.assertEqual(context['target_revision'], 'a' * 40)
+                metadata['authorization'] = ['Use another pull request']
+                self.assertIsNone(self.service.turn_context(first['id']).get('pr_requirements'))
+                metadata.pop('authorization')
+                metadata['pr_requirements'] = {**requirements, 'pullRequest': 75}
+                self.assertIsNone(self.service.turn_context(first['id']).get('pr_requirements'))
+                metadata['pr_requirements'] = requirements
                 self.assertEqual(submit('two', 'Inspect the PR head', 'a' * 40)['id'], first['id'])
                 self.assertNotEqual(submit('three', 'Inspect the updated PR', 'b' * 40)['id'], first['id'])
                 self.assertIsNone(metadata['publication_owner'])
@@ -483,7 +536,9 @@ class DelegationTests(unittest.TestCase):
             self.assertEqual(result['status']['state'], 'TASK_STATE_COMPLETED')
 
     def test_root_owns_verification_and_child_cannot_duplicate_it(self):
-        self.roles['backend_engineer']['allowed_roles'] = ['qa_engineer']
+        self.roles['frontend_engineer'] = {**self.roles['backend_engineer'], '_ax_role': 'frontend_engineer',
+                                           'allowed_roles': []}
+        self.roles['backend_engineer']['allowed_roles'] = ['qa_engineer', 'frontend_engineer']
         checked = []
         def attempt_duplicate(chat, task):
             environment = self.service.worker_environment(chat.session_id, chat.config)
@@ -491,6 +546,10 @@ class DelegationTests(unittest.TestCase):
             self.assertNotIn('qa_engineer', json.loads(environment.get('AX_DELEGATION_ROLES', '[]')))
             with self.assertRaisesRegex(A2AError, 'verification owner'):
                 self.send(token=token, role='qa_engineer', message_id='duplicate-check')
+            with self.assertRaisesRegex(A2AError, 'verification owner'):
+                self.service.dispatch(token, 'frontend_engineer', 'SendMessage', {'message': {
+                    'messageId': 'takeover', 'role': 'ROLE_USER', 'parts': [{'text': 'Integrate'}],
+                    'metadata': {'integration_owner': True}}})
             checked.append(chat.session_id)
             return {'answer': 'Implementation ready'}
         self.runner.callback = attempt_duplicate
@@ -945,6 +1004,44 @@ class DelegationTests(unittest.TestCase):
                 self.assertEqual(context['assignments'],[])
                 self.assertEqual(context['role'],'tech_lead')
 
+    def test_coordinator_can_choose_a_later_integration_owner_over_the_transport(self):
+        from ax_local.worker.delegation import make_tools
+        self.sdk_server()
+        env = self.service.worker_environment(self.parent, self.roles['tech_lead'])
+        delegate = make_tools(env)['delegate_task']['call']
+        self.runner.callback = lambda chat, task: {'answer': 'Done', 'outcome': {'status': 'completed'}}
+        metadata = {'run_id': 'run'}
+        with self.service.workflow(self.parent, time.monotonic() + 900, max_turns=4, metadata=metadata), \
+                self.service.turn(self.parent, 5):
+            initial = {'role': 'backend_engineer', 'task': 'Inspect dependencies'}
+            first = json.loads(delegate(initial, timeout_seconds=3, call_id='one'))
+            self.assertIsNone(metadata['publication_owner'])
+            selected = {**initial, 'task': 'Integrate edits', 'integration_owner': True}
+            second = json.loads(delegate(selected, timeout_seconds=3, call_id='two'))
+            self.assertNotEqual(first['sessionId'], second['sessionId'])
+            self.assertEqual(metadata['publication_owner'], second['sessionId'])
+            self.wait_task(first['sessionId'])
+            self.wait_task(second['sessionId'])
+
+    def test_api_rejects_an_invalid_or_conflicting_integration_owner(self):
+        self.roles['tech_lead']['allowed_roles'].append('qa_engineer')
+        with self.service.workflow(self.parent, time.monotonic() + 900, max_turns=4), self.service.turn(self.parent, 5):
+            def assign(key, role='backend_engineer', **extra):
+                return self.service.dispatch(self.token, role, 'SendMessage', {'message': {
+                    'messageId': key, 'role': 'ROLE_USER', 'parts': [{'text': 'Integrate'}],
+                    'metadata': {'integration_owner': True, **extra}}})['task']
+            with self.assertRaisesRegex(A2AError, 'integration_owner'):
+                assign('bad', integration_owner='yes')
+            with self.assertRaisesRegex(A2AError, 'integration_owner'):
+                assign('advice', stage='consultation')
+            with self.assertRaisesRegex(A2AError, 'integration_owner'):
+                assign('qa', role='qa_engineer')
+            owner = assign('one')
+            self.assertEqual(assign('one')['id'], owner['id'])
+            with self.assertRaisesRegex(A2AError, 'integration_owner'):
+                assign('two')
+            self.wait_task(owner['id'])
+
     def test_reviewer_handoff_assigns_backend_publication_owner(self):
         reviewer = 'f' * 16
         self.roles['code_reviewer'] = {'agent': 'test', 'instructions': 'review',
@@ -953,7 +1050,9 @@ class DelegationTests(unittest.TestCase):
         token = self.service.worker_environment(reviewer, self.roles['code_reviewer'])['AX_DELEGATION_TOKEN']
         with self.service.workflow(reviewer, time.monotonic() + 5, max_turns=4), self.service.turn(reviewer, 5):
             self.assertIsNone(self.service.turn_context(reviewer)['publication_owner'])
-            child = self.send(token=token, task='fix approved finding')
+            child = self.service.dispatch(token, 'backend_engineer', 'SendMessage', {'message': {
+                'messageId': 'one', 'role': 'ROLE_USER', 'parts': [{'text': 'fix approved finding'}],
+                'metadata': {'integration_owner': True}}})['task']
             self.assertEqual(self.service.turn_context(reviewer)['publication_owner'], child['id'])
             self.wait_task(child['id'], token=token)
 
@@ -1396,6 +1495,23 @@ class DelegationTests(unittest.TestCase):
                         self.assertTrue(parent.checkpoint['failed_delegations'])
                         self.assertNotIn(task['id'], parent.checkpoint['completed_delegations'])
 
+    def test_resumed_coordinator_sees_last_confirmed_push_separately_from_approval(self):
+        run, scope = 'a' * 32, 'b' * 32
+        self.store.save(self.parent, 'test', [], 'tech_lead', self.roles['tech_lead'])
+        op = {'action': 'push', 'repo': 'example/app', 'target': 'feature', 'state': 'confirmed'}
+        records = {
+            'latest': dict(op, sha='2' * 40, updated='2026-01-01T10:00:00Z', preview='private diff'),
+            'older': dict(op, sha='1' * 40, updated='2026-01-01T09:00:00Z'),
+            'pending': dict(op, sha='3' * 40, updated='2026-01-01T11:00:00Z', state='approved'),
+        }
+        self.store.run_details(self.parent, scope, lambda details: details.update(publications=records))
+        with self.service.workflow(self.parent, time.monotonic() + 5, max_turns=4,
+                                   metadata={'run_id': run, 'publication_scope': scope}):
+            context = self.service.turn_context(self.parent)
+            self.assertEqual(context['last_confirmed_push'],
+                             {'repo': 'example/app', 'target': 'feature', 'sha': '2' * 40})
+            self.assertEqual([item['sha'] for item in context['approved_publications']], ['3' * 40])
+
     def test_approved_repair_reconciles_only_a_verified_chain_of_pushes(self):
         sid, run, scope = 'a' * 16, 'b' * 32, 'c' * 32
         old, middle, head = ('d' * 40, 'e' * 40, 'f' * 40)
@@ -1416,7 +1532,7 @@ class DelegationTests(unittest.TestCase):
         first = '1' * 16
 
         def recover(*, role='backend_engineer', pin=None, last=None, check=None, later=(), newer=False,
-                    replaced=False, approval_revision=old, reason='publication_approval_required'):
+                    replaced=False, approval_revision=old, reason='publication_approval_required', follow_up=None):
             children = ChildResults()
             key = (role, 'repair')
             if replaced:
@@ -1429,6 +1545,11 @@ class DelegationTests(unittest.TestCase):
                 'sessionId': sid, 'role': role, 'answer': 'waiting', 'resumable': True,
                 'outcome': {'status': 'blocked', 'reason': reason, 'revision': approval_revision}}})
             children.record_response(key, pending, session_id=sid, revision=old)
+            if follow_up:
+                children.deliver_reports({sid: {
+                    'sessionId': sid, 'role': role, 'answer': 'waiting for the next push', 'resumable': True,
+                    'outcome': {'status': 'blocked', 'reason': 'agent_reported', 'revision': follow_up}}})
+                children.record_response(key, pending, session_id=sid, revision=middle)
             parent = Mock(runner=None)
             parent.get_checkpoint.return_value = children.snapshot()
             records = {'first': dict(operation, base=old, sha=middle, updated='2026-01-01T09:00:00Z'),
@@ -1436,6 +1557,8 @@ class DelegationTests(unittest.TestCase):
                                   'updated': '2026-01-01T10:00:00Z', **(last or {})}}
             if newer:
                 records['third'] = dict(operation, base=head, sha='0' * 40, updated='2026-01-01T11:00:00Z')
+            if follow_up:
+                records['first']['claimedRun'] = scope
             self.store.run_details(self.parent, scope, lambda details: details.update(publications=records))
             config = {'_ax_delegation': {'parent_session_id': self.parent, 'state': 'TASK_STATE_COMPLETED',
                       'run_id': run, 'revision': pin, 'answer': 'verified', 'outcome': {
@@ -1457,9 +1580,17 @@ class DelegationTests(unittest.TestCase):
                         self.assertEqual(resolution['session_id'], first if replaced else sid)
                         self.assertEqual(resolution['resolved_by'], sid)
                         self.assertIn(sid, accepted['completed_delegations'])
+            accepted = recover(follow_up=head)
+            self.assertFalse(accepted['failed_delegations'])
+            self.assertEqual(accepted['resolved_delegations'][0]['revision'], head)
             stale = dict(base, kind='revision', revisionSource='pr_head', status='observed',
                          revision=middle, observedAt='2026-01-01T10:00:03Z')
             for case in ({'pin': old}, {'role': 'qa_engineer'}, {'later': [stale]}, {'newer': True},
+                         {'follow_up': head, 'pin': middle}, {'follow_up': middle},
+                         {'follow_up': head, 'reason': 'workflow_turn_limit'},
+                         {'follow_up': head, 'last': {'actor': self.parent}},
+                         {'follow_up': head, 'last': {'state': 'unknown'}},
+                         {'follow_up': head, 'check': {'status': 'failed'}},
                          {'replaced': True, 'approval_revision': '0' * 40},
                          {'replaced': True, 'reason': 'workflow_turn_limit'},
                          {'replaced': True, 'pin': old, 'approval_revision': middle},
@@ -2335,6 +2466,62 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(results[0]["answer"], "child result: nested SDK")
         self.assertEqual(len(self.runner.chats), 2)
         self.assertTrue(all(chat.closed for chat in self.runner.chats))
+
+
+def test_delegation_await_children_credits_network_wait_and_progress_phases():
+    from ax_local.api import delegation
+    from ax_local.api.delegation import DelegationService
+
+    def make_service(run):
+        service = DelegationService.__new__(DelegationService)
+        service.lock = threading.Lock()
+        service.jobs = {}
+        service.grants = {'parent': SimpleNamespace(run=run)}
+        service.store = SimpleNamespace(get=lambda sid: {
+            'roleConfig': {'_ax_delegation': {'parent_session_id': 'parent'}}})
+        service.closed = False
+        service.graph = SimpleNamespace(wait=Mock())
+        return service
+
+    run = SimpleNamespace(metadata={'run_id': 'run', 'networkWaitSeconds': 0},
+                          network_waiters={'parent'}, deadline=0,
+                          canceled=threading.Event(), root_id='parent')
+    service = make_service(run)
+    worker = SimpleNamespace(get_checkpoint=Mock(return_value={
+        'failed_delegations': [('k', {'pending': True, 'session_id': 'child'})]}))
+    with patch.object(delegation, 'emit_progress'), \
+         patch.object(delegation.network_wait, '_credit') as credit:
+        deadline = time.monotonic() + 10
+        with pytest.raises(TimeoutError):
+            service.await_children('parent', worker, [], deadline)
+    credit.assert_called_once()
+
+    run.network_waiters = set()
+    run.metadata = {'run_id': 'run', 'networkWaitSeconds': 5}
+    service = make_service(run)
+    with patch.object(delegation, 'emit_progress'), \
+         patch.object(delegation.network_wait, '_credit') as credit:
+        deadline = time.monotonic() + 10
+        with pytest.raises(TimeoutError):
+            service.await_children('parent', worker, [], deadline)
+    credit.assert_not_called()
+
+    job = SimpleNamespace(
+        config={'_ax_role': 'backend_engineer',
+                '_ax_delegation': {'root_session_id': 'root', 'parent_session_id': 'parent'}},
+        session_id='sess', progress_model='m', canceled=threading.Event(),
+        run=SimpleNamespace(canceled=threading.Event()), lock=threading.Lock(),
+        activity=deque(), activity_seq=0, waiting_for=None)
+    progress_service = DelegationService.__new__(DelegationService)
+    with patch.object(delegation, 'scoped_progress', side_effect=lambda role, message, **kwargs: message):
+        for event, waiting in [('waiting_for_network', 'network'),
+                               ('network_restored', None),
+                               ('network_wait_expired', None)]:
+            progress_service._record_progress(job, json.dumps({
+                'event': event, 'agent_role': 'backend_engineer',
+                'agent_session_id': 'sess', 'root_session_id': 'root',
+                'parent_session_id': 'parent', 'model': 'm'}))
+            assert job.waiting_for == waiting
 
 
 if __name__ == "__main__":

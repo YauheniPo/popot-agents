@@ -5,18 +5,26 @@ requires-python = ">=3.10"
 [dependency-groups]
 build = ["pip==26.3.1"]
 mcp = ["mcp==2.3.0"]
+selective = ["pytest-testmon==2.4.2"]
 browser = ["playwright==1.66.1"]
 harness2 = [
     "harness2 @ git+https://github.com/google-research/harness2@1cfe254e8d25b15f37048c3730134686abe60335",
 ]
 worker = [
+    "typing-extensions==4.16.0",
+    "pydantic==2.13.5",
     {include-group = "mcp"},
     "mcp-server-fetch==2026.11.11",
     "mcp-server-git==2026.12.18",
 ]
 orchestrator = ["psycopg[binary]==3.3.11"]
 ax = ["a2a-sdk[http-server]==1.4.1", "uvicorn==0.54.0"]
+dev = [{include-group = "ci"}, "shellcheck-py==0.11.0.1"]
 ci = [
+    "ruff==0.14.6",
+    "mypy==1.19.1",
+    "jsonschema==4.26.0",
+    "types-jsonschema==4.26.0.20261220",
     {include-group = "harness2"},
     {include-group = "build"},
     {include-group = "worker"},
@@ -24,6 +32,26 @@ ci = [
     {include-group = "ax"},
     "pytest==9.2.0",
     "coverage==7.16.2",
+]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+follow_imports = "silent"
+files = [
+    "ax_local/preflight.py",
+    "popot_agents/runtime_config.py",
+    "popot_agents/worker/contracts.py",
+    "popot_agents/worker/verification.py",
+    "popot_agents/worker/git_checks.py",
+    "popot_agents/worker/turn_result.py",
+    "popot_agents/worker/final_result.py",
+    "popot_agents/worker/checks.py",
+    "popot_agents/worker/publication_journal.py",
+    "popot_agents/worker/cognee_memory.py",
 ]
 
 [tool.pytest.ini_options]
@@ -58,7 +86,7 @@ AX_SERVER_IMAGE = "ghcr.io/google/ax/ax-server@sha256:9f40596dac13bcaea1266d4680
 AX_RUNNER_VOLUME_IMAGE = "ghcr.io/google/ax/ax-runner-volume@sha256:b9c3410f6a99bbf436b49af0912c84b00671c91f97a31d7356efc635343ed3ff"
 KUBECTL_VERSION = "v1.37.2"
 OMNIROUTE_VERSION = "3.8.51"
-HOLMES_VERSION = "0.43.0"
+HOLMES_VERSION = "0.50.0"
 GRAFANA_VERSION = "12.4.11"
 KUBE_STATE_METRICS_VERSION = "v2.19.1"
 COGNEE_VERSION = "1.6.17"

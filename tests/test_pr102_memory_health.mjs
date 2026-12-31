@@ -231,13 +231,11 @@ test('MemoryHealth limits approval to the seven-day window and sends the display
 });
 
 test('MemoryHealth checks timer reads and counts approvals with absent deadlines', async () => {
-  const hidden = [];
   let intervalCallback;
-  if (typeof globalThis.document === 'undefined') globalThis.document = { visibilityState: 'visible' };
-  const originalVisibility = document.visibilityState;
+  const originalDocument = globalThis.document;
   const originalSetInterval = globalThis.setInterval;
   const originalClearInterval = globalThis.clearInterval;
-  document.visibilityState = 'hidden';
+  globalThis.document = { visibilityState: 'hidden' };
   globalThis.setInterval = (fn) => { intervalCallback = fn; return 99; };
   globalThis.clearInterval = () => {};
   try {
@@ -252,7 +250,7 @@ test('MemoryHealth checks timer reads and counts approvals with absent deadlines
     await flush();
     intervalCallback();
     assert.equal(reads, 1);
-    document.visibilityState = 'visible';
+    globalThis.document.visibilityState = 'visible';
     intervalCallback();
     await flush();
     assert.equal(reads, 2);
@@ -260,7 +258,8 @@ test('MemoryHealth checks timer reads and counts approvals with absent deadlines
     assert.match(text(view.tree), /0 awaiting your decision/);
     view.cleanup();
   } finally {
-    document.visibilityState = originalVisibility;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
     globalThis.setInterval = originalSetInterval;
     globalThis.clearInterval = originalClearInterval;
   }

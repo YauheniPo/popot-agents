@@ -1,16 +1,18 @@
 """Acceptance depends on fresh independent observations of the same PR head."""
 import base64
 import json
+import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from popot_agents import pr_readiness as pr
 from popot_agents.work_evidence import evidence_event, observe_tool_result
-from popot_agents.worker.verification import readiness_observation
 from popot_agents.worker.task_contract import interpret
+from popot_agents.worker.verification import readiness_observation
 
 
 SHA = 'a' * 40
@@ -30,7 +32,14 @@ def remote(monkeypatch):
         if endpoint.endswith('/pulls/74'):
             reads.append(endpoint)
             return states['pr'] if len(reads) % 2 else states['next']
+        if '/rules/branches/' in endpoint:
+            assert '/rules/branches/release%2Fstable?' in endpoint
+            if states.get('rules_unavailable'):
+                raise OSError('rules unavailable')
+            return states.get('rules', [])
         if 'check-runs' in endpoint:
+            if 'b' * 40 in endpoint and 'base_runs' in states:
+                return {'check_runs': states['base_runs']}
             return {'check_runs': states['runs']}
         if 'status?' in endpoint:
             return states['combined']
@@ -66,6 +75,137 @@ def remote(monkeypatch):
 
 def check(scope='patch'):
     return pr.readiness('team/repo', 74, 'team_repo', scope, 100)
+
+
+@pytest.mark.parametrize('change', ['stable', 'rescan', 'stale_codecov', 'moved', 'unavailable', 'incomplete', 'invalid'])
+def test_combined_patch_gaps_are_scoped_and_never_substitute_for_criteria(remote, monkeypatch, change):
+    from urllib.parse import parse_qs, urlsplit
+    remote['runs'].append({'app': {'slug': 'codecov'}, 'head_sha': SHA, 'name': 'patch', 'conclusion': 'success'})
+    remote['measures'].update(new_uncovered_conditions=1, new_uncovered_lines=1, new_coverage=83.3)
+    if change == 'moved':
+        remote['next'] = {**remote['pr'], 'head': {'sha': 'b' * 40}}
+    original = pr.api
+    reads = []
+
+    def api(host, path):
+        if '/compare/' in path:
+            reads.append(path)
+            return {'head_commit': 'b' * 40 if change == 'stale_codecov' else SHA,
+                    'totals': {'patch': {'hits': 1, 'lines': 3, 'misses': 1, 'partials': 1}},
+                    'files': [{'name': {'head': 'app.py'}, 'lines': [
+                        {'added': added, 'number': {'head': line}, 'value': 'private code',
+                         'coverage': {'head': status}} for added, line, status in (
+                            (False, 1, 1), (True, 0 if change == 'invalid' else 4, 1), (True, 5, 2), (True, 6, 0), (True, 7, None))]}]}
+        if '/project_pull_requests/' in path and change == 'rescan' and 'lines' in reads:
+            return {'pullRequests': [{'key': '74', 'commit': {'sha': SHA}, 'analysisDate': 'later'}]}
+        if '/component_tree?' in path:
+            if change == 'unavailable':
+                raise RuntimeError('private error')
+            if change == 'invalid':
+                return {'baseComponent': {'key': 'other', 'pullRequest': '74'}}
+            query = parse_qs(urlsplit(path).query)
+            assert query['pullRequest'] == ['74']
+            assert query['qualifiers'] == ['FIL']
+            page = int(query['p'][0])
+            return {'paging': {'total': 2, 'pageSize': 1, 'pageIndex': page},
+                    'baseComponent': {'key': 'team_repo', 'pullRequest': '74'},
+                    'components': [{'key': 'key:1', 'path': 'app.py', 'measures': [
+                        {'metric': 'new_uncovered_lines', 'periods': [{'value': str(page - 1)}]}]}]}
+        if '/sources/lines?' in path:
+            assert 'pullRequest=74' in path
+            assert 'key=key%3A1' in path
+            reads.append('lines')
+            return {'sources': [{'line': 1, 'lineHits': 0, 'isNew': False},
+                                {'line': 4, 'lineHits': 0, 'isNew': True, 'code': 'private code'},
+                                {'line': 5, 'conditions': 2, 'coveredConditions': 1,
+                                 'isNew': change != 'incomplete'}]}
+        return original(host, path)
+
+    monkeypatch.setattr(pr, 'api', api)
+    report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
+    assert not report['ready']
+    assert 'private' not in json.dumps(report)
+    assert len([r for r in reads if '/compare/' in r]) == 1
+    gaps = report['gaps']
+    if change == 'moved':
+        assert not gaps
+        return
+    if change in ('stale_codecov', 'invalid'):
+        assert gaps['codecov_patch'] == {'state': 'unknown'}
+        assert report['criteria']['coverage_patch']['state'] == ('unknown' if change == 'stale_codecov' else 'failed')
+    else:
+        assert gaps['codecov_patch'] == {'state': 'complete', 'files': [
+            {'path': 'app.py', 'missing_lines': [4], 'partial_lines': [5]}]}
+    if change in ('rescan', 'unavailable', 'invalid'):
+        assert gaps['sonar_new_code'] == {'state': 'unknown'}
+    else:
+        sonar = gaps['sonar_new_code']
+        assert sonar['state'] == ('partial' if change == 'incomplete' else 'complete')
+        assert sonar['files'] == [{'path': 'app.py', 'missing_lines': [4],
+                                  'uncovered_conditions': {} if change == 'incomplete' else {'5': 1}}]
+    if change == 'unavailable':
+        assert report['criteria']['sonar_new_coverage']['state'] == 'failed'
+
+
+def test_sonar_and_codecov_fetch_gaps_concurrently_and_cap_large_reports(remote, monkeypatch):
+    from popot_agents import coverage_gaps
+    remote['runs'].append({'app': {'slug': 'codecov'}, 'head_sha': SHA, 'name': 'patch', 'conclusion': 'success'})
+    remote['measures'].update(new_uncovered_conditions=1, new_uncovered_lines=2, new_coverage=75)
+    original = pr.api
+    barrier = threading.Barrier(2, timeout=1)
+    monkeypatch.setattr(coverage_gaps, 'MAX_FILES', 2)
+    monkeypatch.setattr(coverage_gaps, 'MAX_LOCATIONS', 2)
+
+    def api(host, path):
+        if '/compare/' in path:
+            barrier.wait()
+            return {'head_commit': SHA, 'totals': {'patch': {'hits': 0, 'lines': 3, 'misses': 3, 'partials': 0}},
+                    'files': [{'name': {'head': 'app.py'}, 'lines': [
+                        {'added': True, 'number': {'head': n}, 'coverage': {'head': 1}} for n in range(1, 4)]}]}
+        if 'component_tree?' in path:
+            barrier.wait()
+            return {'baseComponent': {'key': 'team_repo', 'pullRequest': '74'},
+                    'components': [{'key': name, 'path': name, 'measures': [{'periods': [{'value': '1'}]}]}
+                                   for name in ('app.py', 'lib.py', 'more.py')]}
+        if 'sources/lines?' in path:
+            assert 'more.py' not in path
+            return {'sources': [{'line': n, 'lineHits': 0, 'isNew': True} for n in range(1, 4)]}
+        return original(host, path)
+
+    monkeypatch.setattr(pr, 'api', api)
+    report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
+    for name in ('sonar_new_code', 'codecov_patch'):
+        gaps = report['gaps'][name]
+        assert gaps['state'] == 'partial'
+        assert len(gaps['files']) == 1
+        assert gaps['files'][0]['missing_lines'] == [1, 2]
+
+
+def test_clean_patch_and_truncated_sonar_tree_are_distinguishable(remote, monkeypatch):
+    original = pr.api
+    pages = []
+
+    def api(host, path):
+        if '/compare/' in path:
+            return {'head_commit': SHA, 'totals': {'patch': {'hits': 1, 'lines': 1, 'misses': 0, 'partials': 0}},
+                    'files': [{'name': {'head': 'app.py'}, 'lines': [
+                        {'added': True, 'number': {'head': 4}, 'coverage': {'head': 0}}]}]}
+        if '/component_tree?' in path:
+            pages.append(path)
+            return {'baseComponent': {'key': 'team_repo', 'pullRequest': '74'}, 'components': [],
+                    'paging': {'total': 5001, 'pageSize': 500}}
+        return original(host, path)
+
+    monkeypatch.setattr(pr, 'api', api)
+    report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
+    assert report['ready']
+    assert not pages
+    assert report['gaps']['sonar_new_code'] == report['gaps']['codecov_patch'] == {'state': 'complete', 'files': []}
+    remote['measures'].update(new_uncovered_lines=1, new_coverage=91.7)
+    report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, include_gaps=True)
+    assert len(pages) == 10
+    assert not report['ready']
+    assert report['gaps']['sonar_new_code'] == {'state': 'partial', 'files': []}
 
 
 def test_sonar_project_key_discovery_requires_one_base64_file(monkeypatch):
@@ -266,6 +406,38 @@ def test_security_requires_all_linked_incidents(monkeypatch, number, response):
         assert pr.security_result([run]) is not True
 
 
+def test_ci_watch_enforces_permissions_arguments_and_deadline(monkeypatch):
+    from popot_agents import tools
+
+    args = {'repository': 'team/repo', 'number': 74, 'sonar_project': 'team_repo',
+            'coverage_scope': 'patch', 'minimum_coverage': 100, 'background': True}
+    allowed = ['pr_readiness']
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test'})
+    with pytest.raises(tools.ToolInputError, match='not allowed'):
+        tools.ReadinessWatch('watch', args, [], 90, False)
+    for invalid in ({'background': True}, dict(args, background=1), dict(args, include_gaps='yes')):
+        with pytest.raises(tools.ToolInputError):
+            tools.ReadinessWatch('watch', invalid, allowed, 90, False)
+    with patch.object(tools.subprocess, 'run', side_effect=OSError('private')):
+        with pytest.raises(tools.ToolExecutionError, match='unavailable: OSError'):
+            tools.execute_tool('pr_readiness', dict(args, background=False), allowed, timeout_seconds=90)
+    with patch.object(tools.subprocess, 'Popen', side_effect=OSError('private')):
+        with pytest.raises(tools.ToolExecutionError, match='cannot start|Cannot start') as error:
+            tools.ReadinessWatch('watch', args, allowed, 90, False)
+        assert 'private' not in str(error.value)
+    with patch.object(tools.subprocess, 'Popen') as launch:
+        process = launch.return_value
+        process.poll.return_value = None
+        process.wait.side_effect = [tools.subprocess.TimeoutExpired('watch', 2), 1]
+        watch = tools.ReadinessWatch('watch', args, allowed, 90, True)
+        with pytest.raises(tools.ToolExecutionError, match='timed out'):
+            watch.collect(2)
+        watch.close()
+        process.kill.assert_called_once()
+        assert process.wait.call_count == 2
+        assert watch.output.closed
+
+
 def test_native_tool_uses_role_context_and_bounded_timeout(monkeypatch):
     from types import SimpleNamespace
     from popot_agents import tools
@@ -452,6 +624,108 @@ def test_old_or_malformed_observations_cannot_unlock_readiness():
         '_ax_delegation':{'run_id':'run'}, '_work_evidence':[event['receipt']]}}) == []
 
 
+@pytest.mark.parametrize('case', ['unconfigured', 'required', 'unknown', 'incomplete', 'base', 'legacy', 'untrusted', 'requested'])
+def test_sonar_does_not_determine_secret_scan_applicability(remote, case):
+    remote['pr']['base'] = {'ref': 'release/stable', 'sha': 'b' * 40}
+    remote['runs'] = [remote['runs'][1]]
+    remote['base_runs'] = []
+    if case == 'unconfigured':
+        remote['rules'] = [{'type': 'required_status_checks', 'parameters': {'required_status_checks': [
+            {'context': 'Run unit tests'}]}}]
+    if case == 'required':
+        remote['rules'] = [{'type': 'required_status_checks', 'parameters': {'required_status_checks': [
+            {'context': 'GitGuardian Security Checks'}]}}]
+    if case == 'unknown':
+        remote['rules_unavailable'] = True
+    if case == 'incomplete':
+        remote['rules'] = [{'type': 'required_status_checks'}]
+    if case == 'base':
+        remote['base_runs'] = [dict(GG, head_sha='b' * 40, conclusion='success')]
+    if case == 'legacy':
+        remote['combined'] = {'total_count': 1, 'state': 'success', 'statuses': [{'context': 'GitGuardian'}]}
+    if case == 'untrusted':
+        remote['runs'].append(dict(GG, app={'slug': 'other'}, conclusion='success'))
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch', 'sonar_project': 'team_repo'}
+    if case == 'requested':
+        args['require_gitguardian'] = True
+    result = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100,
+                          **({'require_gitguardian': True} if case == 'requested' else {}))
+    optional = case == 'unconfigured'
+    assert result['criteria']['gitguardian']['state'] == ('not_configured' if optional else 'unknown')
+    assert result['ready'] is optional
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'read')
+    saved = evidence_event(json.dumps({'event': 'work_evidence', 'receipt': receipt}))
+    assert saved['status'] == ('passed' if optional else 'failed')
+    target = {'repository': 'team/repo', 'pullRequest': 74, 'require_gitguardian': True}
+    if optional:
+        assert 'gitguardian=not_configured' in saved['summary']
+        assert readiness_observation([saved], target, SHA, ('patch', 100), issues=True) is None
+        assert observe_tool_result('pr_readiness', {**args, 'require_gitguardian': True},
+                                   json.dumps(result), 'required')['status'] == 'failed'
+
+
+def test_disappearing_secret_scan_does_not_count_as_unconfigured(remote):
+    remote['pr']['base'] = {'ref': 'release/stable', 'sha': 'b' * 40}
+    remote['base_runs'] = []
+    remote['runs'][0]['conclusion'] = None
+    with patch.object(pr.time, 'sleep', side_effect=lambda _: remote.update(runs=remote['runs'][1:])):
+        report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, wait_ci_seconds=60)
+    assert report['criteria']['gitguardian']['state'] == 'unknown'
+    assert not report['ready']
+
+
+def test_required_scanner_is_enforced_for_a_local_tool_call(remote, monkeypatch):
+    from popot_agents import tools
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    remote['runs'] = [remote['runs'][1]]
+    ctx = {'run_id': 'example', 'pr_requirements': {'repository': 'team/repo', 'pullRequest': 74,
+           'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False, 'repair': True, 'require_gitguardian': True}}
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'none', 'minimum_coverage': 0,
+            'sonar_project': '', 'require_gitguardian': False}
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test'})
+    original = tools.subprocess.run
+
+    def execute(command, **options):
+        if 'popot_agents.pr_readiness' not in command:
+            return original(command, **options)
+        assert '--require-gitguardian' in command
+        report = pr.readiness('team/repo', 74, '', 'none', 0, require_gitguardian=True)
+        return SimpleNamespace(returncode=1, stdout=json.dumps(report))
+
+    with patch.object(tools.subprocess, 'run', side_effect=execute):
+        _, state, _ = helper.run_sequence([call('pr_readiness', args), helper.result('partial', remaining=['Inspect scan'])],
+                                          role={'tools': ['pr_readiness']}, run_context=ctx)
+    assert state['tool_evidence'][-1]['status'] == 'failed'
+    assert state['tool_evidence'][-1]['gitGuardianState'] == 'unknown'
+
+
+def test_explicit_secret_scan_requirement_survives_the_contract_and_delegation(remote):
+    from ax_local.api.delegation import _revision_observations
+    from popot_agents.worker.task_contract import ContractError
+    criteria = {'mode': 'repair', 'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False,
+                'require_gitguardian': True}
+    def contract():
+        return interpret(['https://github.com/team/repo/pull/74 Check the requested scanner'],
+                         lambda _: json.dumps({'pr': criteria, 'artifacts': []}))['pr_requirements']
+    target = contract()
+    assert target['require_gitguardian'] is True
+    criteria['require_gitguardian'] = 'true'
+    with pytest.raises(ContractError):
+        contract()
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'none', 'require_gitguardian': True}
+    result = pr.readiness('team/repo', 74, '', 'none', 0, require_gitguardian=True)
+    receipt = observe_tool_result('pr_readiness', args, json.dumps(result), 'read')
+    saved = evidence_event(json.dumps({'event': 'work_evidence', 'receipt': receipt}))
+    observations = _revision_observations({'sessionId': 'child', 'roleConfig': {
+        '_ax_delegation': {'run_id': 'example'}, '_work_evidence': [{**saved, 'runId': 'example'}]}})
+    assert readiness_observation(observations, target, SHA, None)['status'] == 'passed'
+    remote['runs'] = [remote['runs'][1]]
+    assert not pr.readiness('team/repo', 74, '', 'none', 0, require_gitguardian=True)['ready']
+
+
 def test_receipt_requires_all_requested_security_criteria(remote):
     result = check()
     args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch', 'sonar_project': 'project'}
@@ -495,16 +769,19 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     helper = AgentReliabilityTests()
     remote['pr']['base'] = {'sha': 'b' * 40}
     requirements = {'mode':'repair', 'coverage_scope':'patch', 'minimum_coverage':100,
-                    'issues':True, 'readiness_only':True}
+                    'issues':True, 'readiness_only':True, 'assessment_role':'qa_engineer'}
     context = {'authorization':[INCIDENT], 'run_id':'run', 'root_session_id':'root', 'session_id':'root',
-               'can_delegate':True, **interpret([INCIDENT], lambda _:json.dumps({'pr':requirements,'artifacts':[]}))}
+               'can_delegate':True, **interpret([INCIDENT], lambda _:json.dumps({'pr':requirements,'artifacts':[]}),
+                                                   assessment_roles=('code_reviewer', 'qa_engineer'))}
     role = {'_ax_role':'planner', 'tools':['calculate']}
     delegate = Mock(return_value=pending())
-    _, checkpoint, bodies = helper.run_sequence([], role=role, run_context=context, delegate=delegate)
+    _, checkpoint, bodies = helper.run_sequence([], role=role, run_context=context, delegate=delegate,
+        delegation_roles=('code_reviewer', 'qa_engineer'))
     assert not bodies
     assert checkpoint['outcome']['reason'] == 'child_pending'
     assert delegate.call_count == 1
     assert delegate.call_args.args[0]['_pr_assessment']
+    assert delegate.call_args.args[0]['role'] == 'qa_engineer'
     receipt = observe_tool_result('pr_readiness', {'repository':'team/repo','number':74,'coverage_scope':'patch','minimum_coverage':100},
                                   json.dumps(check()), 'original')
     sid = 'a' * 16
@@ -519,6 +796,13 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     assert state['outcome']['revision'] == SHA
     assert state['outcome']['verification_status'] == 'passed'
     assert 'sonar_open_issues=0' in state['outcome']['evidence'][0]
+    # A missing or unavailable choice returns control to the planner, with no silent substitution.
+    for role_choice in (None, 'code_reviewer'):
+        context['pr_requirements']['assessment_role'] = role_choice
+        _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Choose next step'])],
+            role=role, run_context=context, delegate=delegate)
+        assert bodies
+        assert delegate.call_count == 1
     context['pr_requirements']['readiness_only'] = False
     _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Independent review'])],
         role=role, run_context=context, delegate=delegate)
@@ -554,6 +838,7 @@ def test_closed_pr_stops_repair_after_delegated_assessment(remote, merged, chang
     state = {'messages': [{'role': 'user', 'content': INCIDENT}], 'run_id': 'run',
              'completed_delegations': {'review': child}, 'outcome': {'status': 'partial'}}
     context = {'authorization': [INCIDENT], 'run_id': 'run', **criteria([INCIDENT], 'repair', 'patch')}
+    context['pr_requirements']['readiness_only'] = True
     helper = AgentReliabilityTests()
     answer, result, requests = helper.run_sequence([helper.result()], state=state, run_context=context,
                                                     role={'_ax_role': 'planner', 'tools': ['calculate']})
@@ -660,15 +945,15 @@ def test_parallel_pr_repairs_wait_for_the_same_implementer(second_role, number, 
         json.dumps({'sessionId': session, 'role': role, 'pending': True, 'state': 'TASK_STATE_WORKING'})
         for session, role in [(sid, 'backend_engineer'), ('b' * 16, second_role)]])
 
-    def repair(call, role, task):
+    def repair(call, role, task, key):
         return {'tool_calls': [{'id': call, 'function': {'name': 'delegate_task',
-            'arguments': json.dumps({'role': role, 'stage': 'subtask', 'scope': 'subtask', 'task': task})}}]}
+            'arguments': json.dumps({'role': role, 'stage': 'subtask', 'scope': 'subtask', 'task': task, 'work_key': key})}}]}
 
     wait = {'tool_calls': [{'id': 'wait', 'function': {'name': 'await_tasks',
         'arguments': json.dumps({'session_ids': [sid]})}}]}
     _, state, bodies = AgentReliabilityTests().run_sequence([
-        repair('first', 'backend_engineer', 'Fix CI and coverage https://github.com/team/repo/pull/74'),
-        repair('second', second_role, f'https://github.com/Team/Repo/pull/{number} исправь проверки CI'),
+        repair('first', 'backend_engineer', 'Fix CI and coverage https://github.com/team/repo/pull/74', 'ci-74'),
+        repair('second', second_role, f'https://github.com/Team/Repo/pull/{number} исправь проверки CI', f'ci-{number}'),
         wait], delegate=delegate, delegation_roles=('backend_engineer', 'frontend_engineer'),
         run_context={'run_id': 'run', **INCIDENT_CONTEXT})
     assert delegate.call_count == expected_calls
@@ -721,7 +1006,8 @@ def test_delegation_reuses_only_current_scoped_success_across_roles(remote, chan
         assert result['observedAt'] == receipt['observedAt']
 
 
-def test_rephrased_assessment_uses_pending_session_after_checkpoint():
+@pytest.mark.parametrize('required', [False, True])
+def test_rephrased_assessment_uses_pending_session_after_checkpoint(required):
     from unittest.mock import Mock
     from tests.test_agent_reliability import AgentReliabilityTests
     helper = AgentReliabilityTests()
@@ -734,6 +1020,8 @@ def test_rephrased_assessment_uses_pending_session_after_checkpoint():
     wait = {'tool_calls': [{'id': 'wait', 'function': {'name': 'await_tasks',
         'arguments': json.dumps({'session_ids': [sid]})}}]}
     ctx = {'run_id': 'run', **INCIDENT_CONTEXT}
+    if required:
+        ctx['pr_requirements'] = {**ctx['pr_requirements'], 'require_gitguardian': True}
     _, state, _ = helper.run_sequence([assess('Check coverage and CI'), wait], delegate=delegate, run_context=ctx)
     _, state, bodies = helper.run_sequence([assess('Read the PR head and verify all checks'), wait],
                                             delegate=delegate, state=state, run_context=ctx)
@@ -766,7 +1054,8 @@ def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, m
     from tests.test_agent_reliability import AgentReliabilityTests
     helper = AgentReliabilityTests()
     ctx = {'run_id': 'run', **INCIDENT_CONTEXT, 'session_id': 'child',
-           'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': SHA}
+           'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': SHA,
+           'assignments': ['Check this head without reinterpreting the task']}
     measurement = {'percent': measured} if measured is not None else None
     with patch.object(pr, 'coverage', return_value=measurement):
         report = check('project')
@@ -900,6 +1189,17 @@ def test_codecov_recovers_only_a_short_explicit_throttle(status, delay, calls):
         assert result is None
 
 
+@pytest.mark.parametrize('scope', ['patch', 'project'])
+def test_pending_codecov_totals_do_not_hide_the_ci_status(remote, monkeypatch, scope):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    response = {'head_commit': SHA, 'commitid': SHA, 'totals': {'patch': None} if scope == 'patch' else None}
+    monkeypatch.setattr(pr, 'api', lambda host, path: response)
+    report = pr.readiness('team/repo', 74, '', scope, 100, include_gaps=True)
+    assert 'CI start delayed' in report['criteria']['ci']['value']
+    assert report['criteria']['coverage_' + scope]['state'] == 'unknown'
+    assert not report['ready']
+
+
 def test_full_assessment_does_not_replace_missing_codecov_with_sonar(remote, monkeypatch):
     remote['runs'].append({'app': {'slug': 'codecov'}, 'head_sha': SHA, 'conclusion': 'success'})
     read = pr.api
@@ -1018,3 +1318,452 @@ def test_newer_ci_invalidates_passed_assessment(remote, conclusion):
     assert readiness_observation([assessment, ci], target, SHA, None) is None
     other = dict(ci, pullRequest=75)
     assert readiness_observation([assessment, other], target, SHA, None) == assessment
+
+
+def test_native_readiness_rejects_non_boolean_verdict_without_leaking_input(monkeypatch):
+    from subprocess import CompletedProcess
+    from popot_agents import tools
+
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test'})
+    result = CompletedProcess([], 0, '{"ready":"private-value"}', '')
+    monkeypatch.setattr(tools.subprocess, 'run', lambda *args, **kwargs: result)
+    args = dict(repository='team/repo', number=1, sonar_project='', coverage_scope='patch', minimum_coverage=100)
+    with pytest.raises(tools.ToolInputError, match='wait_for_ci must be boolean'):
+        tools.execute_tool('pr_readiness', dict(args, wait_for_ci='false'), ['pr_readiness'])
+    with pytest.raises(tools.ToolExecutionError, match='ready') as error:
+        tools.execute_tool('pr_readiness', args, ['pr_readiness'])
+    assert 'private-value' not in str(error.value)
+
+
+@pytest.mark.parametrize('merged', [False, True])
+def test_closed_pr_still_allows_the_requested_report_without_claiming_repair(remote, merged):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    remote['pr'].update(state='closed', merged=merged)
+    remote['issues'] = 1
+    task = INCIDENT + ' Also report unresolved issues even if the PR is closed.'
+    receipt = observe_tool_result('pr_readiness', {'repository': 'team/repo', 'number': 74,
+                                  'coverage_scope': 'patch'}, json.dumps(check()), 'read')
+    receipt['runId'] = 'run'
+    state = {'messages': [{'role': 'user', 'content': task}], 'run_id': 'run',
+             'tool_evidence': [receipt], 'outcome': {'status': 'partial'}}
+    context = {'authorization': [task], 'run_id': 'run', **criteria([task], 'repair', 'patch')}
+    helper = AgentReliabilityTests()
+    answer, result, requests = helper.run_sequence(
+        [helper.result('blocked', answer='Report: one unresolved issue', remaining=['Need an open PR'])],
+        state=state, run_context=context, role={'_ax_role': 'planner', 'tools': ['calculate']})
+    assert requests
+    assert 'one unresolved issue' in answer
+    assert ('merged' if merged else 'closed') in str(requests[0]['messages'])
+    assert result['outcome']['status'] == 'blocked'
+
+
+def test_merged_pr_does_not_finish_a_detailed_report_before_the_agent(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    remote['pr'].update(state='closed', merged=True)
+    task = INCIDENT + ' Also provide a detailed risk report in chat, even if merged.'
+    receipt = observe_tool_result('pr_readiness', {'repository': 'team/repo', 'number': 74,
+                                  'coverage_scope': 'patch'}, json.dumps(check()), 'read')
+    receipt['runId'] = 'run'
+    state = {'messages': [{'role': 'user', 'content': task}], 'run_id': 'run',
+             'tool_evidence': [receipt], 'outcome': {'status': 'partial'}}
+    requirements = {'mode': 'repair', 'coverage_scope': 'patch', 'minimum_coverage': 100,
+                    'issues': True, 'readiness_only': False}
+    context = {'authorization': [task], 'run_id': 'run', **interpret([task], lambda _: json.dumps(
+        {'pr': requirements, 'artifacts': []}))}
+    helper = AgentReliabilityTests()
+    answer, result, requests = helper.run_sequence([helper.result(answer='Detailed risk report')],
+        state=state, run_context=context, role={'_ax_role': 'planner', 'tools': ['calculate']})
+    assert requests
+    assert 'Detailed risk report' in answer
+    assert result['outcome']['status'] == 'completed'
+
+
+def test_distinct_unkeyed_assignments_on_same_pr_are_not_dropped():
+    from unittest.mock import Mock
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+    delegate = Mock(side_effect=[json.dumps({'sessionId': c * 16, 'role': 'backend_engineer',
+                   'pending': True, 'state': 'TASK_STATE_WORKING'}) for c in 'ab'])
+    actions = [call('delegate_task', {'role': 'backend_engineer', 'stage': 'subtask',
+                'task': 'https://github.com/team/repo/pull/74 ' + text}, str(i))
+               for i, text in enumerate(['Investigate CI', 'Inspect database compatibility'])]
+    actions.append(call('await_tasks', {'session_ids': ['a' * 16]}, 'wait'))
+    _, state, _ = AgentReliabilityTests().run_sequence(actions, delegate=delegate,
+        delegation_roles=('backend_engineer',), run_context={'run_id': 'run', **INCIDENT_CONTEXT})
+    assert len(state['failed_delegations']) == 2
+
+
+@pytest.mark.parametrize('finish', ['success', 'failure', 'new_head', 'new_base', 'timeout', 'legacy', 'absent'])
+def test_ci_watch_stops_on_a_verdict_or_revision_change(remote, finish):
+    remote['pr']['base'] = {'sha': 'd' * 40}
+    if finish == 'legacy':
+        remote.update(runs=[], combined={'state': 'pending', 'total_count': 1})
+    elif finish == 'absent':
+        remote.update(runs=[])
+    else:
+        remote['runs'][1].update(status='in_progress', conclusion=None)
+
+    def advance(seconds):
+        assert 0 < seconds <= 30
+        if finish == 'new_head':
+            remote['pr']['head'] = {'sha': 'b' * 40}
+        elif finish == 'new_base':
+            remote['pr']['base'] = {'sha': 'c' * 40}
+        elif finish == 'legacy':
+            remote['combined']['state'] = 'success'
+        elif finish != 'absent':
+            remote['runs'][1].update(status='completed', conclusion=finish)
+
+    with patch.object(pr.time, 'sleep', side_effect=advance) as pause:
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=1 if finish == 'timeout' else 60)
+    assert pause.call_count == (0 if finish == 'timeout' else 1)
+    assert result['revision'] == SHA
+    assert result['current'] == (finish not in ('new_head', 'new_base'))
+    assert result['ready'] == (finish in ('success', 'legacy', 'absent'))
+    if finish in ('failure', 'timeout', 'absent'):
+        assert result['criteria']['ci']['state'] == {'failure': 'failed', 'timeout': 'unknown',
+                                                     'absent': 'not_configured'}[finish]
+
+
+def _action(status='queued', started_at=None):
+    return {'name': 'Tests', 'app': {'slug': 'github-actions'}, 'head_sha': SHA,
+            'conclusion': None, 'status': status, 'started_at': started_at}
+
+
+def test_delayed_actions_return_immediately_and_reach_the_coordinator(remote):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    remote['combined'] = {'total_count': 1, 'state': 'pending', 'statuses': [{'context': 'deploy'}]}
+    with patch.object(pr.time, 'sleep', side_effect=AssertionError('already delayed')):
+        report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, wait_ci_seconds=900)
+    ci = report['criteria']['ci']
+    assert ci['state'] == 'unknown'
+    assert ci['queue_seconds'] >= 60
+    assert 'CI start delayed' in ci['value']
+    assert ci['value'].split()[-1] == 'https://www.githubstatus.com/'
+    assert not report['ready']
+    receipt = observe_tool_result('pr_readiness', {
+        'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch',
+        'sonar_project': 'team_repo', 'minimum_coverage': 100}, json.dumps(report), 'call')
+    assert 'CI start delayed' in receipt['summary']
+    assert receipt['ciState'] == 'unknown'
+
+
+@pytest.mark.parametrize('stamp', [None, 'invalid', '2999-01-01T00:00:00Z'])
+def test_queue_watch_has_a_bound_without_a_reliable_timestamp(remote, stamp):
+    remote['runs'][1] = _action(started_at=stamp)
+    now = [1000]
+
+    def advance(seconds):
+        now[0] += seconds
+        assert now[0] <= 1060
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert result['criteria']['ci']['queue_seconds'] == 60
+    assert not result['ready']
+
+
+def test_fresh_queue_is_identified_without_declaring_a_failure(remote):
+    remote['runs'][1] = _action()
+    report = pr.readiness('team/repo', 74, '', 'none', 0)
+    ci = report['criteria']['ci']
+    assert ci['state'] == 'unknown'
+    assert 'queued' in ci['value']
+    assert 'delayed' not in ci['value']
+    assert not report['ready']
+
+
+@pytest.mark.parametrize('other', ['in_progress', 'failure', 'success'])
+def test_queue_does_not_hide_running_or_failed_actions(remote, other):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    if other == 'in_progress':
+        remote['runs'].append(_action(other))
+    elif other == 'failure':
+        remote['runs'].append(dict(_action('completed'), conclusion='failure'))
+    else:
+        remote['runs'][1] = _action()
+
+    def finish(seconds):
+        for run in remote['runs'][1:]:
+            run.update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'sleep', side_effect=finish) as pause:
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert pause.call_count == (0 if other == 'failure' else 1)
+    assert result['ready'] == (other != 'failure')
+    assert 'queue_seconds' not in result['criteria']['ci']
+
+
+def test_ci_watch_handles_delayed_registration_and_missing_results(remote):
+    remote['runs'] = []
+
+    def advance(seconds):
+        if seconds == 5:
+            remote['runs'] = [{'name': 'CI', 'head_sha': SHA, 'conclusion': None}]
+        else:
+            remote['runs'] = []
+
+    with patch.object(pr.time, 'sleep', side_effect=advance) as pause:
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=60)
+    assert pause.call_count == 2
+    assert result['criteria']['ci']['state'] == 'unknown'
+    assert not result['ready']
+
+
+@pytest.mark.parametrize('missing', ['authority', 'scope', 'tool'])
+def test_unavailable_assessment_returns_actionable_blocker_in_one_turn(missing):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    context = {**INCIDENT_CONTEXT, 'run_id': 'run', 'session_id': 'worker', 'root_session_id': 'owner',
+               'stage': 'pr_readiness', 'target_revision': SHA, 'assignments': ['Inspect artifacts/result.txt']}
+    if missing == 'authority':
+        context.pop('pr_requirements')
+    if missing == 'scope':
+        context['pr_requirements'] = {**context['pr_requirements'], 'coverage_scope': 'unspecified'}
+    role = {'name': 'code_reviewer', 'tools': [] if missing == 'tool' else ['pr_readiness']}
+    _, state, bodies = AgentReliabilityTests().run_sequence([], role=role, run_context=context)
+    outcome = state['outcome']
+    assert not bodies
+    assert (outcome['status'], outcome['reason']) == ('blocked', 'pr_assessment_unavailable')
+    assert missing in outcome['errors'][0]
+
+
+def test_repair_assessment_watches_ci_without_blocking_a_planner_turn(remote, monkeypatch):
+    from types import SimpleNamespace
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from popot_agents import tools
+
+    remote['runs'][1]['conclusion'] = None
+    ctx = {'run_id': 'run', **INCIDENT_CONTEXT, 'session_id': 'child',
+           'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': SHA,
+           'assignments': ['Check this head without reinterpreting the task']}
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test'})
+    original = tools.subprocess.run
+
+    ctx['pr_requirements'] = {**ctx['pr_requirements'], 'require_gitguardian': True}
+
+    def execute(command, **options):
+        if 'popot_agents.pr_readiness' not in command:
+            return original(command, **options)
+        assert '--require-gitguardian' in command
+        seconds = float(command[command.index('--wait-ci-seconds') + 1])
+        assert 0 < seconds < options['timeout']
+        report = pr.readiness('team/repo', 74, 'team_repo', 'project', 100, wait_ci_seconds=seconds)
+        return SimpleNamespace(returncode=1, stdout=json.dumps(report))
+
+    with patch.object(tools.subprocess, 'run', side_effect=execute), \
+            patch.object(pr.time, 'sleep', side_effect=lambda _: remote['runs'][1].update(conclusion='failure')):
+        _, child, _ = AgentReliabilityTests().run_sequence([], role={'name': 'qa_engineer', 'tools': ['pr_readiness']},
+                                                          run_context=ctx)
+    assert child['outcome']['reason'] == 'pr_assessed'
+    assert child['outcome']['verification_status'] == 'failed'
+    assert 'CI failures' in child['outcome']['evidence'][0]
+
+
+@pytest.mark.parametrize('finish', ['join', 'notify', 'final', 'failure', 'interrupt', 'pause', 'offline', 'offline_at_final', 'budget', 'foreign'])
+def test_background_ci_overlaps_work_and_reports_only_finished_checks(remote, monkeypatch, tmp_path, finish):
+    from popot_agents import tools
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    args = {'repository': 'team/repo', 'number': 74, 'sonar_project': 'team_repo',
+            'coverage_scope': 'patch', 'minimum_coverage': 100, 'include_gaps': True}
+    result = check()
+    if finish == 'foreign':
+        result['pull_request'] = 75
+    report = json.dumps(result)
+    processes = []
+    clock = [0]
+    offline = finish in ('offline', 'offline_at_final')
+    original = tools.subprocess.Popen
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'test'})
+    release = tmp_path / 'done'
+
+    def launch(command, **options):
+        if 'popot_agents.pr_readiness' not in command:
+            return original(command, **options)
+        assert '--wait-ci-seconds' in command
+        assert '--include-gaps' in command
+        program = ('import os, time, sys\nwhile not os.path.exists(sys.argv[1]): time.sleep(.01)\n'
+                   'print(sys.argv[2])\nraise SystemExit(int(sys.argv[3]))')
+        output = json.dumps({'offline': 'github'}) if offline else report
+        process = original([sys.executable, '-c', program, str(release),
+                            'invalid' if finish == 'failure' else output, '3' if offline else '0'], **options)
+        processes.append(process)
+        return process
+
+    def work():
+        assert len(processes) == 1
+        assert processes[0].poll() is None
+        if finish == 'budget':
+            clock[0] = 100
+        if finish == 'interrupt':
+            raise RuntimeError('interrupted during other work')
+        return call('calculate', {'expression': '2+2'}, 'other')
+
+    def complete():
+        assert processes[0].poll() is None
+        release.touch()
+        if finish in ('notify', 'failure', 'offline', 'foreign'):
+            processes[0].wait(timeout=3)
+            return call('calculate', {'expression': '3+3'}, 'other2')
+        if finish in ('final', 'offline_at_final', 'budget'):
+            return helper.result()
+        return call('pr_readiness', dict(args, wait_for_ci=True), 'join')
+
+    replies = [call('pr_readiness', dict(args, background=True), 'watch'), work, complete, helper.result()]
+    delegate = None
+    if finish == 'pause':
+        from tests.test_async_delegation import pending as child_pending
+        def delegate(*args, **kwargs):
+            return child_pending('b' * 16)
+        replies = [replies[0], call('pr_readiness', dict(args, background=True), 'again'),
+                   call('pr_readiness', dict(args, number=75, background=True), 'different'), work,
+                   call('delegate_task', {'role': 'qa_engineer', 'task': 'Review code'}, 'delegate'),
+                   call('await_tasks', {'session_ids': ['b' * 16]}, 'wait')]
+    with patch.object(tools.subprocess, 'Popen', side_effect=launch):
+        try:
+            _, state, bodies = helper.run_sequence(replies, role={'tools': ['calculate', 'pr_readiness']},
+                                                    run_context={'run_id': 'run', 'network_recovery': True},
+                                                    delegate=delegate, timeout=180, clock=clock)
+        except RuntimeError as exc:
+            assert finish == 'interrupt'
+            assert 'interrupted during other work' in str(exc)
+            assert processes[0].poll() is not None
+            return
+        finally:
+            release.touch()
+    assert len(processes) == 1
+    assert processes[0].poll() is not None
+    pending = next(m for m in bodies[1]['messages'] if m.get('tool_call_id') == 'watch')
+    assert json.loads(pending['content'])['pending'] is True
+    if finish == 'budget':
+        assert state['outcome']['status'] == 'partial'
+        assert any(r.get('revision') == SHA for r in state['tool_evidence'])
+        return
+    if finish == 'pause' or offline:
+        reason = 'child_pending' if finish == 'pause' else 'waiting_for_network'
+        assert state['outcome']['reason'] == reason
+        statuses = [json.loads(m['content']) for m in state['messages'] if m.get('tool_call_id') in ('watch', 'again')]
+        assert statuses
+        assert all(status.get('pending') is False for status in statuses)
+        return
+    assert any(m.get('tool_call_id') == 'other' and '4' in m['content'] for m in bodies[2]['messages'])
+    results = [r for r in state['tool_evidence'] if r['kind'] == 'pr_readiness']
+    if finish == 'foreign':
+        assert not results
+    elif finish == 'failure':
+        assert not results
+        assert 'invalid JSON' in str(bodies[-1]['messages'])
+    else:
+        assert len(results) == 1
+        assert results[0]['revision'] == SHA
+        assert report in [m.get('content') for m in bodies[-1]['messages']]
+
+
+def test_new_publication_retires_watch_before_the_next_model_round():
+    from popot_agents import tools
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    start = call('pr_readiness', {'repository': 'team/repo', 'number': 74, 'sonar_project': '',
+                                  'coverage_scope': 'patch', 'minimum_coverage': 100, 'background': True})
+    push = call('bash', {'command': 'git push origin HEAD:feature'}, 'publish')
+    with patch.object(tools, 'ReadinessWatch') as watch, \
+            patch.object(tools, '_run_command', return_value='exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> feature'):
+        watch.return_value.pending = json.dumps({'pending': True, 'watch_call_id': 'call'})
+        watch.return_value.call_id = 'call'
+        watch.return_value.process.poll.return_value = None
+
+        def after_push():
+            watch.return_value.close.assert_called_once()
+            return helper.result('blocked', remaining=['Check the updated head'])
+
+        _, state, bodies = helper.run_sequence([start, push, after_push], role={'tools': ['bash', 'pr_readiness']})
+    status = next(m for m in bodies[-1]['messages'] if m.get('tool_call_id') == 'call')
+    assert json.loads(status['content'])['pending'] is False
+    assert not any(item['kind'] == 'pr_readiness' for item in state['tool_evidence'])
+
+
+def test_post_push_without_ci_is_never_described_as_a_passing_build(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    remote['runs'] = []
+    push = observe_tool_result('bash', {'command': 'git push origin HEAD:feature'},
+                               'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> feature', 'push')
+    args = {'repository': 'team/repo', 'number': 74, 'coverage_scope': 'none'}
+    report = pr.readiness('team/repo', 74, '', 'none', 0)
+    assessed = observe_tool_result('pr_readiness', args, json.dumps(report), 'read')
+    state = {'messages': [{'role': 'user', 'content': INCIDENT}], 'outcome': {'status': 'partial'},
+             'tool_evidence': [push, assessed]}
+    helper = AgentReliabilityTests()
+    _, state, _ = helper.run_sequence([helper.result()], role={'tools': []}, state=state,
+                                       run_context={'authorization': [INCIDENT]})
+    assert state['outcome']['status'] == 'completed'
+    summary = ' '.join(state['outcome']['evidence'])
+    assert 'not_configured' in summary
+    assert 'check runs passed' not in summary
+
+
+def test_tools_network_recovery_readiness_offline(monkeypatch):
+    from popot_agents import tools
+
+    args = {'repository': 'owner/repo', 'number': 1, 'sonar_project': 'proj',
+            'coverage_scope': 'patch', 'minimum_coverage': 100}
+    monkeypatch.setattr(tools, 'safe_tool_env', lambda: {'GITHUB_PERSONAL_ACCESS_TOKEN': 'token'})
+    completed = SimpleNamespace(returncode=3, stdout=json.dumps({'offline': {'service': 'github'}}))
+    with patch.object(tools.subprocess, 'run', return_value=completed):
+        with pytest.raises(tools.ReadinessOffline) as caught:
+            tools.execute_tool('pr_readiness', args, ['pr_readiness'], network_recovery=True)
+    assert caught.value.args[0] == {'service': 'github'}
+
+
+def test_api_propagates_connection_failure_without_an_offline_signal(monkeypatch):
+    from popot_agents import pr_readiness as pr
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            raise OSError('down')
+
+        def close(self):
+            pass
+
+    monkeypatch.delenv('AX_NETWORK_WAIT', raising=False)
+    with patch.object(pr, 'HTTPSConnection', Connection):
+        with pytest.raises(OSError, match='down'):
+            pr.api('api.github.com', '/x')
+    monkeypatch.setenv('AX_NETWORK_WAIT', '1')
+    with patch.object(pr, 'HTTPSConnection', Connection), \
+         patch.object(pr, 'reachable', return_value=True):
+        with pytest.raises(OSError, match='down'):
+            pr.api('api.github.com', '/x')
+
+
+def test_sonar_rejects_invalid_coverage_and_foreign_components():
+    values = {'new_lines_to_cover': '1', 'new_conditions_to_cover': '0',
+              'new_uncovered_lines': '0', 'new_uncovered_conditions': '0',
+              'new_coverage': 5}
+    assert pr.sonar_coverage(values) is None
+    with pytest.raises(ValueError, match='Unexpected Sonar PR'):
+        pr._sonar_measures(lambda *args, **kwargs: {'component': {
+            'key': 'other', 'pullRequest': '1', 'measures': []}}, 'project', 1)
+    with patch.object(pr, 'api', side_effect=RuntimeError('broken')):
+        result = pr._sonar_criteria('project', 1, 'a' * 40, 100)
+    assert result
+    assert all(value['state'] == 'unknown' for value in result.values())
+
+
+def test_pr_readiness_main_returns_offline_exit_code(monkeypatch, capsys):
+    from popot_agents import pr_readiness as pr
+
+    monkeypatch.setattr(sys, 'argv', ['pr_readiness', 'team/repo', '1',
+                                      '--coverage-scope', 'patch'])
+    with patch.object(pr, 'readiness', side_effect=pr.OfflineRead('github_api')):
+        assert pr.main() == 3
+    assert json.loads(capsys.readouterr().out) == {'offline': 'github_api'}

@@ -361,9 +361,9 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-bot-2.0/pull/123 ADO_USERNAME = "YauheniPo" задай чтобы брался из github аккаунта из env variables и по нему задавался как аналог YauheniPo если это безопасно
+https://github.com/YauheniPo/popot-agents/pull/112 подготовь к merge чтобы не было проблем и test coverage 100 и без issues
 TASK_TEXT
-)" ROLE='' SESSION_ID='70e3684b74a54637' DISABLE_DELEGATION=false \
+)" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
 ```
 
@@ -508,14 +508,21 @@ receipts with verification specialists. Review focuses on source and findings;
 QA runs missing regression checks and verifies existing results against the
 exact revision, scope and working-tree state.
 
-For direct Ollama Cloud requests to DeepSeek V4.1 Flash, Pi keeps full tool
-results in a 512000-character history. Other routes use 160000 characters and
-compact older tool results using `model.context_tool_budget_chars` (96000)
-and `model.context_recent_tool_results` (6). The current memory allowance
-is added to both history budgets. When the history fills, AX archives whole
+Pi normally budgets 160000 characters for history, including managed DeepSeek
+workflows with access to `read_tool_output`. It compacts older tool results using
+`model.context_tool_budget_chars` (96000) and `model.context_recent_tool_results`
+(6). Direct DeepSeek V4.1 Flash on Ollama Cloud retains the 512000-character
+window for standalone chats and roles without archive access. AX adds the
+current memory block separately. When the history fills, AX archives whole
 exchanges under `.tool-results/` and aims to keep 75% of the budget. User and
 system messages and the newest exchange can exceed it. Use `read_tool_output`
 to recover archived details.
+
+For managed roles with both Bash and `utc_time`, each tool round supplies
+`utc_now` and `tool_seconds_remaining` in the task scope instead of advertising
+a clock call. Repeated unchanged PR and CI reads trigger guidance to back off.
+Each status request still reads the service.
+
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
 The bash schema advertises the 4000-character command limit; write longer scripts
 with `write_file` and invoke the saved file with a short command.
@@ -525,7 +532,9 @@ with `write_file` and invoke the saved file with a short command.
 outcomes without new tool receipts before stopping, and four concurrent workflows.
 Roles may override `max_turns`, `total_seconds`, `turn_seconds`, `max_no_progress`,
 `verification_reserve_seconds` and `max_child_recoveries`. The default verification
-reserve is 3600 seconds. A child can recover up to four times from its turn
+reserve of 3600 seconds guides scheduling within the overall deadline.
+New runs let the model choose when to start verification. Saved explicit
+implementation deadlines still apply. A child can recover up to four times from its turn
 limit. Each recovery after the first requires new check receipts.
 `max_concurrent` is always server-wide. `partial` resumes internally from the
 checkpoint; blockers and failures return immediately. Completion requires reported
@@ -591,11 +600,16 @@ represent coordinator turns.
 Each explicit user run has a stable `workflow.runId`; `get_chat.runs` retains
 up to 20 prior runs. Automatic continuation keeps its ID and receives original
 authorization from server scope, without nesting prior handoff wrappers. The
-last coordinator turn accepts results instead of starting children. Completed
-implementation requires reviewer and QA receipts for the same observed SHA;
+last coordinator turn can still delegate within the remaining budget.
+For integrated work the verification owner selects one backend or frontend
+subtask with `integration_owner=true` in `delegate_task` or `delegate_plan`.
+Read-only engineering research can finish without mandatory implementation
+checks. Delegated implementation requires reviewer and QA receipts for the same observed SHA and
 a newer PR-head read-back invalidates verification of an older revision.
-Repeated identical input errors across model responses stop with a blocker;
-duplicates within one response count once so the model can correct its arguments.
+Repeated errors for the same arguments count once per model response. At the
+limit the model can change the arguments or choose another action if time and
+rounds remain. Repeating only exhausted calls stops the loop. A rejected MCP
+request at its limit is suppressed before another external attempt.
 Explicitly non-retryable errors still block immediately. Failed tool receipts
 do not reset the no-progress guard. `delegate_task` returns immediately for
 durable children; the parent continues its own work until `await_tasks` joins
@@ -1006,11 +1020,11 @@ with `continuation_skipped=true` and an explicit notice that no new work ran.
 Fresh verification requires a new task, not continuation of a completed session.
 The AX worker exposes `delegate_task.scope`: `subtask` (default) keeps parent
 tools available; `whole_task` means the child owns every requested deliverable.
-After a valid completed child outcome with evidence and no unresolved delegated
-failures, `whole_task` blocks later calls in the same batch and switches the parent
-to a tool-free final report. Partial children remain resumable. Scope selection is
-the model's responsibility; compound tasks with remaining parent work use `subtask`.
-This control is local to the HTTP parent and is not passed to the child API.
+The parent inspects the child's evidence and can finish, verify further, or
+request corrections within the original authorization. Partial children remain
+resumable by explicit `session_id`. Use `depends_on` for prerequisites and
+`work_key` to identify independent assignments. A recheck can replace the
+verdict for the same role, key and revision. The parent retains these keys.
 
 `code_reviewer` has code-review, diagnosing-bugs, codebase-design, TDD and handoff
 skills, with GitHub tools for reading files, commits and PRs and publishing inline
@@ -1143,11 +1157,40 @@ virtual environment as described above.
 
 ```bash
 python -m pip install --upgrade 'pip==26.3'
-cd "$(git rev-parse --show-toplevel)" && python -m pip install --group ci
-cd "$(git rev-parse --show-toplevel)" && npm ci --prefix popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
-cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s tests -p 'test_*.py'
-cd "$(git rev-parse --show-toplevel)" && python -m unittest discover -s ax_local/tests -p 'test_*.py'
+cd "$(git rev-parse --show-toplevel)"
+python -m pip install --group dev
+npm ci --prefix popot_agents/worker/pi --omit=optional --ignore-scripts --no-audit --no-fund
+npm ci --prefix scripts --ignore-scripts --no-audit --no-fund
+bash scripts/check.sh --fast
 ```
+
+Run [the check script](scripts/check.sh) from the repository root with the virtual environment active.
+
+- Before committing, use `bash scripts/check.sh --fast`. It runs Ruff, mypy on the modules
+  listed in `pyproject.toml`, ShellCheck, ESLint, role and JSON Schema validation, and focused
+  agent regression tests. CI runs this step before the full suite.
+- For automatic selection, run `bash scripts/check.sh --adaptive`. It chooses `--fast`
+  until a successful full Python run with the optional `selective` group has populated
+  a compatible `.testmondata.ax` index. Then it runs static checks and affected Python tests.
+- For incremental Python tests, install `python -m pip install --group selective` once
+  and run `bash scripts/check.sh --affected`. The first run collects dependencies across
+  the Python suite. Later runs use pytest-testmon's local database to select tests.
+  Static checks still run every time. Keep the full pre-push check.
+- Before publishing, use `bash scripts/check.sh --full` on a clean revision. It runs the
+  static checks, all pytest tests with coverage, AX incident evaluations and Node tests.
+  Reports go to `reports/`. Supply an isolated PostgreSQL test database via `PGHOST`,
+  `PGDATABASE`, `PGUSER`, `PGPORT` and `PGPASSWORD`, and export `AGENT_TEST_POSTGRES=1`.
+  Inside an AX worker, manual checks can use `run_checks` with `postgres=true` to provision
+  this database. The worker image supplies the Python and ShellCheck dependencies.
+- To diagnose an existing local stack, use `bash scripts/check.sh --runtime`.
+  See [AX operations](ax_local/README.md) for the scope of the probes.
+
+In Pi, the backend and frontend roles run these checks automatically through the
+[Git check profiles](config/README.md#git-checks-в-pi). The default `popot_adaptive` profile
+installs missing npm dependencies from both lockfiles, runs `--adaptive` before commit
+and `--full` before push. Older checkouts without the adaptive helper use `popot`.
+When AX announces these checks, let the worker run them and retry the Git operation after
+fixing any failures.
 
 Pi tests require Node.js 22.19 or newer. Live cluster, provider and database checks require their documented opt-in
 settings and services. See [AX verification](ax_local/README.md) for these checks.

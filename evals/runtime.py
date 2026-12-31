@@ -7,10 +7,12 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.client import IncompleteRead
 import json
 import math
 import os
 from pathlib import Path
+import re
 from urllib import error, parse, request
 
 from evals import save
@@ -39,7 +41,7 @@ ATTRIBUTES = {
 }
 LIMITATIONS = [
     'completed — заявление агента; качество устанавливают только сохранённые объективные проверки, а не текст ответа.',
-    'Приватный snapshot сохраняет исходные payload и структурированные события. Отчёт содержит выводы и ссылки на evidence, без копирования содержимого запросов.',
+    'В снимке оператора входные сообщения LLM заменены хешем запроса. В локальном CLI сохраняются исходные payload. Отчёт не копирует содержимое запросов.',
     'V2 фиксирует параметры запроса, хеш harness и загруженных skills; полный source/role provenance заморожен в controlled eval config, а не во всех рабочих traces.',
     'Стоимость доступна только для запросов с ценой в ответе провайдера. TTFT и причины fallback могут отсутствовать.',
     'Legacy AGENT хранит последние 64 события; v2 выносит предыдущие блоки в CHAIN Harness events. Окно и потерянные при аварии события всё ещё ограничивают счётчики.',
@@ -55,6 +57,18 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+
+class RuntimeEvalError(ValueError):
+    """Fixed diagnostics safe to report to the operator."""
+
+
+class PhoenixPageTooLarge(RuntimeEvalError):
+    """Retry a read with fewer records, keeping the same selection."""
+
+
+class PhoenixConnectionError(RuntimeError):
+    """The Phoenix connection failed before a full response arrived."""
 
 
 class API:
@@ -76,15 +90,15 @@ class API:
             with self.opener.open(req, timeout=self.timeout_seconds) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:
-                    raise ValueError('Phoenix response exceeds the runtime evaluation size limit')
+                    raise PhoenixPageTooLarge('Phoenix response exceeds the runtime evaluation size limit')
                 return json.loads(body)
         except error.HTTPError as exc:
             # Error bodies can echo request attributes or credentials.
             status = exc.code
             exc.close()
             raise RuntimeError(f'Phoenix HTTP {status}') from None
-        except error.URLError:
-            raise RuntimeError('Phoenix connection failed') from None
+        except (error.URLError, ConnectionError, IncompleteRead):
+            raise PhoenixConnectionError('Phoenix connection failed') from None
 
 
 def sanitize_span(span):
@@ -113,7 +127,7 @@ def sanitize_span(span):
 
 def evaluator_fingerprint():
     return hashlib.sha256(b'\0'.join(Path(__file__).with_name(name).read_bytes()
-        for name in ('runtime.py', 'trace_analysis.py', 'rating_policy.py', 'rating-policy.json'))).hexdigest()
+        for name in ('runtime.py', 'metrics.py', 'trace_analysis.py', 'rating_policy.py', 'rating-policy.json'))).hexdigest()
 
 
 def project_id(api, project):
@@ -121,36 +135,65 @@ def project_id(api, project):
     return value.get('id') if isinstance(value, dict) else None
 
 
-def fetch_spans(api, project, start, end, *, complete=False):
-    params = {'start_time': start, 'end_time': end}
-    spans = _span_pages(api, project, params)
-    if complete:
-        roots = sorted({s['attributes']['popot.root_session_id'] for s in spans
-                        if s['attributes'].get('popot.root_session_id')})
-        for root in roots:
-            spans.extend(_span_pages(api, project, {'attribute': 'popot.root_session_id:' + json.dumps(root)}))
-        traces = sorted({s['context']['trace_id'] for s in spans if not s['attributes'].get('popot.root_session_id')})
-        for offset in range(0, len(traces), 100):
-            spans.extend(_span_pages(api, project, {'trace_id': traces[offset:offset + 100]}))
-    return list({s['context']['span_id']: s for s in spans}.values())
-
-
-def _span_pages(api, project, params):
-    # Large payloads keep pages small even when completing a session or trace.
-    params = {**params, 'limit': 8, 'sort': 'id', 'order': 'asc'}
-    spans, cursors = {}, set()
+def _pages(api, path, params, limit=32):
+    cursors = set()
     while True:
-        page = api.call('/v1/projects/' + parse.quote(project, safe='') + '/spans', params=dict(params))
-        for span in page['data']:
-            cleaned = sanitize_span(span)
-            spans[cleaned['context']['span_id']] = cleaned
+        try:
+            page = api.call(path, params={**params, 'limit': limit})
+        except PhoenixPageTooLarge:
+            if limit == 1:
+                raise
+            limit //= 2
+            continue
+        yield from page['data']
         cursor = page['next_cursor']
         if not cursor:
-            return list(spans.values())
+            return
         if cursor in cursors:
-            raise ValueError('Phoenix repeated pagination cursor')
+            raise RuntimeEvalError('Phoenix repeated pagination cursor')
         cursors.add(cursor)
-        params['cursor'] = cursor
+        params = {**params, 'cursor': cursor}
+
+
+def _session_span_ids(api, path, spans):
+    # Phoenix indexes session identifiers. A JSON attribute filter scans the entire project.
+    roots = sorted({s['attributes']['popot.root_session_id'] for s in spans.values()
+                    if s['attributes'].get('popot.root_session_id')})
+    for offset in range(0, len(roots), 50):
+        params = {'session_identifier': roots[offset:offset + 50], 'include_spans': 'true'}
+        for trace in _pages(api, path + '/traces', params):
+            yield trace['trace_id'], {row['span_id'] for row in trace['spans']}
+
+
+def fetch_spans(api, project, start, end, *, complete=False):
+    path = '/v1/projects/' + parse.quote(project, safe='')
+    params = {'start_time': start, 'end_time': end, 'sort': 'id', 'order': 'asc'}
+    spans = {s['context']['span_id']: sanitize_span(s) for s in _pages(api, path + '/spans', params)}
+    if complete:
+        _complete_sessions(api, path, spans, start, end)
+    return list(spans.values())
+
+
+def _complete_sessions(api, path, spans, start, end):
+    traces = {s['context']['trace_id'] for s in spans.values()}
+    missing = set()
+    for trace_id, ids in _session_span_ids(api, path, spans):
+        traces.discard(trace_id)
+        missing.update(ids.difference(spans))
+    ids = sorted(missing)
+    for offset in range(0, len(ids), 100):
+        batch = ids[offset:offset + 100]
+        for row in _pages(api, path + '/spans', {'span_id': batch}):
+            spans[row['context']['span_id']] = sanitize_span(row)
+        if set(batch).difference(spans):
+            raise RuntimeEvalError('Phoenix session changed during capture. Refresh the snapshot.')
+    # Legacy traces may have no indexed session. Fetch only outside the original window.
+    unindexed = sorted(traces)
+    for offset in range(0, len(unindexed), 100):
+        for bounds in ({'end_time': start}, {'start_time': end}):
+            params = {'trace_id': unindexed[offset:offset + 100], **bounds}
+            for row in _pages(api, path + '/spans', params):
+                spans[row['context']['span_id']] = sanitize_span(row)
 
 
 def timestamp(value):
@@ -249,6 +292,92 @@ def grouped(spans, key):
     return {name: metrics(rows) for name, rows in sorted(groups.items())}
 
 
+_WORKFLOW_METRICS = {
+    'tool_errors': 'Ошибки инструментов', 'request_errors': 'Ошибки запросов модели',
+    'failed_commands': 'Команды с ненулевым кодом', 'format_errors': 'Ошибки формата',
+    'repeated_tool_inputs': 'Повторные вызовы с теми же аргументами', 'model_retries': 'Повторы запросов модели',
+    'model_timeouts': 'Таймауты модели', 'model_http_errors': 'HTTP-ошибки модели',
+    'model_transport_errors': 'Сетевые ошибки модели', 'truncated_responses': 'Обрезанные ответы',
+    'worker_capacity_waits': 'Ожидания свободного worker',
+}
+_RANKED_USAGE = {'tokens': 'Токены', 'cost_usd': 'Стоимость, USD', 'latency_seconds': 'Длительность, с'}
+_WORKFLOW_FLAGS = {
+    'false_completion': 'Ложное завершение', 'failed_checks': 'Проверка результата не пройдена',
+    'failed': 'Сбой', 'blocked': 'Заблокированы', 'partial': 'Частичный результат',
+    'incomplete': 'Неполная телеметрия',
+}
+
+
+def workflow_rankings(workflows):
+    """Rank observed workflows across the full snapshot, including session history."""
+    values = defaultdict(list)
+    for row in workflows:
+        usage = row['usage']
+        if usage['requests']:
+            if not usage['unknown_token_requests']:
+                values['tokens'].append((row['id'], usage['tokens_known']))
+            if not usage['unpriced_requests']:
+                values['cost_usd'].append((row['id'], usage['cost_usd_known']))
+        seconds = row['metrics']['latency_seconds']
+        if seconds is not None:
+            values['latency_seconds'].append((row['id'], seconds))
+        signals = {key: row['metrics'].get(key) for key in _WORKFLOW_METRICS}
+        signals.update(
+            tool_result_error=sum(f['kind'] == 'tool_result_error' for f in row['findings']),
+            failed_receipts=sum(f.get('status') == 'failed' for f in row['findings']),
+            false_completion=int(row['false_completion'] is True),
+            failed_checks=int(row['quality'] == 0),
+            incomplete=int(not row['telemetry_complete']),
+        )
+        if row['outcome'] in ('blocked', 'failed', 'partial'):
+            signals[row['outcome']] = 1
+        for key, count in signals.items():
+            if count:
+                values[key].append((row['id'], count))
+    rankings = {name: {'count': len(entries),
+                       'top': [{'id': key, 'value': value} for key, value in
+                               sorted(entries, key=lambda pair: (-pair[1], pair[0]))[:3]]}
+                for name, entries in values.items()}
+    failures = {row['id']: row['metrics'].get('tool_errors_by_name', {}) for row in workflows}
+    for item in rankings.get('tool_errors', {}).get('top', []):
+        counts = failures[item['id']]
+        item['by_tool'] = dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:5])
+    return rankings
+
+
+def ranking_lines(summary):
+    """Render bounded numbers and identifiers only. Never copy tool arguments or output."""
+    rankings = summary['workflow_rankings']
+    total, verified = int(summary['workflows']), int(summary['verified_workflows'])
+    lines = [f'- С учётом истории сессий объективные проверки есть у {verified} из {total} workflow.']
+    if window := summary.get('window'):
+        lines.append(f"- В выбранном окне {int(window['llm_calls'])} вызовов модели, "
+                     f"учтено {int(window['tokens_known'])} токенов.")
+    labels = {**_RANKED_USAGE, **_WORKFLOW_FLAGS, **_WORKFLOW_METRICS,
+              'tool_result_error': 'Ответы с isError', 'failed_receipts': 'Действия со статусом failed'}
+    for key, label in labels.items():
+        if key not in rankings:
+            if key in _RANKED_USAGE:
+                lines.append(f'- {label} — нет полных данных.')
+            continue
+        group = rankings[key]
+        entries = []
+        for item in group['top'][:3]:
+            if not re.fullmatch('[a-f0-9]{16}', item['id']) or type(item['value']) not in (int, float):
+                raise ValueError('Invalid workflow ranking entry')
+            entry = f"`{item['id']}`"
+            if key not in _WORKFLOW_FLAGS:
+                entry += f" — {item['value']}"
+            if key == 'tool_errors':
+                tools = [f'`{name}` × {count}' for name, count in item.get('by_tool', {}).items()
+                         if re.fullmatch('[a-zA-Z0-9_.-]{1,100}', name) and type(count) is int and count > 0]
+                if tools:
+                    entry += ' (' + ', '.join(tools[:5]) + ')'
+            entries.append(entry)
+        lines.append(f"- {label} ({int(group['count'])}/{total}) " + ', '.join(entries))
+    return lines
+
+
 def build_report(spans, provenance, *, baseline=None):
     from evals.trace_analysis import analyze
 
@@ -286,6 +415,7 @@ def build_report(spans, provenance, *, baseline=None):
     known_false = [r['false_completion'] for r in analysis['workflows'] if r['false_completion'] is not None]
     return {'evaluator_version': VERSION, 'provenance': provenance,
             'summary': {**metrics(spans), 'root_sessions': len(sessions),
+                        'workflow_rankings': workflow_rankings(analysis['workflows']),
                         'declared_outcomes': dict(Counter(s['attributes'].get('popot.outcome', 'unknown') for s in agents)),
                         'retained_event_counts': dict(Counter(e['name'] for s in spans
                             if s['span_kind'] == 'AGENT' or s['attributes'].get('popot.harness.events_chunk') is True
@@ -337,9 +467,12 @@ def annotate(api, spans, report=None):
 def render(report):
     summary = report['summary']
     lines = ['# Runtime baseline перед заменой harness', '',
-             f"Окно: `{report['provenance'].get('start_time')}` — `{report['provenance'].get('end_time')}` (UTC).", '',
-             f"Spans: **{summary['spans']}**; root sessions: **{summary['root_sessions']}**; "
-             f"LLM calls: **{summary['llm_calls']}**; известные токены: **{summary['tokens_known']}**.", '',
+             f"Окно: `{report['provenance'].get('start_time')}` — `{report['provenance'].get('end_time')}` (UTC).", '']
+    if window := summary.get('window'):
+        lines += [f"За выбранный период **{window['spans']}** spans, **{window['llm_calls']}** вызовов LLM, "
+                  f"учтено токенов **{window['tokens_known']}**.", '']
+    lines += [f"С учётом истории **{summary['root_sessions']}** сессий — **{summary['spans']}** spans, "
+             f"**{summary['llm_calls']}** вызовов LLM, учтено токенов **{summary['tokens_known']}**.", '',
              'Ошибки runtime и заявления completed не доказывают качество результата задачи.', '',
              '| Вид | Spans | ERROR | p50, с | p95, с | p99, с |',
              '|---|---:|---:|---:|---:|---:|']
@@ -347,6 +480,8 @@ def render(report):
         latency = row['latency_seconds']
         lines.append(f"| {name} | {row['spans']} | {row['statuses'].get('ERROR', 0)} | "
                      f"{latency['p50']} | {latency['p95']} | {latency['p99']} |")
+    if 'workflow_rankings' in summary:
+        lines += ['', '## Лидеры по каждому показателю (до трёх workflow)', '', *ranking_lines(summary)]
     lines += ['', '## Разбор workflow по traces Phoenix', '',
               'Балл, доказательства и риски разделены. Неизвестные вклады сохраняют диапазон; это не статистический CI.', '',
               '| Workflow | Модели | Качество | Балл | Вывод | Evidence |',

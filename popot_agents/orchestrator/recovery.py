@@ -1,6 +1,7 @@
 """Explicit continuation of one interrupted AX run with its original authority."""
 from copy import deepcopy
 
+from popot_agents.work_evidence import pr_progress_keys
 from popot_agents.workflow_config import INPUT_REASONS
 
 RECOVERABLE = {
@@ -12,12 +13,36 @@ RECOVERABLE = {
 }
 
 
+def _rejected_revisions(checkpoint):
+    """Identify unchanged reconciliation failures across explicit continuations."""
+    failures = {}
+    for _, child in checkpoint.get('failed_delegations', []):
+        outcome = child.get('outcome') or {}
+        if (child.get('pending') or child.get('resumable') or not child.get('session_id')
+                or outcome.get('reason') != 'child_reconciliation_invalid'
+                or not child.get('target_revision') or child['target_revision'] == outcome.get('revision')):
+            return None
+        failures[child['session_id']] = [child.get('target_revision'), outcome.get('revision')]
+    if not failures:
+        return None
+    observations = pr_progress_keys(checkpoint.get('tool_evidence', []))
+    observations.update(checkpoint.get('pr_observations', []))
+    return {'revisions': failures, 'completed': sorted(checkpoint.get('completed_delegations', {})),
+            'observations': sorted(observations)}
+
+
 def can_continue(meta):
     checkpoint = meta.get('checkpoint')
-    reason = (meta.get('outcome') or {}).get('reason')
-    # A connection outage during initial setup can precede the first Pi exchange.
+    outcome = meta.get('outcome') or {}
+    reason = outcome.get('reason')
+    if (reason == 'delegated_task_blocked' and meta.get('resumed_rejections') and isinstance(checkpoint, dict)
+            and meta['resumed_rejections'] == _rejected_revisions(checkpoint)):
+        return False
+    # A provider outage or clarification can precede the first Pi exchange.
     # An explicit continuation adds only bookkeeping until Pi records its first exchange.
-    setup_pause = (reason in {'network_wait_expired', 'model_rate_limited'}
+    clarification = (reason == 'user_input_required' and outcome.get('stage') == 'task_interpretation'
+                     and outcome.get('questions'))
+    setup_pause = ((reason in {'network_wait_expired', 'model_rate_limited'} or clarification)
                    and isinstance(checkpoint, dict) and checkpoint.keys() <= {'run_id', 'outcome'})
     return bool(meta.get('state') in {'blocked', 'failed'} and meta.get('run_id')
                 and meta.get('original_task') and reason in RECOVERABLE and isinstance(checkpoint, dict)
@@ -53,6 +78,8 @@ def continue_run(policy, previous, available, answers=None):
     checkpoint = deepcopy(previous['checkpoint'])
     checkpoint['run_id'] = workflow.meta['run_id']
     outcome = recovery_outcome(previous, available, answering=bool(answers))
+    if outcome.get('reason') == 'delegated_task_blocked' and (rejected := _rejected_revisions(checkpoint)):
+        workflow.meta['resumed_rejections'] = rejected
     for _, child in checkpoint.get('failed_delegations', []):
         if child.get('session_id') and child_action(child, available) == 'replace':
             child.update(resumable=False, continuation_unavailable=True)

@@ -6,8 +6,10 @@ from urllib import request
 
 from popot_agents.artifacts import MAX_ARTIFACTS
 from popot_agents.prompts import render_prompt
+from popot_agents.tools import ToolInputError
 from . import model_transport
-from .verification import requested_pull_request
+from .user_input import question_tool
+from .verification import pull_request_candidates
 
 
 class ContractError(ValueError):
@@ -20,6 +22,10 @@ class ContractError(ValueError):
     @property
     def rate_limited(self):
         return getattr(self.__cause__, 'http_status', None) == 429
+
+    @property
+    def transport_failure(self):
+        return isinstance(self.__cause__, (OSError, model_transport._ModelRequestError))
 
 
 def rate_limit_result(checkpoint):
@@ -40,22 +46,27 @@ def answer_texts(answers):
 _PATH = re.compile(r'(?<![\w/.-])(?:/workspace/)?artifacts/([a-zA-Z0-9][a-zA-Z0-9._-]{0,199})(?![\w./-])')
 
 
-def _readiness(target, value):
+def _readiness(target, value, assessment_roles):
     if value is None:
         return None
-    if (not target or not isinstance(value, dict) or set(value) - {'readiness_only'} != {
+    if (not target or not isinstance(value, dict) or set(value) - {'readiness_only', 'assessment_role', 'require_gitguardian'} != {
             'mode', 'coverage_scope', 'minimum_coverage', 'issues'}
-            or type(value.get('readiness_only', False)) is not bool):
+            or type(value.get('require_gitguardian', False)) is not bool
+            or type(value.get('readiness_only', False)) is not bool
+            or ('assessment_role' in value and (
+                not value.get('readiness_only') or value['assessment_role'] not in assessment_roles))):
         raise ContractError('Invalid PR criteria')
     scope, minimum = value['coverage_scope'], value['minimum_coverage']
     if (value['mode'] not in ('repair', 'assess') or type(value['issues']) is not bool
             or scope not in ('patch', 'project', 'none', 'unspecified')
             or type(minimum) not in (int, float) or not 0 <= minimum <= 100
-            or (scope in ('none', 'unspecified') and minimum != 0)):
+            or (scope == 'none' and minimum != 0)):
         raise ContractError('Invalid PR criteria')
     return {**target, 'coverage_scope': scope, 'minimum_coverage': minimum,
             'issues': value['issues'], 'repair': value['mode'] == 'repair',
-            **({'readiness_only': True} if value.get('readiness_only') else {})}
+            **({'require_gitguardian': True} if value.get('require_gitguardian') else {}),
+            **({'readiness_only': True} if value.get('readiness_only') else {}),
+            **({'assessment_role': value['assessment_role']} if 'assessment_role' in value else {})}
 
 
 def _artifacts(items, names, texts):  # NOSONAR (S3776)
@@ -81,38 +92,87 @@ def _artifacts(items, names, texts):  # NOSONAR (S3776)
     return result
 
 
-def interpret(texts, complete, *, artifacts_only=False, answers=()):
+def _clarification(result, context, answers):
+    questions = result.get('questions')
+    if (not context or set(result) != {'status', 'questions'}
+            or not isinstance(questions, list) or not 1 <= len(questions) <= 5):
+        raise ContractError('Invalid clarification request')
+    pending = []
+    ask = question_tool({**context, 'user_answers': answers}, pending)['call']
+    for item in questions:
+        if not isinstance(item, dict):
+            raise ContractError('Invalid clarification question')
+        try:
+            ask(item)
+        except ToolInputError as exc:
+            raise ContractError('Invalid clarification question') from exc
+    if not pending:
+        raise ContractError('Clarification already answered')
+    return {'clarification_required': pending}
+
+
+def _selected_target(result, candidates, target):
+    if not isinstance(result, dict) or set(result) != {'pr', 'artifacts'}:
+        raise ContractError('Invalid task criteria')
+    if len(candidates) > 1 and isinstance(result['pr'], dict):
+        index = result['pr'].pop('target_index', None)
+        if type(index) is not int or not 0 <= index < len(candidates):
+            raise ContractError('Select a supplied pull request by target_index')
+        target = candidates[index]
+    return target
+
+
+def interpret(texts, complete, *, artifacts_only=False, answers=(), clarification_context=None, assessment_roles=()):
     supplied = [*texts, *answer_texts(answers)]
-    target = None if artifacts_only else requested_pull_request([{'role': 'user', 'content': t} for t in supplied])
-    if not isinstance(target, dict):
-        target = None
+    candidates = [] if artifacts_only else pull_request_candidates(
+        [{'role': 'user', 'content': t} for t in supplied])
+    target = candidates[0] if len(candidates) == 1 else None
     names = {path for text in supplied for path in _PATH.findall(text)}
     names.update({path.removesuffix('.') for path in names})
-    if not target and not names:
+    if artifacts_only:
+        clarification_context = None
+    # Unbound tasks start directly with the worker's normal tool set, including ask_user.
+    if not names and not (target or (candidates and clarification_context)):
         return {'pr_requirements': None, 'artifact_requirements': {}}
-    data = {'instructions': texts, 'answers': answers, 'pull_request': target, 'artifact_names': sorted(names)}
+    data = {'instructions': texts, 'answers': answers, 'pull_request': target, 'artifact_names': sorted(names),
+            'can_clarify': bool(clarification_context)}
+    if candidates and assessment_roles:
+        data['assessment_roles'] = assessment_roles
+    if len(candidates) > 1:
+        data['pull_request_candidates'] = candidates
     messages = [{'role': 'system', 'content': render_prompt('workflow/task_contract')},
                 {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
     try:
         result = json.loads(complete(messages))
     except (TypeError, ValueError, KeyError, IndexError, OSError, model_transport._ModelRequestError) as exc:
         raise ContractError('Task criteria unavailable. No action taken.') from exc
-    if not isinstance(result, dict) or set(result) != {'pr', 'artifacts'}:
-        raise ContractError('Invalid task criteria')
-    return {'pr_requirements': _readiness(target, result['pr']),
+    if isinstance(result, dict) and result.get('status') == 'clarification_required':
+        return _clarification(result, clarification_context, answers)
+    target = _selected_target(result, candidates, target)
+    return {'pr_requirements': _readiness(target, result['pr'], assessment_roles),
             'artifact_requirements': _artifacts(result['artifacts'], names, supplied)}
 
 
 def model_contract(texts, *, base_url, model, headers, timeout, parameters, **options):
+    deadline = time.monotonic() + (timeout or 0)
+    correction = None
+
     def complete(messages):
-        if not timeout or timeout <= 0:
+        if time.monotonic() >= deadline:
             raise ContractError('No time left for task interpretation')
+        if correction:
+            messages.append({'role': 'system', 'content': render_prompt('workflow/contract_retry', error=correction)})
         payload = {**parameters, 'model': model, 'messages': messages, 'stream': False,
                    'tool_choice': 'none', 'response_format': {'type': 'json_object'}}
         call = request.Request(base_url + '/chat/completions', data=json.dumps(payload).encode(),
                                headers=headers)
-        deadline = time.monotonic() + timeout
         result = model_transport._model_request(call, round_number=0, messages=messages, schemas=[],
             remaining_seconds=lambda: deadline - time.monotonic(), model=model)
         return result['choices'][0]['message']['content']
+    try:
+        return interpret(texts, complete, **options)
+    except ContractError as exc:
+        if exc.transport_failure or time.monotonic() >= deadline:
+            raise
+        correction = str(exc)
     return interpret(texts, complete, **options)

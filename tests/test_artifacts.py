@@ -12,6 +12,12 @@ from unittest.mock import patch
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_unknown_artifact_code_does_not_expose_worker_output(self):
+        from popot_agents.artifacts import artifact_error_message
+
+        self.assertIsNone(artifact_error_message('unrecognized worker diagnostic'))
+        self.assertIsNone(artifact_error_message({'stderr': 'internal file details'}))
+
     def test_dirty_repository_diagnostic_survives_file_worker_export(self):
         from popot_agents.artifacts import ArtifactError
         from popot_agents.worker import file_worker

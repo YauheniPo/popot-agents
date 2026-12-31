@@ -79,8 +79,10 @@ def configure_delegation(server, roles, policy, runners):
         server.delegation = DelegationService(
             roles, policy, runners, server.store, f"http://{host}:{policy['port']}")
         if 'project_operator' in roles:
+            from .holmes_incidents import IncidentMonitor
             from .project_operator import ProjectOperations
             server.delegation.operations = ProjectOperations(roles, server.store)
+            server.incidents = IncidentMonitor(server.delegation.operations)
         for runner in runners.values():
             runner.delegation = server.delegation
 
@@ -239,6 +241,9 @@ def _run_server(context, kind_ip, kubeconfig):
             server.delegation.recover_interrupted()
         server.cron.recover_interrupted()
         worker_pool.start()
+        if incidents := getattr(server, 'incidents', None):
+            server.cron.worker_unavailable = incidents.worker_unavailable
+            incidents.start(worker_pool)
         if server.delegation:
             a2a = start_a2a_server(server.delegation, kind_ip, AX_CONFIG["delegation"]["port"])
             server.delegation.graph.thread.start()
@@ -259,7 +264,9 @@ def _run_server(context, kind_ip, kubeconfig):
 
 def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     """Close started components in reverse startup order; tolerate absent ones."""
-    if server is not None and (listener := getattr(server, 'github_webhook', None)):
+    if incidents := getattr(server, 'incidents', None):
+        incidents.close()
+    if listener := getattr(server, 'github_webhook', None):
         listener.shutdown()
         listener.server_close()
     if worker_pool:

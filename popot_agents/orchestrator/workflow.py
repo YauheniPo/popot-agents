@@ -64,9 +64,9 @@ class WorkflowRun:
         self.meta.setdefault('started_at', datetime.now(timezone.utc).isoformat())
         self.set_authorization(self.meta.get('authorization', [self.meta.get('original_task', message)]))
         if not previous and policy.get('verification_reserve_seconds'):
-            reserve = min(policy['verification_reserve_seconds'], policy['total_seconds'] / 4)
-            self.meta.update(verificationReserveSeconds=reserve,
-                             implementationDeadlineAt=self.meta['deadlineAt'] - reserve)
+            # Advisory only. Honor explicit cutoffs already saved in older checkpoints.
+            self.meta['verificationReserveSeconds'] = min(policy['verification_reserve_seconds'],
+                                                          policy['total_seconds'])
         if (self.meta.get('state') == 'running' and self.meta.get('phase') == 'waiting_for_network'
                 and _network_resume(self.meta)):
             self._credit_network_downtime()
@@ -147,16 +147,9 @@ class WorkflowRun:
 
     def _advance_or_stop(self, result, checkpoint, outcome):
         """Continue the run unless progress, time or the turn budget ran out."""
-        if checkpoint.get('pr_repair') or (self.meta.get('pr_requirements') or {}).get('repair'):
-            prior = self.meta.get('observed_tools', {})
-            keys = set(prior.get('tool_receipts', [])) | pr_progress_keys(checkpoint.get('tool_evidence', []))
-            keys.update(checkpoint.get('pr_observations', []))
-            material = {'tool_receipts': sorted(keys), 'failed_observations': [],
-                        'tree': checkpoint.get('pr_tree'), 'authorization': self.meta['authorization'],
-                        'completed_children': sorted(checkpoint.get('completed_delegations', {}))}
-        else:
-            material = _progress_material(checkpoint, outcome, self.meta['authorization'],
-                                          self.meta.get('observed_tools'))
+        repair = checkpoint.get('pr_repair') or (self.meta.get('pr_requirements') or {}).get('repair')
+        material = _progress_material(checkpoint, outcome, self.meta['authorization'],
+                                      self.meta.get('observed_tools'), repair=repair)
         # Compaction can remove entire tool exchanges between coordinator turns.
         self.meta['observed_tools'] = {key: material[key] for key in ('tool_receipts', 'failed_observations')}
         fingerprint = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
@@ -237,6 +230,7 @@ class WorkflowRun:
                   f'{max(0, self.policy["max_turns"] - self.meta["turns"])} coordinator turns remain; '
                   f'{int(self.remaining())} seconds remain before the workflow deadline.\n' +
                   render_prompt('workflow/continuation') + '\n' +
+                  (render_prompt('workflow/stalled') + '\n' if self.meta.get('no_progress') else '') +
                   (render_prompt('workflow/repair_turn') + '\n' if repair else '') +
                   ('Original authorization remains in the server-provided scope and saved checkpoint.\n'
                    if compact else 'Original task and authorization (unchanged):\n' + self.meta['original_task']) +
@@ -422,7 +416,45 @@ def _pending_child_reports(checkpoint):
     return any(value.get('pending') for _, value in checkpoint.get('failed_delegations', []))
 
 
-def _progress_material(checkpoint, outcome, authorization, observed=None):
+def _child_progress(children):
+    # A new sandbox for the same work does not constitute a new result.
+    keys = set()
+    for child in children.values():
+        outcome = child.get('outcome') or {}
+        result = [child.get('role'), child.get('work_key'), child.get('stage'),
+                  outcome.get('revision'), outcome.get('verification_status'), outcome.get('findings'),
+                  [a.get('sha256') for a in outcome.get('artifacts', [])],
+                  sorted(pr_progress_keys(child.get('observations', [])))]
+        if not any(result[3:]):
+            result.append(outcome.get('evidence'))
+        keys.add(hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest())
+    return sorted(keys)
+
+
+def _tool_messages(messages):
+    calls = {call.get('id'): call.get('function', {}) for item in messages
+             if isinstance(item, dict) and item.get('role') == 'assistant'
+             for call in item.get('tool_calls') or [] if isinstance(call, dict)}
+    for item in messages:
+        if not isinstance(item, dict) or item.get('role') != 'tool':
+            continue
+        operation = calls.get(item.get('tool_call_id')) or {}
+        yield item, operation
+
+
+def _progress_receipt(item, operation, repair):
+    name = operation.get('name')
+    if name in {'delegate_task', 'delegate_plan', 'await_tasks', 'utc_time'}:
+        return None
+    receipt = _tool_message_receipt(item, operation or None)
+    if repair and receipt and receipt[0] != 'inspection' and name not in {
+            'read_file', 'read_child_artifact', 'read_tool_output', 'project_inspect'}:
+        # Other commands and CI polls have normalized, revision-bound receipts below.
+        return None
+    return receipt
+
+
+def _progress_material(checkpoint, outcome, authorization, observed=None, *, repair=False):
     """Material that decides whether this checkpoint made new progress."""
     material = {key: sorted(outcome[key]) for key in ('evidence', 'remaining_work', 'errors')}
     observed = observed or {}
@@ -430,14 +462,9 @@ def _progress_material(checkpoint, outcome, authorization, observed=None):
     failures = set(observed.get('failed_observations', ()))
     used_tools = bool(receipts or failures)
     messages = checkpoint.get('messages', [])
-    calls = {call.get('id'): call.get('function', {}) for item in messages
-             if isinstance(item, dict) and item.get('role') == 'assistant'
-             for call in item.get('tool_calls') or [] if isinstance(call, dict)}
-    for item in messages:
-        if not isinstance(item, dict) or item.get('role') != 'tool':
-            continue
+    for item, operation in _tool_messages(messages):
         used_tools = True
-        receipt = _tool_message_receipt(item, calls.get(item.get('tool_call_id')))
+        receipt = _progress_receipt(item, operation, repair)
         if receipt is None:
             continue
         kind, value = receipt
@@ -448,8 +475,12 @@ def _progress_material(checkpoint, outcome, authorization, observed=None):
     children = checkpoint.get('completed_delegations', {})
     # A rewritten summary cannot substitute for new observations or child work.
     # Text-only assignments can still advance without invoking tools.
-    if used_tools or children:
-        material = {'completed_delegations': children}
+    if used_tools or children or repair:
+        material = {'completed_delegations': _child_progress(children)}
+    if repair:
+        material['tree'] = checkpoint.get('pr_tree')
+        receipts.update(pr_progress_keys(checkpoint.get('tool_evidence', [])))
+        receipts.update(checkpoint.get('pr_observations', []))
     material['tool_receipts'] = sorted(receipts)
     material['failed_observations'] = sorted(failures)
     material['authorization'] = authorization

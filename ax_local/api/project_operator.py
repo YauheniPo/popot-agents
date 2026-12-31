@@ -21,6 +21,9 @@ from ax_local.omniroute import Api, NoRedirect, contains, resolve_combo
 from ax_local.resource_config import SERVICES, load_monitoring, validate_resources
 from popot_agents.progress import redact_text, trace_event
 
+INCIDENT_LABEL = 'popot.dev/incident'
+
+
 ROOT = Path(__file__).resolve().parents[2]
 COMBOS_PATH = '/api/combos'
 
@@ -42,6 +45,7 @@ class ProjectOperations:
         self.roles, self.store, self.root = roles, store, Path(root)
         self.plans = {}
         self.lock = threading.RLock()
+        self.holmes_lock = threading.Lock()
         self.catalog = {t['model']: t for c in self._combos().values() for t in c['models']
                         if t['kind'] == 'model'}
         self.namespaces = scope(AX_CONFIG)
@@ -276,11 +280,11 @@ class ProjectOperations:
                 '(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database())').fetchone()
         return {'database_bytes':row[0], 'connections':row[1]}
 
-    def _start_holmes(self, params, actor, request_id):
+    def start_investigation(self, params, actor, request_id, *, trigger=None):
         question = params.get('question', '')
         if not isinstance(question,str) or not 1 <= len(question.strip()) <= 6000 or not actor or not request_id:
             raise ValueError('Holmes needs a question and an active operator request')
-        with self.lock:
+        with self.holmes_lock:
             label = hashlib.sha256((actor + request_id).encode()).hexdigest()[:24]
             existing = json.loads(self._kube('-n','ax-diagnostics','get','jobs',
                 '-l','popot.dev/operator-request=' + label,'-o','json'))['items']
@@ -299,13 +303,31 @@ class ProjectOperations:
                 spec = investigation_job(question, os.environ['HOLMES_MODEL'])
                 spec['metadata']['labels'] = {'popot.dev/operator-session': actor,
                                               'popot.dev/operator-request': label}
+                if trigger:
+                    spec['metadata']['labels'][INCIDENT_LABEL] = trigger
+                    spec['metadata']['generateName'] = 'holmes-ax-' + trigger + '-'
                 job = json.loads(self._kube('create','-f','-','-o','json',payload=spec))['metadata']['name']
         return job
 
+    def incident_history(self):
+        rows = json.loads(self._kube('-n', 'ax-diagnostics', 'get', 'jobs',
+                                     '-l', INCIDENT_LABEL, '-o', 'json'))['items']
+        incidents = []
+        for row in rows:
+            meta, status = row['metadata'], row.get('status', {})
+            state = 'failed' if status.get('failed') else 'active'
+            if status.get('succeeded'):
+                state = 'succeeded'
+            incidents.append({'job': meta['name'], 'trigger': meta['labels'][INCIDENT_LABEL],
+                              'created': meta['creationTimestamp'], 'state': state})
+        return sorted(incidents, key=lambda item: item['created'], reverse=True)
+
     def _holmes(self, params, actor, request_id):
+        if params.get('history') is True:
+            return {'incidents': self.incident_history()}
         job = params.get('job')
         if job is None:
-            job = self._start_holmes(params, actor, request_id)
+            job = self.start_investigation(params, actor, request_id)
         if not isinstance(job,str) or not re.fullmatch(r'holmes-ax-[a-z0-9-]{1,50}',job):
             raise ValueError('invalid Holmes job name')
         saved = json.loads(self._kube('-n','ax-diagnostics','get','job',job,'-o','json'))

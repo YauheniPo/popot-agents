@@ -4,7 +4,7 @@ import runpy
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -203,3 +203,15 @@ def test_script_main_pending_and_direct_branches(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(script, run_name='__main__')
     assert exc.value.code == 2
+
+
+def test_terminal_show_blockers_skips_duplicate_root_errors():
+    from ax_local import terminal_input
+
+    root = {'role': 'backend_engineer', 'status': 'blocked', 'errors': ['dup', 'dup']}
+    child = {'role': 'qa_engineer', 'status': 'blocked', 'errors': ['err']}
+    with patch.object(terminal_input, 'show') as show:
+        terminal_input.show_blockers([root, child])
+    shown = [call.args[0] for call in show.call_args_list]
+    assert any('err' in text for text in shown)
+    assert sum(text.count('dup') for text in shown) == 1

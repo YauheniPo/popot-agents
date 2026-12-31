@@ -422,6 +422,7 @@ class ServerMainTests(unittest.TestCase):
     def test_main_wires_the_shared_pool_and_closes_it_after_sigterm(self):
         with tempfile.TemporaryDirectory() as temp:
             server, proxy, pool = FakeServer(Mock()), FakeProxy(), self.make_pool()
+            server.incidents = Mock()
             startup = []
             start_pool = pool.start
 
@@ -454,6 +455,9 @@ class ServerMainTests(unittest.TestCase):
                 self.assertEqual(os.environ['AX_LOCAL_BASE_URL'],
                                  f"http://popot-api.internal:{server_module.AX_CONFIG['proxy']['port']}/v1")
             self.assertEqual(startup, ['delegation', 'cron', 'pool'])
+            server.incidents.start.assert_called_once_with(pool)
+            self.assertIs(server.cron.worker_unavailable, server.incidents.worker_unavailable)
+            server.incidents.close.assert_called_once_with()
             a2a.server_close.assert_called_once_with()
             self.assertEqual(pool.started, 1)
             self.assertEqual(pool.closed, 1)

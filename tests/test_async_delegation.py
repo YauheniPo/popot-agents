@@ -15,8 +15,8 @@ def call(name, arguments, identifier='call'):
     return {'tool_calls':[{'id':identifier,'function':{'name':name,'arguments':json.dumps(arguments)}}]}
 
 
-def pending(sid='a'*16):
-    return json.dumps({'sessionId':sid,'role':'qa_engineer','state':'TASK_STATE_WORKING','pending':True,
+def pending(sid='a'*16, role='qa_engineer'):
+    return json.dumps({'sessionId':sid,'role':role,'state':'TASK_STATE_WORKING','pending':True,
         'outcome':{'status':'partial','evidence':[],'errors':[],'remaining_work':['working']}})
 
 
@@ -57,6 +57,29 @@ class AsyncHarnessTests(unittest.TestCase):
                     call('await_tasks', {'session_ids': ['a' * 16, 'b' * 16]}, 'wait')], delegate=delegate)
                 self.assertEqual(delegate.call_count, 2)
                 self.assertEqual(len(state['failed_delegations']), 2)
+
+    def test_resumable_implementation_only_requires_continuation_for_its_own_work(self):
+        helper = reliability.AgentReliabilityTests()
+        role = 'backend_engineer'
+        partial = json.dumps({'sessionId': 'a' * 16, 'role': role, 'state': 'TASK_STATE_COMPLETED',
+            'resumable': True, 'answer': 'Waiting for fixture', 'outcome': {'status': 'partial',
+            'reason': 'agent_reported', 'evidence': ['Reviewed parser'], 'remaining_work': ['Get fixture'], 'errors': []}})
+        delegate = Mock(side_effect=[partial, pending('b' * 16, role)])
+
+        def inspect(key, task, identifier):
+            return call('delegate_task', {'role': role, 'stage': 'subtask', 'task': task, 'work_key': key,
+                                          'revision': 'a' * 40}, identifier)
+
+        _, state, bodies = helper.run_sequence([inspect('parser', 'Check parser edge cases', 'first'),
+            inspect('parser', 'Continue checking parser', 'repeat'), inspect('writer', 'Inspect writer', 'second'),
+            helper.result('blocked', remaining=['Await fixture'])], delegate=delegate, delegation_roles=(role,),
+            role={'_ax_role': 'planner', 'tools': []},
+            run_context={'run_id': 'r', 'authorization': ['Inspect parser and writer independently']})
+        outputs = {m['tool_call_id']: json.loads(m['content']) for m in bodies[-1]['messages'] if m.get('role') == 'tool'}
+        self.assertEqual(outputs['repeat']['code'], 'child_continuation_required')
+        self.assertTrue(outputs['second']['pending'])
+        self.assertEqual(delegate.call_count, 2)
+        self.assertEqual(len(state['failed_delegations']), 2)
 
     def test_invalid_key_does_not_submit_a_child(self):
         helper = reliability.AgentReliabilityTests()
@@ -118,6 +141,45 @@ class AsyncServiceTests(unittest.TestCase):
     setUp=delegation.DelegationTests.setUp
     send=delegation.DelegationTests.send
     wait_task=delegation.DelegationTests.wait_task
+
+    def test_sibling_receives_only_recent_matching_pr_results(self):
+        from datetime import datetime, timezone
+
+        revision = 'a' * 40
+        target = {'repository': 'owner/project', 'pullRequest': 12, 'coverage_scope': 'patch',
+                  'minimum_coverage': 100, 'issues': True, 'repair': True}
+        contexts = {}
+        self.roles['backend_engineer']['tools'] = ['pr_readiness']
+
+        def callback(chat, task):
+            contexts[task] = self.service.turn_context(chat.session_id)
+            if task in ('first', 'invalidate'):
+                chat.config['_work_evidence'] = [{
+                    'kind': 'pr_readiness', 'tool': 'pr_readiness', 'source': 'tool_result',
+                    'status': 'passed' if task == 'first' else 'failed', 'revision': revision,
+                    'runId': 'run', 'observedAt': datetime.now(timezone.utc).isoformat(),
+                    'revisionSource': 'pr_assessment', 'baseRevision': 'b' * 40,
+                    'repository': 'owner/project', 'pullRequest': 12, 'issuesChecked': True,
+                    'coverageScope': 'patch', 'minimumCoverage': 100, 'summary': 'ci=passed',
+                    'command': 'private', 'outputArtifact': 'private'}]
+            return {'answer': 'done', 'outcome': {'status': 'completed', 'revision': revision, 'evidence': ['tested']}}
+
+        self.runner.callback = callback
+        with self.service.workflow(self.parent, time.monotonic()+10, max_turns=6,
+                                   metadata={'run_id': 'run', 'pr_requirements': target}), self.service.turn(self.parent, 8):
+            source = self.send(task='first')['id']
+            self.wait_task(source)
+            for name, sha in [('different', 'c'*40), ('invalidate', revision), ('after', revision)]:
+                task = self.service.dispatch(self.token, 'backend_engineer', 'SendMessage', {'message': {
+                    'messageId': name, 'role': 'ROLE_USER', 'parts': [{'text': name}],
+                    'metadata': {'revision': sha}}})['task']
+                self.wait_task(task['id'])
+        self.assertEqual(contexts['different']['dependency_results'], [])
+        shared = contexts['invalidate']['dependency_results']
+        self.assertEqual([r['sourceSessionId'] for r in shared], [source])
+        self.assertEqual(shared[0]['baseRevision'], 'b' * 40)
+        self.assertNotIn('private', str(shared))
+        self.assertEqual(contexts['after']['dependency_results'], [])
 
     def test_sibling_receives_only_matching_run_suite_without_private_output(self):
         revision = 'a' * 40
@@ -437,6 +499,7 @@ class AsyncServiceTests(unittest.TestCase):
         steps = [dict(role='backend_engineer', work_key=key, task='Work on ' + key)
                  for key in ('billing', 'shipping', 'totals')]
         steps[-1]['after'] = ['billing', 'shipping']
+        steps[-1]['integration_owner'] = True
         message = call('delegate_plan', {'steps': steps})
         state = {}
         with self.service.workflow(self.parent, time.monotonic()+15, max_turns=4, metadata={'run_id':'a'*32}), \
@@ -451,6 +514,7 @@ class AsyncServiceTests(unittest.TestCase):
             self.assertEqual(len(self.runner.chats), 2)
             ids = state['await_tasks']['session_ids']
             self.assertEqual(len(ids), 3)
+            self.assertEqual(self.service.turn_context(self.parent)['publication_owner'], ids[-1])
             release.set()
             self.wait_task(ids[-1])
             self.assertEqual({r['sessionId'] for r in reports}, set(ids[:2]))
@@ -571,6 +635,8 @@ class PlannerPlanTests(unittest.TestCase):
         helper = reliability.AgentReliabilityTests()
         step = {'role': 'qa_engineer', 'task': 'Check', 'work_key': 'one'}
         for second in (step, dict(step, work_key='two', role='forbidden'),
+                       dict(step, work_key='two', stage='consultation'),
+                       dict(step, work_key='two', wait_for='none'),
                        dict(step, work_key='two', after=['missing']),
                        dict(step, work_key='two', after=['two'])):
             with self.subTest(second=second):
@@ -610,6 +676,22 @@ class PlannerPlanTests(unittest.TestCase):
                 plan = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_plan')
                 step = plan['parameters']['properties']['steps']['items']
                 self.assertCountEqual(step['properties']['role']['enum'], expected)
+                task = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')
+                for schema in (task['parameters'], step):
+                    self.assertEqual('integration_owner' in schema['properties'], owner == 'planner')
+
+    def test_non_owner_cannot_delegate_integration_even_in_a_later_plan_step(self):
+        helper = reliability.AgentReliabilityTests()
+        owner = {'role': 'backend_engineer', 'task': 'Integrate', 'work_key': 'result', 'integration_owner': True}
+        other = {'role': 'backend_engineer', 'task': 'Prepare input', 'work_key': 'input'}
+        for request in (call('delegate_task', owner), call('delegate_plan', {'steps': [other, owner]})):
+            delegate = Mock()
+            _, _, bodies = helper.run_sequence([request, helper.result('partial')], delegate=delegate,
+                delegation_roles=['backend_engineer'], role={'tools': [], '_ax_role': 'planner'},
+                run_context={'run_id': 'example', 'session_id': 'planner', 'verification_owner': 'other'})
+            delegate.assert_not_called()
+            self.assertTrue(any('Only the verification owner' in m['content'] for m in bodies[-1]['messages']
+                                if m['role'] == 'tool'))
 
     def test_running_child_is_selectable_as_dependency(self):
         helper = reliability.AgentReliabilityTests()
@@ -617,3 +699,153 @@ class PlannerPlanTests(unittest.TestCase):
             call('await_tasks', {'session_ids': ['a' * 16]})], delegate=Mock(return_value=pending()))
         schema = next(t['function'] for t in bodies[1]['tools'] if t['function']['name'] == 'delegate_task')
         self.assertEqual(schema['parameters']['properties']['depends_on']['items']['enum'], ['a' * 16])
+
+
+def test_planner_can_watch_ci_alongside_disjoint_repairs_and_join_only_the_fixes():
+    helper = reliability.AgentReliabilityTests()
+    target = {'repository': 'team/repo', 'pullRequest': 74, 'coverage_scope': 'patch',
+              'minimum_coverage': 100, 'issues': True, 'repair': True}
+    steps = [dict(role='backend_engineer', work_key=key, task=task, revision='a' * 40)
+             for key, task in [('check', 'Watch CI'), ('parser', 'Cover parser cases'),
+                               ('writer', 'Fix writer issue'), ('join', 'Integrate patches')]]
+    steps[0]['stage'] = 'pr_readiness'
+    steps[-1].update(after=['parser', 'writer'], integration_owner=True)
+    delegate = Mock(side_effect=[pending(c * 16).replace('qa_engineer', 'backend_engineer') for c in 'abcd'])
+    actions = [call('delegate_plan', {'steps': steps, 'wait_for': 'any'}), helper.result()]
+    _, state, bodies = helper.run_sequence(actions, role={'_ax_role': 'planner', 'tools': []},
+                                           delegate=delegate, delegation_roles=('backend_engineer',),
+                                           run_context={'run_id': 'run', 'pr_requirements': target})
+    plan = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_plan')
+    assert 'pr_readiness' in plan['parameters']['properties']['steps']['items']['properties']['stage']['enum']
+    first, parser, writer, join = [c.args[0] for c in delegate.call_args_list]
+    assert first['_pr_assessment']
+    assert first['_scope_revision'] == 'a' * 40
+    assert 'depends_on' not in parser
+    assert 'depends_on' not in writer
+    assert join['depends_on'] == ['b' * 16, 'c' * 16]
+    assert join['integration_owner']
+    assert state['await_tasks']['wait_for'] == 'any'
+    assert set(state['await_tasks']['session_ids']) == {c * 16 for c in 'abcd'}
+
+
+def test_planner_selects_early_results_or_continues_own_work():
+    helper = reliability.AgentReliabilityTests()
+    steps = [{'role': 'qa_engineer', 'task': key, 'work_key': key} for key in ('billing', 'shipping')]
+    for mode in ('any', 'none'):
+        delegate = Mock(side_effect=[pending(c * 16) for c in 'ab'])
+        actions = [call('delegate_plan', {'steps': steps, 'wait_for': mode})]
+        if mode == 'none':
+            actions += [call('calculate', {'expression': '2+2'}, 'own'),
+                        call('await_tasks', {'session_ids': ['b' * 16]}, 'late')]
+        _, state, _ = helper.run_sequence(actions, delegate=delegate, role={'_ax_role': 'planner', 'tools': ['calculate']},
+                                           run_context={'run_id': 'example', 'authorization': ['Compare']})
+        assert delegate.call_count == 2
+        if mode == 'any':
+            assert state['await_tasks']['wait_for'] == 'any'
+            assert set(state['await_tasks']['session_ids']) == {'a' * 16, 'b' * 16}
+        else:
+            assert state['await_tasks']['session_ids'] == ['b' * 16]
+            assert any(m.get('tool_call_id') == 'own' and '4' in m['content'] for m in state['messages'])
+
+
+def test_plan_wait_any_delivers_an_already_finished_step_before_waiting_for_others():
+    helper = reliability.AgentReliabilityTests()
+    steps = [dict(role='qa_engineer', work_key=key, task='Check ' + key) for key in ('one', 'two')]
+    completed = json.dumps({'sessionId': 'c' * 16, 'role': 'qa_engineer', 'state': 'TASK_STATE_COMPLETED',
+                            'answer': 'Ready', 'outcome': {'status': 'completed', 'evidence': ['Checked']}})
+    delegate = Mock(side_effect=[pending(), completed])
+    actions = [call('delegate_plan', {'steps': steps, 'wait_for': 'any'}),
+               call('await_tasks', {'session_ids': ['a' * 16]}, 'late')]
+    _, state, bodies = helper.run_sequence(actions, role={'_ax_role': 'planner', 'tools': []}, delegate=delegate,
+                                           run_context={'run_id': 'example', 'authorization': ['Compare']})
+    assert len(bodies) == 2
+    assert 'Ready' in str(bodies[1]['messages'])
+    assert state['await_tasks'] == {'session_ids': ['a' * 16], 'wait_for': 'all'}
+
+
+def test_invalid_wait_mode_and_qa_consultation_start_no_workers():
+    helper = reliability.AgentReliabilityTests()
+    delegate = Mock()
+    steps = [dict(role='qa_engineer', work_key=key, task='Check ' + key) for key in ('one', 'two')]
+    actions = [call('delegate_plan', {'steps': steps, 'wait_for': 'later'}, 'plan'),
+               call('delegate_task', dict(steps[0], stage='consultation'), 'advice'),
+               helper.result('blocked', remaining=['Correct the plan'])]
+    _, _, bodies = helper.run_sequence(actions, role={'_ax_role': 'planner', 'tools': []}, delegate=delegate,
+                                       run_context={'run_id': 'example', 'authorization': ['Check both']})
+    delegate.assert_not_called()
+    messages = str(bodies[-1]['messages'])
+    assert 'wait_for must be all, any or none' in messages
+    assert 'Consultation requires an implementation specialist' in messages
+
+
+def test_read_only_advice_does_not_replace_an_implementation_assignment():
+    helper = reliability.AgentReliabilityTests()
+    for identity in ({}, {'work_key': 'billing'}):
+        delegate = Mock(side_effect=[json.dumps({**json.loads(pending(c * 16)), 'role': 'backend_engineer'})
+                                     for c in 'ab'])
+        task = {'role': 'backend_engineer', 'task': 'Resolve the billing issue', **identity}
+        actions = [call('delegate_task', dict(task, stage=stage), stage) for stage in ('consultation', 'subtask')]
+        actions.append(call('await_tasks', {'session_ids': ['a' * 16]}, 'join'))
+        _, state, _ = helper.run_sequence(actions, delegate=delegate, delegation_roles=('backend_engineer',),
+                                         run_context={'run_id': 'example', 'authorization': [task['task']]})
+        assert len(state['failed_delegations']) == 2
+
+
+def test_specialist_receives_read_only_scope_even_when_the_root_requests_changes():
+    helper = reliability.AgentReliabilityTests()
+    _, state, bodies = helper.run_sequence([helper.result()], role={'_ax_role': 'backend_engineer', 'tools': []},
+        run_context={'run_id': 'example', 'authorization': ['Fix https://github.com/team/repo/pull/42'],
+                     'stage': 'consultation', 'assignments': ['Explain the problem']})
+    assert state['outcome']['status'] == 'completed'
+    assert any('"stage": "consultation"' in m['content'] and 'read-only advice' in m['content']
+               for m in bodies[0]['messages'] if m['role'] == 'system')
+
+
+def test_worker_observations_determine_if_an_engineering_assignment_requires_verification(tmp_path, monkeypatch):
+    helper = reliability.AgentReliabilityTests()
+    monkeypatch.setattr('popot_agents.tools.WORKSPACE_ROOT', tmp_path)
+    (tmp_path / 'guide.md').write_text('deployment steps')
+    task = 'Inspect the deployment guide'
+    context = {'run_id': 'example', 'authorization': [task]}
+    role = {'_ax_role': 'backend_engineer', 'tools': ['read_file', 'write_file']}
+    for edit in (False, True):
+        action = (call('write_file', {'path': 'guide.md', 'content': 'edited'}) if edit
+                  else call('read_file', {'path': 'guide.md'}))
+        _, saved, _ = helper.run_sequence([action, helper.result('partial', remaining=['Check the result'])],
+                                          role=role, run_context=context)
+        _, child, bodies = helper.run_sequence([call('read_file', {'path': 'guide.md'}, 'verify'), helper.result()],
+                                               state=saved, role=role, run_context=context)
+        expected = 'edited' if edit else 'deployment steps'
+        assert any(m.get('tool_call_id') == 'verify' and expected in m['content'] for m in bodies[-1]['messages'])
+        reply = {'sessionId': 'c' * 16, 'role': 'backend_engineer', 'state': 'TASK_STATE_COMPLETED',
+                 'answer': 'Documented procedure', 'outcome': child['outcome']}
+        _, parent, _ = helper.run_sequence([call('delegate_task', {'role': 'backend_engineer', 'task': task}),
+                                             helper.result()],
+            role={'_ax_role': 'planner', '_workflow_coordinator': True, 'tools': []}, run_context=context,
+            delegate=Mock(return_value=json.dumps(reply)), delegation_roles=('backend_engineer',))
+        if edit:
+            assert parent['outcome']['reason'] == 'workflow_validation_missing'
+        else:
+            assert parent['outcome']['status'] == 'completed'
+
+
+def test_read_only_specialist_advice_needs_no_implementation_qa():
+    helper = reliability.AgentReliabilityTests()
+    task = 'Explain the deployment procedure'
+    args = {'role': 'backend_engineer', 'task': task, 'stage': 'consultation'}
+    reply = {'sessionId': 'c' * 16, 'role': 'backend_engineer', 'stage': 'consultation',
+             'state': 'TASK_STATE_COMPLETED', 'answer': 'Documented procedure',
+             'outcome': {'status': 'completed', 'evidence': ['Read the deployment guide']}}
+    delegate = Mock(return_value=json.dumps(reply))
+    _, state, _ = helper.run_sequence([call('delegate_task', args), helper.result()],
+        role={'_ax_role': 'planner', '_workflow_coordinator': True, 'tools': []},
+        run_context={'run_id': 'example', 'authorization': [task]},
+        delegate=delegate, delegation_roles=('backend_engineer',))
+    assert state['outcome']['status'] == 'completed'
+    assert delegate.call_args.args[0]['stage'] == 'consultation'
+    del reply['stage']
+    _, unscoped, _ = helper.run_sequence([call('delegate_task', args), helper.result()],
+        role={'_ax_role': 'planner', '_workflow_coordinator': True, 'tools': []},
+        run_context={'run_id': 'example', 'authorization': [task]},
+        delegate=Mock(return_value=json.dumps(reply)), delegation_roles=('backend_engineer',))
+    assert unscoped['outcome']['reason'] == 'workflow_validation_missing'

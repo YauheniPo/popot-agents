@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 from holmes.core.llm import DefaultLLM
 from holmes.core.tool_calling_llm import ToolCallingLLM
@@ -18,7 +19,7 @@ class FinishingLLM(DefaultLLM):
         self.final_report_prompt = final_report_prompt
 
     def completion(self, messages, *, tools=None, **kwargs):
-        # DefaultLLM 0.43.0 omits tool_choice when tools=None. Some routed
+        # DefaultLLM omits tool_choice when tools=None. Some routed
         # models keep emitting calls from history, exhausting Holmes's budget.
         if not tools:
             self.args['tool_choice'] = 'none'
@@ -31,12 +32,26 @@ class FinishingLLM(DefaultLLM):
 
 
 def main():
+    from holmes.plugins.toolsets.prometheus.prometheus import PrometheusToolset
+
     settings = json.loads(Path('/etc/popot-holmes/settings.json').read_text())
     toolsets = load_toolsets_from_config(json.loads(Path('/etc/popot-holmes/tools.json').read_text()))
+    metrics = PrometheusToolset()
+    metrics.enabled = True
+    endpoint = urlsplit(settings['prometheus_url'])
+    # Only the private kind service has no TLS listener.
+    if (endpoint.scheme, endpoint.netloc) != ('http', 'prometheus.otel-system.svc:9090') and (
+            endpoint.scheme != 'https' or not endpoint.hostname):
+        raise ValueError('Prometheus requires HTTPS outside the local kind service')
+    metrics.config = {'prometheus_url': settings['prometheus_url'],
+                      'query_timeout_seconds_default': 5, 'query_timeout_seconds_hard_max': 15}
+    metrics.tools = [tool for tool in metrics.tools if tool.name in {
+        'execute_prometheus_instant_query', 'execute_prometheus_range_query'}]
+    toolsets.append(metrics)
     for toolset in toolsets:
         toolset.check_prerequisites()
     executor = ToolExecutor(toolsets)
-    if not executor.tools_by_name:
+    if 'ax_pods' not in executor.tools_by_name:
         raise RuntimeError('AX diagnosis tools could not be initialized')
     model = 'openai/' + os.environ['HOLMES_MODEL']
     llm = FinishingLLM(model=model, api_key=os.environ['OPENAI_API_KEY'],

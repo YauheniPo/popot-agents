@@ -2,7 +2,9 @@
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from datetime import datetime, timezone
+from threading import Lock
 
 from popot_agents.progress import redact_text
 from popot_agents.worker.verification import (
@@ -13,6 +15,30 @@ from popot_agents.worker.verification import (
 
 REVIEW = {'pull_request_review_write', 'add_comment_to_pending_review'}
 BRANCH = {'push', 'create_pull_request', 'create_branch', 'create_or_update_file', 'merge'}
+
+
+# Keep source out of the durable ledger, model context and dashboard.
+_PATCHES: OrderedDict = OrderedDict()
+_PATCH_LOCK = Lock()
+
+
+def _patch_key(root, item):
+    return root, item.get('requestedRun'), item['id'], item.get('base'), item.get('requester')
+
+
+def pending_patch(root, item):
+    with _PATCH_LOCK:
+        return _PATCHES.get(_patch_key(root, item))
+
+
+def _cache_patch(root, item, patch):
+    key = _patch_key(root, item)
+    with _PATCH_LOCK:
+        _PATCHES.pop(key, None)
+        if patch:
+            _PATCHES[key] = patch
+            if len(_PATCHES) > 8:
+                _PATCHES.popitem(last=False)
 
 
 def _confirmed_chain(records, actor, run_id, repo, base, head, approval_revision):
@@ -45,6 +71,21 @@ def _verified_repair(receipt, target, head):
     return assessment and assessment['status'] == 'passed' and not verification_failed(receipt['outcome'])
 
 
+def _repair_pause(pending, sid, head):
+    previous = pending.get('previous_failure')
+    if pending.get('session_id') != sid or not previous:
+        return False
+    outcome = pending.get('outcome') or {}
+    if outcome.get('reason') == 'publication_approval_required':
+        return True
+    # A worker may pause for a follow-up push itself, before calling the journal.
+    # The original approval must belong to this worker, and the candidate must
+    # be exactly the commit it subsequently published and verified.
+    return (outcome.get('status') == 'blocked' and outcome.get('reason') == 'agent_reported'
+            and outcome.get('revision') == head and previous.get('session_id') == sid
+            and (previous.get('outcome') or {}).get('reason') == 'publication_approval_required')
+
+
 def reconcile_repair(store, run, checkpoint, receipt, assignment):
     """Advance only an inferred pre-approval head, never an explicit revision."""
     sid = receipt['sessionId']
@@ -57,20 +98,15 @@ def reconcile_repair(store, run, checkpoint, receipt, assignment):
         return
     head = receipt['outcome'].get('revision')
     for _, pending in checkpoint.get('failed_delegations', []):
-        # previous_failure identifies the original failure, possibly from a replaced worker.
-        # Only the current owner's approval stop can advance the inferred revision.
-        outcome = pending.get('outcome') or {}
         base = pending.get('target_revision')
-        if (pending.get('session_id') != sid or not pending.get('previous_failure')
-                or outcome.get('reason') != 'publication_approval_required'
-                or not base or base == head):
+        if not base or base == head or not _repair_pause(pending, sid, head):
             continue
         if not _verified_repair(receipt, target, head):
             return
         scope = run.metadata.get('publication_scope', run.metadata['run_id'])
         records = store.run_details(run.root_id, scope).get('publications', {})
         if _confirmed_chain(records, sid, assignment['run_id'], target['repository'], base, head,
-                            outcome.get('revision')):
+                            pending['outcome'].get('revision')):
             pending['target_revision'] = head
 
 
@@ -127,6 +163,8 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
     if op.get('digest'):
         approval += ' ' + op['digest']
     result = {'id': key}
+    patch = body.get('patch')
+    patch = redact_text(patch) if isinstance(patch, str) and len(patch.encode()) <= 513 * 1024 else None
 
     def change(details):
         records = details.setdefault('publications', {})
@@ -163,6 +201,8 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
             item['base'] = base
         if item['state'] == 'pending_approval':
             item.update(requestedRun=meta['run_id'], requester=grant.session_id)
+            if op['action'] == 'push':
+                _cache_patch(grant.root_id, item, patch)
             preview = body.get('preview')
             if isinstance(preview, str) and preview:
                 item['preview'] = redact_text(preview[:3000])
@@ -176,7 +216,7 @@ def publication_request(store, grant, body):  # NOSONAR (S3776)
     return result
 
 
-def approve_publication(store, root, run_id, key):
+def approve_publication(store, root, run_id, key, *, base=None):
     """Approval uses the private local socket. Workers cannot call this path."""
     config = (store.get(root) or {}).get('roleConfig') or {}
     meta = config.get('_workflow') or {}
@@ -187,7 +227,10 @@ def approve_publication(store, root, run_id, key):
         item = details.get('publications', {}).get(key)
         if not item or item['state'] != 'pending_approval':
             raise ValueError('operation no longer pending')
+        if base is not None and item.get('base') != base:
+            raise ValueError('remote revision changed since preview')
         item.update(state='approved', updated=datetime.now(timezone.utc).isoformat())
+        _cache_patch(root, item, None)
 
     try:
         store.run_details(root, meta.get('publication_scope', run_id), change)

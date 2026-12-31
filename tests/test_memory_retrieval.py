@@ -347,3 +347,21 @@ def test_expand_graph_after_unmapped_evidence():
 
     result = asyncio.run(retrieve('GRAPH_COMPLETION', 1, None, graph, list))
     assert [h['text'] for h in result['hits']] == ['a']
+
+
+def test_retrieval_skips_unusable_hits_and_missing_reference(monkeypatch):
+    from memory import retrieval
+
+    assert retrieval._distinct([{'status': 'other'}, {'text': ' kept '}]) == [{'text': ' kept '}]
+
+    async def run():
+        chunks = AsyncMock(return_value=[{'text': 'A', 'source': 'chunks'}])
+        graph = AsyncMock(return_value=[])
+        lexical = AsyncMock(return_value=[])
+        monkeypatch.setattr(retrieval, '_reference_hits',
+                            lambda query, sources: [{'text': 'missing', 'source': 'system'}])
+        return await retrieval.retrieve('HYBRID', 3, chunks, graph, lambda rows: rows,
+                                        lexical=lexical, reference=('query', ('src',)))
+
+    result = asyncio.run(run())
+    assert [hit['text'] for hit in result['hits']] == ['A']

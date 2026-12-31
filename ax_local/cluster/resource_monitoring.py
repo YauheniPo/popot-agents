@@ -380,7 +380,8 @@ def configure_grafana(cluster, settings):
     data = {'datasources.yaml': json.dumps(provision), 'dashboards.yaml': json.dumps(providers),
             'resources.json': json.dumps(dashboard())}
     eval_data = {'evals.json': json.dumps(eval_dashboard(), ensure_ascii=False, separators=(',', ':'))}
-    trace_data = {'trace-evals.json': json.dumps(trace_dashboard()), 'memory.json': json.dumps(memory_dashboard())}
+    trace_data = {'trace-evals.json': json.dumps(trace_dashboard(settings['grafana'].get('usage_warnings'))),
+                  'memory.json': json.dumps(memory_dashboard())}
     grafana = deployment('grafana', 'grafana/grafana:' + BUILD_VERSIONS['GRAFANA_VERSION'], uid=472,
         resources=settings['grafana']['resources'],
         ports=[{'name': 'web', 'containerPort': 3000}],

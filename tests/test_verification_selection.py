@@ -82,3 +82,10 @@ def test_publication_check_matching_ignores_scoped_non_ci_observations():
     extra = {**scope, 'kind': 'revision', 'revisionSource': 'repository_content',
              'revision': 'a' * 40, 'observedAt': '2026-11-01T10:02:00Z'}
     assert published_pr_state([push, extra], scope) == (push, None, None)
+
+
+def test_null_revision_in_check_receipt_is_not_evidence_or_a_crash():
+    sha = 'a' * 40
+    receipts = [{'revision': sha, 'status': 'passed'}, {'revision': None, 'status': 'observed'}]
+    assert observed_revision({}, receipts) == sha
+    assert observed_revision({}, receipts[1:]) is None

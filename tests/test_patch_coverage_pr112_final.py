@@ -98,10 +98,10 @@ def test_verified_readiness_source_session_conditions():
 
 def test_checkpoint_skips_unsuccessful_cached_suite():
     session = SimpleNamespace(
-        messages=[], child_results=SimpleNamespace(snapshot=lambda: {}),
-        child_recoveries={}, handoff_recoveries=set(), tool_evidence=[],
+        role_config={}, messages=[], child_results=SimpleNamespace(snapshot=lambda: {}),
+        child_recoveries={}, handoff_recoveries=set(), tool_evidence=[], implementation_possible=False,
         included_intervention_ids=set(), delivered_intervention_ids=set(), user_updates={},
-        requirements=None, published_pr=None, auto_checkout=False, sonar_report={},
+        requirements=None, published_pr=None, auto_checkout=False, sonar_report={}, eval_summary=[], operator_progress={},
         run_id='run-1', check_cache={'failed': {'suiteKey': 'suite', 'status': 'failed'}},
         run_context={'session_id': 'session-1'}, requested_wait=None, review_progress=None,
         state={}, memory=SimpleNamespace(scope_changed=False))

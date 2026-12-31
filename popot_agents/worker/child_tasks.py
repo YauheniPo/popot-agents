@@ -15,6 +15,7 @@ from .delegation_policy import (
     pending_assignment,
     publication_policy,
     take_work_identity,
+    validate_integration_owner,
     verification_allows_role,
 )
 from .review_progress import NAME as REVIEW_CHECKPOINT
@@ -108,7 +109,7 @@ def enforce_child_recovery(session, child, revision, *, assignment=None):  # NOS
     if used >= session.recovery_limit:
         raise _ChildRecoveryDenied(session_id, used, session.recovery_limit, 'recovery limit reached')
     observed = session.current_revision()
-    if _select_correction(session, child.get('role'), assignment, revision or observed, child) is child:
+    if _can_correct_assignment(session, child, assignment, revision or observed):
         return True
 
     prior = child.get('target_revision') or outcome.get('revision')
@@ -121,20 +122,11 @@ def enforce_child_recovery(session, child, revision, *, assignment=None):  # NOS
                                'no progress; wait for new user input or a changed revision')
 
 
-def _select_correction(session, role, assignment, revision, requested=None):
-    # An explicit ID identifies the workspace. Hints and automatic selection
-    # require a unique candidate so they never guess between parallel children.
-    candidates = [(key, child) for key, child in session.child_results.failed.items()
-                  if key[0] == role and key[1] != 'pr_readiness'
-                  and (assignment is None or requested is None or child is requested)]
-    if len(candidates) != 1 or (not revision and requested is None):
-        return None
-    key, child = candidates[0]
-    return child if _can_correct_assignment(session, key, child, assignment, revision) else None
-
-
-def _can_correct_assignment(session, key, child, assignment, revision):
-    """Allow one changed instruction in the same stalled workspace."""
+def _can_correct_assignment(session, child, assignment, revision):
+    """Allow one changed instruction in the explicitly selected stalled workspace."""
+    key = next((key for key, saved in session.child_results.failed.items() if saved is child), None)
+    if not key or key[1] == 'pr_readiness':
+        return False
     outcome = child.get('outcome') or {}
     session_id = child.get('session_id')
     if (not session_id or not child.get('resumable') or child.get('pending')
@@ -155,13 +147,20 @@ def _can_correct_assignment(session, key, child, assignment, revision):
 def _assignment(session, call):  # NOSONAR (S3776)
     assessment_key = pending_child = None
     call.arguments.pop('_pr_assessment', None)
+    validate_integration_owner(call.arguments)
+    if call.arguments.get('integration_owner') and not session.owns_verification:
+        raise ToolInputError('Only the verification owner can assign integration_owner')
     call.identity = take_work_identity(call.arguments)
     if session.requirements and 'stage' not in call.arguments and not call.arguments.get('session_id'):
         raise ToolInputError('Select stage=pr_readiness for PR status, CI, issues and coverage, '
                              'or stage=subtask for implementation and independent review.')
     stage = call.arguments.pop('stage', 'subtask')
-    if stage not in ('pr_readiness', 'subtask'):
+    if stage not in ('pr_readiness', 'subtask', 'consultation'):
         raise ToolInputError('Unknown delegation stage')
+    if stage == 'consultation':
+        if call.arguments.get('role') not in ('backend_engineer', 'frontend_engineer'):
+            raise ToolInputError('Consultation requires an implementation specialist')
+        call.arguments['stage'] = stage
     if stage == 'pr_readiness':
         if not session.requirements or call.arguments.get('role') not in available_roles(session.extra_tools):
             raise ToolInputError('PR assessment requires a scoped merge request and an available role')
@@ -171,11 +170,13 @@ def _assignment(session, call):  # NOSONAR (S3776)
         assessment_key = ('pr_readiness', session.requirements['repository'], session.requirements['pullRequest'],
                           (call.revision or '').lower(), session.requirements['coverage_scope'],
                           session.requirements['minimum_coverage'], session.requirements['issues'])
+        if session.requirements.get('require_gitguardian'):
+            assessment_key += ('gitguardian',)
         if not any(call.arguments.get(k) for k in ('session_id', 'replaces_session_id', 'depends_on', 'repository_path')):
             pending_child = next((child for key, child in session.child_results.failed.items()
                 if key[1:] == assessment_key and child.get('pending')), None)
     elif call.arguments.get('role') in available_roles(session.extra_tools):
-        pending_child = pending_assignment(call.arguments, call.identity, session.child_results.failed, session.requirements)
+        pending_child = pending_assignment(call.arguments, call.identity, session.child_results.failed)
     return assessment_key, pending_child
 
 
@@ -199,7 +200,7 @@ def _await_tasks(session, call):
     return output
 
 
-def _select_child(session, call, assessment_key):  # NOSONAR (S3776)
+def _select_child(session, call):  # NOSONAR (S3776)
     if not verification_allows_role(call.arguments.get('role'), session.owns_verification):
         raise ToolInputError('Review and QA belong to verification owner ' + session.verification_owner)
     if (session.run_context or {}).get('can_delegate') is False:
@@ -211,17 +212,6 @@ def _select_child(session, call, assessment_key):  # NOSONAR (S3776)
         raise ToolInputError('delegate_task requires an available specialist role')
     if not isinstance(call.arguments.get('task'), str) or not call.arguments['task'].strip():
         raise ToolInputError('delegate_task requires a nonempty task')
-    dependency_recovery = [child for child in session.child_results.failed.values()
-        if child.get('role') == call.arguments['role'] and child.get('resumable')
-        and not child.get('pending') and isinstance(child.get('session_id'), str)
-        and child.get('outcome', {}).get('reason') == 'workflow_turn_limit'
-        and call.arguments.get('depends_on') == [child['session_id']]]
-    if (len(dependency_recovery) == 1 and 'session_id' not in call.arguments
-            and 'replaces_session_id' not in call.arguments and 'repository_path' not in call.arguments):
-        call.arguments['session_id'] = dependency_recovery[0]['session_id']
-        call.arguments.pop('depends_on')
-        progress.trace_event('child_continuation_selected', source='depends_on',
-               session_id=call.arguments['session_id'])
     assignment = call.arguments['task'].strip()
     call.revision = call.arguments.get('revision')
     if call.revision is not None:
@@ -231,16 +221,6 @@ def _select_child(session, call, assessment_key):  # NOSONAR (S3776)
         call.revision = call.revision.lower()
         call.arguments['task'] += '\nTarget revision: ' + call.revision
     call.arguments.pop('revision', None)
-    if (not assessment_key and call.delegation_scope == 'subtask'
-            and call.arguments['role'] in {'qa_engineer', 'code_reviewer'}
-            and not {'session_id', 'depends_on', 'replaces_session_id', 'repository_path'} & call.arguments.keys()):
-        target = call.revision or session.current_revision()
-        auto_continuation = _select_correction(session, call.arguments['role'], assignment, target)
-        if auto_continuation:
-            call.revision = target
-            call.arguments['session_id'] = auto_continuation['session_id']
-            progress.trace_event('child_continuation_selected', source='verification_no_progress',
-                   session_id=call.arguments['session_id'])
     session_id = call.arguments.get('session_id')
     if 'session_id' in call.arguments and (not isinstance(session_id, str)
             or child_sessions(session).get(session_id) != call.arguments['role']):
@@ -285,11 +265,18 @@ def _check_replacement(session, call, session_id, assessment_key):  # NOSONAR (S
             raise ToolInputError('Replacement requires a known non-resumable failed child '
                                  'of the same role. Continue resumable work with session_id.')
         call.delegation_key = replaced
+    # Only explicit work keys distinguish independent assignments of the same role.
+    def same_assignment(key):
+        return (session_id or not call.identity or not call.identity[0] or len(key) < 3
+                or not key[2] or key[2:] == call.identity)
+
     lost = [value['session_id'] for key, value in session.child_results.failed.items()
             if key[0] == call.arguments['role'] and value.get('continuation_unavailable')
-            and (session_id is None or value['session_id'] == session_id)]
+            and (session_id is None or value['session_id'] == session_id)
+            and same_assignment(key)]
     previous = next((value for key, value in session.child_results.failed.items()
         if key[0] == call.arguments['role'] and value.get('resumable')
+        and same_assignment(key)
         and (key[1] != 'pr_readiness' or key == call.delegation_key)), {})
     if lost and replacement is None and (session_id or not previous):
         call.delegation_key = None
@@ -358,7 +345,7 @@ def _delegate(session, call):  # NOSONAR (S3776)
                              'pending': True, 'state': 'TASK_STATE_WORKING', 'executed': False,
                              'next_step': 'Use await_tasks with this sessionId. No new instructions '
                                           'were sent. Reconcile any remaining work after the result.'})
-    assignment, session_id = _select_child(session, call, assessment_key)
+    assignment, session_id = _select_child(session, call)
     if (assessment_key and not session_id and call.delegation_scope == 'subtask'
             and not {'depends_on', 'replaces_session_id', 'repository_path'} & call.arguments.keys()
             and (prior := reusable_assessment(session, call.revision))
@@ -428,6 +415,5 @@ def invoke(session, call):
         progress.trace_event('review_checkpoint',
                covered_files=len(session.review_progress.snapshot['covered_files']),
                decisions=len(session.review_progress.snapshot['decisions']),
-               remaining_work=len(session.review_progress.snapshot['remaining_work']),
-               tool_work_finished=session.review_progress.finished)
+               remaining_work=len(session.review_progress.snapshot['remaining_work']))
     return output

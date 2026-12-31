@@ -2,6 +2,19 @@
 
 from itertools import count
 
+POD_LEGEND = '{{pod}}'
+
+
+def _link_sessions(panels, agent_legend):
+    for entry in panels:
+        if entry['targets'][0].get('legendFormat') == agent_legend:
+            moment = '${__value.raw}' if entry['type'] == 'stat' else '${__value.time}'
+            entry['fieldConfig']['defaults']['links'] = [{
+                'title': 'Open worker in Sessions',
+                'url': 'http://localhost:3001/sessions?worker=${__field.labels.session_id}&at=' + moment,
+                'targetBlank': True,
+            }]
+
 
 def dashboard() -> dict:
     ns = 'namespace=~"$namespace",pod=~"$pod"'
@@ -16,8 +29,8 @@ def dashboard() -> dict:
     panels = []
     panel_ids = count(1)
 
-    def panel(title, expression, unit, legend, description='', *, width=12):
-        index = len(panels)
+    def panel(title, expression, unit, legend, description='', *, width=12, slot=None):
+        index = len(panels) if slot is None else slot
         panels.append({
             'id': next(panel_ids), 'title': title, 'type': 'timeseries',
             'description': description,
@@ -61,8 +74,8 @@ def dashboard() -> dict:
     panel('Container memory (working set)', f'max by(namespace,pod,container)(container_memory_working_set_bytes{{{containers}}})',
           'bytes', '{{pod}} / {{container}}')
     for resource, unit in [('cpu', 'cores'), ('memory', 'bytes')]:
-        panel(f'Pod {resource} requests', f'sum by(namespace,pod)(kube_pod_container_resource_requests{{{ns},resource="{resource}"}})', unit, '{{pod}}')
-        panel(f'Pod {resource} limits', f'sum by(namespace,pod)(kube_pod_container_resource_limits{{{ns},resource="{resource}"}})', unit, '{{pod}}')
+        panel(f'Pod {resource} requests', f'sum by(namespace,pod)(kube_pod_container_resource_requests{{{ns},resource="{resource}"}})', unit, POD_LEGEND)
+        panel(f'Pod {resource} limits', f'sum by(namespace,pod)(kube_pod_container_resource_limits{{{ns},resource="{resource}"}})', unit, POD_LEGEND)
     panel('Sandbox CPU by process (%)', f'100 * rate(popot_sandbox_process_cpu_seconds_total{{{process}}}[$__rate_interval]) and on({pid}) {active}',
           'percent', '{{role}} / {{task}} / {{process}} [{{pid}}]', '100% = one CPU core. Includes the harness and its child processes.')
     panel('Sandbox RSS by process', f'popot_sandbox_process_memory_bytes{{{process}}} and on({pid}) {active}',
@@ -102,14 +115,7 @@ def dashboard() -> dict:
     panels[-1]['options'] = {'reduceOptions': {'calcs': ['lastNotNull'], 'fields': '', 'values': False},
                             'textMode': 'name', 'colorMode': 'value'}
 
-    for entry in panels:
-        if entry['targets'][0].get('legendFormat') == agent_legend:
-            moment = '${__value.raw}' if entry['type'] == 'stat' else '${__value.time}'
-            entry['fieldConfig']['defaults']['links'] = [{
-                'title': 'Open worker in Sessions',
-                'url': 'http://localhost:3001/sessions?worker=${__field.labels.session_id}&at=' + moment,
-                'targetBlank': True,
-            }]
+    _link_sessions(panels, agent_legend)
 
     # Keep both ends of each edge when filtering a run by its root or call.
     scope = 'root_session_id=~"$root_session_id",call_id=~"$call_id"'
@@ -137,6 +143,19 @@ def dashboard() -> dict:
         'options': {'orientation': 'horizontal', 'displayMode': 'gradient',
                     'reduceOptions': {'values': False, 'calcs': ['lastNotNull'], 'fields': ''}},
     })
+
+    # Two 16-unit panels above end at y=104. Keep existing panel IDs stable.
+    holmes = 'namespace="ax-diagnostics",pod=~"holmes-ax-.+"'
+    panel('Holmes investigations by phase', f'sum by(phase)(kube_pod_status_phase{{{holmes}}} == 1)',
+          'short', '{{phase}}', 'Pods at each scrape, including finished investigations until TTL cleanup. '
+          'Succeeded means the runner finished. It does not confirm the diagnosis.', slot=26)
+    panel('Holmes investigation duration', f'kube_pod_completion_time{{{holmes}}} - '
+          f'on(namespace,pod,uid) kube_pod_start_time{{{holmes}}}', 's', POD_LEGEND,
+          'Time from pod start to completion.', slot=27)
+    panel('Holmes memory', f'max by(pod)(container_memory_working_set_bytes{{{holmes},container="holmes"}})',
+          'bytes', POD_LEGEND, 'Sampled working set. Short jobs can finish between scrapes.', slot=28)
+    panel('Holmes CPU time', f'sum by(pod)(container_cpu_usage_seconds_total{{{holmes},container="holmes"}})',
+          's', POD_LEGEND, 'Cumulative CPU time through the last scrape. This can miss the end of a run.', slot=29)
 
     def variable(name, query):
         return {'name': name, 'label': name.title(), 'type': 'query',

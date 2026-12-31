@@ -107,9 +107,10 @@ def test_pi_session_resumed_checks_and_start_assessment():
         run_context={'session_id': 'src'}, tool_evidence=[{'suiteKey': 'other'}, {'suiteKey': 's', 'runId': 'other'}])
     assert pi_session.PiSession._resumed_checks(fake) == {}
 
-    def session(role_present=True, user_updates=False, pending=False):
+    def session(user_updates=False, pending=False):
         obj = SimpleNamespace(
             resuming=False, role_config={}, readiness_only=lambda: True,
+            requirements={'assessment_role': 'code_reviewer'},
             run_context={'can_delegate': True, 'delegations_remaining': 1},
             extra_tools=['await_tasks', 'delegate_task'], owns_verification=True,
             include_interventions=Mock(), user_updates=user_updates, turn_id='t1', messages=[],
@@ -122,7 +123,7 @@ def test_pi_session_resumed_checks_and_start_assessment():
             def finish(self, calls): return 'FINISHED'
         return obj, Batch
 
-    obj, Batch = session(role_present=False)
+    obj, Batch = session()
     with patch.object(pi_session, 'available_roles', return_value=set()), \
             patch.object(pi_session, 'tool_calls') as tc:
         tc.ToolBatch = Batch

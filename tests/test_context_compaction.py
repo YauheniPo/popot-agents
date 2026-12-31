@@ -3,6 +3,30 @@ import unittest
 
 
 class ContextCompactionTests(unittest.TestCase):
+    def test_managed_deepseek_turn_bounds_history_and_preserves_latest_evidence(self):
+        from unittest.mock import patch
+        from popot_agents import tools
+        from tests.test_agent_reliability import AgentReliabilityTests
+        from tests.test_harness_loops import tool_call
+
+        helper = AgentReliabilityTests()
+        outputs = [f'report-{i}:' + 'x' * 15000 for i in range(8)]
+        calls = [{'reasoning': 'r' * 9000, 'tool_calls': [tool_call(str(i), 'read_file', {'path': str(i)})]}
+                 for i in range(len(outputs))]
+        env = {'HARNESS_UPSTREAM_HOST': 'ollama.com', 'HARNESS_MODEL': 'deepseek-v4.1-flash:1214'}
+        with patch('popot_agents.tools.execute_tool', side_effect=outputs):
+            _, _, requests = helper.run_sequence([*calls, helper.result()], env=env,
+                role={'tools': ['read_file', 'read_tool_output']},
+                run_context={'run_id': 'managed', 'authorization': ['Read only. Do not publish.']})
+        sent = requests[-1]['messages']
+        self.assertLess(len(json.dumps(sent)), 165000)
+        self.assertIn('Read only. Do not publish.', json.dumps(sent))
+        results = [m for m in sent if m['role'] == 'tool']
+        self.assertEqual(results[-1]['content'], outputs[-1])
+        self.assertEqual([m['tool_call_id'] for m in results],
+                         [c['id'] for m in sent for c in m.get('tool_calls', [])])
+        self.assertTrue(any(outputs[0] in path.read_text() for path in (tools.WORKSPACE_ROOT / '.tool-results').glob('*')))
+
     def test_compaction_leaves_room_for_subsequent_exchanges(self):
         from unittest.mock import patch
 

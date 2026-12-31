@@ -195,3 +195,22 @@ def test_manual_resume_reports_failure_without_replaying(status, detail, capsys)
     assert follow(ROOT, RUN, io.StringIO('1\n'), send) == 1
     assert send.call_args_list == [call(ROOT), call(ROOT, resume=RUN), call(ROOT)]
     assert detail in capsys.readouterr().err
+
+
+def test_diff_only_uses_the_private_request_and_waits_for_an_explicit_action(capsys):
+    send = Mock(side_effect=[CARD, {'patch': '+\x1b[31mnew\u202e\n1\n'}, {'patch': None}])
+    assert follow(ROOT, RUN, io.StringIO('d1\nd1\n0\n'), send) == 2
+    assert send.call_args_list == [call(ROOT), call(ROOT, run=RUN, diff=OP['id']),
+                                    call(ROOT, run=RUN, diff=OP['id'])]
+    output = capsys.readouterr().err
+    assert 'new' in output
+    assert '\x1b' not in output
+    assert '\u202e' not in output
+    assert 'Полный diff недоступен' in output
+
+
+def test_merge_approval_has_no_push_diff_option(capsys):
+    merge = {**OP, 'action': 'merge'}
+    send = Mock(return_value={**CARD, 'publications': [merge]})
+    assert follow(ROOT, RUN, io.StringIO('0\n'), send) == 2
+    assert 'd1' not in capsys.readouterr().err

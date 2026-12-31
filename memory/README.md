@@ -182,6 +182,12 @@ records when the runtime received the output; source timestamps and query ranges
 still determine its freshness. `project_inspect(kind=holmes)` is secondary model
 analysis: extraction sees that label, and the runtime rejects all memories citing
 it even if the quote matches. A successful Holmes Job does not verify its prose.
+The [AX incident monitor](../ax_local/README.md#автоматическая-диагностика)
+can save a recent `OOMKilled` termination directly from kube-state-metrics in
+the operator's memory project. The note includes the namespace, pod, container,
+termination time and PromQL query. It excludes logs, model conclusions and
+unverified causes of HTTP 503 or worker unavailability. Check current status
+before using this historical observation.
 Operational notes must preserve missing metrics (`no_data`) and uncertainty;
 missing samples do not establish zero usage or wasted resources. The quote gate
 checks provenance and quotation, not the semantic truth of every statement.

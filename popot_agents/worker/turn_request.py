@@ -4,6 +4,7 @@ import json
 import shutil
 import time
 from copy import deepcopy
+from datetime import datetime, timezone
 from urllib import request
 
 from popot_agents import progress
@@ -12,7 +13,7 @@ from popot_agents.prompts import PROMPTS_ROOT, render_prompt
 from popot_agents.runtime_config import MEMORY, RUNTIME
 from popot_agents.tools import command_env, read_repository_context, save_tool_output
 
-from . import child_tasks, model_transport
+from . import child_tasks, model_transport, operator_progress
 from .context import (
     HISTORY_BUDGET_CHARS,
     compact_history,
@@ -22,12 +23,19 @@ from .context import (
     upsert_context,
 )
 from .delegation_plan import plan_schema
-from .delegation_policy import delegation_instructions
+from .delegation_policy import INTEGRATION_OWNER, available_roles, delegation_instructions
 from .final_result import RESULT_SCHEMA, evidence_transcript
 from .model_transport import _ModelRequestError
 from .pi_harness import ModelRequest
 
 _REPEAT_WARNING_THRESHOLD = 3
+
+
+def _replace_status(session, header, content):
+    """Keep only the current server status across checkpoint restores."""
+    session.messages[:] = [item for item in session.messages if item.get('role') != 'system'
+                           or not item.get('content', '').startswith(header)]
+    session.messages.append({'role': 'system', 'content': content})
 
 
 def initialize(session):  # NOSONAR (S3776)
@@ -63,14 +71,12 @@ def initialize(session):  # NOSONAR (S3776)
         budget_header = budget_prompt.split('\n', 1)[0]
         if not coordinator:
             budget_prompt = budget_prompt.split('\n\n', 1)[0]
-        session.messages = [item for item in session.messages if item.get('role') != 'system'
-                    or not item.get('content', '').startswith(budget_header)]
-        session.messages.append({'role': 'system', 'content': budget_prompt})
+        _replace_status(session, budget_header, budget_prompt)
     if not standalone and session.run_context and 'publication_owner' in session.run_context:
         owner = session.run_context['publication_owner']
-        upsert_context(session.messages, {'role': 'system', 'content': render_prompt(
-            'workflow/publication_owner', owner=owner or 'not assigned yet',
-            session_id=session.run_context.get('session_id'))})
+        owner_prompt = render_prompt('workflow/publication_owner', owner=owner or 'not assigned yet',
+                                     session_id=session.run_context.get('session_id'))
+        _replace_status(session, 'Server-designated branch integration/publication owner:', owner_prompt)
     if session.run_context and session.run_context.get('dependency_results') and not session.resuming:
         session.messages.append({'role': 'user', 'content': render_prompt(
             'workflow/dependency_results', results=json.dumps(session.run_context['dependency_results'], ensure_ascii=False))})
@@ -115,6 +121,9 @@ def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     selected_schemas = []
     for schema in session.schemas:
         name = schema['function']['name']
+        if name == 'utc_time' and session.run_context is not None and 'bash' in session.allowed:
+            # The request-local scope supplies a fresh clock on every tool round.
+            continue
         if name in child_artifact_tools:
             catalog = session.child_results.artifact_catalog(include_dependencies=name == 'read_child_artifact')
             if not catalog:
@@ -134,6 +143,9 @@ def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
         if name == 'delegate_task':
             parameters = schema['function']['parameters']
             properties = parameters['properties']
+            roles = set(available_roles(session.extra_tools))
+            if session.owns_verification and {'backend_engineer', 'frontend_engineer'} & roles:
+                properties['integration_owner'] = INTEGRATION_OWNER
             active_keys = [(key[0], key[2], child['session_id']) for key, child in session.child_results.failed.items()
                            if len(key) == 4 and child.get('pending')]
             if active_keys:
@@ -143,7 +155,7 @@ def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
                                    'replaces_session_id': child_tasks.replacement_sessions(session)}
             for field in ('session_id', 'replaces_session_id'):
                 candidates = candidates_by_field.get(field, {})
-                sessions = {sid: role for sid, role in candidates.items() if role in properties['role']['enum']}
+                sessions = {sid: role for sid, role in candidates.items() if role in roles}
                 if sessions and field in properties:
                     properties[field]['enum'] = sorted(sessions)
                     properties[field]['description'] = (
@@ -161,7 +173,8 @@ def _schemas(session, final, plan_roles, plan_limit):  # NOSONAR (S3776)
             else:
                 properties.pop('depends_on', None)
     if plan_roles:
-        selected_schemas.append(plan_schema(plan_roles, plan_limit))
+        selected_schemas.append(plan_schema(plan_roles, plan_limit, can_assign=session.owns_verification,
+                                            can_assess=session.can_assess_pr))
     return selected_schemas
 
 
@@ -189,10 +202,11 @@ def recall(session):
 
 def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR (S3776)
     before_chars = len(json.dumps(session.messages, ensure_ascii=False))
-    # Keep Pi exchanges intact on the verified 1M-token route. Bound the
-    # serialized transcript too, since every request crosses the AX bridge.
+    # Managed workflows can recover older exchanges from the workspace. Keep
+    # the larger DeepSeek window for standalone chats and roles without archive access.
     direct_ollama = session.upstream_host == 'ollama.com'
-    wide_context = direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
+    wide_context = (direct_ollama and session.model.partition(':')[0] == 'deepseek-v4.1-flash'
+                    and (session.run_context is None or 'read_tool_output' not in session.allowed))
     history_budget = 512_000 if wide_context else HISTORY_BUDGET_CHARS
     changed = 0
     if not wide_context:
@@ -242,6 +256,14 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
                                     observations=recent_observations(session.tool_evidence),
                                     budget_chars=RUNTIME['model']['context_tool_budget_chars'] // 3),
                 ensure_ascii=False)}]
+    if session.publication_guidance:
+        request_messages.append({'role': 'system', 'content': session.publication_guidance})
+    if session.checkout_error:
+        request_messages.append({'role': 'system', 'content':
+            render_prompt('tools/checkout_unavailable', error=json.dumps(session.checkout_error))})
+    if session.eval_summary or session.operator_progress:
+        request_messages.append({'role': 'user', 'content':
+            render_prompt('reporting/runtime_evals', observations=operator_progress.brief(session))})
     if {'read_file', 'bash'} & set(session.allowed):
         if not session.repository_context and (guidance_timeout := session.guidance_seconds()) > 0:
             session.repository_context = read_repository_context(timeout_seconds=guidance_timeout,
@@ -251,9 +273,19 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
                 render_prompt('tools/repository_context', context=session.repository_context)})
     if session.run_context is not None:
         scope = {key: session.run_context.get(key, []) for key in ('authorization', 'assignments')}
+        if session.run_context.get('stage'):
+            scope['stage'] = session.run_context['stage']
         scope['user_updates'] = list(session.user_updates.values())
+        if not final and 'bash' in session.allowed and 'utc_time' in session.allowed:
+            scope['utc_now'] = datetime.now(timezone.utc).isoformat()
+            scope['tool_seconds_remaining'] = int(session.tool_seconds())
         if session.run_context.get('user_answers'):
             scope['user_answers'] = session.run_context['user_answers']
+        if session.run_context.get('publication_journal') and session.run_context.get('session_id') in (
+                session.run_context.get('root_session_id'), session.run_context.get('publication_owner')):
+            scope['push_policy'] = render_prompt('workflow/push_policy')
+            if session.run_context.get('last_confirmed_push'):
+                scope['last_confirmed_push'] = session.run_context['last_confirmed_push']
         if round_number == 1 and session.run_context.get('approved_publications'):
             scope['approved_publications'] = session.run_context['approved_publications']
             scope['next_publication_step'] = render_prompt('workflow/approved_publication')
@@ -262,9 +294,13 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
             assessment = session.scoped_assessment([*session.tool_evidence, *session.child_results.observations()], session.current_revision())
             if assessment:
                 scope['latest_pr_assessment'] = {k: assessment[k] for k in
-                    ('revision', 'status', 'summary', 'pullRequestState', 'sourceSessionId') if k in assessment}
-        request_messages.append({'role': 'system', 'content':
-            render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))})
+                    ('revision', 'status', 'ciState', 'summary', 'pullRequestState', 'sourceSessionId') if k in assessment}
+        guidance = render_prompt('workflow/scope', scope=json.dumps(scope, ensure_ascii=False))
+        if not final and (session.requirements or session.published_pr or session.publication_guidance):
+            guidance += '\n\n' + render_prompt('workflow/pr_scope')
+            if 'delegate_task' in session.extra_tools:
+                guidance += '\n\n' + render_prompt('workflow/pr_coordinator')
+        request_messages.append({'role': 'system', 'content': guidance})
     checks = session.child_checks()
     if checks:
         brief = [{k: v for k, v in receipt.items() if k not in {'skippedTests', 'outputArtifact'}}
@@ -287,7 +323,8 @@ def completion(session, round_number, final, plan_roles, plan_limit):  # NOSONAR
     # Hidden artifact tools still return a diagnostic for a missing handoff.
     executable = [] if final else session.schemas
     wire_messages = yield ModelRequest(session.model, executable, session.messages, request_messages,
-                                       final, session.sophea_qwen, bool(changed or archived))
+                                       final, session.sophea_qwen, bool(changed or archived or session.ci_updated))
+    session.ci_updated = False
     # Historical hints are request-local. Never replay them from the Pi transcript.
     if session.recall_context and not final:
         wire_messages = list(wire_messages)

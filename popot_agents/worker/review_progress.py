@@ -62,9 +62,6 @@ class ReviewProgress:
     def __init__(self, previous=None):
         self.snapshot = previous
         self.rounds = 0
-        # A resumed task may contain a new user requirement; retain decisions,
-        # but do not let a previous completion prevent new work.
-        self.finished = False
 
     @property
     def due(self):
@@ -85,8 +82,7 @@ class ReviewProgress:
             *(previous.get(key, []) if key != 'remaining_work' else []),
             *(item.strip() for item in arguments[key])])) for key in FIELDS}
         self.rounds = 0
-        self.finished = not self.snapshot['remaining_work']
-        return json.dumps({'reported_progress': self.snapshot, 'tool_work_finished': self.finished,
+        return json.dumps({'reported_progress': self.snapshot,
                            'notice': 'Model-reported progress, not independent proof of completion.'})
 
     def focus(self):

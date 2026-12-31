@@ -1,5 +1,6 @@
 {
   "api_base": "https://host.docker.internal:20128/v1",
+  "prometheus_url": "http://prometheus.otel-system.svc:9090",
   "max_steps": 12,
   "max_output_tokens": 4096,
   "llm_args": {
@@ -18,6 +19,11 @@
   },
   "active_deadline_seconds": 600,
   "ttl_seconds_after_finished": 86400,
+  "automatic": {
+    "enabled": true,
+    "cooldown_seconds": 900,
+    "max_jobs_per_day": 4
+  },
   "resources": {
     "requests": {
       "cpu": "100m",

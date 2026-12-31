@@ -99,7 +99,10 @@ def test_correction_resumes_same_sandbox_without_extending_hard_deadline(helper)
 def test_expired_child_deadline_is_reported_while_parent_still_has_time(helper):
     helper.runner.callback = lambda *_: {'answer': 'checkpoint', 'outcome': {'status': 'partial'}}
     with workflow(helper) as run:
-        child_id = helper.wait_task(helper.send()['id'])['id']
+        child = helper.service.dispatch(helper.token, 'backend_engineer', 'SendMessage', {'message': {
+            'messageId': 'integrate', 'role': 'ROLE_USER', 'parts': [{'text': 'Prepare the checkpoint'}],
+            'metadata': {'integration_owner': True}}})['task']
+        child_id = helper.wait_task(child['id'])['id']
         save_verification(helper, run)
         saved = helper.store.get(child_id)
         meta = saved['roleConfig']['_ax_delegation']

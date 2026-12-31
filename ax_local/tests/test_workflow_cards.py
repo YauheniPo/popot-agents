@@ -1,6 +1,8 @@
 """AX Sessions bridge contract, tested with local stores and a disposable socket."""
 import hashlib
+import io
 import json
+import os
 import socket
 import time
 from pathlib import Path
@@ -9,9 +11,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from ax_local.api.ax_runner import AxChat
+from ax_local.api.delegation import DelegationService
 from ax_local.api.workflow_cards import WorkflowCards, lookup
 from popot_agents.orchestrator.recovery import can_continue, continue_run
 from popot_agents.orchestrator.session_store import SessionStore
+from popot_agents.orchestrator.workflow import WorkflowRun
 from popot_agents.workflow_config import POLICY
 
 ROOT, CHILD, OTHER = 'a' * 16, 'b' * 16, 'c' * 16
@@ -63,6 +68,172 @@ def test_turn_selection_export_and_retention(api):
     assert 'canContinue' not in historical
     assert not historical['current']
     assert historical['run'] == RUN
+
+
+@pytest.fixture
+def planner(api):
+    runner = SimpleNamespace(model='fixture', model_parameters={}, proxy_token=None,
+                             base_url='https://model.invalid', remote=Mock(return_value={'answer': 'worker started'}))
+    roles = {'planner': {'agent': 'fixture', '_ax_role': 'planner', 'tools': []}}
+    service = DelegationService(roles, {'max_depth': 2, 'max_calls_per_turn': 3},
+                                {'fixture': runner}, api.store, 'http://127.0.0.1:1')
+    runner.delegation = service
+    service.worker_environment(ROOT, roles['planner'])
+    try:
+        yield AxChat(runner, 'popot-chat-' + ROOT, 90)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('task,question,options,answer,criteria', [
+    ('Prepare artifacts/report.md', 'Which columns should it include?', [], 'Size and date', None),
+    ('https://github.com/app/engine/pull/42 подготовь к merge, coverage 100 и без issues',
+     'Где нужно покрытие 100%?', ['Изменения', 'Весь проект'], 'Изменения',
+     {'mode': 'repair', 'coverage_scope': 'patch', 'minimum_coverage': 100, 'issues': True}),
+])
+def test_model_clarifies_before_work_and_interprets_the_answer(api, planner, task, question, options, answer, criteria):
+    workflow = WorkflowRun(POLICY, task)
+    runner = planner.runner
+    requests = []
+
+    def respond(request, **kwargs):
+        payload = json.loads(request.data)
+        assert payload['tool_choice'] == 'none'
+        data = json.loads(payload['messages'][1]['content'])
+        assert data['can_clarify']
+        assert data['instructions'] == [task]
+        requests.append(data)
+        if not data['answers']:
+            decision = {'status': 'clarification_required', 'questions': [{'question': question, 'options': options}]}
+        else:
+            assert data['answers'] == [{'requester': ROOT, 'role': 'planner', 'question': question, 'answer': answer}]
+            decision = {'pr': criteria, 'artifacts': []}
+        reply = {'choices': [{'message': {'content': json.dumps(decision)}}]}
+        return io.BytesIO(json.dumps(reply).encode())
+
+    with patch('urllib.request.urlopen', side_effect=respond):
+        with runner.delegation.workflow(ROOT, workflow.deadline, max_turns=4, metadata=workflow.meta):
+            result = planner.send(task)
+        runner.remote.assert_not_called()
+        assert result['outcome']['reason'] == 'user_input_required'
+        workflow.record(result, planner.get_checkpoint())
+        api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow': workflow.meta})
+        card = lookup(api, ROOT, None)
+        assert card['canContinue']
+        item, = card['questions']
+        assert item['question'] == question
+        assert item['options'] == options
+        saved = api.store.get(ROOT)['roleConfig']['_workflow']
+        resumed = continue_run(POLICY, saved, set(), {item['id']: answer})
+        with runner.delegation.workflow(ROOT, resumed.deadline, max_turns=4, metadata=resumed.meta):
+            planner.send(resumed.continuation(compact=True))
+            planner.send('Continue')
+    assert len(requests) == 2
+    context = runner.remote.call_args.args[1]['run_context']
+    assert context['authorization'] == [task]
+    assert not context.get('approved_publications')
+    assert context['pr_requirements'] == (None if criteria is None else {
+        'repository': 'app/engine', 'pullRequest': 42, 'repair': True,
+        'coverage_scope': 'patch', 'minimum_coverage': 100, 'issues': True})
+
+
+def test_first_worker_action_can_ask_without_a_separate_model_round(planner):
+    from popot_agents.worker.pi_session import run_session
+
+    task = 'Prepare a report'
+    flow = WorkflowRun(POLICY, task)
+    question = 'Which columns should it include?'
+    call = {'id': 'ask', 'type': 'function', 'function': {
+        'name': 'ask_user', 'arguments': json.dumps({'question': question})}}
+    reply = {'choices': [{'message': {'tool_calls': [call]}}]}
+
+    def worker(_name, payload, **kwargs):
+        context = payload['run_context']
+        assert context['interactive']
+        assert context['authorization'] == [task]
+        assert context['pr_requirements'] is None
+        assert not context['artifact_requirements']
+        state = {}
+        answer = run_session(payload['message'], {'_ax_role': 'planner', 'tools': ['calculate']},
+                             state=state, run_context=context)
+        return {'answer': answer, 'outcome': state['outcome'], 'checkpoint': state}
+
+    planner.runner.remote.side_effect = worker
+    with planner.runner.delegation.workflow(ROOT, flow.deadline, max_turns=4, metadata=flow.meta), \
+            patch.dict(os.environ, {'HARNESS_BASE_URL': 'http://fake/v1', 'HARNESS_MODEL': 'fixture'}, clear=True), \
+            patch('urllib.request.urlopen', return_value=io.BytesIO(json.dumps(reply).encode())) as endpoint:
+        result = planner.send(task)
+    endpoint.assert_called_once()
+    request = json.loads(endpoint.call_args.args[0].data)
+    assert {'calculate', 'ask_user'} <= {t['function']['name'] for t in request['tools']}
+    assert result['outcome']['reason'] == 'user_input_required'
+    assert result['outcome']['questions'][0]['question'] == question
+
+
+def test_repeated_interpretation_question_stops_before_work_instead_of_prompting_again(planner):
+    question = 'Which branch?'
+    flow = WorkflowRun(POLICY, 'Review artifacts/report.md')
+    flow.meta['user_answers'] = [{'question': question, 'answer': 'main', 'requester': ROOT, 'role': 'planner'}]
+    decision = {'status': 'clarification_required', 'questions': [{'question': question}]}
+    reply = {'choices': [{'message': {'content': json.dumps(decision)}}]}
+    with planner.runner.delegation.workflow(ROOT, flow.deadline, max_turns=4, metadata=flow.meta), \
+            patch('urllib.request.urlopen', side_effect=[io.BytesIO(json.dumps(reply).encode()) for _ in range(2)]) as endpoint:
+        result = planner.send('Continue')
+    assert endpoint.call_count == 2
+    assert result['outcome']['reason'] == 'task_interpretation_failed'
+    assert 'questions' not in result['outcome']
+    planner.runner.remote.assert_not_called()
+
+
+def test_unresolved_coverage_alone_does_not_invent_a_question(planner):
+    task = 'https://github.com/app/engine/pull/42 coverage 100'
+    flow = WorkflowRun(POLICY, task)
+    criteria = {'mode': 'assess', 'coverage_scope': 'unspecified', 'minimum_coverage': 100, 'issues': True}
+    decision = {'pr': criteria, 'artifacts': []}
+    reply = {'choices': [{'message': {'content': json.dumps(decision)}}]}
+    with planner.runner.delegation.workflow(ROOT, flow.deadline, max_turns=4, metadata=flow.meta), \
+            patch('urllib.request.urlopen', return_value=io.BytesIO(json.dumps(reply).encode())):
+        planner.send(task)
+    req = planner.runner.remote.call_args.args[1]['run_context']['pr_requirements']
+    assert req['coverage_scope'] == 'unspecified'
+    assert req['minimum_coverage'] == 100
+    assert not req['repair']
+
+
+def test_unattended_task_does_not_add_an_interactive_model_request(planner):
+    flow = WorkflowRun(POLICY, 'Check the fixtures')
+    flow.meta['github'] = {'event': 'workflow_run'}
+    with planner.runner.delegation.workflow(ROOT, flow.deadline, max_turns=4, metadata=flow.meta), \
+            patch('urllib.request.urlopen', side_effect=AssertionError('unexpected model request')):
+        planner.send(flow.meta['original_task'])
+    planner.runner.remote.assert_called_once()
+
+
+def test_unchanged_rejected_child_revision_stops_offering_paid_continuations(api):
+    api.delegation.retained_children.return_value = set()
+    previous = api.store.get(ROOT)['roleConfig']['_workflow']
+    previous['outcome'].update(reason='delegated_task_blocked', remaining_work=['Verify the revision'],
+                               evidence=['PR checked'], errors=['Revision mismatch'])
+    child = previous['checkpoint']['failed_delegations'][0][1]
+    child.update(resumable=False, target_revision='1' * 40,
+                 outcome={'status': 'failed', 'reason': 'child_reconciliation_invalid', 'revision': '2' * 40})
+    assert can_continue(previous)
+    resumed = continue_run(POLICY, previous, set())
+    checkpoint = resumed.meta['checkpoint']
+    resumed.record({'answer': 'Still blocked', 'outcome': previous['outcome']}, checkpoint)
+    assert resumed.meta['outcome']['reason'] == 'delegated_task_blocked'
+
+    def card():
+        api.store.save(ROOT, 'fixture', [], 'planner', {'_workflow': resumed.meta})
+        return lookup(api, ROOT, None)
+
+    assert not card()['canContinue']
+    assert not can_continue(resumed.meta)
+    checkpoint['pr_observations'] = ['a' * 64]
+    assert card()['canContinue']
+    checkpoint['pr_observations'] = []
+    checkpoint['failed_delegations'][0][1]['target_revision'] = '3' * 40
+    assert card()['canContinue']
 
 
 def test_socket_cannot_send_arbitrary_messages_or_replay_pending_run(api, tmp_path, monkeypatch):
@@ -338,3 +509,37 @@ def test_dashboard_links_old_approval_after_worker_moved_to_resumed_run(api, tmp
         op['state'] = 'approved'
         api.store.run_details(ROOT, RUN, lambda details: details.update(publications={'a': op}))
         assert not server.dispatch(**args)[1][0]['confirmed']
+
+
+def test_invalid_contract_is_corrected_before_any_worker_action(planner):
+    task = 'Prepare artifacts/report.md'
+    flow = WorkflowRun(POLICY, task)
+    requests = []
+
+    def respond(request, **kwargs):
+        planner.runner.remote.assert_not_called()
+        payload = json.loads(request.data)
+        assert payload['tool_choice'] == 'none'
+        requests.append(payload['messages'])
+        content = 'not JSON' if len(requests) == 1 else '{"pr":null,"artifacts":[]}'
+        return io.BytesIO(json.dumps({'choices': [{'message': {'content': content}}]}).encode())
+
+    with planner.runner.delegation.workflow(ROOT, flow.deadline, max_turns=4, metadata=flow.meta), \
+            patch('urllib.request.urlopen', side_effect=respond):
+        planner.send(task)
+    assert len(requests) == 2
+    assert requests[1][:2] == requests[0]
+    assert 'JSON' in requests[1][-1]['content']
+    planner.runner.remote.assert_called_once()
+
+
+def test_workflow_cards_rejects_approval_without_publication_reason():
+    from ax_local.api import workflow_cards
+
+    cards = workflow_cards.WorkflowCards.__new__(workflow_cards.WorkflowCards)
+    cards.dashboard = False
+    cards.api = SimpleNamespace()
+    card = {'root': 'a' * 16, 'run': 'b' * 16,
+            'rows': [{'reason': 'user_input_required'}], 'publications': []}
+    with patch.object(workflow_cards, 'lookup', return_value=card):
+        assert cards.dispatch('a' * 16, approve='b' * 16) == (409, {})

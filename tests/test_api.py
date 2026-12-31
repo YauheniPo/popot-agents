@@ -481,5 +481,18 @@ class PiSessionTests(unittest.TestCase):
         })
 
 
+def test_agent_worker_main_uses_http_session(monkeypatch, capsys):
+    from popot_agents.worker import agent_worker
+
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps({'task': 'verify'})))
+    monkeypatch.setenv('HARNESS_SESSION_MODE', 'http')
+    monkeypatch.setenv('HARNESS_ROLE_JSON', '{}')
+    with patch('popot_agents.worker.pi_session.run_session', return_value='done') as run:
+        agent_worker.main()
+    assert json.loads(capsys.readouterr().out) == {'answer': 'done'}
+    run.assert_called_once()
+    assert run.call_args.args[0] == 'verify'
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,13 +7,21 @@ import shlex
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
 from popot_agents import tools
+from popot_agents.progress import redact_text
 from popot_agents.work_evidence import executed_commands
 
+from .contracts import PublicationReceipt
 from .delegation_policy import _publication_command
 from .mcp_client import MCPToolError
 
+SUCCESS_STATUS = 'exit_code=0'
+
+
 REFS_HEADS = 'refs/heads/'
+_RECEIPT = TypeAdapter(PublicationReceipt)
 
 
 class PublicationBlocked(tools.ToolInputError):
@@ -22,7 +30,7 @@ class PublicationBlocked(tools.ToolInputError):
         super().__init__(message)
 
 
-def journal(operation, method='claim', *, preview=None, base=None):
+def journal(operation, method='claim', *, preview=None, base=None, patch=None):
     url = urlsplit(os.getenv('AX_DELEGATION_URL', ''))
     token = os.getenv('AX_DELEGATION_TOKEN')
     if not url.hostname or url.scheme != 'http' or not token:
@@ -32,14 +40,18 @@ def journal(operation, method='claim', *, preview=None, base=None):
         body = {'operation': operation, 'method': method}
         if base is not None:
             body['base'] = base
+        if patch:
+            body['patch'] = patch
         if preview:
             body['preview'] = preview
         conn.request('POST', '/publications', json.dumps(body),
                      {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token})
         response = conn.getresponse()
-        state = json.loads(response.read(4096)).get('state') if response.status == 200 else None
-    except (HTTPException, OSError, ValueError, AttributeError) as exc:
-        raise PublicationBlocked('Publication journal unavailable. Reconcile remote state before retrying.') from exc
+        state = None
+        if response.status == 200:
+            state = _RECEIPT.validate_json(response.read(4096), strict=True)['state']
+    except (HTTPException, OSError, ValueError):
+        raise PublicationBlocked('Publication journal unavailable. Reconcile remote state before retrying.') from None
     finally:
         conn.close()
     if state == 'pending_approval':
@@ -59,7 +71,7 @@ def _git(cwd, *args):
     except (tools.ToolExecutionError, OSError) as exc:
         raise PublicationBlocked('Git check unavailable. Verify the remote revision before continuing.') from exc
     status, _, text = output.partition('\n')
-    if status != 'exit_code=0':
+    if status != SUCCESS_STATUS:
         if 'ls-remote' in args:
             detail = _git_failure(output) or 'Remote revision unavailable.'
             raise PublicationBlocked(f'Git remote check failed. {detail} Verify the branch before continuing.')
@@ -150,6 +162,28 @@ def _push_preview(cwd, base, op):
     return f'{heading}\n{diff}'[:3000]
 
 
+def _push_patch(cwd, base, sha):
+    """Send only a complete text diff to the private approval socket."""
+    if base == sha:
+        return None
+    limit = 512 * 1024
+    flags = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames']
+    try:
+        if not base:
+            try:
+                base = _git(cwd, 'rev-parse', '--verify', tools.CLONE_BASE_REF + '^{commit}')
+            except PublicationBlocked:
+                base = _git(cwd, 'merge-base', 'refs/remotes/origin/HEAD', sha)
+        result = tools._run_command(['git', 'diff', *flags, base, sha, '--'], cwd=cwd,
+                                    timeout=10, output_limit=limit)
+    except (OSError, tools.ToolExecutionError, PublicationBlocked):
+        return None
+    status, _, text = result.partition('\n')
+    if status != SUCCESS_STATUS or len(text.encode()) > limit:
+        return None
+    return redact_text(f'{base}..{sha}\n{text}')
+
+
 def _git_line_failure(line, ref, status):
     if line.startswith(('fatal: Authentication failed for ', 'fatal: could not read Username for ',
                         'fatal: could not read Password for ')):
@@ -177,15 +211,18 @@ def _git_failure(result, ref=None):  # NOSONAR (S3776)
     return None
 
 
-def shell_publication(arguments, execute):
+def shell_publication(arguments, execute, *, before_push=None):
     if not any(_publication_command(words) == 'push' for words in executed_commands(arguments.get('command'))):
         return execute(arguments)
     if arguments['command'].strip().startswith('gh '):
         return _merge(arguments, execute)
     op, cwd, url, ref, pinned, options = _push_plan(arguments)
     base = _remote_head(cwd, options, url, ref)
+    if before_push and base != op['sha']:
+        before_push(cwd, op['sha'])
     preview = _push_preview(cwd, base, op)
-    state = journal(op, preview=preview, base=base)
+    patch = _push_patch(cwd, base, op['sha'])
+    state = journal(op, preview=preview, base=base, patch=patch)
     if base == op['sha']:
         if state != 'confirmed':
             journal(op, 'confirm')
@@ -200,7 +237,7 @@ def shell_publication(arguments, execute):
     if current != op['sha']:
         failure = _git_failure(result, ref)
         if failure and current == base:
-            journal(op, 'reject', base=base, preview=f'{failure}. Remote unchanged.\n{preview}')
+            journal(op, 'reject', base=base, patch=patch, preview=f'{failure}. Remote unchanged.\n{preview}')
         raise PublicationBlocked(f"Expected {op['sha']}, observed {current or 'no branch'}. Do not replay the push.")
     journal(op, 'confirm')
     return result
@@ -223,7 +260,7 @@ def _merge(arguments, execute):
         view = execute({**arguments, 'command': f'gh pr view {number} --repo {repo} --json state,headRefOid'})
         status, _, text = view.partition('\n')
         data = json.loads(text)
-        if status != 'exit_code=0' or data['state'] != 'MERGED' or data['headRefOid'] != sha:
+        if status != SUCCESS_STATUS or data['state'] != 'MERGED' or data['headRefOid'] != sha:
             raise PublicationBlocked('PR not confirmed merged at the approved revision. Check merge status.')
     except (tools.ToolExecutionError, OSError, KeyError, TypeError, ValueError) as exc:
         raise PublicationBlocked('Merge result unverified. Read back the PR state.') from exc

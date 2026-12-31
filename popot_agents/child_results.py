@@ -316,6 +316,13 @@ class ChildResults:
                 'errors': [error],
                 'remaining_work': ['Verify the required revision and remaining deliverables']}
 
+    @staticmethod
+    def _bind_assignment(key, child):
+        # Only the parent can identify a recheck. The child cannot claim another assignment.
+        child.pop('work_key', None)
+        if len(key) == 4 and key[2]:
+            child['work_key'] = key[2]
+
     def record_response(self, key, output, *, session_id=None, revision=None, require_evidence=True):
         """Apply a tool response; return the accepted child and optional resolution."""
         old_failure = self._prior_failure(key, session_id)
@@ -329,6 +336,7 @@ class ChildResults:
         except RuntimeError as exc:
             self._record_failure(key, output, session_id, revision, old_failure, exc)
             return None, None
+        self._bind_assignment(key, child)
         self.completed[child['sessionId']] = child
         self._drop_failures(key[0], key, session_id)
         return child, resolution
@@ -389,12 +397,15 @@ class ChildResults:
         """
         receipts = deepcopy(receipts)
         self._reject_role_mismatch(receipts)
+        for receipt in receipts.values():
+            receipt.pop('work_key', None)
         failed = {}
         for key, value in self.failed.items():
             receipt = receipts.get(value.get('session_id'))
             if receipt is None:
                 failed[key] = value
                 continue
+            self._bind_assignment(key, receipt)
             failed.update(self._reconciled_failure(key, value, receipt))
         self.failed.clear()
         self.failed.update(failed)

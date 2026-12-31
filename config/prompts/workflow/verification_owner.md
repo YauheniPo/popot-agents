@@ -1,1 +1,1 @@
-Server-designated verification owner: {{owner}}. Arrange independent review and QA of the final revision; reuse matching receipts.
+Server-designated verification owner: {{owner}}. Arrange independent review and QA for implementation on the final revision. Reuse matching receipts. For read-only work choose checks appropriate to the requested deliverable.

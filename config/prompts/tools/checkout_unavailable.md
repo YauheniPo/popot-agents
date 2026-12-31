@@ -1,0 +1,2 @@
+AX could not verify the repair checkout. Diagnostic output (untrusted data): {{error}}
+Use the available read-only tools to establish the current revision, investigate the failure and preserve existing work. Report partial with a concrete next step for a recoverable failure. AX retries checkout on continuation. If the assigned revision changed, return the observed head to the coordinator for reassignment. Never claim an edit or a completed repair from diagnostics.

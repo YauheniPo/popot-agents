@@ -15,7 +15,7 @@ RUN . /tmp/build-versions.env \
     && echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf \
     && apt-get update && apt-get install -y --no-install-recommends \
     "postgresql-$POSTGRES_VERSION" \
-    bash build-essential ca-certificates curl git jq pkg-config ripgrep rsync unzip \
+    bash build-essential ca-certificates curl git jq pkg-config ripgrep rsync shellcheck unzip \
     && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/initdb" /usr/local/bin/initdb \
     && ln -s "/usr/lib/postgresql/$POSTGRES_VERSION/bin/postgres" /usr/local/bin/postgres \
     && rm -rf /var/lib/apt/lists/*
@@ -23,7 +23,7 @@ WORKDIR /app
 COPY --from=build-versions /dependencies.toml pyproject.toml
 RUN python -m pip install --no-cache-dir --only-binary=:all: --upgrade pip==26.3 \
     && python -m pip install --no-cache-dir --only-binary=:all: \
-        --group ci --group browser
+        --group ci --group browser --group selective
 COPY --from=node-worker /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-worker /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
@@ -46,7 +46,7 @@ COPY popot_agents/skills.py /app/popot_agents/
 COPY popot_agents/prompts.py /app/popot_agents/
 COPY popot_agents/progress.py popot_agents/network.py /app/popot_agents/
 COPY popot_agents/telemetry.py /app/popot_agents/
-COPY popot_agents/pr_checks.py popot_agents/pr_readiness.py popot_agents/work_evidence.py popot_agents/child_results.py /app/popot_agents/
+COPY popot_agents/coverage_gaps.py popot_agents/pr_checks.py popot_agents/pr_readiness.py popot_agents/work_evidence.py popot_agents/child_results.py /app/popot_agents/
 COPY popot_agents/workflow_config.py /app/popot_agents/
 COPY popot_agents/artifacts.py /app/popot_agents/
 COPY popot_agents/repository_handoff.py /app/popot_agents/
@@ -54,12 +54,14 @@ COPY skills /app/skills
 COPY popot_agents/worker /app/popot_agents/worker
 COPY ax_local/__init__.py /app/ax_local/
 COPY ax_local/worker /app/ax_local/worker
-COPY config/runtime.json /app/config/runtime.json
+COPY config/runtime.json config/git_checks.json /app/config/
 COPY memory/config.json /app/memory/config.json
 COPY config/prompts /app/config/prompts
-COPY evals/__init__.py evals/runtime.py evals/trace_analysis.py evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
+COPY evals/__init__.py evals/runtime.py evals/metrics.py evals/trace_analysis.py \
+    evals/rating_policy.py evals/rating-policy.json evals/operator_tools.py evals/config.json /app/evals/
 COPY --from=cognee-base /app/.venv/bin/enola /usr/local/bin/enola
 RUN ENOLA_NO_UPDATE_CHECK=1 enola --version \
-    && python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint'
+    && python -c 'import popot_agents.worker.pi_session, ax_local.worker.entrypoint' \
+    && python -c 'from evals.metrics import request_diagnostics'
 ENV PYTHONPATH=/app
 ENTRYPOINT ["python", "-u", "-m", "ax_local.worker.entrypoint"]

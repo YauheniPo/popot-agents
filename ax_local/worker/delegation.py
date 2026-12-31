@@ -106,23 +106,30 @@ def await_tasks(arguments, **_options):
     return json.dumps({'await_tasks':{'session_ids':ids,'wait_for':arguments.get('wait_for','all')}})
 
 
+def _validate_child_session(arguments, probe):
+    if 'session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
+            or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id'])):
+        raise ToolInputError('session_id must be a returned child sessionId (16 lowercase hexadecimal characters). '
+                             'Omit session_id entirely for a new task; never use placeholders.')
+
+
 def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_interval, probe):
     started = time.monotonic()
     arguments = dict(arguments) if isinstance(arguments, dict) else arguments
     scope_assignment = arguments.pop('_scope_assignment', None) if isinstance(arguments, dict) else None
     assessment = arguments.pop('_pr_assessment', False) if isinstance(arguments, dict) else False
+    consultation = isinstance(arguments, dict) and arguments.get('stage') == 'consultation'
+    if consultation:
+        arguments.pop('stage')
     revision = arguments.pop('_scope_revision', None) if isinstance(arguments, dict) else None
     if not isinstance(arguments, dict) or not {'role', 'task'} <= set(arguments) \
-            or set(arguments) - {'role', 'task', 'session_id', 'depends_on', 'repository_path'} \
+            or set(arguments) - {'role', 'task', 'session_id', 'depends_on', 'repository_path', 'integration_owner'} \
             or arguments["role"] not in allowed or not isinstance(arguments["task"], str) \
             or not arguments["task"].strip() \
             or len(arguments["task"]) > RUNTIME["limits"]["message_chars"]:
         return json.dumps({"isError": True,
                            "error": "delegate_task requires an allowed role and a nonempty task"})
-    if 'session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
-            or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id'])):
-        raise ToolInputError('session_id must be a returned child sessionId (16 lowercase hexadecimal characters). '
-                             'Omit session_id entirely for a new task; never use placeholders.')
+    _validate_child_session(arguments, probe)
     bundle = None
     if 'repository_path' in arguments:
         config = json.loads(os.getenv('HARNESS_ROLE_JSON', '{}'))
@@ -138,7 +145,8 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
         raise TimeoutError('Repository handoff exhausted delegation budget; no child submitted')
     invocation = DelegationRequest(arguments, url, token, poll_interval, probe, remaining, call_id)
     invocation.scope_assignment, invocation.revision = scope_assignment, revision
-    invocation.pr_assessment = assessment
+    stage = 'consultation' if consultation else None
+    invocation.stage = 'pr_readiness' if assessment else stage
     invocation.repository_bundle = bundle
     return asyncio.run(invocation.execute())
 
@@ -146,8 +154,8 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
 def delegated_result(task, role, probe):
     result = {"sessionId": task.id, "role": role, "state": types.TaskState.Name(task.status.state)}
     metadata = MessageToDict(task).get('metadata', {})
-    if metadata.get('stage') == 'pr_readiness':
-        result['stage'] = 'pr_readiness'
+    if metadata.get('stage') in ('pr_readiness', 'consultation'):
+        result['stage'] = metadata['stage']
     if isinstance(metadata.get('observations'), list):
         result['observations'] = metadata['observations']
     if isinstance(metadata.get('reportedAt'), str):
@@ -199,7 +207,7 @@ class DelegationRequest:
         self.task_id = None
         self.progress_seq = 0
         self.scope_assignment = self.revision = None
-        self.pr_assessment = False
+        self.stage = None
         self.repository_bundle = None
 
     def forward_task_progress(self, task):
@@ -232,12 +240,14 @@ class DelegationRequest:
             configuration=types.SendMessageConfiguration(return_immediately=True))
         if self.scope_assignment is not None:
             params.message.metadata.update({'scope_assignment':self.scope_assignment})
-        if self.pr_assessment:
-            params.message.metadata.update({'stage': 'pr_readiness'})
+        if self.stage:
+            params.message.metadata.update({'stage': self.stage})
         if self.revision is not None:
             params.message.metadata.update({'revision':self.revision})
         if self.repository_bundle is not None:
             params.message.metadata.update({'repository_bundle': self.repository_bundle})
+        if 'integration_owner' in self.arguments:
+            params.message.metadata.update({'integration_owner': self.arguments['integration_owner']})
         if 'depends_on' in self.arguments:
             params.message.metadata.update({'depends_on':self.arguments['depends_on']})
         if self.probe is not None:

@@ -7,7 +7,7 @@ JSON-экранирования и дополнительных библиоте
 | Каталог | Что менять | Основные файлы |
 | --- | --- | --- |
 | `delegation/` | Выбор специалиста, передача контекста, продолжение задачи | [instructions.md](delegation/instructions.md), [handoff.md](delegation/handoff.md), [review_routing.md](delegation/review_routing.md), [selection.md](delegation/selection.md), [disabled.md](delegation/disabled.md), [reconcile.md](delegation/reconcile.md) |
-| `workflow/` | Координация и использование общего бюджета реализации и проверок | [task_contract.md](workflow/task_contract.md), [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md), [continuation.md](workflow/continuation.md), [repair_turn.md](workflow/repair_turn.md), [saved_results.md](workflow/saved_results.md), [standalone.md](workflow/standalone.md), [publication_owner.md](workflow/publication_owner.md), [verification_owner.md](workflow/verification_owner.md), [verification_contributor.md](workflow/verification_contributor.md), [approved_publication.md](workflow/approved_publication.md), [dependency_results.md](workflow/dependency_results.md) |
+| `workflow/` | Координация и использование общего бюджета реализации и проверок | [task_contract.md](workflow/task_contract.md), [contract_retry.md](workflow/contract_retry.md), [merged_pr.md](workflow/merged_pr.md), [closed_pr.md](workflow/closed_pr.md), [stalled.md](workflow/stalled.md), [coordinator.md](workflow/coordinator.md), [budget.md](workflow/budget.md), [continuation.md](workflow/continuation.md), [repair_turn.md](workflow/repair_turn.md), [saved_results.md](workflow/saved_results.md), [standalone.md](workflow/standalone.md), [publication_owner.md](workflow/publication_owner.md), [verification_owner.md](workflow/verification_owner.md), [verification_contributor.md](workflow/verification_contributor.md), [approved_publication.md](workflow/approved_publication.md), [push_policy.md](workflow/push_policy.md), [dependency_results.md](workflow/dependency_results.md) |
 | `review/` | Проверка исходников, публикация, checkpoint и продолжение ревью | [source_and_publication.md](review/source_and_publication.md), [verification.md](review/verification.md), [checkpoint_instructions.md](review/checkpoint_instructions.md), [focus.md](review/focus.md) |
 | `reporting/` | Финальный ответ, требования к evidence, исправление формата | [result_contract.md](reporting/result_contract.md), [standalone.md](reporting/standalone.md), [final.md](reporting/final.md), [repair.md](reporting/repair.md), [output_read_failure.md](reporting/output_read_failure.md), [short_result.md](reporting/short_result.md) |
 | `memory/` | Использование исторической памяти и извлечение новых записей | [lifecycle.md](memory/lifecycle.md), [extract.md](memory/extract.md), [curation.md](memory/curation.md), [cleanup.md](memory/cleanup.md), [limitations.md](memory/limitations.md) |
@@ -52,28 +52,38 @@ You are {{role}}.
 | `workflow/publication_owner` | `owner`, `session_id` |
 | `workflow/verification_owner`, `workflow/verification_contributor` | `owner` |
 | `workflow/dependency_results` | `results` — JSON результатов зависимостей |
+| `workflow/closed_pr` | `state` и `revision` — состояние закрытого PR и проверяемый SHA |
 | `workflow/budget` | `budget` — JSON серверного остатка времени и состояния проверки |
 | `workflow/child_checks` | `checks` — результаты команд в дочерних сессиях с SHA и сводкой тестов |
 | `workflow/published_pr` | `observation` — HEAD и результат чтения проверок PR после push |
 | `workflow/scope` | `scope` — JSON исходных пользовательских требований, назначения роли и новых сообщений пользователя |
 | `reporting/result_contract`, `reporting/standalone` | `artifact_count_limit`, `artifact_byte_limit` (UTF-8-текст), `artifact_total_byte_limit` (все исходные байты) |
 | `reporting/final` | `result_contract` |
+| [reporting/runtime_evals](reporting/runtime_evals.md) | `observations` — показатели, индекс разделов, задачи Holmes и непроверенные выводы прошлого хода оператора |
 | `reporting/repair` | `reason`, `result_contract` |
 | `memory/extract` | `max_memories` |
 | `harness2/improver` | `comparison` |
 | `harness2/selection` | `subject` |
 | `tools/shell` | `guide` — путь к справочнику по проверкам в образе worker |
 | `tools/repository_context` | `context` |
+| [`tools/checkout_unavailable`](tools/checkout_unavailable.md) | `error` — причина сбоя проверки рабочей копии PR |
 | [`tools/pr_checkout`](tools/pr_checkout.md) | `checkout` — путь и SHA на момент подготовки PR |
 
 Остальные файлы не содержат параметров. Отсутствующий или пустой файл, пропущенный
 параметр и лишний аргумент вызывают явную ошибку; встроенной запасной копии текста нет.
 Пробельные символы по краям файла удаляются, внутреннее Markdown-форматирование сохраняется.
 
+Для задачи с критериями PR или опубликованным PR worker добавляет
+[подсказки по проверкам и покрытию](workflow/pr_scope.md) перед рабочим запросом.
+При доступном `delegate_task` добавляются
+[подсказки по координации PR](workflow/pr_coordinator.md).
+Для публикации ветки без PR правила наблюдения за CI описаны
+в [workflow/push_policy](workflow/push_policy.md).
+
 ## Проверка и применение
 
-Бюджетный переход в `workflow/budget` и `workflow/coordinator` допускает
-предварительную проверку частичного checkpoint с падающими тестами. Текст
+В новых запусках модель выбирает время для проверок. Шаблоны `workflow/budget`
+и `workflow/coordinator` допускают проверку частичного checkpoint с падающими тестами. Текст
 `review/verification` требует отрицательный вердикт для непереданных изменений;
 такая оценка не заменяет финальную проверку исправленного коммита. Пути
 `.tool-results` других работников не разделяются между sandbox.
