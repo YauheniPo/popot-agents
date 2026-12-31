@@ -1,6 +1,7 @@
 """Read-only PR acceptance report. Run python -m popot_agents.pr_readiness --help."""
 import argparse
 import base64
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPSConnection
 import json
@@ -17,6 +18,7 @@ from popot_agents.pr_checks import SONAR_CRITERIA, ci_result, finding_count, gua
 
 
 CODECOV_HOST = 'api.codecov.io'
+CI_START_GRACE_SECONDS = 60
 
 
 class OfflineRead(Exception):
@@ -265,7 +267,7 @@ def criterion(read, passes):
         return {'state': 'unknown', 'error': type(exc).__name__}
 
 
-def ci_criterion(runs, guardian, combined, basic):
+def ci_criterion(runs, guardian, combined, basic, queue_seconds=None):
     ci, detail = ci_result([r for r in runs if r not in guardian])
     if not runs and combined.get('state') == 'success' and combined['total_count']:
         ci, detail = 'passed', 'GitHub commit statuses passed'
@@ -276,6 +278,12 @@ def ci_criterion(runs, guardian, combined, basic):
         elif legacy != 'success' and ci != 'failed':
             ci, detail = 'observed', 'A GitHub commit status is pending'
 
+    if ci == 'observed' and queue_seconds is not None:
+        detail = 'GitHub Actions jobs queued. Waiting for a runner.'
+        if queue_seconds >= CI_START_GRACE_SECONDS:
+            detail = ('CI start delayed. GitHub Actions jobs queued. '
+                      'Check runner availability and https://www.githubstatus.com/')
+        return {'state': 'unknown', 'value': detail, 'queue_seconds': queue_seconds}
     if not runs and not combined['total_count'] and basic:
         return {'state': 'not_configured', 'value': 'No GitHub checks or statuses were reported'}
     return {'state': 'unknown' if ci == 'observed' else ci, 'value': detail}
@@ -384,30 +392,59 @@ def _checks_settled(runs, combined, empty):
     return failed or not (empty or pending)
 
 
+def _queued_at(run, now, fallback):
+    # The Checks API can report started_at before a runner starts executing.
+    try:
+        stamp = calendar.timegm(time.strptime(run.get('started_at'), '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return fallback
+    return stamp if stamp <= now else fallback
+
+
+def _actions_queue_start(runs, observed):
+    unfinished = [run for run in runs if not run.get('conclusion')
+                  and (run.get('app') or {}).get('slug') == 'github-actions']
+    if not unfinished or any(run.get('status') != 'queued' for run in unfinished):
+        return None
+    now = time.time()
+    fallback = observed if observed is not None else now
+    return min(_queued_at(run, now, fallback) for run in unfinished)
+
+
+def _read_checks(root, sha):
+    runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
+    if any(run.get('head_sha') != sha for run in runs):
+        raise RuntimeError('Check run revision differs from PR head')
+    return runs, github(f'{root}/commits/{sha}/status?per_page=100')
+
+
 def _watch_checks(root, pr, sha, base, wait_seconds):
     deadline = time.monotonic() + wait_seconds
     delay = 5
     previous = None
     guardian_seen = False
+    queued_at = None
     while True:
-        runs = pages(f'{root}/commits/{sha}/check-runs?per_page=100', 'check_runs')
-        if any(run.get('head_sha') != sha for run in runs):
-            raise RuntimeError('Check run revision differs from PR head')
-        combined = github(f'{root}/commits/{sha}/status?per_page=100')
+        runs, combined = _read_checks(root, sha)
         guardian_seen = guardian_seen or any(guardian_check(run) for run in runs)
         # CI may register shortly after a push. Confirm an empty first read
         # once, and never turn a disappearing pending check into "no CI".
         empty = not runs and not combined['total_count']
         if empty and previous:
             return previous
-        if _checks_settled(runs, combined, empty) or time.monotonic() + delay >= deadline:
-            return runs, combined, None, guardian_seen
-        previous = runs, combined, None, guardian_seen
+        queued_at = _actions_queue_start(runs, queued_at)
+        queue_seconds = None
+        if queued_at is not None:
+            queue_seconds = int(time.time() - queued_at)
+            delay = min(delay, CI_START_GRACE_SECONDS - queue_seconds)
+        previous = runs, combined, None, guardian_seen, queue_seconds
+        if _checks_settled(runs, combined, empty) or delay <= 0 or time.monotonic() + delay >= deadline:
+            return previous
         time.sleep(delay)
         current = github(pr)
         if (current['head']['sha'] != sha or current.get('base', {}).get('sha') != base
                 or current.get('state') == 'closed'):
-            return runs, combined, current, guardian_seen
+            return runs, combined, current, guardian_seen, None
         delay = min(30, delay * 2)
 
 
@@ -435,7 +472,7 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     initial = github(pr)
     sha = initial['head']['sha']
     base = initial.get('base', {}).get('sha')
-    runs, combined, moved, guardian_seen = _watch_checks(
+    runs, combined, moved, guardian_seen, queue_seconds = _watch_checks(
         root, pr, sha, base, wait_ci_seconds if initial.get('state') == 'open' else 0)
     if moved:
         return {'repository': repository, 'pull_request': number, 'revision': sha, 'base_revision': base,
@@ -445,7 +482,8 @@ def readiness(repository, number, project, scope, minimum, *, discover_sonar_pro
     full_assessment, project = _assessment_project(root, sha, apps, project, discover_sonar_project)
     guardian = [run for run in runs if guardian_check(run) and (run.get('app') or {}).get('slug') == 'gitguardian']
     statuses = _check_statuses(root, sha, combined, apps)
-    criteria = {'ci': ci_criterion(runs, guardian, combined, scope == 'none' and not full_assessment)}
+    basic = scope == 'none' and not full_assessment
+    criteria = {'ci': ci_criterion(runs, guardian, combined, basic, queue_seconds)}
     if guardian_seen or full_assessment or require_gitguardian:
         criteria['gitguardian'] = _guardian_criterion(root, initial.get('base', {}), runs, statuses,
                                                       guardian, require_gitguardian or guardian_seen

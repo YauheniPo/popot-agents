@@ -1415,6 +1415,76 @@ def test_ci_watch_stops_on_a_verdict_or_revision_change(remote, finish):
                                                      'absent': 'not_configured'}[finish]
 
 
+def _action(status='queued', started_at=None):
+    return {'name': 'Tests', 'app': {'slug': 'github-actions'}, 'head_sha': SHA,
+            'conclusion': None, 'status': status, 'started_at': started_at}
+
+
+def test_delayed_actions_return_immediately_and_reach_the_coordinator(remote):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    remote['combined'] = {'total_count': 1, 'state': 'pending', 'statuses': [{'context': 'deploy'}]}
+    with patch.object(pr.time, 'sleep', side_effect=AssertionError('already delayed')):
+        report = pr.readiness('team/repo', 74, 'team_repo', 'patch', 100, wait_ci_seconds=900)
+    ci = report['criteria']['ci']
+    assert ci['state'] == 'unknown'
+    assert ci['queue_seconds'] >= 60
+    assert 'CI start delayed' in ci['value']
+    assert 'githubstatus.com' in ci['value']
+    assert not report['ready']
+    receipt = observe_tool_result('pr_readiness', {
+        'repository': 'team/repo', 'number': 74, 'coverage_scope': 'patch',
+        'sonar_project': 'team_repo', 'minimum_coverage': 100}, json.dumps(report), 'call')
+    assert 'CI start delayed' in receipt['summary']
+    assert receipt['ciState'] == 'unknown'
+
+
+@pytest.mark.parametrize('stamp', [None, 'invalid', '2999-01-01T00:00:00Z'])
+def test_queue_watch_has_a_bound_without_a_reliable_timestamp(remote, stamp):
+    remote['runs'][1] = _action(started_at=stamp)
+    now = [1000]
+
+    def advance(seconds):
+        now[0] += seconds
+        assert now[0] <= 1060
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert result['criteria']['ci']['queue_seconds'] == 60
+    assert not result['ready']
+
+
+def test_fresh_queue_is_identified_without_declaring_a_failure(remote):
+    remote['runs'][1] = _action()
+    report = pr.readiness('team/repo', 74, '', 'none', 0)
+    ci = report['criteria']['ci']
+    assert ci['state'] == 'unknown'
+    assert 'queued' in ci['value']
+    assert 'delayed' not in ci['value']
+    assert not report['ready']
+
+
+@pytest.mark.parametrize('other', ['in_progress', 'failure', 'success'])
+def test_queue_does_not_hide_running_or_failed_actions(remote, other):
+    remote['runs'][1] = _action(started_at='2025-01-01T00:00:00Z')
+    if other == 'in_progress':
+        remote['runs'].append(_action(other))
+    elif other == 'failure':
+        remote['runs'].append(dict(_action('completed'), conclusion='failure'))
+    else:
+        remote['runs'][1] = _action()
+
+    def finish(seconds):
+        for run in remote['runs'][1:]:
+            run.update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'sleep', side_effect=finish) as pause:
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert pause.call_count == (0 if other == 'failure' else 1)
+    assert result['ready'] == (other != 'failure')
+    assert 'queue_seconds' not in result['criteria']['ci']
+
+
 def test_ci_watch_handles_delayed_registration_and_missing_results(remote):
     remote['runs'] = []
 

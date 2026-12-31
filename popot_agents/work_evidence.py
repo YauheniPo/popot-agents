@@ -1099,7 +1099,7 @@ def _readiness_summary(criteria, states):
     passing = [f'{key}={value}' for key, value in states.items()
                if value in {'passed', 'not_configured'} and (key.startswith('coverage_') or not details.get(key))]
     summary = ''
-    for item in [*blocking, *details.values(), *passing]:
+    for item in [details.pop('ci', None), *blocking, *details.values(), *passing]:
         candidate = ', '.join(filter(None, (summary, item)))
         if len(candidate) <= 320:
             summary = candidate

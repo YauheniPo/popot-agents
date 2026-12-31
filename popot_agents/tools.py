@@ -98,7 +98,7 @@ TOOL_SCHEMAS.update({
                         "work. The result replaces the pending response when ready. To join, repeat the same arguments "
                         "with wait_for_ci=true and omit background."},
          "wait_for_ci": {"type": "boolean", "description": "Wait for pending CI on the current head before assessment. "
-                         "Use instead of shell sleeps when independent work is finished."}},
+                         "Reports a delayed GitHub Actions start when jobs stay queued for a minute."}},
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run a check command as an argv array in a workspace checkout. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "

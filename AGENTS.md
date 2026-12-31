@@ -41,6 +41,10 @@ Read the relevant guide before making changes:
   directory, an argv array and `postgres=true` for the full check. Reuse verified
   results for the same clean revision and scope. Report missing prerequisites
   and skipped checks.
+- Distinguish queued GitHub Actions jobs from running tests. If the remaining
+  Actions jobs stay queued for a minute, report the delayed start with the run
+  link and check GitHub Status. Avoid repeated watches or empty commits unless
+  the user asks for continued monitoring or a retry.
 - For repository documentation alone, check links, heading anchors, and whitespace.
   Treat runtime prompt Markdown as behavior: use the prompt guide's checks and
   update only the affected baseline entries when intentionally changing policy.
