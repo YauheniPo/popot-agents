@@ -154,17 +154,47 @@ def test_assigned_checkout_requires_repair_authority():
     assert 'No authorized PR checkout' in str(bodies[1]['messages'])
 
 
-def test_failed_checkout_on_resume_blocks_before_model_without_read_tools():
-    from tests.test_agent_reliability import AgentReliabilityTests
-
+@pytest.fixture
+def resumed_repair():
     role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
             'permissions': {'shell': True, 'workspace': 'persistent', 'internet': True}}
     context = {'pr_requirements': {'repository': 'example/repo', 'pullRequest': 1, 'repair': True,
                                    'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
     state = {'messages': [{'role': 'user', 'content': 'Fix PR'}], 'auto_pr_checkout': True,
              'outcome': {'status': 'partial'}}
+    return {'state': state, 'role': role, 'run_context': context}
+
+
+def test_repair_withdrawn_before_resume_does_not_checkout(resumed_repair):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    helper = AgentReliabilityTests()
+    update = {'id': 'c' * 32, 'message': 'Only explain the previous results.'}
+    with patch.object(pi_session, '_pending_interventions', return_value=[update]), \
+            patch.object(pi_session.PiSession, 'infer_contract', return_value=(None, {})), \
+            patch.object(pi_session, 'prepare_pr_checkout') as checkout:
+        _, _, requests = helper.run_sequence([helper.result()], **resumed_repair)
+    checkout.assert_not_called()
+    assert update['message'] in str(requests[0]['messages'])
+
+
+def test_failed_checkout_on_resume_retains_only_diagnostic_tools(resumed_repair):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    helper = AgentReliabilityTests()
+    resumed_repair['role']['tools'].append('read_file')
     with patch.object(pi_session, 'prepare_pr_checkout', side_effect=tools.ToolExecutionError('Fetch failed')):
-        _, state, requests = AgentReliabilityTests().run_sequence([], state=state, role=role, run_context=context)
+        _, _, requests = helper.run_sequence([helper.result('partial', remaining=['Inspect logs'])], **resumed_repair)
+    offered = {schema['function']['name'] for schema in requests[0]['tools']}
+    assert 'read_file' in offered
+    assert not {'bash', 'git_clone', 'write_file'} & offered
+
+
+def test_failed_checkout_on_resume_blocks_before_model_without_read_tools(resumed_repair):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    with patch.object(pi_session, 'prepare_pr_checkout', side_effect=tools.ToolExecutionError('Fetch failed')):
+        _, state, requests = AgentReliabilityTests().run_sequence([], **resumed_repair)
     assert not requests
     assert state['outcome']['status'] == 'blocked'
     assert state['outcome']['reason'] == 'pr_checkout_unavailable'

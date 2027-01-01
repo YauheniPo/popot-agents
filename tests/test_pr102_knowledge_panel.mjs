@@ -164,9 +164,15 @@ test('KnowledgePanel fetches the selected file and renders its static dependenci
   state = { data: { ...details, purpose: null } };
   view.render();
   assert.match(text(view.tree), /Defines queue.run/);
+  state = { data: { ...details, symbols: [], purpose: null, indexed_at: null, totals: { ...details.totals, symbols: 0 } } };
+  view.render();
+  assert.match(text(view.tree), /No module description available/);
+  assert.ok(view.findAll('p').some(p => text(p) === 'Static analysis'));
   state = { data: { matches: [] } };
   view.render();
   assert.match(text(view.tree), /No source file/);
+  client.fetch = async () => ({ ok: false });
+  await assert.rejects(options.queryFn({ signal }), /Cannot load dependencies/);
   let retried = false;
   state = { isError: true, refetch: () => { retried = true; } };
   view.render();

@@ -225,6 +225,17 @@ class CogneeMemoryTests(unittest.TestCase):
             self.memory.recall('query', 'project-a', top_k=0)
         self.assertEqual(self.calls, [])
 
+    def test_dependency_tool_forwards_the_project_and_returns_graph_matches(self):
+        from popot_agents.worker.cognee_memory import create_server
+
+        args = {'query': 'worker.py', 'dataset_name': 'project-a'}
+        graph = {'matches': ['src/worker.py']}
+        with patch('popot_agents.worker.cognee_memory.CogneeMemory') as client:
+            client.return_value.code_dependencies.return_value = graph
+            result = asyncio.run(create_server().call_tool('code_dependencies', args))
+        client.return_value.code_dependencies.assert_called_once_with('worker.py', 'project-a')
+        self.assertEqual(json.loads(result.content[0].text), graph)
+
     def test_memory_mcp_server_registers_tools_with_the_installed_sdk(self):
         from popot_agents.worker.cognee_memory import create_server
 

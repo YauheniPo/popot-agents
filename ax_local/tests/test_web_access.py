@@ -95,6 +95,8 @@ def test_web_rejects_private_targets_secret_input_and_wrong_grants(web, monkeypa
                  {'query': 'q', 'url': 'https://public.example'}, {'query': ''}):
         with pytest.raises(ToolInputError):
             execute_tool('web_search', args, ['web_search'])
+    with pytest.raises(ToolExecutionError, match='413'):
+        execute_tool('web_search', {'query': 'x' * 8192}, ['web_search'])
     monkeypatch.setenv('AX_WEB_TOKEN', 'unrelated-worker')
     with pytest.raises(ToolExecutionError, match='401'):
         execute_tool('web_search', {'query': 'health'}, ['web_search'])
@@ -113,10 +115,31 @@ def test_api_validates_requests_even_without_worker_checks(monkeypatch):
     monkeypatch.setenv('OLLAMA_API_KEY', 'provider-only-key')
     access = WebAccess('provider-only-key')
     with patch('ax_local.api.web_access.HTTPSConnection') as connect:
-        for tool, body in (('other', b'{}'), ('web_fetch', b'[]'), ('web_search', b'x' * 8193),
+        for tool, body in (('other', b'{}'), ('web_fetch', b'[]'), ('web_fetch', b'{"url":null}'),
+                           ('web_search', b'x' * 8193),
                            ('web_search', b'{"query":"provider%2Donly%2Dkey"}')):
             assert access.request(tool, body) == (400, b'{}')
         connect.assert_not_called()
+
+
+@pytest.mark.parametrize('missing', ['HARNESS_BASE_URL', 'AX_WEB_TOKEN'])
+def test_worker_requires_both_endpoint_and_grant(monkeypatch, missing):
+    monkeypatch.setenv('HARNESS_BASE_URL', 'http://proxy/v1')
+    monkeypatch.setenv('AX_WEB_TOKEN', 'worker-grant')
+    monkeypatch.delenv(missing)
+    with patch('popot_agents.tools.request.urlopen') as send:
+        with pytest.raises(ToolExecutionError, match='Public web access is unavailable'):
+            execute_tool('web_search', {'query': 'health'}, ['web_search'])
+        send.assert_not_called()
+
+
+def test_worker_reports_proxy_timeout_without_transport_details(monkeypatch):
+    monkeypatch.setenv('HARNESS_BASE_URL', 'http://proxy/v1')
+    monkeypatch.setenv('AX_WEB_TOKEN', 'worker-grant')
+    with patch('popot_agents.tools.request.urlopen', side_effect=TimeoutError('private endpoint')):
+        with pytest.raises(ToolExecutionError) as error:
+            execute_tool('web_search', {'query': 'health'}, ['web_search'])
+    assert str(error.value) == 'web_search could not reach the AX web service.'
 
 
 def test_web_provider_failures_are_safe_to_report(web):

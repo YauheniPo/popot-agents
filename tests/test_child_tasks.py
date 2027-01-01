@@ -40,6 +40,19 @@ def test_pr_assignment_requires_a_valid_stage_role_and_revision():
             child_tasks._assignment(session, bad_revision)
 
 
+def test_explicit_assessment_session_does_not_join_a_different_pending_child():
+    key = ('pr_readiness', 'o/r', 1, 'a' * 40, 'patch', 100, True)
+    pending = {'session_id': 'b' * 16, 'pending': True}
+    session = SimpleNamespace(requirements={'repository': 'o/r', 'pullRequest': 1, 'coverage_scope': 'patch',
+                                           'minimum_coverage': 100, 'issues': True},
+                              extra_tools={}, child_results=SimpleNamespace(failed={('code_reviewer', *key): pending}))
+    args = {'stage': 'pr_readiness', 'role': 'code_reviewer', 'revision': 'a' * 40}
+    with patch.object(child_tasks, 'available_roles', return_value=['code_reviewer']):
+        assert child_tasks._assignment(session, ToolCall(arguments=args.copy())) == (key, pending)
+        explicit = ToolCall(arguments={**args, 'session_id': 'c' * 16})
+        assert child_tasks._assignment(session, explicit) == (key, None)
+
+
 def test_await_tasks_rejects_duplicate_waits_and_unknown_children():
     waiting_session = SimpleNamespace(requested_wait={'x': 1})
     await_call = SimpleNamespace(name='await_tasks', arguments={})

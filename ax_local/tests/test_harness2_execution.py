@@ -135,10 +135,14 @@ class Harness2ExecutionTests(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         self.runner.callback = lambda *_: release.wait(2)
-        self.runner.worker_queue = SimpleNamespace(status=lambda: {'active': 1, 'limit': 3, 'queued': 0})
+        capacity = {'active': 1, 'limit': 3, 'queued': 1}
+        self.runner.worker_queue = SimpleNamespace(status=lambda: capacity)
         self.runner.worker_pool = WorkerPoolController(Backend(), warm_workers=0, max_workers=3, idle_seconds=60)
         self.runner.worker_pool.capacity = 3
         self.runner.worker_pool.admitted.add('parent')
+        queued = self.service.worker_environment(self.actor, self.roles['backend_engineer'])
+        self.assertNotIn('AX_HARNESS2_WIDTH', queued)
+        capacity['queued'] = 0
         env = self.service.worker_environment(self.actor, self.roles['backend_engineer'])
         self.assertEqual(env['AX_HARNESS2_WIDTH'], '2')
         with self.service.turn(self.actor, 5):

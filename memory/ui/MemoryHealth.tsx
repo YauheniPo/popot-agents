@@ -16,8 +16,15 @@ const date = (seconds:number) => new Date(seconds * 1000).toLocaleString();
 const endpoint = "/v1/popot/memory-health";
 
 function inventory(projects: Report["projects"]) {
-  const count = (field: "notes" | "nodes") => projects.every(p => typeof p[field] === "number")
-    ? projects.reduce((total,p) => total + (p[field] ?? 0), 0).toLocaleString() : "—";
+  const count = (field: "notes" | "nodes") => {
+    let total = 0;
+    for (const project of projects) {
+      const value = project[field];
+      if (typeof value !== "number") return "—";
+      total += value;
+    }
+    return total.toLocaleString();
+  };
   return `${count("notes")} AX notes · ${count("nodes")} indexed nodes`;
 }
 

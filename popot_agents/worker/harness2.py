@@ -322,18 +322,20 @@ def execute_probe(payload, root, chat, probes, prompt, run_id):
     return directory
 
 
+def _request_plan(chat, messages):
+    message = chat(messages)
+    answer = message.get('content')
+    if not isinstance(answer, str) or not answer.strip() or message.get('tool_calls'):
+        raise ValueError('No complete planning answer')
+    return answer
+
+
 def _planning_answer(chat, messages):
-    for attempt in range(2):
-        try:
-            message = chat(messages)
-            answer = message.get('content')
-            if not isinstance(answer, str) or not answer.strip() or message.get('tool_calls'):
-                raise ValueError('No complete planning answer')
-            return answer
-        except ValueError:
-            if attempt:
-                raise
-            messages.append({'role': 'user', 'content': render_prompt('harness2/retry')})
+    try:
+        return _request_plan(chat, messages)
+    except ValueError:
+        messages.append({'role': 'user', 'content': render_prompt('harness2/retry')})
+    return _request_plan(chat, messages)
 
 
 def planning_adapter(payload, chat, surface, channel, probes):

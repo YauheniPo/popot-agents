@@ -479,6 +479,32 @@ class AxRunnerTests(unittest.TestCase):
         self.assertEqual(remote.call_args_list[0].args[1]["action"], "restore")
         self.assertEqual(remote.call_args_list[1].args[1]["message"], "again")
 
+    def test_chat_skips_reflection_without_memory_credentials(self):
+        self.runner.harness2_feedback = Mock()
+        chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 30, launch={'env': {}})
+        result = {'answer': 'done', 'outcome': {'status': 'completed'}}
+        with patch.object(self.runner, 'remote', return_value={**result, 'harness2_feedback': {'project': 'other'}}), \
+                patch('ax_local.api.ax_runner.emit_progress') as progress:
+            self.assertEqual(chat.send('Verify.'), result)
+        self.runner.harness2_feedback.submit.assert_not_called()
+        progress.assert_not_called()
+
+    def test_feedback_uses_authorized_project_and_outbox_failure_preserves_completed_answer(self):
+        self.runner.delegation = SimpleNamespace(turn=Mock(return_value=nullcontext()),
+            turn_context=Mock(return_value={'authorization': ['[project:approved] Verify.']}))
+        self.runner.harness2_feedback = Mock()
+        self.runner.harness2_feedback.submit.side_effect = OSError('private outbox path')
+        role = {'_ax_role': 'engineer'}
+        env = {'HARNESS_ROLE_JSON': json.dumps(role), 'COGNEE_PASSWORD': 'fixture'}
+        chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 30, launch={'env': env})
+        result = {'answer': 'done', 'outcome': {'status': 'completed'}}
+        candidate = {'project': 'approved'}
+        with patch.object(self.runner, 'remote', return_value={**result, 'harness2_feedback': candidate}), \
+                patch('ax_local.api.ax_runner.emit_progress') as progress:
+            self.assertEqual(chat.send('[project:other] Continue.'), result)
+        self.runner.harness2_feedback.submit.assert_called_once_with(candidate, role, 'approved')
+        progress.assert_called_once_with('harness2_feedback_failed', error_type='OSError')
+
     def test_worker_programming_error_keeps_its_type(self):
         chat = AxChat(self.runner, "popot-chat-0123456789abcdef", 12)
         with patch.object(self.runner, "remote", return_value={"error": "failed", "error_type": "TypeError"}), \

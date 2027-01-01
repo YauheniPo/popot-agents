@@ -949,6 +949,8 @@ def test_code_graph_requires_access_and_scopes_file_descriptions_to_owner(health
     result = asyncio.run(route(dataset, 'core.py', user=user))
     assert result.content['purpose'] == 'Purpose'
     read.assert_awaited_once_with(dataset, user)
+    missing = asyncio.run(route(dataset, 'missing.py', user=user))
+    assert missing.content == {'matches': [], 'total': 0, 'indexed_at': 1}
     assert 'purpose' not in asyncio.run(route(dataset, 'core.py', user=SimpleNamespace(id=UUID(int=3)))).content
     deps.session._local_dashboard.return_value = True
     module.store = SimpleNamespace(archived=Mock(return_value=[]))

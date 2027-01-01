@@ -41,6 +41,8 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
         db.execute('create table session_records(session_id, user_id, started_at, last_activity_at, status)')
         cache.execute('create table cache_trace_entries(seq integer primary key, user_id, session_id, payload, expires_at)')
         cache.execute('create table cache_kv(key text primary key, value text, expires_at)')
+        db.execute("insert into session_records values ('non-ax',?,datetime('now'),datetime('now'),'completed')",
+                   (user.hex,))
         for i, (outcome, reason) in enumerate([
             ('completed', ''), ('blocked', 'publication_approval_required'),
             ('blocked', 'user_input_required'), ('failed', 'execution_error'),
@@ -59,6 +61,7 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
 
     def workflow(request):
         assert request['worker'] == 'turns'
+        assert len(request['at']) == 10
         return 200, [dict(scope='a' if i in (0, 4, 5) else str(i), task='running', confirmed=approval)
                      for i, (_, _, approval) in enumerate(request['at'])]
 
@@ -80,6 +83,11 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
 def test_issue_sources_use_recorded_codes_without_reading_error_text(reason, source):
     from memory.turn_status import _issues
     assert _issues({'reason': reason, 'errors': ['memory unavailable']}) == [source]
+
+
+def test_tool_error_and_tool_failure_reason_count_as_one_issue():
+    from memory.turn_status import _issues
+    assert _issues({'tool_error': True, 'reason': 'non_retryable_tool_input'}) == ['tools']
 
 
 def test_task_groups_survive_trace_expiry_without_inventing_turn_results(tmp_path):

@@ -133,6 +133,19 @@ class Harness2RoleTests(unittest.TestCase):
                              [Path(directory) / 'harness2/reviewer'])
             self.assertEqual(list(Path(directory).glob('.harness2-*')), [])
 
+    def test_recall_skips_empty_lessons_and_uses_the_next_verified_hit(self):
+        from popot_agents.worker.harness2 import lesson_dataset, recall_lesson
+
+        memory = Mock(enabled=True, dataset='project', task='Review pagination', role='reviewer')
+        record = {'project': lesson_dataset(memory.dataset), 'agent_role': memory.role,
+                  'fingerprint': 'd' * 64, 'task_status': 'completed', 'revision': 'a' * 40,
+                  'outputSha256': 'b' * 64, 'cue': 'Pagination'}
+        memory.client.recall.return_value = {'hits': [
+            {'raw': {'external_metadata': {'popot_memory': {'record': {**record, 'lesson': lesson}}}}}
+            for lesson in ('', 'Check the last page.')]}
+        self.assertEqual(recall_lesson(memory, record['fingerprint']),
+                         {'cue': 'Pagination', 'lesson': 'Check the last page.'})
+
     def test_recall_charges_planning_budget_and_preserves_prior_lesson_without_memory(self):
         from popot_agents.worker.harness2 import _recall_experience
 
@@ -423,6 +436,19 @@ class PlanningClientTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('harness2'), 'Harness2 requires the Python 3.12 worker environment')
 class Harness2NativeTests(unittest.TestCase):
+    def test_plain_text_proposal_cannot_replace_the_prompt(self):
+        from harness2.core.spec import ChannelSpec
+        from popot_agents.worker.harness2 import planning_proposer
+
+        chat = Mock(return_value={'content': 'Replace the prompt.'})
+        proposer = planning_proposer({'instructions': 'Review.'}, chat, ChannelSpec('opencode', 'popot/model'), None)
+        with tempfile.TemporaryDirectory() as work:
+            reply = proposer.call('Review.', Path(work), 'attempt', harvest='context/harness')
+            self.assertFalse(reply.ok)
+            self.assertIn('Missing propose_prompt', reply.text)
+            self.assertIsNone(reply.workspace)
+            self.assertEqual(list(Path(work).iterdir()), [])
+
     def test_failed_plan_is_retried_once_and_not_replayed_for_the_same_prompt(self):
         from harness2.core.spec import ChannelSpec
         from popot_agents.worker.harness2 import planning_adapter
