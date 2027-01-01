@@ -98,6 +98,14 @@ def test_web_rejects_private_targets_secret_input_and_wrong_grants(web, monkeypa
     connect.assert_not_called()
 
 
+@pytest.mark.parametrize('host', ['a..example.org', 'a' * 64 + '.org', 'docs.example.c', 'example.' + 'a' * 64])
+def test_web_rejects_invalid_host_labels_before_dns(host):
+    with patch('ax_local.api.web_access.getaddrinfo', return_value=[]) as lookup:
+        body = json.dumps({'url': 'https://' + host}).encode()
+        assert WebAccess('provider-only-key').request('web_fetch', body) == (400, b'{}')
+        lookup.assert_not_called()
+
+
 def test_api_validates_requests_even_without_worker_checks(monkeypatch):
     monkeypatch.setenv('OLLAMA_API_KEY', 'provider-only-key')
     access = WebAccess('provider-only-key')

@@ -89,6 +89,14 @@ class BackendRoleTests(unittest.TestCase):
                 execute_tool('bash', {'command': 'pwd'}, ['bash'], temporary_shell=True)
             popen.assert_not_called()
 
+    def test_temporary_shell_directory_is_private_to_the_script_user(self):
+        with patch.object(harness_tools.os, 'geteuid', return_value=0), \
+                patch.object(harness_tools.os, 'chown') as chown:
+            directory = Path(harness_tools._script_directory.__wrapped__())
+            self.addCleanup(directory.rmdir)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            chown.assert_called_once_with(str(directory), 10002, 10002)
+
     def test_temporary_shell_uses_separate_uid_and_clean_environment(self):
         with patch.dict(os.environ, {'PHOENIX_API_KEY': 'private',
                                      'HARNESS_TOOL_ENV_NAMES_JSON': '["PHOENIX_API_KEY"]'}), \
@@ -102,9 +110,10 @@ class BackendRoleTests(unittest.TestCase):
             result = execute_tool('bash', {'command': 'python3 -c "print(2+2)"'}, ['bash'], temporary_shell=True)
             options = popen.call_args.kwargs
             self.assertIn('exit_code=0', result)
-            self.assertEqual(options['cwd'], '/tmp/scratch')
+            self.assertEqual(options['cwd'], '/tmp')
             self.assertEqual((options['user'], options['group'], options['extra_groups']), (10002, 10002, []))
-            self.assertEqual(options['env']['HOME'], options['cwd'])
+            self.assertEqual(options['env']['HOME'], '/tmp/scratch')
+            self.assertTrue(popen.call_args.args[0][-1].startswith('cd -- "$HOME" || exit 1\n'))
             self.assertEqual(set(options['env']), {'LANG', 'HOME', 'PATH'})
 
     def test_role_env_is_forwarded_to_tools_without_other_credentials(self):

@@ -18,8 +18,10 @@ def _public_page(url):
         return False
     parsed = urlsplit(url)
     host = (parsed.hostname or '').rstrip('.').lower()
+    labels = host.split('.')
     if (parsed.scheme != 'https' or parsed.username is not None or parsed.port not in (443, None)
-            or not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,63}', host)
+            or len(labels) < 2 or not re.fullmatch(r'[a-z]{2,63}', labels[-1])
+            or not all(re.fullmatch(r'[a-z0-9-]{1,63}', label) for label in labels[:-1])
             or host.endswith(('.internal', '.local', '.localhost', '.home.arpa', '.lan'))):
         return False
     addresses = getaddrinfo(host, 443)
