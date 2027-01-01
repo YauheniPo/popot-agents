@@ -123,6 +123,54 @@ def test_publication_guidance_is_retained_and_offline_reads_pause():
     offline.assert_called_once_with('github', {'github': {}}, error)
 
 
+@pytest.mark.parametrize('feedback', [None, {'cycle': 'original', 'revision': 'a' * 40}])
+def test_partial_trial_is_preserved_and_only_verified_feedback_survives_resume(feedback):
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    helper = AgentReliabilityTests()
+    trial = {'cycle': 'original'}
+    role = {'tools': [], '_harness2_trial': trial}
+    with patch('popot_agents.worker.harness2.verified_trial', return_value=feedback) as verify:
+        _, state, _ = helper.run_sequence([helper.result('partial', remaining=['Check output'])], role=role)
+        assert state['harness2_trial'] == trial
+        verify.assert_not_called()
+        helper.run_sequence([helper.result()], role={'tools': []}, state=state)
+    verify.assert_called_once()
+    assert verify.call_args.args[1] == trial
+    assert 'harness2_trial' not in state
+    assert state.get('harness2_feedback') == feedback
+
+
+def test_assigned_checkout_requires_repair_authority():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+            'permissions': {'shell': True, 'workspace': 'persistent', 'internet': True}}
+    with patch.object(pi_session, 'prepare_pr_checkout') as checkout:
+        _, _, bodies = helper.run_sequence([call('git_clone', {'assigned_pr': True}), helper.result()], role=role)
+    checkout.assert_not_called()
+    assert 'No authorized PR checkout' in str(bodies[1]['messages'])
+
+
+def test_failed_checkout_on_resume_blocks_before_model_without_read_tools():
+    from tests.test_agent_reliability import AgentReliabilityTests
+
+    role = {'_ax_role': 'backend_engineer', 'tools': ['git_clone', 'bash'],
+            'permissions': {'shell': True, 'workspace': 'persistent', 'internet': True}}
+    context = {'pr_requirements': {'repository': 'example/repo', 'pullRequest': 1, 'repair': True,
+                                   'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': False}}
+    state = {'messages': [{'role': 'user', 'content': 'Fix PR'}], 'auto_pr_checkout': True,
+             'outcome': {'status': 'partial'}}
+    with patch.object(pi_session, 'prepare_pr_checkout', side_effect=tools.ToolExecutionError('Fetch failed')):
+        _, state, requests = AgentReliabilityTests().run_sequence([], state=state, role=role, run_context=context)
+    assert not requests
+    assert state['outcome']['status'] == 'blocked'
+    assert state['outcome']['reason'] == 'pr_checkout_unavailable'
+    assert state['outcome']['errors'] == ['Fetch failed']
+
+
 def test_pi_session_run_resume_read_waiting():
     session = pi_session.PiSession.__new__(pi_session.PiSession)
     session.network_pause = {'retry_read': 'c1', 'round': 2}
