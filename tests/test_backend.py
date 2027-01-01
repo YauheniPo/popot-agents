@@ -110,7 +110,7 @@ class BackendRoleTests(unittest.TestCase):
             result = execute_tool('bash', {'command': 'python3 -c "print(2+2)"'}, ['bash'], temporary_shell=True)
             options = popen.call_args.kwargs
             self.assertIn('exit_code=0', result)
-            self.assertEqual(options['cwd'], '/tmp')
+            self.assertEqual(options['cwd'], '/')
             self.assertEqual((options['user'], options['group'], options['extra_groups']), (10002, 10002, []))
             self.assertEqual(options['env']['HOME'], '/tmp/scratch')
             self.assertTrue(popen.call_args.args[0][-1].startswith('cd -- "$HOME" || exit 1\n'))

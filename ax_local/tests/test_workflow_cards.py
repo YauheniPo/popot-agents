@@ -562,10 +562,12 @@ def test_agent_reported_block_shows_the_report_and_resumes_only_by_explicit_choi
     monkeypatch.chdir(tmp_path)
     with WorkflowCards('terminal.sock', api) as cards:
         status, card = cards.dispatch(ROOT)
-        assert status == 200 and 'Dependency unavailable' in card['answer']
+        assert status == 200
+        assert 'Dependency unavailable' in card['answer']
         assert 'sensitive' not in card['answer']
         assert 'answer' not in lookup(api, ROOT, AT)
-        assert card['canContinue'] and cards.dispatch('pending')[1][0]['root'] == ROOT
+        assert card['canContinue']
+        assert cards.dispatch('pending')[1][0]['root'] == ROOT
         assert cards.dispatch(ROOT, resume='stale')[0] == 409
         assert cards.dispatch(ROOT, resume=RUN, answers={'q': 'Changed'})[0] == 409
         send = Mock(return_value=card)

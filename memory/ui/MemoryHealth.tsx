@@ -71,10 +71,10 @@ export default function MemoryHealth() {
   const totals = healthTotals(data?.projects ?? []);
   const approvals = data?.projects.flatMap(p => p.items).filter(i =>
     i.cleanup?.state === "waiting" && (i.cleanup.deadline ?? 0) > data.checked).length ?? 0;
-  const cleanupPanel = (p, item) => {
+  const cleanupPanel = (p:Report["projects"][number], item:Item, checked:number) => {
     const cleanup = item.cleanup;
     if (cleanup?.state === "waiting" && cleanup.deadline) {
-      if (cleanup.deadline > data.checked) {
+      if (cleanup.deadline > checked) {
         return <div>
           <div>Decide by {date(cleanup.deadline)}. Deletion removes the document from Cognee after backup.</div>
           <button disabled={busy} onClick={() => decide(p.dataset,item,"keep")}>Keep in memory</button>
@@ -127,7 +127,7 @@ export default function MemoryHealth() {
           <div style={{whiteSpace:"pre-wrap"}}>{item.text}</div>
           {item.replacement && <strong>Sent to AX · {item.replacement}</strong>}
           {item.cleanup?.reason && <div>Review · {item.cleanup.reason}</div>}
-          {cleanupPanel(p, item)}
+          {cleanupPanel(p, item, data.checked)}
           <details><summary>History · {item.id}</summary>
             {item.history.map(h => <div key={h.revision}>{date(h.at)} · {h.action} · {h.status} · {h.reason} {h.replacement}</div>)}
           </details>

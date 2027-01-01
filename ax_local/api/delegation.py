@@ -809,6 +809,19 @@ class DelegationService:
                                                 self.policy["turn_timeout_seconds"])
         return config
 
+    def _probe_environment(self, role, grant):
+        environment = {'AX_HARNESS2_URL': self.base_url, 'AX_HARNESS2_TOKEN': grant.probe_token,
+                       'AX_HARNESS2_ROLE': role}
+        runner = self.runners[self.roles[role]['agent']]
+        pool = getattr(runner, 'worker_pool', None)
+        queue = getattr(runner, 'worker_queue', None)
+        if pool and queue and pool.has_spare_capacity(2):
+            capacity = queue.status()
+            if not capacity['queued'] and capacity['active'] + 2 <= capacity['limit']:
+                grant.probe_width = 2
+                environment['AX_HARNESS2_WIDTH'] = '2'
+        return environment
+
     def worker_environment(self, session_id: str, config: dict) -> dict[str, str]:
         if config.get('_ax_harness2_probe'):
             return {}
@@ -834,16 +847,7 @@ class DelegationService:
             if not config.get('_disable_delegation') and settings.get('enabled') and settings.get('mode') == 'execution' \
                     and config.get('harness2', {}).get('enabled') \
                     and config.get('harness2', {}).get('mode') == 'execution':
-                environment = {'AX_HARNESS2_URL': self.base_url, 'AX_HARNESS2_TOKEN': grant.probe_token,
-                               'AX_HARNESS2_ROLE': role}
-                runner = self.runners[self.roles[role]['agent']]
-                pool = getattr(runner, 'worker_pool', None)
-                queue = getattr(runner, 'worker_queue', None)
-                if pool and queue and pool.has_spare_capacity(2):
-                    capacity = queue.status()
-                    if not capacity['queued'] and capacity['active'] + 2 <= capacity['limit']:
-                        grant.probe_width = 2
-                        environment['AX_HARNESS2_WIDTH'] = '2'
+                environment = self._probe_environment(role, grant)
             allowed = [target for target in self.roles[role].get("allowed_roles", [])
                        if target not in grant.lineage]
             verification_owner = config.get('_ax_delegation', {}).get('verification_owner')

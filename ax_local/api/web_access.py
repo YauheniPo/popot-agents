@@ -14,7 +14,9 @@ from popot_agents.progress import redact_text
 
 
 def _public_page(url):
-    if not isinstance(url, str) or not url or len(url) > 2000 or re.search(r'[\s\\\x00-\x1f]', url):
+    if not isinstance(url, str) or not url or len(url) > 2000:
+        return False
+    if any(ch.isspace() or ch == '\\' or ord(ch) < 32 for ch in url):
         return False
     parsed = urlsplit(url)
     host = (parsed.hostname or '').rstrip('.').lower()

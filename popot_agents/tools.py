@@ -270,7 +270,7 @@ def _run_command(command: list[str],
                    "start_new_session": True}
         if temporary_shell:
             scratch = _script_directory()
-            options.update(cwd='/tmp', user=10002, group=10002, extra_groups=[],
+            options.update(cwd='/', user=10002, group=10002, extra_groups=[],
                            env={'HOME': scratch, 'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8'})
         elif os.geteuid() == 0:
             options.update(user=10001, group=10001)

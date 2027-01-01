@@ -205,4 +205,5 @@ def test_agent_sees_current_ci_after_work_between_checks():
         assert '"check_runs": "' + status + '"' in current
         system = '\n'.join(m['content'] for m in body['messages'] if m['role'] == 'system')
         assert system.count('Pending CI is unfinished work') == 1
-        assert 'wait_for_ci=true' not in system and 'background=true' not in system
+        assert 'wait_for_ci=true' not in system
+        assert 'background=true' not in system

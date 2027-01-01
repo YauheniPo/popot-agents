@@ -1,11 +1,24 @@
 import asyncio
+from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from memory import index_code
+
+
+def test_received_snapshot_is_private_to_the_indexer(tmp_path):
+    assert index_code.PENDING.is_relative_to(Path.home())
+    assert index_code.REPO.parent == index_code.PENDING.parent
+    subprocess.run([sys.executable, index_code.__file__, '--receive'], input=b'{}',
+                   env={'HOME': str(tmp_path)}, check=True)
+    snapshot = tmp_path / index_code.PENDING.relative_to(Path.home())
+    assert snapshot.read_bytes() == b'{}'
+    assert snapshot.stat().st_mode & 0o077 == 0
+    assert snapshot.parent.stat().st_mode & 0o077 == 0
 
 
 def test_snapshot_contains_only_tracked_runtime_sources_from_the_working_tree(tmp_path):
@@ -58,7 +71,8 @@ def test_refresh_validates_snapshot_and_retries_only_unfinished_work(tmp_path):
     remember.return_value.status = 'errored'
     with pytest.raises(RuntimeError):
         refresh()
-    assert not repo.exists() and state.read_bytes() == initial
+    assert not repo.exists()
+    assert state.read_bytes() == initial
     remember.return_value.status = 'completed'
     assert refresh()
     assert json.loads(state.read_text())['purposes'] == {}
@@ -85,7 +99,8 @@ def test_file_dependencies_are_scoped_bounded_and_directional():
     assert index_code.dependencies(graph, 'private')['matches'] == []
     graph['nodes'].extend(node(str(i), 'CodeSymbol', 'a.py', f'a.fn{i}') for i in range(60))
     result = index_code.dependencies(graph, 'a.py')
-    assert len(result['symbols']) <= 30 and result['totals']['symbols'] == 61
+    assert len(result['symbols']) <= 30
+    assert result['totals']['symbols'] == 61
 
 
 def test_code_import_only_builds_repository_graph(tmp_path):

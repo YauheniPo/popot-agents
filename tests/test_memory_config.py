@@ -68,9 +68,10 @@ class MemoryConfigTests(unittest.TestCase):
             self.assertEqual(load_memory_config(path), settings)
             for groups in ('all', ['ab'], [['a']], [['a', 'a']], [['a', '*']], [['a', 1]],
                            [['a', 'b'], ['b', 'c']]):
-                with self.subTest(groups=groups), self.assertRaisesRegex(ValueError, 'recall_groups'):
+                with self.subTest(groups=groups):
                     path.write_text(json.dumps({'x-agent': {**settings, 'recall_groups': groups}}))
-                    load_memory_config(path)
+                    with self.assertRaisesRegex(ValueError, 'recall_groups'):
+                        load_memory_config(path)
 
     def test_custom_files_reach_memory_client_worker_and_shared_result_evidence(self):
         runtime = json.loads((ROOT / 'config/runtime.json').read_text())

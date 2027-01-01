@@ -41,14 +41,16 @@ def test_web_grant_is_private_and_missing_credentials_hide_tools():
         assert not set(role['tools']) & set(launch(role)[1])
         runner.web_token = 'private-web-grant'
         env, offered = launch(role)
-        assert env['AX_WEB_TOKEN'] == runner.web_token and set(role['tools']) <= set(offered)
+        assert env['AX_WEB_TOKEN'] == runner.web_token
+        assert set(role['tools']) <= set(offered)
         assert runner.web_token not in json.dumps(runner.task_manifest('a' * 16, role))
         for restricted in ({'tools': []}, {'tools': [], 'permissions': {'internet': True}},
                            {**role, 'permissions': {}}, {**role, '_ax_harness2_probe': True},
                            {**role, '_ax_delegation': {'consultation': True}},
                            {**role, '_ax_delegation': {'stage': 'pr_readiness'}}):
             env, offered = launch(restricted)
-            assert 'AX_WEB_TOKEN' not in env and not set(role['tools']) & set(offered)
+            assert 'AX_WEB_TOKEN' not in env
+            assert not set(role['tools']) & set(offered)
     finally:
         runner.shutdown_worker_queue()
 
@@ -67,7 +69,8 @@ def test_web_tools_use_only_the_api_grant_and_fixed_upstream(web):
     assert kwargs['headers']['Authorization'] == 'Bearer private-provider-key'
     response.read.return_value = json.dumps({'title': 'Status', 'content': 'start ' + 'x' * 50000, 'links': []}).encode()
     first = json.loads(execute_tool('web_fetch', {'url': page}, ['web_fetch']))
-    assert first['url'] == page and first['content'].startswith('start ')
+    assert first['url'] == page
+    assert first['content'].startswith('start ')
     assert first['next_offset'] == len(first['content'])
     last = json.loads(execute_tool('web_fetch', {'url': page, 'offset': first['next_offset']}, ['web_fetch']))
     assert first['content'] + last['content'] == 'start ' + 'x' * 50000

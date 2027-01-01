@@ -92,6 +92,15 @@ def _resolve_status(outcome, reason, task, key, at, successes):
     return status
 
 
+def _has_turn_status(outcome, reason, task):
+    if not isinstance(reason, str):
+        return False
+    if outcome == 'running':
+        # Let Cognee retain its effective status (including abandoned) for stale records.
+        return task.get('task') == 'running'
+    return outcome in ('completed', 'failed', 'blocked', 'partial')
+
+
 def summary(directory, user, period, request):
     records = _records(directory, user, WINDOW[period])
     tasks = _tasks(records, request)
@@ -109,10 +118,7 @@ def summary(directory, user, period, request):
         else:
             unlinked += 1
         # A run can still be resolved by time after its per-turn evidence expired.
-        if outcome not in ('completed', 'failed', 'blocked', 'partial', 'running') or not isinstance(reason, str):
-            continue
-        if outcome == 'running' and task.get('task') != 'running':
-            # Let Cognee retain its effective status (including abandoned) for stale records.
+        if not _has_turn_status(outcome, reason, task):
             continue
         status = _resolve_status(outcome, reason, task, key, at, successes)
         turns[sid] = {'status': status}

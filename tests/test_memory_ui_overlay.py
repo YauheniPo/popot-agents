@@ -108,7 +108,8 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     assert 'w-[420px] max-w-[calc(100%-2rem)]' in panel
     assert '{knowledge}' in panel
     view = (tmp_path / 'src/app/(app)/business/BusinessView.tsx').read_text()
-    assert 'aria-label="Graph view"' in view and 'scene.setGraphView(mode)' in view
+    assert 'aria-label="Graph view"' in view
+    assert 'scene.setGraphView(mode)' in view
     assert 'X-Popot-Repository' in (business / 'getBrainGraph.ts').read_text()
     assert 'import KnowledgePanel from "@/modules/business/KnowledgePanel";' in view
     assert '<KnowledgePanel instance={cogniInstance} datasetId={scene.activeDatasetId}' in view
@@ -120,7 +121,8 @@ def test_apply_overlay_patches_the_pinned_ui_contract(tmp_path, monkeypatch):
     assert 'summary?.turns[s.session_id]' in page
     assert '<TaskList summary={summary}' in page
     assert 'Issue sources' in page
-    assert 'Cognee sessions' in page and 'estimated $' in page
+    assert 'Cognee sessions' in page
+    assert 'estimated $' in page
     assert 'stats.success_rate' not in page
     assert 'Task · {turn.task}' in page
     assert 'import ProviderDiagnostics from "./ProviderDiagnostics";' in page

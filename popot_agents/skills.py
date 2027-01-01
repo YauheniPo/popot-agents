@@ -13,10 +13,10 @@ from popot_agents.tools import MAX_TOOL_OUTPUT, ToolInputError
 
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "skills"
+SKILL_ENTRY = 'SKILL.md'
 
 
-def _documents(name):
-    """Only bundled Markdown is addressable, with no symlinks in any path component."""
+def _skill_directory(name):
     if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)*", name):
         raise ValueError("skills must be relative directory names")
     directory = SKILLS_ROOT.resolve()
@@ -24,6 +24,12 @@ def _documents(name):
         directory = directory / part
         if directory.is_symlink():
             raise ValueError(f"skills cannot contain symlinks: {name}")
+    return directory
+
+
+def _documents(name):
+    """Only bundled Markdown is addressable, with no symlinks in any path component."""
+    directory = _skill_directory(name)
     documents = {}
     for parent, dirs, files in os.walk(directory):
         for filename in dirs + files:
@@ -32,7 +38,7 @@ def _documents(name):
                 raise ValueError(f"skills cannot contain symlinks: {name}")
             if path.suffix.lower() == '.md' and path.is_file():
                 documents[path.relative_to(directory).as_posix()] = path
-    if 'SKILL.md' not in documents:
+    if SKILL_ENTRY not in documents:
         raise ValueError(f"skills entry is missing SKILL.md: {name}")
     return documents
 
@@ -59,6 +65,21 @@ def _description(content):
     return ' '.join(description[1].strip('>|- \'"').split()) if description else ''
 
 
+def _skill_sections(name, include_references):
+    documents = _documents(name)
+    entry = _read(documents.pop(SKILL_ENTRY))
+    if not entry.strip():
+        raise ValueError(f"skills entry has an empty SKILL.md: {name}")
+    if include_references:
+        yield f'\n## Skill: {name}\n{entry}\n'
+        for relative, path in sorted(documents.items()):
+            yield f'\n### {name}/{relative}\n{_read(path)}\n'
+    else:
+        description = _description(entry)
+        label = 'explicit user request only' if description is None else description or 'Read for details.'
+        yield f'- {name} — {label}\n'
+
+
 def load_skill_instructions(selected: list[str], *, include_references: bool = False) -> str:
     """HTTP roles get a compact catalog. A CLI without tool callbacks gets the documents."""
     if not isinstance(selected, list) or not all(isinstance(name, str) for name in selected):
@@ -81,18 +102,8 @@ def load_skill_instructions(selected: list[str], *, include_references: bool = F
 
     append('\n\n' + render_prompt(header) + '\n')
     for name in selected:
-        documents = _documents(name)
-        entry = _read(documents.pop('SKILL.md'))
-        if not entry.strip():
-            raise ValueError(f"skills entry has an empty SKILL.md: {name}")
-        if include_references:
-            append(f'\n## Skill: {name}\n{entry}\n')
-            for relative, path in sorted(documents.items()):
-                append(f'\n### {name}/{relative}\n{_read(path)}\n')
-        else:
-            description = _description(entry)
-            label = 'explicit user request only' if description is None else description or 'Read for details.'
-            append(f'- {name} — {label}\n')
+        for section in _skill_sections(name, include_references):
+            append(section)
     return ''.join(sections)
 
 
@@ -126,15 +137,15 @@ def _document_text(name, path, user_context):
     docs = _documents(name)
     if path not in docs:
         raise ValueError('Unknown skill document. Read the entry point for available paths.')
-    entry = _read(docs['SKILL.md'])
+    entry = _read(docs[SKILL_ENTRY])
     if _description(entry) is None:
         names = {name, name.rsplit('/', 1)[-1]}
         if not any(names.intersection(re.findall(r'[\w-]+(?:/[\w-]+)*', item['content'].lower()))
                    for item in user_context if item.get('role') == 'user'):
             raise ValueError('This skill requires an explicit user request by name.')
-    if path != 'SKILL.md':
+    if path != SKILL_ENTRY:
         return _read(docs[path])
-    references = sorted(docs.keys() - {'SKILL.md'})
+    references = sorted(docs.keys() - {SKILL_ENTRY})
     if references:
         entry += '\nAvailable references for read_skill path:\n' + '\n'.join(references)
     return entry
@@ -145,7 +156,7 @@ def skill_tool(session):
 
     def read(arguments, *, timeout_seconds, call_id):
         name = arguments.get('name')
-        path = arguments.get('path', 'SKILL.md')
+        path = arguments.get('path', SKILL_ENTRY)
         offset = arguments.get('offset', 0)
         if type(offset) is not int or offset < 0:
             raise ToolInputError('Use a nonnegative character offset.')

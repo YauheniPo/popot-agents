@@ -200,8 +200,9 @@ class SkillTests(unittest.TestCase):
         self.assertNotIn('Example.', prepared['instructions'])
         path.write_text(json.dumps({'engineer': self.role}))
         self.assert_catalog(prepare_role_config(load_roles(path, agents)['engineer'])['instructions'])
+        cli_agents = {'test': SimpleNamespace(session_mode='cli')}
         with self.assertRaisesRegex(ValueError, 'skills exceed'):
-            load_roles(path, {'test': SimpleNamespace(session_mode='cli')})
+            load_roles(path, cli_agents)
 
     def test_http_model_receives_only_selected_documents(self):
         with patch.dict(os.environ, self.env), \
@@ -279,9 +280,10 @@ class SkillTests(unittest.TestCase):
         self.assertIn("engineering/testing", catalog)
         self.assertNotIn("plain instructions", catalog)
         for data, reason in ((b"  ", "empty"), (b"\xff", "UTF-8")):
-            with self.subTest(data=data), self.assertRaisesRegex(ValueError, reason):
+            with self.subTest(data=data):
                 entry.write_bytes(data)
-                load_skill_instructions(self.role["skills"])
+                with self.assertRaisesRegex(ValueError, reason):
+                    load_skill_instructions(self.role["skills"])
 
     def test_cli_budget_covers_the_combined_documents_and_headers(self):
         from popot_agents.skills import load_skill_instructions
@@ -319,7 +321,8 @@ def test_skill_without_description_is_still_discoverable_by_name(tmp_path, monke
     (skill / 'SKILL.md').write_text('---\nname: sample\nlicense: MIT\n---\nUnique body.\n')
     monkeypatch.setattr(skills, 'SKILLS_ROOT', tmp_path)
     text = skills.load_skill_instructions(['sample'], include_references=False)
-    assert 'sample' in text and 'Unique body.' not in text
+    assert 'sample' in text
+    assert 'Unique body.' not in text
 
 
 if __name__ == "__main__":

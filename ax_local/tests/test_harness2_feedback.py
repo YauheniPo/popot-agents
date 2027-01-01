@@ -99,12 +99,22 @@ class FeedbackTests(unittest.TestCase):
         self.assertNotIn('harness2_feedback', chat.send('[project:project] Run checks.'))
         self.assertEqual(len(list(self.directory.glob('*.json'))), 1)
 
+    def test_saved_reflection_never_logs_untrusted_job_fields(self):
+        queue = ReflectionQueue(self.directory, self.runner, self.client)
+        path = self.directory / 'job.json'
+        path.write_text(json.dumps({'role': 'engineer\nforged entry', 'dataset': 'project'}))
+        with patch.object(queue, '_reflect', return_value={'lesson': 'test'}), \
+                self.assertLogs('ax_local.api.harness2_feedback', 'INFO') as logs:
+            queue._process(path)
+        self.assertEqual([record.getMessage() for record in logs.records], ['harness2_reflection_saved'])
+
     def test_uncertain_cognee_write_is_not_replayed(self):
         queue = ReflectionQueue(self.directory, self.runner, self.client)
         queue.submit(verified_trial(self.session, self.trial, self.outcome), self.role, 'project')
         self.client.remember.side_effect = TimeoutError()
+        pending = next(self.directory.glob('*.json'))
         with patch.object(queue, '_reflect', return_value={'lesson': 'test'}), self.assertRaises(TimeoutError):
-            queue._process(next(self.directory.glob('*.json')))
+            queue._process(pending)
         self.assertFalse(list(self.directory.glob('*.json')))
         self.assertEqual(len(list(self.directory.glob('*.sending'))), 1)
 

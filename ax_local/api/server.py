@@ -205,6 +205,24 @@ def main() -> None:
     run_server(context, kind_ip, kubeconfig)
 
 
+def _start_worker_services(runners, worker_pool, web):
+    for runner in runners:
+        runner.worker_pool = worker_pool
+        runner.web_token = web.token if web else None
+        if getattr(runner, 'harness2_environment', None) and os.getenv('COGNEE_PASSWORD'):
+            from popot_agents.worker.cognee_memory import CogneeMemory
+            from .harness2_feedback import ReflectionQueue
+
+            root = Path(os.getenv('AX_WORKER_LEASE_DIR') or ROOT / 'ax_local' / '.local')
+            try:
+                memory = CogneeMemory(os.environ['COGNEE_API_URL'], os.environ['COGNEE_PASSWORD'])
+                feedback = ReflectionQueue(root / 'harness2' / runner.model_provider, runner, memory)
+                feedback.start()
+                runner.harness2_feedback = feedback
+            except (KeyError, ValueError, OSError) as exc:
+                print(f'Harness2 reflection unavailable: {type(exc).__name__}', flush=True)
+
+
 def _run_server(context, kind_ip, kubeconfig):
     """Start the AX API server and return running components."""
     proxy = a2a = worker_pool = tracer = None
@@ -235,21 +253,7 @@ def _run_server(context, kind_ip, kubeconfig):
             KubernetesWorkerPool(context, AX_CONFIG['worker_namespace'], AX_CONFIG['worker_pool_name'], kubeconfig),
             warm_workers=AX_CONFIG['warm_workers'], max_workers=AX_CONFIG['max_workers'],
             idle_seconds=AX_CONFIG['worker_pool_idle_seconds'], capacity_limit=memory_worker_limit)
-        for runner in server.worker_managers:
-            runner.worker_pool = worker_pool
-            runner.web_token = web.token if web else None
-            if getattr(runner, 'harness2_environment', None) and os.getenv('COGNEE_PASSWORD'):
-                from popot_agents.worker.cognee_memory import CogneeMemory
-                from .harness2_feedback import ReflectionQueue
-
-                root = Path(os.getenv('AX_WORKER_LEASE_DIR') or ROOT / 'ax_local' / '.local')
-                try:
-                    memory = CogneeMemory(os.environ['COGNEE_API_URL'], os.environ['COGNEE_PASSWORD'])
-                    feedback = ReflectionQueue(root / 'harness2' / runner.model_provider, runner, memory)
-                    feedback.start()
-                    runner.harness2_feedback = feedback
-                except (KeyError, ValueError, OSError) as exc:
-                    print(f'Harness2 reflection unavailable: {type(exc).__name__}', flush=True)
+        _start_worker_services(server.worker_managers, worker_pool, web)
         # Let startup cleanup finish before orphan reconciliation claims leases.
         if server.delegation:
             server.delegation.recover_interrupted()
@@ -276,6 +280,12 @@ def _run_server(context, kind_ip, kubeconfig):
     return server, worker_pool, proxy, a2a, tracer
 
 
+def _shutdown_listener(listener):
+    if listener:
+        listener.shutdown()
+        listener.server_close()
+
+
 def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
     """Close started components in reverse startup order; tolerate absent ones."""
     for runner in getattr(server, 'worker_managers', ()):
@@ -283,9 +293,7 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
             feedback.close()
     if incidents := getattr(server, 'incidents', None):
         incidents.close()
-    if listener := getattr(server, 'github_webhook', None):
-        listener.shutdown()
-        listener.server_close()
+    _shutdown_listener(getattr(server, 'github_webhook', None))
     if worker_pool:
         worker_pool.close()
     if a2a:
@@ -294,17 +302,13 @@ def _close_server_components(server, worker_pool, proxy, tracer, a2a=None):
         for cards in getattr(server, 'workflow_cards', ()):
             cards.shutdown()
             cards.server_close()
-        if notifications := getattr(server, 'route_notifications', None):
-            notifications.shutdown()
-            notifications.server_close()
+        _shutdown_listener(getattr(server, 'route_notifications', None))
         if hasattr(server, 'cron'):
             server.cron.close()
         if server.delegation:
             server.delegation.close()
         server.server_close()
-    if proxy:
-        proxy.shutdown()
-        proxy.server_close()
+    _shutdown_listener(proxy)
     if tracer:
         tracer.close()
 

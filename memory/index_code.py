@@ -17,13 +17,15 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CONTAINER = 'popot-memory-cognee-1'
 SOURCES = ('ax_local', 'popot_agents', 'memory', 'scripts', 'evals')
-PENDING = Path('/tmp/popot-source.json')
-REPO = Path('/tmp/popot-agents')
+PROJECT_FILE = 'pyproject.toml'
+INDEX_DIR = Path.home() / '.popot-code-index'
+PENDING = INDEX_DIR / 'popot-source.json'
+REPO = INDEX_DIR / 'popot-agents'
 INTERVAL = 15
 
 
 def allowed(path):
-    return path == Path('pyproject.toml') or (
+    return path == Path(PROJECT_FILE) or (
         len(path.parts) > 1 and path.parts[0] in SOURCES
         and not {'tests', '..'}.intersection(path.parts)
         and path.suffix in {'.py', '.ts', '.tsx', '.js', '.mjs', '.cjs'})
@@ -31,7 +33,7 @@ def allowed(path):
 
 def sources(repo):
     paths = subprocess.check_output(
-        ['git', 'ls-files', '-z', '--', *SOURCES, 'pyproject.toml'], cwd=repo)
+        ['git', 'ls-files', '-z', '--', *SOURCES, PROJECT_FILE], cwd=repo)
     files = {}
     for name in paths.split(b'\0'):
         path = Path(os.fsdecode(name))
@@ -43,7 +45,7 @@ def sources(repo):
 
 
 def materialize(files, dest):
-    if 'pyproject.toml' not in files or not any(name.startswith('popot_agents/') for name in files):
+    if PROJECT_FILE not in files or not any(name.startswith('popot_agents/') for name in files):
         raise ValueError('Incomplete popot-agents snapshot')
     purposes = {}
     for name, text in files.items():
@@ -84,8 +86,8 @@ async def refresh(remember, pending, state, repo):
     try:
         purposes = await asyncio.to_thread(materialize, json.loads(raw), repo)
         await ingest(remember, repo)
-        atomic_write(state, json.dumps(dict(digest=digest, indexed_at=int(time.time()),
-                                            purposes=purposes)).encode())
+        metadata = {'digest': digest, 'indexed_at': int(time.time()), 'purposes': purposes}
+        atomic_write(state, json.dumps(metadata).encode())
         return True
     finally:
         shutil.rmtree(repo)
@@ -102,7 +104,8 @@ async def index_loop(state):
                     await refresh(cognee.remember, PENDING, state, REPO)
                     last = stamp
         except Exception as exc:
-            logging.error('Code graph refresh failed (%s), will retry', type(exc).__name__)
+            # A parser traceback may include source text from the private snapshot.
+            logging.warning('Code graph refresh failed (%s), will retry', type(exc).__name__)
         await asyncio.sleep(INTERVAL)
 
 
@@ -188,7 +191,7 @@ def dependencies(graph, query='', node_id=None):
     else:
         paths = matching_paths(nodes, query)
     if len(paths) != 1:
-        return dict(matches=paths[:24], total=len(paths))
+        return {'matches': paths[:24], 'total': len(paths)}
     path = paths[0]
     local = {key for key, n in nodes.items() if code_path(n) == path}
     groups = {
@@ -216,6 +219,7 @@ def dependencies(graph, query='', node_id=None):
 
 def main():
     if sys.argv[1:] == ['--receive']:
+        INDEX_DIR.mkdir(mode=0o700, exist_ok=True)
         atomic_write(PENDING, sys.stdin.buffer.read())
     elif sys.argv[1:] == ['--watch']:
         watch()
