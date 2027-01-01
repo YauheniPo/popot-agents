@@ -38,6 +38,8 @@ class AxRunnerTests(unittest.TestCase):
             self.assertEqual(bool(tls), internet)
             if internet:
                 self.assertIn("github.com", tls[0]["hostnames"])
+                self.assertIn("galaxy.ansible.com", tls[0]["hostnames"])
+                self.assertNotIn("*.ansible.com", tls[0]["hostnames"])
                 self.assertNotIn("*", tls[0]["hostnames"])
                 self.assertEqual(tls[0]["ports"], {"numbers": [443]})
             task = self.runner.task_manifest("0123456789abcdef", config)
@@ -366,13 +368,46 @@ class AxRunnerTests(unittest.TestCase):
         manifest = runner.worker_launch("0123456789abcdef", stored_role)
         env = manifest['env']
         worker_role = json.loads(env["HARNESS_ROLE_JSON"])
-        self.assertIn("utc_time", worker_role["tools"])
+        self.assertNotIn("utc_time", worker_role["tools"])
         self.assertIn("write_file", worker_role["tools"])
         self.assertNotIn("bash", worker_role["tools"])
         self.assertNotIn("git_clone", worker_role["tools"])
         self.assertEqual(worker_role["permissions"], stored_role["permissions"])
         self.assertEqual(worker_role["mcpServers"], stored_role["mcpServers"])
         self.assertEqual(stored_role["tools"], ["calculate"])
+
+    def test_expanded_shell_tools_avoid_duplicate_clock_and_calculator_unless_requested(self):
+        runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url, tool_mode=False)
+        role = {'tools': [], 'permissions': {'workspace': 'persistent', 'shell': True}}
+        allowed = set(runner._worker_role(role)['tools'])
+        self.assertIn('bash', allowed)
+        self.assertFalse({'calculate', 'utc_time', 'run_checks', 'download_file', 'pr_readiness'} & allowed)
+        for tool in ('calculate', 'utc_time'):
+            explicit = runner._worker_role({**role, 'tools': [tool]})
+            self.assertEqual(set(explicit['tools']), allowed | {tool})
+
+    def test_work_roles_use_shell_without_implicit_specialized_tools(self):
+        root = Path(__file__).parents[2] / 'config' / 'roles'
+        for mode in (False, True):
+            runner = AxAgentRunner(self.runner.image, self.runner.model, self.runner.base_url, tool_mode=mode)
+            self.addCleanup(runner.shutdown_worker_queue)
+            for path in root.glob('*.json'):
+                with self.subTest(role=path.stem, mode=mode):
+                    role = json.loads(path.read_text())
+                    env = runner.worker_launch('a' * 16, {**role, 'env_names': []})['env']
+                    launched = json.loads(env['HARNESS_ROLE_JSON'])
+                    exposed = set(launched['tools'])
+                    if path.stem == 'cron_demo':
+                        self.assertEqual(exposed, {'utc_time'})
+                        continue
+                    self.assertIn('bash', exposed)
+                    self.assertTrue(role['permissions']['shell'])
+                    self.assertFalse({'calculate', 'utc_time'} & exposed)
+                    if path.stem in {'chat', 'analyst', 'tech_lead', 'project_operator'}:
+                        self.assertEqual(exposed, {'bash'})
+                        self.assertEqual(launched['permissions']['workspace'], 'temporary')
+                    else:
+                        self.assertEqual(launched['permissions']['workspace'], 'persistent')
 
     def test_evals_probes_and_consultations_keep_configured_tools_in_expanded_mode(self):
         with patch.dict(AX_CONFIG, {"tool_mode": False}):
@@ -443,6 +478,32 @@ class AxRunnerTests(unittest.TestCase):
             self.assertEqual(chat.send("again"), {"answer": "hello"})
         self.assertEqual(remote.call_args_list[0].args[1]["action"], "restore")
         self.assertEqual(remote.call_args_list[1].args[1]["message"], "again")
+
+    def test_chat_skips_reflection_without_memory_credentials(self):
+        self.runner.harness2_feedback = Mock()
+        chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 30, launch={'env': {}})
+        result = {'answer': 'done', 'outcome': {'status': 'completed'}}
+        with patch.object(self.runner, 'remote', return_value={**result, 'harness2_feedback': {'project': 'other'}}), \
+                patch('ax_local.api.ax_runner.emit_progress') as progress:
+            self.assertEqual(chat.send('Verify.'), result)
+        self.runner.harness2_feedback.submit.assert_not_called()
+        progress.assert_not_called()
+
+    def test_feedback_uses_authorized_project_and_outbox_failure_preserves_completed_answer(self):
+        self.runner.delegation = SimpleNamespace(turn=Mock(return_value=nullcontext()),
+            turn_context=Mock(return_value={'authorization': ['[project:approved] Verify.']}))
+        self.runner.harness2_feedback = Mock()
+        self.runner.harness2_feedback.submit.side_effect = OSError('private outbox path')
+        role = {'_ax_role': 'engineer'}
+        env = {'HARNESS_ROLE_JSON': json.dumps(role), 'COGNEE_PASSWORD': 'fixture'}
+        chat = AxChat(self.runner, 'popot-chat-0123456789abcdef', 30, launch={'env': env})
+        result = {'answer': 'done', 'outcome': {'status': 'completed'}}
+        candidate = {'project': 'approved'}
+        with patch.object(self.runner, 'remote', return_value={**result, 'harness2_feedback': candidate}), \
+                patch('ax_local.api.ax_runner.emit_progress') as progress:
+            self.assertEqual(chat.send('[project:other] Continue.'), result)
+        self.runner.harness2_feedback.submit.assert_called_once_with(candidate, role, 'approved')
+        progress.assert_called_once_with('harness2_feedback_failed', error_type='OSError')
 
     def test_worker_programming_error_keeps_its_type(self):
         chat = AxChat(self.runner, "popot-chat-0123456789abcdef", 12)

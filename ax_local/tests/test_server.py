@@ -106,8 +106,10 @@ class AxServerTests(unittest.TestCase):
             (' ', ' ', 'openrouter/example:free'),
             ('omniroute_free', 'ax-free', 'ax-free'),
             ('sophea', None, 'example-chat:free'),
+            ('ollama_cloud', None, 'example-cloud'),
         ]:
             env = {'OMNIROUTE_FREE_MODEL': 'openrouter/example:free', 'OMNIROUTE_API_KEY': 'gateway',
+                   'OLLAMA_CLOUD_MODEL': 'example-cloud', 'OLLAMA_API_KEY': 'cloud',
                    'SOPHEA_API_KEY': 'direct', 'SOPHEA_MODEL': 'example-chat:free', 'AX_PRIMARY_PROFILE': 'omniroute_cloud'}
             if profile is not None:
                 env['HARNESS2_IMPROVER_PROFILE'] = profile
@@ -127,6 +129,8 @@ class AxServerTests(unittest.TestCase):
             ({'HARNESS2_IMPROVER_PROFILE': 'ax-free'}, 'HARNESS2_IMPROVER_PROFILE'),
             ({'OMNIROUTE_FREE_MODEL': 'ax-ollama'}, 'free model'),
             ({'OMNIROUTE_FREE_MODEL': 'ax-free', 'HARNESS2_IMPROVER_MODEL': 'ax-ollama'}, 'free model'),
+            ({'HARNESS2_IMPROVER_PROFILE': 'ollama_cloud', 'OLLAMA_API_KEY': 'cloud',
+              'OLLAMA_CLOUD_MODEL': 'selected', 'HARNESS2_IMPROVER_MODEL': 'different'}, 'OLLAMA_CLOUD_MODEL'),
         ]:
             routes = {}
             with self.subTest(settings=settings), patch.dict(os.environ, {'OMNIROUTE_API_KEY': 'gateway',
@@ -197,7 +201,7 @@ class AxServerTests(unittest.TestCase):
             'AX_LOCAL_SESSION_BACKEND': 'file',
             'OPENROUTER_MODEL': 'role-cloud-model',
             'OPENROUTER_API_KEY': 'private-cloud-key',
-            'OLLAMA_CLOUD_MODEL': 'deepseek-v4.1-flash:1214', 'OLLAMA_API_KEY': 'private-ollama-key',
+            'OLLAMA_CLOUD_MODEL': 'deepseek-v4.1-flash:1017', 'OLLAMA_API_KEY': 'private-ollama-key',
             'OMNIROUTE_FREE_MODEL': 'ax-free',
             'OMNIROUTE_CLOUD_MODEL': 'ax-ollama',
             'OMNIROUTE_API_KEY': 'private-gateway-key',
@@ -266,7 +270,7 @@ class AxServerTests(unittest.TestCase):
             "AX_LOCAL_WORKER_IMAGE": "localhost:5001/popot-agent-ax@sha256:" + "a" * 64,
             "OPENROUTER_MODEL": "selected-model",
             "OPENROUTER_API_KEY": "test-key",
-            "OLLAMA_CLOUD_MODEL": "deepseek-v4.1-flash:1214", "OLLAMA_API_KEY": "test-ollama-key",
+            "OLLAMA_CLOUD_MODEL": "deepseek-v4.1-flash:1017", "OLLAMA_API_KEY": "test-ollama-key",
             "OMNIROUTE_FREE_MODEL": "ax-free",
             "OMNIROUTE_CLOUD_MODEL": "ax-ollama",
             "OMNIROUTE_API_KEY": "gateway-key",
@@ -297,7 +301,7 @@ class AxServerTests(unittest.TestCase):
             "AX_LOCAL_WORKER_IMAGE": "localhost:5001/popot-agent-ax@sha256:" + "a" * 64,
             "OPENROUTER_MODEL": "selected-model",
             "OPENROUTER_API_KEY": "test-key",
-            "OLLAMA_CLOUD_MODEL": "deepseek-v4.1-flash:1214", "OLLAMA_API_KEY": "test-ollama-key",
+            "OLLAMA_CLOUD_MODEL": "deepseek-v4.1-flash:1017", "OLLAMA_API_KEY": "test-ollama-key",
             "OMNIROUTE_FREE_MODEL": "ax-free",
             "OMNIROUTE_CLOUD_MODEL": "ax-ollama",
             "OMNIROUTE_API_KEY": "gateway-key",
@@ -306,7 +310,7 @@ class AxServerTests(unittest.TestCase):
             "AX_LOCAL_SESSION_BACKEND": "file",
             "AX_LOCAL_BIND_HOST": "0.0.0.0",
         }
-        with patch.dict(os.environ, environment), patch("ax_local.api.server.create_server") as create:
+        with patch.dict(os.environ, environment, clear=True), patch("ax_local.api.server.create_server") as create:
             make_server()
         self.assertEqual(create.call_args.kwargs["host"], "0.0.0.0")
 
@@ -589,6 +593,36 @@ def test_model_route_listener_is_started_and_closed_with_ax(monkeypatch):
                 listener.shutdown.assert_called_once()
             factory.assert_called_once_with('/tmp/fixture-routes/notify.sock', server.model_routes)
             listener.server_close.assert_called_once()
+
+
+def test_server_starts_and_stops_provider_feedback(monkeypatch, tmp_path):
+    monkeypatch.setenv('AX_WORKER_LEASE_DIR', str(tmp_path))
+    monkeypatch.setenv('COGNEE_API_URL', 'http://memory.test')
+    monkeypatch.setenv('COGNEE_PASSWORD', 'fixture')
+    server = FakeServer()
+    runner, = server.worker_managers
+    runner.model_provider = 'fixture'
+    runner.harness2_environment = {'HARNESS2_IMPROVER_MODEL': 'ax-free'}
+    server_module._start_worker_services(server.worker_managers, None, None)
+    try:
+        queue = runner.harness2_feedback
+        assert queue.directory == tmp_path / 'harness2' / runner.model_provider
+        assert queue.thread.is_alive()
+    finally:
+        server_module._close_server_components(server, None, None, None)
+    assert not queue.thread.is_alive()
+
+
+def test_invalid_memory_configuration_keeps_worker_services_available(monkeypatch, capsys):
+    monkeypatch.setenv('COGNEE_API_URL', 'invalid')
+    monkeypatch.setenv('COGNEE_PASSWORD', 'fixture')
+    runner = SimpleNamespace(harness2_environment={'HARNESS2_IMPROVER_MODEL': 'ax-free'})
+    pool = Mock()
+    server_module._start_worker_services([runner], pool, SimpleNamespace(token='grant'))
+    assert runner.worker_pool is pool
+    assert runner.web_token == 'grant'
+    assert not hasattr(runner, 'harness2_feedback')
+    assert capsys.readouterr().out.strip() == 'Harness2 reflection unavailable: ValueError'
 
 
 def test_github_webhook_is_closed_with_the_api():

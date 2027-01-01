@@ -30,10 +30,27 @@ def test_pr_assignment_requires_a_valid_stage_role_and_revision():
                                             'issues': True},
                               extra_tools={}, current_revision=lambda: '')
     with patch.object(child_tasks, 'available_roles', return_value=['code_reviewer']):
+        checkout = ToolCall(arguments={'stage': 'pr_readiness', 'role': 'code_reviewer',
+                                       'repository_path': '/workspace/repo'})
+        with pytest.raises(ToolInputError, match='stage=subtask'):
+            child_tasks._assignment(session, checkout)
         bad_revision = ToolCall(arguments={
             'stage': 'pr_readiness', 'role': 'code_reviewer', 'revision': 'bad'})
         with pytest.raises(ToolInputError, match='full commit SHA'):
             child_tasks._assignment(session, bad_revision)
+
+
+def test_explicit_assessment_session_does_not_join_a_different_pending_child():
+    key = ('pr_readiness', 'o/r', 1, 'a' * 40, 'patch', 100, True)
+    pending = {'session_id': 'b' * 16, 'pending': True}
+    session = SimpleNamespace(requirements={'repository': 'o/r', 'pullRequest': 1, 'coverage_scope': 'patch',
+                                           'minimum_coverage': 100, 'issues': True},
+                              extra_tools={}, child_results=SimpleNamespace(failed={('code_reviewer', *key): pending}))
+    args = {'stage': 'pr_readiness', 'role': 'code_reviewer', 'revision': 'a' * 40}
+    with patch.object(child_tasks, 'available_roles', return_value=['code_reviewer']):
+        assert child_tasks._assignment(session, ToolCall(arguments=args.copy())) == (key, pending)
+        explicit = ToolCall(arguments={**args, 'session_id': 'c' * 16})
+        assert child_tasks._assignment(session, explicit) == (key, None)
 
 
 def test_await_tasks_rejects_duplicate_waits_and_unknown_children():
@@ -93,12 +110,24 @@ def test_assessment_handoff_normalizes_the_scoped_revision():
                               requirements={},
                               child_results=SimpleNamespace(failed={}, handoff_checks=lambda: []))
     with patch.object(child_tasks, 'needs_checkpoint', return_value=False), \
-         patch.object(child_tasks, 'publication_policy', return_value='policy'), \
-         patch.object(child_tasks, 'reusable_checks', return_value=[]), \
-         patch.object(child_tasks, 'handoff_task', return_value='rendered'):
+         patch.object(child_tasks, 'reusable_checks', return_value=[]):
         child_tasks._handoff(session, call, assessment_key, {})
+    assert 'pr_readiness' in call.arguments['task']
+    assert 'pr_readiness' in call.arguments['_scope_assignment']
+    assert 'stage=subtask' in call.arguments['_scope_assignment']
     assert call.revision == 'A' * 40
     assert call.arguments['_scope_revision'] == 'a' * 40
+
+
+def test_status_receipt_cannot_replace_independent_review():
+    call = ToolCall(arguments={'role': 'code_reviewer', 'stage': 'subtask', 'session_id': 'a' * 16,
+                               'task': 'Review the patch', 'revision': 'b' * 40})
+    session = SimpleNamespace(requirements={'repair': True}, owns_verification=True, run_context={},
+        extra_tools={}, child_results=SimpleNamespace(failed={}, completed={'a' * 16: {
+            'role': 'code_reviewer', 'stage': 'pr_readiness', 'outcome': {'revision': 'b' * 40}}}))
+    with patch.object(child_tasks, 'available_roles', return_value=['code_reviewer']), \
+            pytest.raises(ToolInputError, match='Omit session_id'):
+        child_tasks._delegate(session, call)
 
 
 def test_child_delegate_clears_mismatched_completed_role():

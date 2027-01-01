@@ -58,14 +58,16 @@ class PlannerRoleTests(unittest.TestCase):
             finally:
                 server.server_close()
 
-    def test_planner_has_spec_skills_and_specialists_without_shell_or_github_credentials(self):
+    def test_planner_has_spec_skills_shell_and_specialists_without_github_credentials(self):
         roles = configured_roles()
         planner = roles['planner']
         with redirect_stderr(io.StringIO()):
             prepared = prepare_role_config(planner)
         self.assertIn('engineering/to-spec', planner['skills'])
         self.assertIn('# Selected skill references', prepared['instructions'])
-        self.assertNotIn('bash', planner['tools'])
+        self.assertIn('bash', planner['tools'])
+        self.assertTrue(planner['permissions']['shell'])
+        self.assertFalse({'calculate', 'utc_time'} & set(planner['tools']))
         self.assertNotIn('GITHUB_PERSONAL_ACCESS_TOKEN', planner['env_names'])
         with tempfile.TemporaryDirectory() as directory:
             runner = delegation_tests.FakeRunner()

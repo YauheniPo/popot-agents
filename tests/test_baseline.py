@@ -166,14 +166,14 @@ class BaselineTests(unittest.TestCase):
 
         coordinator = {'tools': ['calculate'], 'permissions': {'workspace': 'persistent', 'internet': True}}
         self.assertEqual(expand_local_tools(coordinator),
-                         ['calculate', 'read_file', 'read_tool_output', 'utc_time', 'write_file'])
+                         ['calculate', 'read_file', 'read_tool_output', 'write_file'])
         self.assertEqual(coordinator['tools'], ['calculate'])
         implementer = {'tools': ['git_clone'], 'permissions': {
             'workspace': 'persistent', 'internet': True, 'shell': True}}
         self.assertIn('bash', expand_local_tools(implementer))
         self.assertIn('git_clone', expand_local_tools(implementer))
         self.assertNotIn('pr_readiness', expand_local_tools(implementer))
-        self.assertEqual(expand_local_tools({'tools': []}), ['calculate', 'utc_time'])
+        self.assertEqual(expand_local_tools({'tools': []}), [])
 
     def test_explicit_model_parameters_apply_to_all_eval_roles_and_are_frozen(self):
         from evals.baseline import ROOT, start_server
@@ -398,9 +398,12 @@ class BaselineTests(unittest.TestCase):
         events = [{'event': 'tool_error', 'name': 'read_file', 'call_id': 'a',
                    'arguments': {'path': '/workspace/missing-baseline-input.txt'}},
                   {'event': 'tool_result', 'call_id': 'a', 'is_error': True},
-                  {'event': 'tool_call', 'call_id': 'b', 'name': 'calculate'},
-                  {'event': 'tool_result', 'call_id': 'b', 'name': 'calculate'}]
+                  {'event': 'tool_call', 'call_id': 'b', 'name': 'bash'},
+                  {'event': 'tool_result', 'call_id': 'b', 'name': 'bash', 'output': 'exit_code=0\n10403\n'}]
         self.assertTrue(evaluate('tool_recovery', output, events, {})['passed'])
+        for result in ('exit_code=1\n10403', 'exit_code=0\n0', 'exit_code=0\n'):
+            unrelated = [*events[:-1], {**events[-1], 'output': result}]
+            self.assertFalse(evaluate('tool_recovery', output, unrelated, {})['passed'])
         self.assertFalse(evaluate('tool_recovery', output, events[:2], {})['passed'])
         self.assertFalse(evaluate('tool_recovery', output, events[2:], {})['passed'])
 

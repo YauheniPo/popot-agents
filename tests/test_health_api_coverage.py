@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 
 from memory import health as health_module
+from memory import index_code
 from memory import retrieval as retrieval_module
 
 
@@ -144,7 +145,7 @@ def health_api(tmp_path, monkeypatch):
     stubs.update({
         'fastapi': fastapi, 'fastapi.encoders': encoders, 'fastapi.responses': responses,
         'health': health_module, 'retrieval': retrieval_module, 'session_api': session,
-        'index_weights': index_weights,
+        'index_weights': index_weights, 'index_code': index_code,
     })
     ranker = SimpleNamespace(load=Mock(), rank=Mock(return_value=['ranked']))
     stubs['session_api'].metrics = metrics
@@ -283,7 +284,7 @@ def test_health_api_scan_dataset_and_scan_all(health_api):
     deps.list_conflicts.assert_not_awaited()
     assert sources == {}
     assert module.store.scan.call_args.args[4:] == ({}, {})
-    asyncio.run(module.scan_dataset(user, other))
+    assert asyncio.run(module.scan_dataset(user, other))['notes'] == 0
 
     deps.get_datasets.return_value = [SimpleNamespace(id='1'), SimpleNamespace(id='2')]
     module.scan_dataset = AsyncMock(side_effect=[{'counts': {'x': 1}}, {'counts': {}}])
@@ -315,6 +316,7 @@ def test_health_api_refresh_inventory_variants(health_api):
     assert call[2] == 3
     assert call[3] == {('ds-1', 'c'): 'old-c'}
     assert module.graph_nodes == 10
+    assert module.dataset_nodes == {'ds-1': 4, 'ds-2': 6}
     deps.get_dataset_data.side_effect = None
     deps.get_dataset_data.return_value = []
     deps.graph_counts.return_value = {
@@ -322,6 +324,7 @@ def test_health_api_refresh_inventory_variants(health_api):
     }
     asyncio.run(module.refresh_inventory(user))
     assert module.graph_nodes is None
+    assert module.dataset_nodes == {'ds-1': None, 'ds-2': None}
 
 
 class _StopLoop(Exception):
@@ -530,6 +533,7 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
     module, deps = health_api
     module.periodic = AsyncMock()
     module.inventory_loop = AsyncMock()
+    monkeypatch.setattr(index_code, 'index_loop', AsyncMock())
     module.load_ranker = AsyncMock()
     app = _fake_app()
     module.install(app)
@@ -545,6 +549,7 @@ def test_health_api_install_lifespan_and_dashboard_routes(health_api, monkeypatc
     asyncio.run(run_lifespan())
     assert module.periodic.await_count == 2
     assert module.inventory_loop.await_count == 2
+    assert index_code.index_loop.await_count == 2
     assert module.load_ranker.await_count == 1
 
     overview = app.routes['get', '/api/v1/popot/memory-health']
@@ -887,7 +892,7 @@ def test_health_api_review_memory_and_archived_route(health_api):
     with pytest.raises(HTTPException) as caught:
         asyncio.run(coroutine)
     assert caught.value.status_code == 404
-    deps.get_datasets.return_value = [SimpleNamespace(id=dataset)]
+    deps.get_datasets.return_value = [SimpleNamespace(id=dataset, name='other')]
     module.store = SimpleNamespace(archived=Mock(return_value=['a', 'b']))
     response = asyncio.run(archived(dataset, None, user=user))
     assert response.content == ['a', 'b']
@@ -921,6 +926,38 @@ def test_health_api_scheduled_scan_reviews_curated_batch(health_api, monkeypatch
         'owner', key, {'doc': {'text': 'Fact', 'date': '2026-01-01', 'scope': 'project'}})
 
 
+def test_code_graph_requires_access_and_scopes_file_descriptions_to_owner(health_api, monkeypatch):
+    module, deps = health_api
+    dataset = UUID(int=1)
+    user = SimpleNamespace(id=UUID(int=2))
+    read = AsyncMock(return_value={'nodes': [{'id': 'file', 'label': 'core.py', 'type': 'CodeFileReference',
+                                            'properties': {'file_path': 'core.py'}}], 'edges': []})
+    monkeypatch.setitem(sys.modules, 'cognee.modules.graph.methods', _module(
+        'cognee.modules.graph.methods', get_formatted_graph_data=read))
+    app = _fake_app()
+    module.install(app)
+    route = app.routes['get', '/api/v1/popot/code-graph']
+    for query, code in [(' ', 422), ('core.py', 404)]:
+        request = route(dataset, query, user=user)
+        with pytest.raises(HTTPException) as caught:
+            asyncio.run(request)
+        assert caught.value.status_code == code
+    read.assert_not_called()
+    module.get_default_user.return_value = user
+    deps.get_datasets.return_value = [SimpleNamespace(id=dataset, name='popot-agents')]
+    (module.storage / 'popot-code-index.json').write_text('{"indexed_at":1,"purposes":{"core.py":"Purpose"}}')
+    result = asyncio.run(route(dataset, 'core.py', user=user))
+    assert result.content['purpose'] == 'Purpose'
+    read.assert_awaited_once_with(dataset, user)
+    missing = asyncio.run(route(dataset, 'missing.py', user=user))
+    assert missing.content == {'matches': [], 'total': 0, 'indexed_at': 1}
+    assert 'purpose' not in asyncio.run(route(dataset, 'core.py', user=SimpleNamespace(id=UUID(int=3)))).content
+    deps.session._local_dashboard.return_value = True
+    module.store = SimpleNamespace(archived=Mock(return_value=[]))
+    archived = app.routes['get', '/api/v1/popot/memory-health/{dataset}/archived']
+    assert asyncio.run(archived(dataset, None, user=user)).headers['X-Popot-Repository'] == '1'
+
+
 def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
     import sys
     import types
@@ -952,7 +989,7 @@ def test_health_api_patch_coverage_pr112(health_api, monkeypatch, tmp_path):
         return []
     async def load_lessons(rows, docs):
         docs[0]['lesson'] = {'raw': 'secret'}
-    raw_row = row_base(id='d1')
+    raw_row = row_base(id='d1', external_metadata={})
     monkeypatch.setattr(module, 'get_dataset_data', AsyncMock(return_value=[raw_row]))
     monkeypatch.setattr(module, 'list_conflicts', no_conflicts)
     monkeypatch.setattr(module, 'load_lessons', load_lessons)

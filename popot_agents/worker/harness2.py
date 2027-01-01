@@ -1,6 +1,7 @@
 """Role-specific Harness² refinement using plans or isolated AX executions."""
 
 import contextlib
+from concurrent.futures import Future
 import hashlib
 import json
 import os
@@ -9,16 +10,19 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
 from popot_agents.prompts import render_prompt
 from popot_agents.progress import ProgressModel, redact_text, trace_event
+from popot_agents.runtime_config import validate_harness2_improver
 
 
 STATE_FILE = 'state.json'
 PROMPT_FILE = 'systemprompt.md'
 ANSWER_FILE = 'answer.md'
+_REQUEST_LIMIT = 10
 
 
 def validate_prompt(prompt):
@@ -53,11 +57,85 @@ def _configure_execution_probe(payload, messages):
     if len(task) > RUNTIME['limits']['message_chars']:
         raise ValueError('Input is too large for an isolated Harness2 probe')
     payload['messages'] = messages
+    payload['parallel'] = os.getenv('AX_HARNESS2_WIDTH') == '2'
     payload['probe'] = {key: os.environ[key] for key in
                        ('AX_HARNESS2_URL', 'AX_HARNESS2_TOKEN', 'AX_HARNESS2_ROLE')}
 
 
-def refine_role(messages, role, *, deadline, tool_names):
+def lesson_dataset(project):
+    return 'harness2-' + hashlib.sha256(project.encode()).hexdigest()[:32]
+
+
+def recall_lesson(memory, fingerprint):
+    """Offer one attributable hint to the optimizer, never to the execution policy."""
+    if not memory or not memory.enabled or not memory.dataset:
+        return {}
+    from .turn_memory import _provenance
+    dataset = lesson_dataset(memory.dataset)
+    try:
+        result = memory.client.recall(memory.task[:800], dataset, top_k=4, timeout_seconds=2,
+                                      details=True, role=memory.role)
+        hits = result.get('hits', []) if isinstance(result, dict) else []
+        for hit in hits:
+            if not isinstance(hit, dict) or not isinstance(hit.get('raw'), dict):
+                continue
+            record = _provenance(hit['raw'])
+            if (record.get('project') == dataset and record.get('agent_role') == memory.role
+                    and record.get('fingerprint') == fingerprint and record.get('task_status') == 'completed'
+                    and re.fullmatch('[a-f0-9]{40}', str(record.get('revision')))
+                    and re.fullmatch('[a-f0-9]{64}', str(record.get('outputSha256')))):
+                hint = {key: record.get(key) for key in ('cue', 'lesson')}
+                if all(isinstance(s, str) and 0 < len(s) <= 600 for s in hint.values()):
+                    return hint
+    except Exception as exc:
+        trace_event('harness2_recall_failed', error_type=type(exc).__name__)
+    return {}
+
+
+def verified_trial(session, trial, outcome):
+    from popot_agents.work_evidence import reusable_checks
+
+    memory = session.memory
+    if (not trial or not memory.enabled or memory.scope_changed or not memory.dataset
+            or outcome.get('status') != 'completed' or outcome.get('errors') or outcome.get('remaining_work')):
+        return None
+    revision = session.current_revision() or outcome.get('revision')
+    if outcome.get('revision') not in (None, revision):
+        return None
+    receipts = [*session.tool_evidence, *session.child_checks()]
+    latest = max((r for r in receipts if r.get('kind') == 'checks' and r.get('revision') == revision),
+                 key=lambda r: r.get('observedAt', ''), default=None)
+    checks = reusable_checks([latest], revision)
+    if not checks or not checks[-1].get('outputSha256'):
+        return None
+    return {**trial, 'project': memory.dataset, 'role': memory.role, 'revision': revision,
+            'outputSha256': checks[-1]['outputSha256']}
+
+
+def _refinement_scope(role, name, model, tool_names, delegation_roles):
+    # Direct sessions have no authority to start isolated AX probe workers.
+    mode = 'planning' if role.get('_disable_delegation') else role['harness2'].get('mode', 'planning')
+    instructions = role.get('instructions', '')
+    if mode == 'planning' and delegation_roles:
+        # Planning has no executable tool schemas. Distinguish the caller from eligible recipients.
+        instructions += '\n' + json.dumps({'current_role': name, 'delegate_task.role.enum': delegation_roles})
+    scope = [name, instructions, os.environ['HARNESS_MODEL'], mode, model, sorted(tool_names),
+             sorted(role.get('tools', [])), role.get('permissions', {}), role.get('_skills_prompt_sha256'),
+             {k: v.get('tools', []) for k, v in role.get('mcpServers', {}).items()}]
+    return mode, instructions, hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+
+
+def _recall_experience(payload, role, memory, fingerprint, started):
+    budget = payload['budget_seconds']
+    if 'recall' in role.get('mcpServers', {}).get('cognee', {}).get('tools', []) and budget > 3:
+        payload['experience'] = recall_lesson(memory, fingerprint) or payload['experience']
+        budget -= time.monotonic() - started
+        if budget < 1:
+            raise TimeoutError('No time remains after recall')
+        payload['budget_seconds'] = budget
+
+
+def refine_role(messages, role, *, deadline, tool_names, delegation_roles=(), memory=None):
     """Failure preserves the role; real probes run in separate AX actors."""
     settings = role.get('harness2', {})
     if not settings.get('enabled'):
@@ -74,14 +152,12 @@ def refine_role(messages, role, *, deadline, tool_names):
         if budget < 1:
             raise TimeoutError('No time remains for planning')
         model = os.environ['HARNESS2_IMPROVER_MODEL']
-        if model != 'ax-free' and not model.endswith(':free'):
-            raise ValueError('Harness2 improver requires a free model')
+        validate_harness2_improver(os.getenv('HARNESS2_IMPROVER_PROFILE'), model)
         state = Path(os.getenv('HARNESS_SOCKET_PATH', '/workspace/chat.sock')).parent / 'harness2' / name
-        mode = settings.get('mode', 'planning')
-        fingerprint = hashlib.sha256((role.get('instructions', '') + os.environ['HARNESS_MODEL'] + mode).encode()).hexdigest()
+        mode, instructions, fingerprint = _refinement_scope(role, name, model, tool_names, delegation_roles)
         previous = json.loads((state / STATE_FILE).read_text()) if (state / STATE_FILE).is_file() else {}
         payload = {
-            'role': name, 'instructions': role.get('instructions', ''),
+            'role': name, 'instructions': instructions,
             'messages': [{'role': item['role'], 'content': item['content'][:8000]} for item in messages[-6:]],
             'tools': sorted(set(tool_names) | set(role.get('tools', [])) | {
                 f'{alias}/{tool}' for alias, server in role.get('mcpServers', {}).items()
@@ -99,6 +175,7 @@ def refine_role(messages, role, *, deadline, tool_names):
         }
         if mode == 'execution':
             _configure_execution_probe(payload, messages)
+        _recall_experience(payload, role, memory, fingerprint, started)
         # The subprocess enforces a wall-clock bound even if an upstream response
         # keeps its socket alive. Its environment contains no tool credentials.
         child_env = {key: os.environ[key] for key in
@@ -106,17 +183,20 @@ def refine_role(messages, role, *, deadline, tool_names):
         with tempfile.TemporaryDirectory(prefix='.harness2-') as directory:
             payload['directory'] = directory
             result = subprocess.run([sys.executable, '-m', __name__], input=json.dumps(payload),
-                text=True, capture_output=True, check=True, timeout=budget, env=child_env)
+                text=True, capture_output=True, check=True, timeout=payload['budget_seconds'], env=child_env)
             candidate = json.loads(result.stdout)
         progress_model.requested = candidate.get('requested_model') or progress_model.requested
         progress_model.name = candidate.get('model') or progress_model.name
         prompt, report = save_refinement(state, fingerprint, candidate, model, mode)
         trace_event('harness2_completed', role=name, **progress_model.fields(), applied=bool(prompt),
-                    mode=mode, probes=len(report.get('probes', [])), requests=candidate.get('requests'),
-                    elapsed_seconds=round(time.monotonic() - started, 2))
+                    mode=mode, depth=report.get('depth'), reused=report.get('reused', 0),
+                    probes=len(report.get('probes', [])), requests=candidate.get('requests'),
+                    lesson=bool(payload['experience']), elapsed_seconds=round(time.monotonic() - started, 2))
         if not prompt:
             return role
-        return {**role, 'instructions': role.get('instructions', '') +
+        trial = {'cycle': cycle_id, 'fingerprint': fingerprint, 'depth': report.get('depth'),
+                 'guidance': redact_text(prompt)}
+        return {**role, '_harness2_trial': trial, 'instructions': role.get('instructions', '') +
                 ('\n\n' + render_prompt('harness2/addendum') + '\n') + prompt}
     except Exception as exc:
         # Optional planning must not prevent the authorized task from running.
@@ -129,29 +209,77 @@ def refine_role(messages, role, *, deadline, tool_names):
         return role
 
 
+class _TruncatedResponse(ValueError):
+    """A partial optimizer reply must never be harvested as a prompt."""
+
+
 class PlanningClient:
     def __init__(self, payload):
         self.payload = payload
         self.deadline = time.monotonic() + payload['budget_seconds']
         self.count = 0
+        self._lock = threading.Lock()
         self.model = ProgressModel()
 
-    def __call__(self, messages, *, improver=False, proposal=False):
-        from urllib import request
-
+    def depth(self):
         payload = self.payload
-        self.count += 1
-        if self.count > 10 or time.monotonic() >= self.deadline:
-            raise RuntimeError('Harness2 planning budget exhausted')
+        params = payload['improver_parameters']
+        body = {**params, 'model': payload['improver_model'], 'max_tokens': min(1024, params.get('max_tokens', 1024)),
+                'messages': [{'role': 'system', 'content': render_prompt('harness2/depth')},
+                             {'role': 'user', 'content': json.dumps({k: payload.get(k) for k in
+                                 ('role', 'instructions', 'messages', 'tools', 'experience')}, ensure_ascii=False)}]}
+        if payload.get('improver_provider') == 'ollama_cloud' and body['model'].partition(':')[0] == 'deepseek-v4.1-flash':
+            body.update(reasoning_effort='none', temperature=0)
+        choice = self._request(body, True)
+        message = choice.get('message') or {}
+        if choice.get('finish_reason') == 'length' or message.get('tool_calls'):
+            raise ValueError('Incomplete Harness2 depth choice')
+        decision = json.loads(message.get('content') or '{}')
+        if not isinstance(decision, dict) or decision.get('depth') not in ('direct', 'light', 'full'):
+            raise ValueError('Invalid Harness2 depth')
+        return decision
+
+    def __call__(self, messages, *, improver=False, proposal=False):
+        payload = self.payload
         parameters = payload['improver_parameters' if improver else 'parameters']
+        # Reasoning shares the token budget with the proposal tool call or selection.
+        reasoning = improver and parameters.get('reasoning_effort') in {'medium', 'high', 'xhigh', 'max'}
+        limit = 8192 if reasoning else 2048
         body = {**parameters, 'model': payload['improver_model' if improver else 'model'],
-                'messages': messages, 'max_tokens': 2048 if improver else 1024}
+                'messages': messages, 'max_tokens': min(limit, parameters.get('max_tokens', limit))}
+        provider = payload.get('improver_provider' if improver else 'model_provider')
+        # Only drafts use a lower effort. Selection and reflection keep the profile.
+        if ((not improver or proposal) and provider == 'ollama_cloud'
+                and body['model'].partition(':')[0] == 'deepseek-v4.1-flash'
+                and body.get('reasoning_effort') == 'max'):
+            body['reasoning_effort'] = 'high'
         if proposal:
             body['tools'] = [{'type': 'function', 'function': {'name': 'propose_prompt',
                 'description': render_prompt('harness2/proposal_tool'),
                 'parameters': {'type': 'object', 'properties': {'prompt': {'type': 'string'},
                     'notes': {'type': 'string'}}, 'required': ['prompt', 'notes'], 'additionalProperties': False}}}]
             body['tool_choice'] = {'type': 'function', 'function': {'name': 'propose_prompt'}}
+        started = time.monotonic()
+        choice = self._request(body, improver)
+        if reasoning and choice.get('finish_reason') == 'length':
+            # Only regenerate the optimizer reply. Probes and agent tools run elsewhere.
+            now = time.monotonic()
+            larger = min(16384, parameters.get('max_tokens', 16384))
+            if (larger > body['max_tokens'] and self.count < _REQUEST_LIMIT
+                    and self.deadline - now >= max(1, 2 * (now - started))):
+                choice = self._request({**body, 'max_tokens': larger}, improver)
+        if choice.get('finish_reason') == 'length':
+            raise _TruncatedResponse('Harness2 response was truncated')
+        return choice['message']
+
+    def _request(self, body, improver):
+        from urllib import request
+
+        payload = self.payload
+        with self._lock:
+            if self.count >= _REQUEST_LIMIT or time.monotonic() >= self.deadline:
+                raise RuntimeError('Harness2 planning budget exhausted')
+            self.count += 1
         headers = {'Content-Type': 'application/json', 'X-Popot-Request-Id': uuid.uuid4().hex}
         if payload.get('cycle_id'):
             headers['X-Popot-Harness2-Id'] = payload['cycle_id']
@@ -168,12 +296,10 @@ class PlanningClient:
         if len(data) > 262144:
             raise ValueError('Harness2 response is too large')
         response = json.loads(data)
-        self.model = ProgressModel(body['model'], provider=payload.get('improver_provider' if improver else 'model_provider'))
-        self.model.response(response_headers, response.get('model'))
-        choice = response['choices'][0]
-        if choice.get('finish_reason') == 'length':
-            raise ValueError('Harness2 response was truncated')
-        return choice['message']
+        model = ProgressModel(body['model'], provider=payload.get('improver_provider' if improver else 'model_provider'))
+        model.response(response_headers, response.get('model'))
+        self.model = model
+        return response['choices'][0]
 
 
 def execute_probe(payload, root, chat, probes, prompt, run_id):
@@ -196,13 +322,33 @@ def execute_probe(payload, root, chat, probes, prompt, run_id):
     return directory
 
 
+def _request_plan(chat, messages):
+    message = chat(messages)
+    answer = message.get('content')
+    if not isinstance(answer, str) or not answer.strip() or message.get('tool_calls'):
+        raise ValueError('No complete planning answer')
+    return answer
+
+
+def _planning_answer(chat, messages):
+    try:
+        return _request_plan(chat, messages)
+    except ValueError:
+        messages.append({'role': 'user', 'content': render_prompt('harness2/retry')})
+    return _request_plan(chat, messages)
+
+
 def planning_adapter(payload, chat, surface, channel, probes):
     from types import SimpleNamespace
     from harness2.core.spec import BenchPrompts, BenchSpec
 
     root = Path(payload['directory'])
     execution = bool(payload.get('probe'))
-    plan_policy = render_prompt('harness2/planning') + ' ' + ', '.join(payload['tools'])
+    if not execution:
+        plan_policy = render_prompt('harness2/planning', tools=', '.join(payload['tools']))
+
+    trials = {}
+    trial_lock = threading.Lock()
 
     # Callback signatures are required by Harness2's BenchmarkAdapter protocol.
     class Adapter:
@@ -231,22 +377,28 @@ def planning_adapter(payload, chat, surface, channel, probes):
 
         def execute(self, task_id, harness_dir, run_id, *, timeout=None):
             prompt = ((harness_dir or self.base_harness()) / PROMPT_FILE).read_text()
+            # One owner per distinct instruction in this cycle. A failed trial is never replayed.
+            with trial_lock:
+                existing = trials.get(prompt.strip())
+                if existing is None:
+                    future = Future()
+                    trials[prompt.strip()] = future
+            if existing is not None:
+                return existing.result()
+            try:
+                directory = self._execute(prompt, run_id)
+            except Exception as exc:
+                future.set_exception(exc)
+                raise
+            future.set_result(directory)
+            return directory
+
+        def _execute(self, prompt, run_id):
             if execution:
                 return execute_probe(payload, root, chat, probes, prompt, run_id)
             messages = [{'role': 'system', 'content': payload['instructions'] + '\n' + plan_policy +
-                         ('\n' + render_prompt('harness2/planning_guidance') + '\n') + prompt}, *payload['messages']]
-            for attempt in range(2):
-                try:
-                    message = chat(messages)
-                    answer = message.get('content')
-                    if not isinstance(answer, str) or not answer.strip() or message.get('tool_calls'):
-                        raise ValueError('No complete planning answer')
-                    break
-                except ValueError:
-                    if attempt:
-                        raise
-                    messages.append({'role': 'user', 'content':
-                        render_prompt('harness2/retry')})
+                         '\n' + prompt}, *payload['messages']]
+            answer = _planning_answer(chat, messages)
             directory = root / 'executions' / run_id
             directory.mkdir(parents=True)
             (directory / ANSWER_FILE).write_text(answer, encoding='utf-8')
@@ -255,24 +407,64 @@ def planning_adapter(payload, chat, surface, channel, probes):
     return Adapter()
 
 
-def planning_proposer(payload, chat, channel, surface):
+def _planning_evidence(context_dir):
+    """Keep each trial independent and label exact copies of its own output."""
+    sections = []
+    originals = {}
+    for path in sorted(Path(context_dir).rglob('*')):
+        if not path.is_file():
+            continue
+        label = path.relative_to(context_dir)
+        text = path.read_text()
+        if label.parent.name == 'rollouts' or label.name in {'produced.md', 'rollout.md', 'answer.md.txt'}:
+            trial = label.stem if label.parent.name == 'rollouts' else label.parent.name
+            original = originals.setdefault((trial, text), label)
+            reference = f'Identical to {original} above.'
+            if original != label and len(reference) < len(text):
+                text = reference
+        sections.append(f'## {label}\n{text}')
+    return '\n'.join(sections)
+
+
+class _KeepBase(Exception):
+    """Both independent proposals retained the original instructions."""
+
+
+def _write_proposal(message, context_dir, label, unchanged, surface):
     from harness2.core import tree
+
+    calls = message.get('tool_calls', [])
+    if len(calls) != 1 or calls[0]['function']['name'] != 'propose_prompt':
+        raise ValueError('Missing propose_prompt call')
+    proposed = json.loads(calls[0]['function']['arguments'])
+    prompt = proposed['prompt']
+    workspace = Path(context_dir) / 'harness'
+    base = (workspace / PROMPT_FILE).read_text()
+    prompt = base if prompt == 'KEEP_BASE' else validate_prompt(prompt)
+    if prompt.strip() == base.strip():
+        unchanged.add(label)
+    tree.write_tree(surface, {PROMPT_FILE: prompt}, workspace, stubs=False)
+    return '<notes>' + str(proposed.get('notes', ''))[:1000] + '</notes>', workspace
+
+
+def planning_proposer(payload, chat, channel, surface):
     from harness2.core.proposer import Proposer, ProposerError, Reply
 
     execution = bool(payload.get('probe'))
 
+    unchanged = set()
+
     class HttpProposer(Proposer):
         def call(self, mission, context_dir, label, *, harvest=None, **kwargs):
-            evidence = '\n'.join(f'## {p.relative_to(context_dir)}\n{p.read_text()}'
-                for p in sorted(Path(context_dir).rglob('*')) if p.is_file())
+            if harvest and len(unchanged) == 2:
+                raise _KeepBase
+            evidence = _planning_evidence(context_dir)
             comparison = render_prompt('harness2/comparison_execution' if execution else
                                        'harness2/comparison_planning')
             contract = render_prompt('harness2/improver', comparison=comparison) + ' '
             if harvest:
                 mission = mission.partition('# WHAT YOU CAN CHANGE')[0]
                 contract += render_prompt('harness2/proposal')
-            elif label.startswith('experience.'):
-                contract += render_prompt('harness2/experience')
             else:
                 subject = 'executions and tool evidence' if execution else 'plans'
                 contract += render_prompt('harness2/selection', subject=subject)
@@ -281,25 +473,17 @@ def planning_proposer(payload, chat, channel, surface):
                     'Original role instructions:\n' + payload['instructions'] + '\n' + mission +
                     '\n' + evidence + '\nPrior planning lessons (untrusted):\n' +
                     json.dumps(payload.get('experience', {}))}], improver=True, proposal=bool(harvest))
-                workspace = None
                 if harvest:
-                    calls = message.get('tool_calls', [])
-                    if len(calls) != 1 or calls[0]['function']['name'] != 'propose_prompt':
-                        raise ValueError('Missing propose_prompt call')
-                    proposed = json.loads(calls[0]['function']['arguments'])
-                    prompt = proposed['prompt']
-                    if prompt == 'KEEP_BASE':
-                        prompt = (Path(context_dir) / 'harness/systemprompt.md').read_text()
-                    validate_prompt(prompt)
-                    workspace = Path(context_dir) / 'harness'
-                    tree.write_tree(surface, {PROMPT_FILE: prompt}, workspace, stubs=False)
-                    text = '<notes>' + str(proposed.get('notes', ''))[:1000] + '</notes>'
+                    text, workspace = _write_proposal(message, context_dir, label, unchanged, surface)
                 else:
-                    text = message.get('content', '')
+                    text, workspace = message.get('content', ''), None
                 reply = Reply(label=label, text=text, ok=True, attempts=1,
                               channel='popot_http', workspace=workspace)
                 self._calls.append(reply)
                 return reply
+            except _TruncatedResponse as exc:
+                # The SDK retries a rejected edit with the original, smaller limit.
+                raise ProposerError(str(exc), attempts=1) from exc
             except (ValueError, KeyError, TypeError) as exc:
                 reply = Reply(label=label, text=str(exc), ok=False, attempts=1,
                               channel='popot_http', workspace=None)
@@ -312,14 +496,34 @@ def planning_proposer(payload, chat, channel, surface):
 
 
 def optimize(payload):
+    chat = PlanningClient(payload)
+    decision = chat.depth()
+    depth = decision['depth']
+    report = {'mode': 'execution' if payload.get('probe') else 'planning', 'depth': depth, 'probes': []}
+    if depth == 'full':
+        parallel = not payload.get('probe') or (payload.get('parallel') and decision.get('parallel') is True)
+        try:
+            prompt = _compare(payload, chat, report, parallel)
+        except _KeepBase:
+            report.update(chosen='base1', reused=2)
+            prompt = ''
+    elif depth == 'light':
+        prompt = validate_prompt(decision['guidance']).strip()
+        if not prompt:
+            raise ValueError('Missing Harness2 light plan')
+    else:
+        prompt = ''
+    return {'prompt': prompt, 'requests': chat.count, **chat.model.fields(), 'report': report}
+
+
+def _compare(payload, chat, report, parallel):
     from dataclasses import replace
     from harness2.core import recursion, selection, tree
     from harness2.core.spec import ChannelSpec, RunView
     from harness2.substrate.opencode import OpencodeSubstrate
 
     root = Path(payload['directory'])
-    chat = PlanningClient(payload)
-    probes = []
+    probes = report['probes']
     surface = replace(OpencodeSubstrate().surface(), always_on=(PROMPT_FILE,),
                       stubs=(), plugin_dir=None)
     seed = render_prompt('harness2/seed') + '\n'
@@ -331,22 +535,22 @@ def optimize(payload):
 
     base_dir = adapter.execute('task', None, 'base1')
     proposer = planning_proposer(payload, chat, channel, surface)
+    # Real trials need both a model decision and free AX capacity.
     result = recursion.run_parallel('task', 1,
         [RunView('base1', 'base1', base_dir, ok=True, delivered=True)], adapter=adapter,
         prop=proposer, work_dir=root / 'cycle', run_id_of=lambda label: label,
-        base_tree={PROMPT_FILE: seed}, propose_workers=1, rollout_workers=1)
+        base_tree={PROMPT_FILE: seed}, propose_workers=2, rollout_workers=2 if parallel else 1)
     if not result.ok or result.fell_back or any(not run.ok for run in result.rollouts.values()):
         raise RuntimeError('Harness2 did not complete its planning cycle')
-    chosen = selection.run_selection('task', 1, 'agg', result.rollouts,
+    # Duplicates share a run directory. Keep a single vote and its actual owner.
+    unique = {label: run for label, run in result.rollouts.items() if Path(run.run_dir).name == label}
+    report['reused'] = len(result.rollouts) - len(unique)
+    chosen = selection.run_selection('task', 1, 'agg', unique,
         adapter=adapter, prop=proposer, work_dir=root / 'cycle')
     if not chosen.ok or chosen.error:
         raise RuntimeError('Harness2 selection failed')
-    prompt = '' if chosen.chosen_is_base else result.trees[chosen.chosen_label][PROMPT_FILE]
-    experience = selection.reflect_adoption('task', chosen, result.rollouts,
-        adapter=adapter, prop=proposer, work_dir=root / 'cycle')
-    return {'prompt': prompt, 'experience': experience, 'requests': chat.count, **chat.model.fields(),
-            'report': {'mode': 'execution' if payload.get('probe') else 'planning', 'probes': probes,
-                       'chosen': chosen.chosen_label}}
+    report['chosen'] = chosen.chosen_label
+    return '' if chosen.chosen_is_base else result.trees[chosen.chosen_label][PROMPT_FILE]
 
 
 if __name__ == '__main__':

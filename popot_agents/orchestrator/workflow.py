@@ -224,14 +224,11 @@ class WorkflowRun:
 
     def continuation(self, *, compact=False):
         outcome = self.meta['outcome']
-        checkpoint = self.meta.get('checkpoint') or {}
-        repair = checkpoint.get('pr_repair') and outcome.get('reason') == 'work_budget_exhausted'
         prefix = (_turn_prefix(self) +
                   f'{max(0, self.policy["max_turns"] - self.meta["turns"])} coordinator turns remain; '
                   f'{int(self.remaining())} seconds remain before the workflow deadline.\n' +
-                  render_prompt('workflow/continuation') + '\n' +
-                  (render_prompt('workflow/stalled') + '\n' if self.meta.get('no_progress') else '') +
-                  (render_prompt('workflow/repair_turn') + '\n' if repair else '') +
+                  render_prompt('workflow/continuation', unchanged=self.meta.get('no_progress', 0),
+                                limit=self.policy['max_no_progress']) + '\n' +
                   ('Original authorization remains in the server-provided scope and saved checkpoint.\n'
                    if compact else 'Original task and authorization (unchanged):\n' + self.meta['original_task']) +
                   '\nSaved reported evidence and remaining work (verify before relying on it):\n')
@@ -444,7 +441,7 @@ def _tool_messages(messages):
 
 def _progress_receipt(item, operation, repair):
     name = operation.get('name')
-    if name in {'delegate_task', 'delegate_plan', 'await_tasks', 'utc_time'}:
+    if name in {'delegate_task', 'delegate_plan', 'await_tasks', 'utc_time', 'read_skill'}:
         return None
     receipt = _tool_message_receipt(item, operation or None)
     if repair and receipt and receipt[0] != 'inspection' and name not in {

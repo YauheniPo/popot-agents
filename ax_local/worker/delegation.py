@@ -30,6 +30,7 @@ SESSION_ID_PATTERN = r"^[0-9a-f]{16}$"
 def _can_handoff_repository(config, recipients, probe):
     return (probe is None and 'bash' in config.get('tools', [])
             and config.get('permissions', {}).get('shell') is True
+            and config['permissions'].get('workspace') != 'temporary'
             and any(role in {'code_reviewer', 'qa_engineer'} for role in recipients))
 
 

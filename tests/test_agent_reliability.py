@@ -11,7 +11,6 @@ from unittest.mock import patch
 from popot_agents.runtime_config import RUNTIME
 from popot_agents.worker import mcp_client
 from popot_agents.worker.pi_session import run_session
-from popot_agents.worker.delegation_policy import delegation_instructions
 
 
 TEST_TURN_SECONDS = 900
@@ -291,7 +290,7 @@ class AgentReliabilityTests(unittest.TestCase):
         prompt = '\n'.join(m['content'] for m in bodies[0]['messages'])
         self.assertIn('Keep the original scope.', prompt)
         self.assertIn('workflow_seconds_remaining', prompt)
-        self.assertIn('git push origin HEAD:branch', prompt)
+        self.assertIn('git push origin HEAD:branch', json.dumps(bodies[0]['tools']))
         self.assertNotIn('Arrange independent review', prompt)
         self.assertNotIn('implementation owner', prompt)
         self.assertNotIn('Server-designated branch integration', prompt)
@@ -313,19 +312,21 @@ class AgentReliabilityTests(unittest.TestCase):
                 self.assertIn('Server-designated branch integration/publication owner: parent', prompt)
                 self.assertIn('Server-designated verification owner: parent', prompt)
                 self.assertIn('"implementation_seconds_remaining": 300', prompt)
-                self.assertIn('git push origin HEAD:branch', prompt)
-                self.assertNotIn('Select specialists yourself', prompt)
+                self.assertIn('git push origin HEAD:branch', json.dumps(bodies[0]['tools']))
+                self.assertNotIn('Own acceptance of your assigned deliverables', prompt)
                 self.assertNotIn('Delegation is disabled', prompt)
                 self.assertNotIn('For a coordinator, implementation_limited', prompt)
-                self.assertEqual('Arrange independent review' in prompt, session_id == 'parent')
+                self.assertEqual('clean run_checks evidence' in prompt, session_id == 'parent')
+                self.assertNotIn('Arrange independent review', prompt)
 
-    def test_only_coordinator_with_available_specialists_gets_routing(self):
+    def test_delegation_protocol_only_accompanies_available_specialists(self):
         for delegate in (None, lambda: None):
             with self.subTest(available=bool(delegate)):
                 role = {'tools': [], '_workflow_coordinator': True, '_ax_role': 'planner'}
                 _, _, bodies = self.run_sequence([self.result()], role=role, delegate=delegate)
                 prompt = '\n'.join(m['content'] for m in bodies[0]['messages'])
-                self.assertEqual('Select specialists yourself' in prompt, bool(delegate))
+                self.assertEqual('Pending tasks join through await_tasks' in prompt, bool(delegate))
+                self.assertNotIn('Own acceptance of your assigned deliverables', prompt)
 
     def test_decimal_timeout_from_model_does_not_block_short_bash_calls(self):
         calls = [{'tool_calls': [{'id': 'bash-' + str(i), 'function': {'name': 'bash',
@@ -1148,7 +1149,8 @@ class AgentReliabilityTests(unittest.TestCase):
                 role={'tools': ['utc_time'], 'mcpServers': {'github': {}}})
         warnings = [i for i, body in enumerate(bodies) if 'Recent inspections' in str(body['messages'])]
         self.assertEqual(warnings, [7])
-        self.assertIn('backoff', bodies[7]['messages'][-1]['content'])
+        self.assertIn('same results', bodies[7]['messages'][-1]['content'])
+        self.assertNotIn('backoff', bodies[7]['messages'][-1]['content'])
         self.assertEqual(bodies[-1]['messages'][-1]['content'], done)
 
     def test_alternating_pr_and_git_head_reads_warn_on_the_same_revision(self):
@@ -1395,15 +1397,14 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertIn('failing tests', remaining)
         self.assertNotIn(f"{RUNTIME['limits']['tool_output_chars']} bytes", remaining)
 
-    def test_fileless_coordinator_delegates_artifact_handling(self):
+    def test_fileless_coordinator_can_choose_artifact_handling(self):
         _, _, bodies = self.run_sequence([self.result()], delegate=lambda: None,
             role={'name': 'tech_lead', '_workflow_coordinator': True, 'tools': []})
         instructions = '\n'.join(message['content'] for message in bodies[0]['messages']
                                  if message['role'] == 'system')
-        self.assertIn('A role without file tools', instructions)
-        self.assertIn('source session ID', instructions)
-        self.assertIn('delegate file-based verification', instructions)
-        self.assertIn('delegate_task/await_tasks', instructions)
+        self.assertNotIn('delegate file-based verification', instructions)
+        self.assertIn('Child workspaces are separate', instructions)
+        self.assertIn('Verify child claims against receipts', instructions)
         self.assertNotIn('get_chat(', instructions)
         tool_names = {item['function']['name'] for item in bodies[0].get('tools', [])}
         self.assertIn('delegate_task', tool_names)
@@ -1457,7 +1458,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['status'], 'partial')
         self.assertTrue(state['messages'])
 
-    def test_coordinator_cannot_finish_implementation_without_review_and_qa_receipts(self):
+    def test_coordinator_needs_verification_evidence_after_implementation(self):
         state = {'messages': [{'role': 'user', 'content': 'Implement a fix'}],
                  'outcome': {'status': 'partial'},
                  'completed_delegations': {'a'*16: {'sessionId': 'a'*16,
@@ -1467,8 +1468,8 @@ class AgentReliabilityTests(unittest.TestCase):
         _, state, _ = self.run_sequence([self.result()], state=state,
             role={'name': 'planner', '_workflow_coordinator': True, 'tools': []})
         self.assertEqual(state['outcome']['status'], 'partial')
-        self.assertIn('code_reviewer', ' '.join(state['outcome']['remaining_work']))
-        self.assertIn('qa_engineer', ' '.join(state['outcome']['remaining_work']))
+        self.assertEqual(state['outcome']['reason'], 'workflow_validation_missing')
+        self.assertIn('run_checks', ' '.join(state['outcome']['remaining_work']))
 
     def test_reviewer_coordinator_counts_own_verified_final_revision(self):
         revision = 'a' * 40
@@ -1488,19 +1489,15 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(state['outcome']['status'], 'completed')
         self.assertEqual(state['outcome']['revision'], revision)
 
-    def test_review_routing_depends_on_available_role_and_current_owner(self):
-        from ax_local.worker.delegation import make_tools
-        for role, allowed, delegate_review in (
-                ('backend_engineer', ['code_reviewer'], True),
-                ('backend_engineer', ['qa_engineer'], False),
-                ('code_reviewer', ['qa_engineer', 'analyst'], False)):
-            with self.subTest(role=role, allowed=allowed):
-                tools = make_tools({'AX_DELEGATION_URL': 'http://fake', 'AX_DELEGATION_TOKEN': 'test',
-                                    'AX_DELEGATION_ROLES': json.dumps(allowed)})
-                prompt = delegation_instructions({'name': role}, tools)
-                self.assertEqual('delegate before performing your own full review' in prompt, delegate_review)
-                if role == 'code_reviewer':
-                    self.assertIn('You own the review', prompt)
+    def test_allowed_specialists_are_options_in_the_tool_schema(self):
+        for allowed in (['code_reviewer'], ['qa_engineer'], ['qa_engineer', 'analyst']):
+            with self.subTest(allowed=allowed):
+                _, _, bodies = self.run_sequence([self.result()], role={'name': 'engineer', 'tools': []},
+                    delegate=lambda: None, delegation_roles=allowed)
+                schema = next(t['function'] for t in bodies[0]['tools'] if t['function']['name'] == 'delegate_task')
+                self.assertEqual(schema['parameters']['properties']['role']['enum'], allowed)
+                instructions = ' '.join(m['content'] for m in bodies[0]['messages'] if m['role'] == 'system')
+                self.assertNotIn('delegate before performing your own full review', instructions)
 
     def test_verification_owner_does_not_duplicate_an_already_reported_finding(self):
         finding = {'description': 'Missing regression test', 'scope': 'in_scope', 'status': 'open'}
@@ -1519,7 +1516,7 @@ class AgentReliabilityTests(unittest.TestCase):
         self.assertEqual(json.dumps(state['outcome']).count('Missing regression test'), 1)
 
     def run_sequence(self, replies, *, delegate=None, clock=None, timeout=TEST_TURN_SECONDS, role=None, state=None,
-                     env=None, run_context=None, delegation_roles=('qa_engineer',)):
+                     env=None, run_context=None, delegation_roles=('qa_engineer',), task='Verify the requested work'):
         from ax_local.worker.delegation import make_tools
         bodies = []
         tools = make_tools({'AX_DELEGATION_URL': 'http://fake', 'AX_DELEGATION_TOKEN': 'test',
@@ -1544,7 +1541,7 @@ class AgentReliabilityTests(unittest.TestCase):
              patch('popot_agents.worker.model_transport.time.monotonic', side_effect=lambda: clock[0] if clock else 0), \
              patch('popot_agents.worker.model_transport.request.urlopen', side_effect=response), \
              redirect_stderr(io.StringIO()):
-            answer = run_session('Verify the requested work', role or {'tools': ['calculate']},
+            answer = run_session(task, role or {'tools': ['calculate']},
                               extra_tools=tools, state=state, run_context=run_context)
         return answer, state, bodies
 
@@ -1696,6 +1693,17 @@ class AgentReliabilityTests(unittest.TestCase):
                     self.assertEqual('approved_publications' in scope, i == 0)
                     self.assertEqual(push['sha'] in scope, sid in (root, owner))
                     self.assertEqual('Never ask_user for push approval' in scope, sid in (root, owner))
+
+    def test_resumed_worker_sees_only_the_current_verification_owner(self):
+        state = {}
+        for owner in ('b' * 16, 'a' * 16):
+            _, state, bodies = self.run_sequence([self.result('partial', remaining=['Await checks'])], state=state,
+                run_context={'session_id': 'a' * 16, 'verification_owner': owner})
+            messages = [m['content'] for m in bodies[0]['messages'] if m.get('role') == 'system'
+                        and m['content'].startswith('Server-designated verification owner:')]
+            self.assertEqual(len(messages), 1)
+            self.assertIn(owner, messages[0])
+            self.assertEqual('clean run_checks evidence' in messages[0], owner == 'a' * 16)
 
     def test_resumed_coordinator_sees_only_the_current_publication_owner(self):
         state = {}

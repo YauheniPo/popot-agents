@@ -439,7 +439,7 @@ class _ChildExecution:
             result = {'answer': 'Initial implementation window ended; checkpoint retained for verification.',
                 'outcome': {**outcome, 'status': 'partial', 'evidence': outcome.get('evidence', []),
                     'errors': outcome.get('errors', []), 'remaining_work': outcome.get('remaining_work') or
-                    ['Arrange independent review and QA before resuming corrective work']}}
+                    ['Obtain a review or QA assessment before resuming corrective work']}}
             terminal = self.record_result(result)
             if terminal is not None:
                 return terminal

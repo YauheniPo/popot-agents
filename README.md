@@ -34,7 +34,7 @@ and the provider keys in `.env` before launching. The MCP endpoint is
 **http://127.0.0.1:8003/mcp** (`AX_MCP_PUBLISH_PORT` overrides the published port).
 For on-demand diagnosis of AX pods in kind, see
 [HolmesGPT setup](ax_local/README.md#holmesgpt-диагностика-ax-в-kind).
-For opt-in prompt refinement on a frozen PR, see
+For per-role instruction refinement and isolated trials, see
 [Harness² for AX roles](ax_local/README.md#harness2-для-ролей-ax).
 The API listens on port 8002 inside Compose; it is not published on the host.
 See [operations and monitoring](ax_local/README.md) and the
@@ -361,7 +361,7 @@ shows the final response, task status and any approval prompts.
 
 ```bash
 TASK="$(cat <<'TASK_TEXT'
-https://github.com/YauheniPo/popot-agents/pull/112 подготовь к merge чтобы не было проблем и test coverage 100 и без issues
+https://github.com/YauheniPo/popot-agents/pull/117 подготовь к merge чтобы не было проблем и test coverage 100 и без issues
 TASK_TEXT
 )" ROLE='' SESSION_ID='' DISABLE_DELEGATION=false \
   bash "$(git rev-parse --show-toplevel)/ax_local/run-mcp-task.sh"
@@ -508,24 +508,27 @@ receipts with verification specialists. Review focuses on source and findings;
 QA runs missing regression checks and verifies existing results against the
 exact revision, scope and working-tree state.
 
-Pi normally budgets 160000 characters for history, including managed DeepSeek
-workflows with access to `read_tool_output`. It compacts older tool results using
+Pi starts with 160000 characters of history and compacts older tool results using
 `model.context_tool_budget_chars` (96000) and `model.context_recent_tool_results`
-(6). Direct DeepSeek V4.1 Flash on Ollama Cloud retains the 512000-character
-window for standalone chats and roles without archive access. AX adds the
-current memory block separately. When the history fills, AX archives whole
+(6). For direct DeepSeek V4.1 Flash on Ollama Cloud, managed runs with
+`read_tool_output` adjust history between 160000 and 512000 characters based on
+the previous round's `usage.prompt_tokens`, targeting about 96000 input tokens.
+The aggregate tool budget scales with history. Missing usage restores the
+starting budgets. Standalone chats and roles without archive access on that
+model keep a fixed 512000-character window. AX adds the current memory block
+separately. When the history fills, AX archives whole
 exchanges under `.tool-results/` and aims to keep 75% of the budget. User and
 system messages and the newest exchange can exceed it. Use `read_tool_output`
 to recover archived details.
 
-For managed roles with both Bash and `utc_time`, each tool round supplies
+For managed roles with Bash, each tool round supplies
 `utc_now` and `tool_seconds_remaining` in the task scope instead of advertising
 a clock call. Repeated unchanged PR and CI reads trigger guidance to back off.
 Each status request still reads the service.
 
 Waiting for durable children (`child_pending`) does not trigger memory extraction.
-The bash schema advertises the 4000-character command limit; write longer scripts
-with `write_file` and invoke the saved file with a short command.
+Bash commands are limited to 4000 characters. For longer scripts, use
+`write_file` where available or build the script over several Bash calls.
 
 [config/runtime.json](config/runtime.json) → `workflow` supplies shared defaults of sixteen turns,
 3300 seconds per turn, 14400 seconds including startup, two unchanged partial
@@ -537,9 +540,11 @@ New runs let the model choose when to start verification. Saved explicit
 implementation deadlines still apply. A child can recover up to four times from its turn
 limit. Each recovery after the first requires new check receipts.
 `max_concurrent` is always server-wide. `partial` resumes internally from the
-checkpoint; blockers and failures return immediately. Completion requires reported
-evidence; delegated implementation also requires completed reviewer and QA receipts.
-The owning role must check that evidence matches the current revision.
+checkpoint; blockers and failures return immediately. Completion requires evidence. The agent chooses how to verify delegated changes
+within the user's requirements and repository policy. Every assigned assessment
+must cover the current revision. Without a separate assessment the owner must
+affirm `verification_status=passed` backed by successful `run_checks` receipts
+on the same revision and a clean working tree in the current run.
 
 Check `get_chat(session_id).workflow` for the durable state and terminal
 `result`, including after client disconnect. Session metadata stores checkpoints.
@@ -604,8 +609,7 @@ last coordinator turn can still delegate within the remaining budget.
 For integrated work the verification owner selects one backend or frontend
 subtask with `integration_owner=true` in `delegate_task` or `delegate_plan`.
 Read-only engineering research can finish without mandatory implementation
-checks. Delegated implementation requires reviewer and QA receipts for the same observed SHA and
-a newer PR-head read-back invalidates verification of an older revision.
+checks. A newer PR-head read-back invalidates verification of an older revision.
 Repeated errors for the same arguments count once per model response. At the
 limit the model can change the arguments or choose another action if time and
 rounds remain. Repeating only exhausted calls stops the loop. A rejected MCP
@@ -618,7 +622,7 @@ selected children (`all` or `any`). Child waits resume the same coordinator turn
 a waiting worker. Independent roles run concurrently, with a path to a leaf
 reserved in the shared pool. One server-designated implementation owner integrates
 and publishes branch changes; other workers return local commits/patches and checks.
-Review and QA still accept the same final integrated SHA.
+Any assigned review and QA checks must cover the final integrated SHA.
 
 Requests can select a role, but cannot override its command, credentials or
 permissions. Keep this local endpoint restricted to trusted callers; it has no
@@ -644,16 +648,16 @@ Each role's `skills` list selects directories relative to the repository's
 }
 ```
 
-An omitted field or `[]` disables skills for that role. With or without delegation,
-roles with Bash receive skill descriptions and file paths. They read the selected
-instructions and references on demand. Skills without descriptions are included
-in full. Roles without Bash receive the selected Markdown documents in their
-initial instructions.
-The worker emits a `skills_loaded` event containing names and prompt size.
-Scripts are bundled but never executed by the loader; skills do not grant tools
-or change permissions. Unknown paths, duplicates, symlinks and oversized content
-fail validation. The total skill prompt budget is
-`limits.skill_prompt_bytes` in [config/runtime.json](config/runtime.json).
+An omitted field or `[]` disables skills for that role. HTTP workers show the
+model the names and descriptions of the role's selected skills. With or without
+Bash or delegation, the model can use `read_skill` to fetch an entry or a
+bundled Markdown reference on demand. CLI workers include the selected documents
+in the initial instructions. Skills grant no additional permissions.
+The `skills_loaded` event records names and prompt size. Check `read_skill`
+results to see which documents the model actually received.
+Unknown paths, duplicates and symlinks fail validation. `limits.skill_prompt_bytes`
+in [config/runtime.json](config/runtime.json) limits the initial skill prompt
+and each document. See [Skills](skills/README.md) for examples.
 
 The selected files are baked into the images. After changing skills, rebuild:
 
@@ -686,16 +690,16 @@ The feature team roles are:
 
 | Role | Responsibility | Built-in tools |
 | --- | --- | --- |
-| `planner` | Discuss requests, draft versioned specs, delegate execution and decide acceptance or rework from specialist evidence | `calculate`, `read_file`, `write_file`; Cognee memory |
-| `tech_lead` | Architecture, contracts, task split and acceptance; delegates repository access and execution to specialists | `calculate` |
-| `backend_engineer` | Clone repositories, edit backend code, run commands and inspect Git | `bash`, `read_file`, `write_file`, `git_clone`, `download_file`, `calculate`; Fetch, Git and GitHub MCP |
+| `planner` | Discuss requests, draft versioned specs, delegate execution and decide acceptance or rework from specialist evidence | `bash`, `read_file`, `write_file` and Cognee memory |
+| `tech_lead` | Architecture, contracts, task split and acceptance; delegates repository work to specialists | Temporary Bash and Python 3 |
+| `backend_engineer` | Clone repositories, edit backend code, run commands and inspect Git | `bash`, `read_file`, `write_file`, `git_clone`, `download_file`, `run_checks`, `pr_readiness` and Fetch, Git and GitHub MCP |
 | `frontend_engineer` | UI components, state, API integration and accessibility | Workspace, bash/file tools, Fetch/Git and read-only GitHub MCP; Node.js/npm and Python Playwright/Chromium |
-| `code_reviewer` | Independent review of correctness, regressions, security and requirements | GitHub MCP reads and inline PR review comments |
+| `code_reviewer` | Independent review of correctness, regressions, security and requirements | Workspace, Bash, file tools, GitHub MCP reads and inline PR review comments |
 | `security_engineer` | Threat modeling, evidence-backed vulnerability assessment and verification of security fixes | Workspace, bash/file tools, Fetch/Git, read-only GitHub MCP, Cognee memory and existing Sonar/GitGuardian credentials |
 | `qa_engineer` | Test scenarios, executable checks and regression risks | Workspace, bash/file tools, Fetch/Git and read-only GitHub MCP; Node.js/npm and Python Playwright/Chromium |
-| `project_operator` | Analyze local services, model routing, metrics, memory and pods; prepare and apply reviewed local changes | Real Holmes jobs, project inspection/change tools, PromQL and Cognee memory; no shell or worker admin credentials |
+| `project_operator` | Analyze local services, model routing, metrics, memory and pods; prepare and apply reviewed local changes | Temporary Bash and Python 3, Holmes jobs, project inspection/change tools, PromQL and Cognee memory |
 
-The `chat` and `analyst` roles also remain available. All roles use the primary
+The `chat` and `analyst` roles also have temporary Bash and Python 3. All roles use the primary
 profile selected in `.env`. Clear `AX_PRIMARY_PROFILE` to use each role’s
 configured `agent` profile.
 
@@ -711,10 +715,14 @@ executables are discovered at runtime; having a token does not imply an installe
 scanner or permission to upload source code. Security review is selected by task
 scope, not imposed as an extra mandatory stage on every task.
 
-Harness² uses isolated AX trial executions for analyst and frontend roles
-before the main task. Backend, reviewer and QA roles start directly by default;
-their role config can enable trials explicitly. Trials are sequential, bounded
-and use read-only GitHub access. See [configuration and execution evidence](ax_local/README.md#harness2-для-ролей-ax).
+All AX roles enable Harness² for new work. The model chooses direct execution,
+a short plan or a full comparison. Only full comparisons run trials.
+Analysts, implementation engineers,
+reviewers, QA and security engineers compare isolated trials with read-only
+GitHub access where permitted. Coordinators, chat, the project operator and
+the scheduled demo compare plans without executing the task. Direct sessions
+with delegation disabled also compare plans. See the [role settings and
+limits](ax_local/README.md#harness2-для-ролей-ax).
 
 The task and chat responses include `sessionId`, `role`, and `agent`; send only
 `sessionId` on later messages. The role and
@@ -756,13 +764,20 @@ AX roles can also define a `cron` list of `{ "schedule": "0 9 * * 1-5", "task": 
 entries. The AX API runs them in UTC as separate persisted sessions. See
 [AX scheduled tasks](ax_local/README.md#задачи-по-расписанию) for syntax and lifecycle.
 
-`calculate` supports basic `+`, `-`, `*`, `/` arithmetic and parentheses.
-`utc_time` returns the current UTC timestamp. Built-in tools run inside the
-worker and are available only to roles that list them. HTTP model profiles use
-a bounded tool-call loop. The AX runner requires HTTP provider profiles.
-The selected model must support structured tool calls; some local models
-write a tool call as plain text instead of invoking it. With the installed
-`qwen2.5-coder:14b`, this behavior was observed for `calculate`.
+All ten working roles can run scripts through `bash` in the worker. They can
+use Python 3 for calculations and `date -u` for UTC. Temporary shells run as
+a separate user without the private workspace or service credentials. Files
+are shared across calls in one worker process and are outside session snapshots.
+The scheduled `cron_demo` has only `utc_time`. Existing and custom role
+configurations can still explicitly request `calculate` or `utc_time`.
+
+The AX runner requires HTTP provider profiles with structured tool calls.
+HTTP model profiles use a bounded tool-call loop.
+
+All working roles except the scheduled demo can use `web_search` and `web_fetch`
+when the AX API has `OLLAMA_API_KEY`. Ollama receives public queries and HTTPS
+URLs regardless of the model profile. Treat retrieved text as untrusted data.
+See [role configuration](config/README.md) for permissions and network limits.
 
 ### Backend workspace, permissions, and MCP
 
@@ -794,11 +809,9 @@ Progress events include a SHA-256 command fingerprint to identify identical comm
 text without printing the command or its output; this does not prove identical
 working directory, revision or environment.
 
-Review verification policy lives in
-[`config/prompts/review/verification.md`](config/prompts/review/verification.md).
-It requires explicit reasons for new checks/repeats and comparison of failure IDs
-and causes on head/base. These are model instructions, not an automatic proof of
-failure equivalence or a ban on justified reruns.
+The [verification guide](skills/engineering/ax-workflow/verification.md) covers
+check selection, when to rerun tests and how to compare failure IDs and causes
+on the head and base revisions. The agent can read it through `read_skill`.
 
 The same role's `mcpServers` section starts the public reference
 [Fetch MCP server](https://github.com/modelcontextprotocol/servers/blob/main/src/fetch/README.md)
@@ -955,7 +968,8 @@ tool round. HTTP 400/401/403, malformed responses and other network errors fail
 immediately. Logs include `attempt` and `model_retry`. Retrying generation can
 incur another provider charge; it does not guarantee a successful response.
 
-For the local `git_clone` tool, `directory` is a new folder name inside the
+For PR repairs, authorized engineers can call `git_clone` with only `assigned_pr=true` to prepare the assigned revision.
+For other `git_clone` calls, `directory` is a new folder name inside the
 workspace (for example `popot-agents`), not `/workspace/popot-agents` or a nested
 path. Its schema exposes the naming constraints. Missing clone arguments,
 invalid directory names and existing destinations are returned as failed tool
@@ -1030,17 +1044,13 @@ verdict for the same role, key and revision. The parent retains these keys.
 skills, with GitHub tools for reading files, commits and PRs and publishing inline
 review comments. It can use bash, clone sources, read/write local verification
 artifacts and delegate to QA or analyst. Instructions keep reviewed source unchanged;
-merging PRs remains outside its tools. In AX, engineers
-are instructed to delegate changed code to it and address findings before claiming
-completion. Each allowed specialist's `description` is included in the delegation
-tool schema; existing roles without that field fall back to their instructions.
-Reviewers cannot access the parent's workspace: pass the diff, source context,
-requirements and test results, or a readable repository/ref/PR. This is a model
-instruction, not a server-enforced review gate.
+merging PRs remains outside its tools. The agent chooses when
+to request specialist help. AX lists available roles and their descriptions
+in the delegation tool schema. Reviewers cannot access the parent's workspace.
+Supply the diff, source context, requirements and test results or a readable
+repository/ref/PR. The reviewer's role stays read-only for implementation.
+Only publish comments within the user's authorization.
 
-For review-only tasks, a parent with an available `code_reviewer` delegates before
-conducting a full duplicate review. The reviewer owns the review and delegates only
-bounded specialist checks, not the entire review to QA or an analyst.
 The reviewer treats parent candidates as hypotheses: only defects
 introduced or worsened by the diff with a current failure scenario become inline
 findings. Pre-existing issues and hypothetical hardening do not fill a finding
@@ -1053,16 +1063,12 @@ when there are no new findings. Parent agents must not restart the search just t
 produce comments. Role instructions require explicit original-user authorization
 to resolve or reopen threads; a missing reply tool is not such authorization.
 These are model instructions, not a deterministic authorization filter.
-The runtime offers `review_checkpoint` for optional review notes and reminds the
-reviewer every six work rounds. A rejected checkpoint leaves the previous notes
-and tool evidence available. Covered paths and candidate decisions accumulate.
-A changed decision must cite new evidence and identify what it supersedes.
-Only `remaining_work` is replaced. Each subsequent work request is reminded of
-the accumulated decisions and the specific unfinished work, rather than restarting
-the review. Empty `remaining_work` switches the next
-request to a tool-free final answer and blocks further calls in the same batch.
-This enforces the transition after the reviewer's declaration; it does not prove
-the review is complete or detect repeated reasoning inside one model response.
+Reviewers choose when to save notes with `review_checkpoint`. Covered paths
+and decisions accumulate. A changed decision must cite new evidence and identify
+what it supersedes. Only `remaining_work` is replaced. An empty list leaves
+tools available. A rejected checkpoint preserves the previous notes.
+If history compaction removes the latest tool result, AX includes the saved
+notes in the next request as unverified progress.
 CI job status must not be presented as proof of individual tests running without
 skips, or of a particular failing step, without a test report or step log.
 Tool-free final reporting receives ordered, attributed tool receipts and task

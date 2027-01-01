@@ -41,16 +41,27 @@ def without_format_repairs(messages):
         and message['content'].startswith(prefix) and suffix in message['content'][len(prefix):])]
 
 
-def evidence_transcript(messages, context=(), *, budget_chars=None, observations=()):
+def evidence_transcript(messages, context=(), *, budget_chars=None, observations=(), previously_offered_tools=()):
     """Keep ordered receipts and scope, excluding the model's self-confirming prose."""
     names = {call.get('id'): call.get('function', {}).get('name', 'unknown')
              for message in messages for call in message.get('tool_calls', [])}
     recorded = [{'source': 'recorded_tool_result', **item} for item in observations]
     transcript = [*recorded, *(item for message in messages
                                if (item := _transcript_item(message, context, names)) is not None)]
+    if previously_offered_tools:
+        transcript.insert(0, {'source': 'runtime_notice', 'previously_offered_tools': previously_offered_tools})
     if budget_chars is None or len(json.dumps(transcript, ensure_ascii=False)) <= budget_chars:
         return transcript
     return _bounded_transcript(transcript, context, messages, budget_chars, recorded)
+
+
+def _append_fitting(entries, items, available):
+    for item in items:
+        size = len(json.dumps(item, ensure_ascii=False)) + 2
+        if size <= available:
+            entries.append(item)
+            available -= size
+    return available
 
 
 def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()):
@@ -61,13 +72,13 @@ def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()
     required.append({'source': 'runtime_notice',
                      'content': 'This transcript includes excerpts of recent tool results. The full history is retained.'})
     available = budget_chars - len(json.dumps(required, ensure_ascii=False))
-    for item in reversed(recorded):
-        size = len(json.dumps(item, ensure_ascii=False)) + 2
-        if size <= available:
-            required.append(item)
-            available -= size
+    available = _append_fitting(required, reversed(recorded), available)
     recent = []
+    references = []
     for item in reversed(transcript):
+        if item.get('source') == 'skill_reference' or 'previously_offered_tools' in item:
+            references.append(item)
+            continue
         if 'call_id' not in item:
             continue
         entry = dict(item)
@@ -79,6 +90,8 @@ def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()
             break
         recent.append(entry)
         available -= size
+    # Reference material can use the space left after actual execution results.
+    _append_fitting(required, references, available)
     return [*required, *reversed(recent)]
 
 
@@ -92,9 +105,11 @@ def _transcript_item(message, context, names):
                 'tool_calls': [_report_tool_call(call) for call in message['tool_calls']]}
     if role == 'tool':
         name = names.get(message.get('tool_call_id'), 'unknown')
-        source = ('model_reported_progress' if name == 'review_checkpoint' else
-                  'historical_memory' if name.startswith('mcp__cognee__') else
-                  'delegated_report' if name == 'delegate_task' else 'tool_result')
+        if name.startswith('mcp__cognee__'):
+            source = 'historical_memory'
+        else:
+            source = {'read_skill': 'skill_reference', 'review_checkpoint': 'model_reported_progress',
+                      'delegate_task': 'delegated_report'}.get(name, 'tool_result')
         return {'source': source, 'tool': name, 'call_id': message.get('tool_call_id'),
                 'content': message.get('content')}
     return {'source': 'scope_or_context_not_execution_evidence',
@@ -239,7 +254,7 @@ def retained_receipts(messages, completed_children, observations=(), *, target_r
     for m in [m for m in messages if m.get('role') == 'tool'][-limit:]:
         name = names.get(m.get('tool_call_id'), 'tool')
         # Delegation and memory traffic is reported by the server, not as raw receipts.
-        if name in {'delegate_task', 'review_checkpoint'} or name.startswith('mcp__cognee__'):
+        if name in {'delegate_task', 'review_checkpoint', 'read_skill'} or name.startswith('mcp__cognee__'):
             continue
         receipt = _tool_receipt(m, name, chars)
         if receipt:

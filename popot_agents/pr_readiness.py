@@ -408,14 +408,16 @@ def _queued_at(run, now, fallback):
     return stamp if stamp <= now else fallback
 
 
-def _actions_queue_start(runs, observed):
+def _actions_queue_start(runs, first_seen):
     unfinished = [run for run in runs if not run.get('conclusion')
                   and (run.get('app') or {}).get('slug') == 'github-actions']
-    if not unfinished or any(run.get('status') != 'queued' for run in unfinished):
-        return None
     now = time.time()
-    fallback = observed if observed is not None else now
-    return min(_queued_at(run, now, fallback) for run in unfinished)
+    starts = []
+    for run in unfinished:
+        if run.get('status') == 'queued':
+            observed = first_seen.setdefault(run.get('id', run.get('name')), now)
+            starts.append(_queued_at(run, now, observed))
+    return min(starts) if starts and len(starts) == len(unfinished) else None
 
 
 def _read_checks(root, sha):
@@ -430,7 +432,7 @@ def _watch_checks(root, pr, sha, base, wait_seconds):
     delay = 5
     previous = None
     guardian_seen = False
-    queued_at = None
+    first_seen = {}
     while True:
         runs, combined = _read_checks(root, sha)
         guardian_seen = guardian_seen or any(guardian_check(run) for run in runs)
@@ -439,13 +441,15 @@ def _watch_checks(root, pr, sha, base, wait_seconds):
         empty = not runs and not combined['total_count']
         if empty and previous:
             return previous
-        queued_at = _actions_queue_start(runs, queued_at)
+        queued_at = _actions_queue_start(runs, first_seen)
         queue_seconds = None
+        remaining = deadline - time.monotonic()
         if queued_at is not None:
-            queue_seconds = int(time.time() - queued_at)
-            delay = min(delay, CI_START_GRACE_SECONDS - queue_seconds)
+            elapsed = time.time() - queued_at
+            queue_seconds = int(elapsed)
+            delay = min(delay, CI_START_GRACE_SECONDS - elapsed, remaining)
         previous = runs, combined, None, guardian_seen, queue_seconds
-        if _checks_settled(runs, combined, empty) or delay <= 0 or time.monotonic() + delay >= deadline:
+        if _checks_settled(runs, combined, empty) or not 0 < delay <= remaining:
             return previous
         time.sleep(delay)
         current = github(pr)

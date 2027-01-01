@@ -24,6 +24,14 @@ _Avoid_: role, agent.
 A reusable set of instructions for a type of work, used within a role's existing capabilities.
 _Avoid_: tool, permission.
 
+**Publication guidance**:
+Instructions an agent can read in the AX workflow skill to choose a branch, create or update a PR and verify delivery. User restrictions apply across handoffs whether or not an agent reads the guidance.
+_Avoid_: publication approval, publication permission.
+
+**Publication approval**:
+A user's decision to allow a specific proposed publication within the authorized task.
+_Avoid_: publication guidance, general permission to publish.
+
 ### Work and coordination
 
 **Task**:

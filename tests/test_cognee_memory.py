@@ -171,6 +171,13 @@ class CogneeMemoryTests(unittest.TestCase):
                 self.memory.remember(json.dumps({'project': 'project-a', 'memories': items}), 'project-a')
         self.assertEqual(self.calls, [])
 
+    def test_dependency_lookup_encodes_query_and_never_falls_back_to_another_dataset(self):
+        from unittest.mock import patch
+        with patch.object(self.memory, '_request', side_effect=[[], [{'name': 'project-a', 'id': '123'}], {}]) as call:
+            self.assertEqual(self.memory.code_dependencies('task', 'missing')['matches'], [])
+            self.memory.code_dependencies('src/file.py&x', 'project-a')
+            self.assertEqual(call.call_args.args[0], '/api/v1/popot/code-graph?dataset_id=123&query=src%2Ffile.py%26x')
+
     def test_recall_only_searches_requested_project_without_llm_completion(self):
         self.assertEqual(self.memory.recall('database decision', 'project-a'),
                          [{'text': 'Verified decision'}])
@@ -218,11 +225,22 @@ class CogneeMemoryTests(unittest.TestCase):
             self.memory.recall('query', 'project-a', top_k=0)
         self.assertEqual(self.calls, [])
 
+    def test_dependency_tool_forwards_the_project_and_returns_graph_matches(self):
+        from popot_agents.worker.cognee_memory import create_server
+
+        args = {'query': 'worker.py', 'dataset_name': 'project-a'}
+        graph = {'matches': ['src/worker.py']}
+        with patch('popot_agents.worker.cognee_memory.CogneeMemory') as client:
+            client.return_value.code_dependencies.return_value = graph
+            result = asyncio.run(create_server().call_tool('code_dependencies', args))
+        client.return_value.code_dependencies.assert_called_once_with('worker.py', 'project-a')
+        self.assertEqual(json.loads(result.content[0].text), graph)
+
     def test_memory_mcp_server_registers_tools_with_the_installed_sdk(self):
         from popot_agents.worker.cognee_memory import create_server
 
         tools = asyncio.run(create_server().list_tools())
-        self.assertEqual({tool.name for tool in tools}, {'remember', 'recall', 'memory_status'})
+        self.assertEqual({tool.name for tool in tools}, {'remember', 'recall', 'memory_status', 'code_dependencies'})
         recall = next(tool for tool in tools if tool.name == 'recall')
         self.assertIn('query', recall.input_schema['properties'])
         self.assertEqual(recall.input_schema['properties']['mode']['enum'],

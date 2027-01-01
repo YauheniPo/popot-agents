@@ -149,6 +149,23 @@ def test_approved_fact_is_prioritized_within_relevant_results(tmp_path):
     assert result['hits'][0]['text'] == 'AUDIT_MODE=slow'
 
 
+@pytest.mark.parametrize(('stored', 'status'), [('fast', 'verified'), ('slow', 'corrected')])
+def test_unhelpful_vote_overrides_source_boost_until_cleared(tmp_path, stored, status):
+    from memory.health import HealthStore, _digest
+
+    store = HealthStore(tmp_path / 'ledger', local_projects=['app'])
+    doc = {'id': 'a', 'text': f'Fact: AUDIT_MODE={stored}', 'record': {'references': ['config.env']}}
+    report = store.scan('u', 'ds', 'app', [doc], sources={'config.env': {'AUDIT_MODE': 'fast'}})
+    assert report['counts'] == {status: 1}
+    text = 'Fact: AUDIT_MODE=fast'
+    key = _digest(text)
+    assert store.weights('u', 'ds')[key] == 1.6
+    store.rate('u', 'ds', 'turn', text, 'unhelpful')
+    assert store.weights('u', 'ds')[key] < 1
+    store.rate('u', 'ds', 'turn', text, 'clear')
+    assert store.weights('u', 'ds')[key] == 1.6
+
+
 def test_lexical_recovers_after_outages_and_uses_same_filter_and_deduplication():
     lexical = AsyncMock(return_value=[chunk('held', 'bad'), chunk('1','good'), chunk('2','good')])
     failing = AsyncMock(side_effect=TimeoutError())

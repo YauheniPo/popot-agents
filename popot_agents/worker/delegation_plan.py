@@ -4,7 +4,7 @@ import re
 from graphlib import CycleError, TopologicalSorter
 
 from popot_agents.tools import ToolInputError
-from .delegation_policy import INTEGRATION_OWNER, WORK_KEY_PATTERN, validate_integration_owner
+from .delegation_policy import INTEGRATION_OWNER, STAGE_DESCRIPTION, WORK_KEY_PATTERN, validate_integration_owner
 
 
 def plan_schema(roles, limit, *, can_assign=True, can_assess=False):
@@ -19,7 +19,7 @@ def plan_schema(roles, limit, *, can_assign=True, can_assess=False):
                 'work_key': key,
                 **({'integration_owner': INTEGRATION_OWNER}
                    if can_assign and {'backend_engineer', 'frontend_engineer'} & set(roles) else {}),
-                'stage': {'type': 'string', 'enum': stages},
+                'stage': {'type': 'string', 'enum': stages, 'description': STAGE_DESCRIPTION},
                 'after': {'type': 'array', 'items': key, 'uniqueItems': True,
                           'description': 'Keys of steps whose successful results are required.'},
                 'revision': {'type': 'string', 'pattern': '^[0-9a-fA-F]{40}$'}}}

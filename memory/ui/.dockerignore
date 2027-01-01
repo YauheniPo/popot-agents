@@ -7,6 +7,7 @@
 !apply-overlay.py
 !ProviderDiagnostics.tsx
 !WorkflowCard.tsx
+!TaskList.tsx
 !MemoryActivity.tsx
 !sessions.module.css
 !MemoryHealth.tsx

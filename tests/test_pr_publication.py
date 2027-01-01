@@ -157,6 +157,23 @@ def test_new_pr_requires_readback_and_ci_even_without_a_link_in_task(conclusion,
         assert state['outcome']['verification_status'] == 'failed'
 
 
+def test_branch_push_receipt_activates_ci_without_a_pull_request_or_journal():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from popot_agents.work_evidence import observe_tool_result
+
+    helper = AgentReliabilityTests()
+    push = observe_tool_result('bash', {'command': 'git push origin HEAD:topic'},
+                               'exit_code=0\n   aaaaaaa..bbbbbbb  HEAD -> topic', 'push')
+    state = {'run_id': 'run', 'messages': [{'role': 'user', 'content': 'Publish the branch'}],
+             'tool_evidence': [push], 'outcome': {'status': 'partial'}}
+    _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Check CI'])],
+        state=state, run_context={'run_id': 'run', 'authorization': ['Publish the branch']})
+    system = '\n'.join(m['content'] for m in bodies[0]['messages'] if m['role'] == 'system')
+    assert system.count('Pending CI is unfinished work') == 1
+    assert 'pushed SHA' in system
+    assert 'Post-push PR observation:' not in system
+
+
 def test_agent_sees_current_ci_after_work_between_checks():
     from tests.test_agent_reliability import AgentReliabilityTests
     from tests.test_async_delegation import call
@@ -186,3 +203,7 @@ def test_agent_sees_current_ci_after_work_between_checks():
         current, = [m['content'] for m in body['messages'] if m['role'] == 'system'
                     and 'Post-push PR observation:' in m['content']]
         assert '"check_runs": "' + status + '"' in current
+        system = '\n'.join(m['content'] for m in body['messages'] if m['role'] == 'system')
+        assert system.count('Pending CI is unfinished work') == 1
+        assert 'wait_for_ci=true' not in system
+        assert 'background=true' not in system

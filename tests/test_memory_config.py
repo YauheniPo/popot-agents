@@ -57,6 +57,22 @@ class MemoryConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_memory_config(path)
 
+    def test_recall_groups_are_optional_and_require_distinct_exact_datasets(self):
+        from popot_agents.runtime_config import load_memory_config
+
+        settings = load_memory_config()
+        settings.pop('recall_groups', None)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'memory.json'
+            path.write_text(json.dumps({'x-agent': settings}))
+            self.assertEqual(load_memory_config(path), settings)
+            for groups in ('all', ['ab'], [['a']], [['a', 'a']], [['a', '*']], [['a', 1]],
+                           [['a', 'b'], ['b', 'c']]):
+                with self.subTest(groups=groups):
+                    path.write_text(json.dumps({'x-agent': {**settings, 'recall_groups': groups}}))
+                    with self.assertRaisesRegex(ValueError, 'recall_groups'):
+                        load_memory_config(path)
+
     def test_custom_files_reach_memory_client_worker_and_shared_result_evidence(self):
         runtime = json.loads((ROOT / 'config/runtime.json').read_text())
         runtime['limits'].update(tool_evidence_count=1, tool_evidence_chars=80)

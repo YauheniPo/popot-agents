@@ -1,11 +1,12 @@
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from ax_local.cluster import registry_cleanup as registry
 from memory import health, retrieval
 from popot_agents import tools
+from popot_agents.child_results import ChildResults
 from popot_agents.worker import turn_result
+from popot_agents.worker.pi_session import PiSession
 
 
 def test_registry_candidates_skip_existing_and_rotate_guard(tmp_path, monkeypatch):
@@ -83,17 +84,18 @@ def test_selected_all_branch_combinations():
 
 
 def test_verified_readiness_source_session_conditions():
-    session = SimpleNamespace(
-        child_results=SimpleNamespace(failed={}, completed={'c': {'stage': 'pr_readiness'}}),
-        current_revision=lambda: 'r')
-    missing = {'sourceSessionId': 'other'}
-    present = {'sourceSessionId': 'c', 'repository': 'o/r', 'pullRequest': 1, 'revision': 'r', 'summary': 'ok'}
-    with patch.object(turn_result, 'reusable_assessment', return_value=missing):
-        assert turn_result.verified_readiness(session) is None
-    with patch.object(turn_result, 'reusable_assessment', return_value=present), \
-            patch.object(turn_result, 'save_result', return_value='saved') as save:
-        assert turn_result.verified_readiness(session) == 'saved'
-        assert save.called
+    session = PiSession.__new__(PiSession)
+    session.tool_evidence = []
+    session.requirements = {'repository': 'o/r', 'pullRequest': 1, 'coverage_scope': 'none',
+                            'issues': False, 'repair': False}
+    receipt = {'kind': 'pr_readiness', 'source': 'tool_result', 'repository': 'o/r', 'pullRequest': 1,
+               'revision': 'a' * 40, 'status': 'passed', 'observedAt': '2026-01-01T00:00:00Z'}
+    for source in ('other', 'c'):
+        child = {'stage': 'pr_readiness', 'observations': [{**receipt, 'sourceSessionId': source}]}
+        session.child_results = ChildResults({'completed_delegations': {'c': child}})
+        report = {'remaining_work': []}
+        verified = turn_result._assess_requirements(session, receipt['revision'], report, published=False)
+        assert verified is (source == 'c')
 
 
 def test_checkpoint_skips_unsuccessful_cached_suite():

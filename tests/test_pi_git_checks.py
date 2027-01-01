@@ -168,7 +168,7 @@ def test_locked_npm_setup_runs_without_lifecycle_scripts_only_when_missing(repo)
     assert (repo / 'node_modules/.package-lock.json').exists()
 
 
-def test_repair_sees_configured_checks_before_first_model_request(repo, monkeypatch):
+def test_repair_sees_configured_checks_after_requesting_assigned_checkout(repo, monkeypatch):
     from popot_agents.worker import pi_session
     from tests.test_agent_reliability import AgentReliabilityTests
 
@@ -189,8 +189,12 @@ def test_repair_sees_configured_checks_before_first_model_request(repo, monkeypa
                'pr_requirements': {'repository': 'example/project', 'pullRequest': 9, 'repair': True,
                                    'coverage_scope': 'none', 'minimum_coverage': 0, 'issues': True}}
     helper = AgentReliabilityTests()
-    _, _, bodies = helper.run_sequence([helper.result()], role=role, run_context=context)
-    messages = str(bodies[0]['messages'])
+    from tests.test_async_delegation import call
+    clone = call('git_clone', {'assigned_pr': True}, 'checkout')
+    _, _, bodies = helper.run_sequence([clone, helper.result()], role=role, run_context=context)
+    assert 'git_checks' not in {tool['function']['name'] for tool in bodies[0]['tools']}
+    assert 'before_push' not in str(bodies[0]['messages'])
+    messages = str(bodies[1]['messages'])
     assert 'before_commit' in messages
     assert 'before_push' in messages
     assert 'pip_check' in messages
@@ -199,9 +203,9 @@ def test_repair_sees_configured_checks_before_first_model_request(repo, monkeypa
     assert 'node_modules' in messages
     assert 'npm_ls' in messages
     role['project_diagnostics'] = False
-    _, _, disabled = helper.run_sequence([helper.result()], role=role, run_context=context)
-    assert 'pip_check' not in str(disabled[0]['messages'])
-    assert 'before_push' in str(disabled[0]['messages'])
+    _, _, disabled = helper.run_sequence([clone, helper.result()], role=role, run_context=context)
+    assert 'pip_check' not in str(disabled[1]['messages'])
+    assert 'before_push' in str(disabled[1]['messages'])
     assert 'postCreateCommand' not in messages
     assert not (repo / 'executed').exists()
     assert not (repo.parent / 'checks.log').exists()

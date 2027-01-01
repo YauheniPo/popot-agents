@@ -47,11 +47,13 @@ from .verification import requested_pull_request
 
 # Only known reads are exempt. Shell and check commands can change a checkout.
 _READ_ONLY_TOOLS = {
+    'read_skill', 'web_search', 'web_fetch',
     'calculate', 'utc_time', 'read_file', 'read_tool_output', 'read_child_artifact', 'pr_readiness',
     'mcp__git__git_status', 'mcp__git__git_diff_unstaged', 'delegate_task', 'await_tasks',
 }
 
 _INSPECTION_TOOLS = {
+    'read_skill', 'web_search', 'web_fetch',
     'read_file', 'read_tool_output', 'read_child_artifact', 'pr_readiness',
     'mcp__git__git_status', 'mcp__git__git_diff_unstaged',
     'mcp__github__get_commit', 'mcp__github__get_file_contents',
@@ -284,6 +286,10 @@ class ToolBatch:
             # Resolve the executable before a workspace command can change its own path.
             system_reader = call.name == 'bash' and _system_file_read(call.arguments)
             may_write = call.name not in _READ_ONLY_TOOLS and not mcp_client.resumable_read(session.mcp_tools.get(call.name))
+            if (may_write and not session.checkout and (session.run_context or {}).get('target_revision')
+                    and call.name != 'ask_user' and not (call.name == 'git_clone' and 'assigned_pr' in call.arguments)
+                    and session._can_checkout_pr()):
+                raise ToolInputError('Verify the assigned SHA with git_clone(assigned_pr=true) before changes or shell access.')
             if call.name in session.extra_tools:
                 output = child_tasks.invoke(session, call)
                 if call.name == 'project_inspect' and session.role_config.get('_ax_role') == 'project_operator':
@@ -389,9 +395,9 @@ class ToolBatch:
                     if session.memory.dataset else
                     'Project memory is skipped without an unambiguous project; '
                     'continue using current sources and tools.')
-            if call.arguments.get('dataset_name', session.memory.dataset) != session.memory.dataset:
+            dataset = call.arguments.setdefault('dataset_name', session.memory.dataset)
+            if dataset not in session.memory.datasets_for(selected['native_name']):
                 raise ToolInputError('Memory is scoped to this task project: ' + session.memory.dataset)
-            call.arguments['dataset_name'] = session.memory.dataset
             if selected['native_name'] == 'recall':
                 session.memory.memory_progress(tool_read='requesting')
         mcp_request = (call.name, json.dumps(call.arguments, sort_keys=True))
@@ -494,11 +500,28 @@ class ToolBatch:
                                           'name': exported[1]})
         elif call.name == 'read_file':
             return self.read_workspace(call)
-        elif call.name == 'bash' and (session.run_context or {}).get('publication_journal'):
-            output = shell_publication(call.arguments, lambda params: tools.execute_tool(
-                'bash', params, session.allowed, timeout_seconds=session.tool_seconds()),
-                before_push=lambda cwd, sha: session.git_checks.before_push(session, call.call_id, cwd, sha))
+        elif call.name == 'bash':
+            def execute_shell(params):
+                return tools.execute_tool('bash', params, session.allowed, timeout_seconds=session.tool_seconds(),
+                                          temporary_shell=session.temporary_shell)
+            if (session.run_context or {}).get('publication_journal'):
+                output = shell_publication(call.arguments, execute_shell,
+                    before_push=lambda cwd, sha: session.git_checks.before_push(session, call.call_id, cwd, sha))
+            else:
+                output = execute_shell(call.arguments)
+        elif call.name == 'git_clone' and 'assigned_pr' in call.arguments:
+            if len(call.arguments) != 1 or call.arguments['assigned_pr'] is not True:
+                raise ToolInputError('Use assigned_pr=true alone or supply url and directory.')
+            return session.checkout_pr(call.call_id)
         elif call.name == 'pr_readiness':
+            if session.assessment_stage:
+                if set(call.arguments) - {'wait_for_ci', 'include_gaps'} or not session.can_assess_pr:
+                    raise ToolInputError('The assignment fixes the PR and scope. Only wait_for_ci and include_gaps are optional.')
+                requirements = session.requirements
+                call.arguments.update(repository=requirements['repository'], number=requirements['pullRequest'],
+                                      coverage_scope=requirements['coverage_scope'],
+                                      minimum_coverage=requirements['minimum_coverage'],
+                                      sonar_project='', discover_sonar_project=requirements['issues'])
             if (session.requirements or {}).get('require_gitguardian'):
                 call.arguments['require_gitguardian'] = True
             recovery = bool((session.run_context or {}).get('network_recovery'))

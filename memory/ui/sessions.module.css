@@ -40,3 +40,39 @@
   list-style: disc;
   padding-inline-start: 1.5em;
 }
+
+.taskPanel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 360px;
+  min-height: 0;
+  color: #edeaf5;
+  font-size: 13px;
+  border-right: 1px solid #393641;
+}
+.tabs {
+  display: flex;
+  padding: 10px;
+  gap: 6px;
+  border-bottom: 1px solid #393641;
+}
+.tabs button, .groups button, .groups summary { cursor: pointer; }
+.tabs button { padding: 6px 12px; border-radius: 6px; color: #c3bdce; }
+.tabs button[aria-pressed=true], .groups button[aria-current=true] { background: #373047; color: #e2d1ff; }
+.groups { overflow-y: auto; }
+.groups p, .groups summary { padding: 12px 16px; }
+.groups p, .groups .meta, .groups summary div { font-size: 12px; color: #beb9c9; }
+.groups summary div { padding: 4px 0 0 16px; }
+.groups details { border-bottom: 1px solid #302d38; }
+.groups button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  padding: 9px 16px 9px 32px;
+  text-align: left;
+}
+.groups .meta { grid-column: 1 / -1; }
+.groups button:hover, .groups summary:hover { background-color: #272330; }
+.verdict { float: right; color: #b7d5ff; }
+.verdict[data-state=completed] { color: #91e5c1; }
+.verdict[data-state=blocked], .verdict[data-state=failed] { color: #ffb389; }

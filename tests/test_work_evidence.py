@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from popot_agents.tools import TOOL_SCHEMAS
+from popot_agents.tools import TOOL_SCHEMAS, ToolInputError, execute_tool
 
 
 class WorkEvidenceTests(unittest.TestCase):
@@ -207,8 +207,10 @@ class WorkEvidenceTests(unittest.TestCase):
 
     def test_shell_schema_advertises_the_runtime_limit(self):
         schema = TOOL_SCHEMAS['bash']['function']
-        self.assertEqual(schema['parameters']['properties']['command'].get('maxLength'), 4000)
-        self.assertIn('write_file', schema['description'])
+        limit = schema['parameters']['properties']['command']['maxLength']
+        self.assertEqual(limit, 4000)
+        with self.assertRaisesRegex(ToolInputError, 'write_file'):
+            execute_tool('bash', {'command': 'x' * (limit + 1)}, ['bash'])
 
     def test_checks_receipt_requires_success_and_revision_in_same_result(self):
         from popot_agents.work_evidence import observe_tool_result
@@ -247,11 +249,15 @@ class WorkEvidenceTests(unittest.TestCase):
 
     def test_review_and_qa_have_distinct_verification_responsibilities(self):
         from popot_agents.prompts import render_prompt
-        self.assertIn('full test suite', render_prompt('delegation/reviewer'))
-        prompt = render_prompt('workflow/coordinator')
-        self.assertIn('exact SHA', prompt)
-        self.assertIn('commands', prompt)
-        self.assertIn('Do not rerun an unchanged full test suite', render_prompt('delegation/qa'))
+        from pathlib import Path
+        guide = (Path(__file__).parents[1] / 'skills/engineering/ax-workflow/verification.md').read_text()
+        self.assertIn('A review inspects changed behavior', guide)
+        self.assertIn('QA owns assigned tests', guide)
+        prompt = render_prompt('reporting/result_contract', artifact_count_limit=16,
+                               artifact_byte_limit=24000, artifact_total_byte_limit=1000000)
+        self.assertIn('observed 40-character revision', prompt)
+        self.assertRegex(prompt, r'\bcommands\b[^.]*\bexit codes\b[^.]*\bSHA\b')
+        self.assertIn('Do not rerun an unchanged full test suite', guide)
 
     def test_checks_for_other_or_unknown_revision_cannot_be_reused(self):
         from popot_agents.work_evidence import observe_tool_result, reusable_checks

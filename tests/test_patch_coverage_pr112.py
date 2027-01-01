@@ -101,52 +101,36 @@ def test_file_worker_source_symbols_action(monkeypatch, tmp_path):
     assert json.loads(out.getvalue()) == {'a.py#f': ['h', 1]}
 
 
-def test_pi_session_resumed_checks_and_start_assessment():
+def test_pi_session_resumed_checks_ignore_another_run():
     fake = SimpleNamespace(
         run_id='r1', state={'last_passed_suite': 's', 'run_id': 'r1'},
         run_context={'session_id': 'src'}, tool_evidence=[{'suiteKey': 'other'}, {'suiteKey': 's', 'runId': 'other'}])
     assert pi_session.PiSession._resumed_checks(fake) == {}
 
-    def session(user_updates=False, pending=False):
-        obj = SimpleNamespace(
-            resuming=False, role_config={}, readiness_only=lambda: True,
-            requirements={'assessment_role': 'code_reviewer'},
-            run_context={'can_delegate': True, 'delegations_remaining': 1},
-            extra_tools=['await_tasks', 'delegate_task'], owns_verification=True,
-            include_interventions=Mock(), user_updates=user_updates, turn_id='t1', messages=[],
-            child_results=SimpleNamespace(failed={}, completed={}))
-        class Batch:
-            def __init__(self, *args): pass
-            def invoke(self, *args, **kwargs):
-                if pending:
-                    obj.child_results.failed['c'] = {'pending': True}
-            def finish(self, calls): return 'FINISHED'
-        return obj, Batch
 
-    obj, Batch = session()
-    with patch.object(pi_session, 'available_roles', return_value=set()), \
-            patch.object(pi_session, 'tool_calls') as tc:
-        tc.ToolBatch = Batch
-        assert pi_session.PiSession._start_assessment(obj) is None
-    obj, Batch = session(user_updates=True)
-    with patch.object(pi_session, 'available_roles', return_value={'code_reviewer'}), \
-            patch.object(pi_session, 'verification_allows_role', return_value=True), \
-            patch.object(pi_session, 'tool_calls') as tc:
-        tc.ToolBatch = Batch
-        assert pi_session.PiSession._start_assessment(obj) is None
-    obj, Batch = session(pending=True)
-    with patch.object(pi_session, 'available_roles', return_value={'code_reviewer'}), \
-            patch.object(pi_session, 'verification_allows_role', return_value=True), \
-            patch.object(pi_session, 'tool_calls') as tc, \
-            patch.object(turn_result, 'wait_for_children', return_value='WAIT'):
-        tc.ToolBatch = Batch
-        assert pi_session.PiSession._start_assessment(obj) == 'WAIT'
-    obj, Batch = session(pending=False)
-    with patch.object(pi_session, 'available_roles', return_value={'code_reviewer'}), \
-            patch.object(pi_session, 'verification_allows_role', return_value=True), \
-            patch.object(pi_session, 'tool_calls') as tc:
-        tc.ToolBatch = Batch
-        assert pi_session.PiSession._start_assessment(obj) == 'FINISHED'
+def test_assessment_delegation_requires_an_available_role_and_an_explicit_request():
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call, pending
+    from tests.test_pr_readiness import INCIDENT_CONTEXT
+
+    helper = AgentReliabilityTests()
+    delegate = Mock(return_value=pending(role='code_reviewer'))
+    context = {**INCIDENT_CONTEXT, 'run_id': 'run', 'can_delegate': True}
+    request = call('delegate_task', {'role': 'code_reviewer', 'stage': 'pr_readiness',
+                                     'task': 'Check PR readiness'})
+    partial = helper.result('partial', remaining=['Choose a reviewer'])
+    helper.run_sequence([request, partial], delegate=delegate, run_context=context,
+                        delegation_roles=('qa_engineer',))
+    delegate.assert_not_called()
+    helper.run_sequence([partial], delegate=delegate, run_context=context, delegation_roles=('code_reviewer',))
+    delegate.assert_not_called()
+
+    wait = call('await_tasks', {'session_ids': ['a' * 16]}, 'wait')
+    _, state, _ = helper.run_sequence([request, wait], delegate=delegate, run_context=context,
+                                      delegation_roles=('code_reviewer',))
+    delegate.assert_called_once()
+    assert delegate.call_args.args[0]['_pr_assessment']
+    assert state['outcome']['reason'] == 'child_pending'
 
 
 def test_turn_memory_and_turn_result_branches(monkeypatch):
@@ -159,12 +143,12 @@ def test_turn_memory_and_turn_result_branches(monkeypatch):
         context._budget(obj, False)
 
     session = SimpleNamespace(
-        child_results=SimpleNamespace(failed={'x': {}}, completed={}),
-        current_revision=lambda: 'r')
-    assert turn_result.verified_readiness(session) is None
-    session.child_results = SimpleNamespace(failed={}, completed={'c': {'stage': 'pr_readiness'}})
-    with patch.object(turn_result, 'reusable_assessment', return_value=None):
-        assert turn_result.verified_readiness(session) is None
+        tool_evidence=[], child_results=SimpleNamespace(observations=lambda: []),
+        requirements={'coverage_scope': 'patch', 'repair': False}, scoped_assessment=Mock(return_value=None))
+    report = {'remaining_work': [], 'verification_status': 'passed'}
+    assert not turn_result._assess_requirements(session, None, report, published=False)
+    assert 'verification_status' not in report
+    assert 'pr_readiness' in report['remaining_work'][0]
 
 
 def test_retrieval_selected_and_retrieve_duplicate_branches():

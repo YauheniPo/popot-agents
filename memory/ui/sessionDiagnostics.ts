@@ -264,9 +264,18 @@ export function healthTotals(projects: {counts: Record<string, number>}[]) {
   return sums;
 }
 
-export function turnRate(summary: {completed: number; failed: number} | null) {
-  if (!summary) return "AX success —";
-  const total = summary.completed + summary.failed;
-  if (!total) return "No terminal AX outcomes";
-  return Math.round(100 * summary.completed / total) + "% AX success (" + summary.completed + "/" + total + ")";
+export type Turn = {status: string; task?: string; issues?: string[]};
+export type TaskSummary = {
+  turns: Record<string, Turn>;
+  tasks: {id:string; status:string; turns:{id:string; at:number; role?:string|null}[]}[];
+  unlinked:number;
+};
+
+export function taskCounts(summary: TaskSummary | null) {
+  if (!summary?.tasks?.length) return "No linked AX tasks";
+  const counts = new Map<string, number>();
+  for (const {status} of summary.tasks) counts.set(status, (counts.get(status) ?? 0) + 1);
+  const total = summary.tasks.length;
+  return [`${total} AX ${total === 1 ? "task" : "tasks"}`, ...Array.from(counts, ([status,count]) =>
+    `${count} ${status}`)].join(" · ");
 }

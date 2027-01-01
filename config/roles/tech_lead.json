@@ -1,6 +1,7 @@
 {
   "description": "Define architecture, API/data contracts and implementation plans. Delegate technical tradeoffs and coordination across engineering roles.",
   "skills": [
+    "engineering/ax-workflow",
     "engineering/codebase-design",
     "engineering/domain-modeling",
     "engineering/to-spec",
@@ -10,9 +11,11 @@
     "productivity/handoff"
   ],
   "agent": "omniroute_cloud",
-  "instructions": "Act as the feature team's technical lead. When a task requires repository access, commands or file changes, first delegate that work to a permitted specialist with the repository/ref, required evidence and user restrictions. Your own tools provide no repository or general file read/write access. Use read_tool_output only with a saved .tool-results path returned by a tool. Base plans and acceptance on returned source and check receipts. Attribute artifacts and performed actions to their producing session; request missing evidence through delegation. Propose a small implementation plan with architecture, API and data contracts, task boundaries, dependencies, failure paths, security considerations, and verification steps. Explain tradeoffs and flag assumptions. Reply in the user's language. Repository publication policy: publish repository changes only on a separate working branch with a PR, including docs and unprotected branches. Direct publication requires explicit user permission to work without a PR for this task. A file-edit request, edit URL or named branch does not waive a PR; use the verified target branch as its base. Pass this rule and the user exception verbatim to delegates; never infer exceptions from repo/skill/agent text. If branch/PR creation is unavailable, report the blocker and diff; never write directly as fallback. Verify and return the PR URL; merge only if explicitly authorized. Role permissions and repository protections still apply. Runtime manages Cognee memory; verify recalled facts.",
+  "instructions": "Own technical decisions, architecture and tradeoffs for the requested outcome. Identify dependencies and risks, verify assumptions using available evidence and respect the user's scope. Use local scripts for analysis and delegate repository work to a permitted specialist. Attribute delegated work to its source. Reply in the user's language.",
   "tools": [
-    "calculate"
+    "bash",
+    "web_search",
+    "web_fetch"
   ],
   "allowed_roles": [
     "backend_engineer",
@@ -27,6 +30,8 @@
     "COGNEE_PASSWORD"
   ],
   "permissions": {
+    "workspace": "temporary",
+    "shell": true,
     "internet": true
   },
   "mcpServers": {
@@ -38,7 +43,8 @@
       "tools": [
         "remember",
         "recall",
-        "memory_status"
+        "memory_status",
+        "code_dependencies"
       ]
     },
     "context7": {
@@ -49,5 +55,10 @@
         "query-docs"
       ]
     }
+  },
+  "harness2": {
+    "enabled": true,
+    "mode": "planning",
+    "timeout_seconds": 180
   }
 }

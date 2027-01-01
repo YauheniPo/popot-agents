@@ -69,6 +69,20 @@ def receiver():
 
 
 class PhoenixRuntimeTests(unittest.TestCase):
+    def test_skill_tool_records_delivery_separately_from_requests_and_duplicates(self):
+        from ax_local.api.phoenix import AgentSpan
+        tracer = Mock()
+        skill = 'engineering/testing'
+        root = AgentSpan(tracer, 'a' * 16, 'planner', {'skills': [skill]}, None)
+        for name, output, delivered in ((skill, 'Skill document engineering/testing/SKILL.md\nText', True),
+                                        (skill, 'This skill document is already in context.', False),
+                                        ('other', 'Skill document other/SKILL.md\nText', False)):
+            root.event(json.dumps({'event': 'tool_call', 'name': 'read_skill', 'call_id': 'read', 'input': {'name': name}}))
+            root.event(json.dumps({'event': 'tool_result', 'name': 'read_skill', 'call_id': 'read', 'output': output}))
+            attrs = tracer.submit.call_args.args[0]['attributes']
+            self.assertEqual(attrs.get('popot.skill.reference_requested'), skill if name == skill else None)
+            self.assertEqual(attrs.get('popot.skill.reference_read'), skill if delivered else None)
+
     def test_skill_reference_reads_follow_the_documented_shell_command(self):
         from ax_local.api.phoenix import AgentSpan
 

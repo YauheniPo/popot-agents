@@ -40,7 +40,7 @@ class SkillImportTests(unittest.TestCase):
         skill_directories = {path.parent.relative_to(root).as_posix()
                              for path in root.rglob('SKILL.md')}
         # Project-authored skills are not part of the third-party provenance manifest.
-        local_skills = {'engineering/security-review', 'operations/runtime-evals'}
+        local_skills = {'engineering/security-review', 'operations/runtime-evals', 'engineering/ax-workflow'}
         self.assertTrue(local_skills.isdisjoint(imported))
         self.assertEqual(skill_directories, imported | local_skills)
 
@@ -72,19 +72,20 @@ class SkillImportTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()):
                     prepared = prepare_role_config(role)
                 skill = ROOT / 'skills/engineering/code-simplifier'
-                self.assertIn(str(skill / 'SKILL.md'), prepared['instructions'])
+                self.assertIn('engineering/code-simplifier', prepared['instructions'])
                 self.assertNotIn((skill / 'SKILL.md').read_text(), prepared['instructions'])
-                self.assertIn(str(skill / 'references/behave-no-semantics-change.md'),
+                self.assertNotIn('references/behave-no-semantics-change.md',
                               prepared['instructions'])
                 self.assertRegex(prepared['_skills_prompt_sha256'], r'^[0-9a-f]{64}$')
-                self.assertEqual({key: value for key, value in prepared.items() if key not in {'instructions', '_skills_prompt_sha256'}},
+                self.assertEqual({key: value for key, value in prepared.items() if key not in {'instructions', '_skills_prompt_sha256', '_skill_catalog'}},
                                  {**{key: value for key, value in role.items() if key not in {'instructions', 'skills'}},
                                   '_loaded_skills': role['skills']})
                 loaded = prepared['instructions'][len(role['instructions']):]
+                self.assertEqual(prepared['_skill_catalog'], loaded)
                 self.assertLessEqual(len(loaded.encode('utf-8')), RUNTIME['limits']['skill_prompt_bytes'])
         self.assertEqual(selected, {'backend_engineer', 'frontend_engineer', 'qa_engineer', 'code_reviewer'})
 
-    def test_planner_discussion_loads_domain_and_tracker_references_within_budget(self):
+    def test_planner_catalog_defers_domain_and_tracker_references(self):
         planner = json.loads((ROOT / 'config/roles/planner.json').read_text())
         self.assertTrue({'engineering/grill-with-docs', 'productivity/grilling',
                          'engineering/domain-modeling', 'engineering/setup-matt-pocock-skills',
@@ -96,7 +97,7 @@ class SkillImportTests(unittest.TestCase):
         content = prepared['instructions']
         for document in ('GLOSSARY-FORMAT.md', 'ADR-FORMAT.md', 'issue-tracker-local.md',
                          'engineering/retro/SKILL.md', 'SKILL-MECHANICS.md'):
-            self.assertIn(document, content)
+            self.assertNotIn(document, content)
         self.assertIn('disable-model-invocation: true',
                       (ROOT / 'skills/engineering/retro/SKILL.md').read_text())
         self.assertLessEqual(len(planner['instructions']), 4000)
@@ -116,12 +117,13 @@ class SkillImportTests(unittest.TestCase):
                     prepared = prepare_role_config(role)
                 for document in ('engineering/pr/SKILL.md', 'engineering/pr/CREDITS.md',
                                  'productivity/writing-for-agents/SKILL-MECHANICS.md'):
-                    self.assertIn(document, prepared['instructions'])
+                    self.assertNotIn(document, prepared['instructions'])
                 self.assertRegex(prepared['_skills_prompt_sha256'], r'^[0-9a-f]{64}$')
-                self.assertEqual({key: value for key, value in prepared.items() if key not in {'instructions', '_skills_prompt_sha256'}},
+                self.assertEqual({key: value for key, value in prepared.items() if key not in {'instructions', '_skills_prompt_sha256', '_skill_catalog'}},
                                  {**{key: value for key, value in role.items() if key not in {'instructions', 'skills'}},
                                   '_loaded_skills': role['skills']})
                 loaded = prepared['instructions'][len(role['instructions']):]
+                self.assertEqual(prepared['_skill_catalog'], loaded)
                 self.assertLessEqual(len(loaded.encode('utf-8')), RUNTIME['limits']['skill_prompt_bytes'])
                 self.assertIn('skills', role)
 

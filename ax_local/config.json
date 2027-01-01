@@ -13,7 +13,7 @@
   "https_hosts": [
     "github.com", "*.github.com", "*.githubusercontent.com", "api.githubcopilot.com",
     "sonarcloud.io", "*.sonarcloud.io", "api.gitguardian.com", "api.codecov.io",
-    "mcp.context7.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org",
+    "mcp.context7.com", "pypi.org", "files.pythonhosted.org", "galaxy.ansible.com", "registry.npmjs.org",
     "proxy.golang.org", "sum.golang.org", "storage.googleapis.com"
   ],
   "task_debug": true,

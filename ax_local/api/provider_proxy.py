@@ -422,7 +422,7 @@ def _dispatch_observed(dispatch, provider, body, headers, tracer, model_routes):
 
 
 def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
-                port: int = AX_CONFIG["proxy"]["port"], *, tracer=None, model_routes=None) -> ThreadingHTTPServer:
+                port: int = AX_CONFIG["proxy"]["port"], *, tracer=None, model_routes=None, web=None) -> ThreadingHTTPServer:
     cooldown = ProviderCooldown()
     dns_budget = ProviderDnsBudget()
 
@@ -441,8 +441,12 @@ def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
 
         def do_POST(self) -> None:
             authorization = self.headers.get("Authorization", "")
+            web_request = web is not None and self.path in {'/v1/web_search', '/v1/web_fetch'}
+            if web_request and not web.authorized(authorization):
+                self._reply(401, b'{}')
+                return
             provider = authorized_provider(routes, authorization)
-            if self.path != "/v1/chat/completions" or provider is None:
+            if not web_request and (self.path != "/v1/chat/completions" or provider is None):
                 status, body = dispatch_request(routes, self.path,
                                                 authorization, b"")
                 self._reply(status, body)
@@ -452,10 +456,13 @@ def start_proxy(routes: dict[str, Provider], host: str = "0.0.0.0",
             except ValueError:
                 self._reply(400, b'{}')
                 return
-            if size < 1 or size > AX_CONFIG["proxy"]["max_request_bytes"]:
+            if size < 1 or size > (8192 if web_request else AX_CONFIG["proxy"]["max_request_bytes"]):
                 self._reply(413, b'{}')
                 return
             body = self.rfile.read(size)
+            if web_request:
+                self._reply(*web.request(self.path.rsplit('/', 1)[1], body))
+                return
             dispatch = partial(dispatch_request, routes, self.path, authorization, body, cooldown=cooldown,
                                dns_budget=dns_budget, network_recovery=self.headers.get('X-Popot-Network-Wait') == '1')
             status, answer, response_headers = _dispatch_observed(

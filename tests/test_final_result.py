@@ -607,7 +607,7 @@ class FinalResultTests(unittest.TestCase):
             role={'name': 'planner', '_workflow_coordinator': True, 'tools': []})
         self.assertEqual(state['outcome']['reason'], 'workflow_validation_missing')
         self.assertEqual(state['outcome']['status'], 'partial')
-        self.assertIn('code_reviewer, qa_engineer', ' '.join(state['outcome']['remaining_work']))
+        self.assertIn('current revision', ' '.join(state['outcome']['remaining_work']))
         self.assertNotIn('tools', bodies[-1])
 
     def test_invalid_forced_final_also_gets_one_format_repair(self):

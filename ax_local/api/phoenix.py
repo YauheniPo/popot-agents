@@ -73,22 +73,33 @@ def _now():
 def _skill_reference(tool, arguments, configured):
     if not isinstance(arguments, dict):
         return None
+    if tool == 'read_skill':
+        name = arguments.get('name')
+        return name if isinstance(name, str) and name in configured else None
     if tool == 'read_file':
         path = arguments.get('path')
         if isinstance(path, str) and '..' not in path.split('/') and path.lower().endswith('.md'):
             return next((skill for skill in configured if '/skills/' + skill + '/' in '/' + path), None)
-    if tool == 'bash':
-        command = arguments.get('command')
-        if not isinstance(command, str):
-            return None
-        # Only attribute a single literal cat, so an echo, pipeline or masked exit cannot count.
-        literal = re.fullmatch(r"""cat[ \t]+(?:--[ \t]+)?(?:"([^"$`\\\n]+)"|'([^'\n]+)'|([\w./-]+))""",
-                               command.strip())
-        if literal:
-            path = next(group for group in literal.groups() if group is not None)
-            if '..' not in path.split('/') and path.lower().endswith('.md'):
-                return next((skill for skill in configured if path.startswith('/app/skills/' + skill + '/')), None)
+    if tool != 'bash':
+        return None
+    command = arguments.get('command')
+    if not isinstance(command, str):
+        return None
+    # Only attribute a single literal cat, so an echo, pipeline or masked exit cannot count.
+    literal = re.fullmatch(r"""cat[ \t]+(?:--[ \t]+)?(?:"([^"$`\\\n]+)"|'([^'\n]+)'|([\w./-]+))""",
+                           command.strip())
+    if not literal:
+        return None
+    path = next(group for group in literal.groups() if group is not None)
+    if '..' not in path.split('/') and path.lower().endswith('.md'):
+        return next((skill for skill in configured if path.startswith('/app/skills/' + skill + '/')), None)
     return None
+
+
+def _skill_read_succeeded(name, output):
+    return (name == 'read_skill' and isinstance(output, str) and output.startswith('Skill document ')
+            or name == 'read_file' and output is not None
+            or isinstance(output, str) and output.startswith('exit_code=0\n'))
 
 
 def _memory_attributes(messages):
@@ -346,9 +357,7 @@ class AgentSpan(Span):
             if isinstance(event.get('error_type'), str):
                 span.data['attributes']['popot.error_type'] = redact_text(event['error_type'])[:160]
         elif span.data['status_code'] != 'ERROR' and SKILL_REFERENCE_REQUESTED in span.data['attributes']:
-            output = event.get('output')
-            if (span.data['name'] == 'read_file' and output is not None
-                    or isinstance(output, str) and output.startswith('exit_code=0\n')):
+            if _skill_read_succeeded(span.data['name'], event.get('output')):
                 span.data['attributes']['popot.skill.reference_read'] = span.data['attributes'][SKILL_REFERENCE_REQUESTED]
         if kind == 'tool_result':
             self.pending.pop(key)

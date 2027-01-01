@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from popot_agents.prompts import render_prompt
 from popot_agents.orchestrator.recovery import can_continue, continue_run, recovery_outcome, valid_answers
-from popot_agents.tools import TOOL_SCHEMAS
+from popot_agents.tools import TOOL_SCHEMAS, WEB_TOOLS
 from popot_agents.progress import is_progress_message, emit_progress, observe_progress, format_progress, scoped_progress, TurnProgress, ProgressModel
 from popot_agents.role_env import validate_role_env_names
 from popot_agents.runtime_config import RUNTIME, load_git_checks, validate_model_parameters
@@ -196,7 +196,7 @@ def load_roles(path: str | Path, agents: Mapping[str, AgentProfile]) -> dict[str
         if tools and agents[agent].session_mode != "http":
             raise ValueError(f"role {name} needs an HTTP agent for built-in tools")
         try:
-            load_skill_instructions(config.get("skills", []), include_references='bash' not in tools)
+            load_skill_instructions(config.get("skills", []), include_references=agents[agent].session_mode != 'http')
         except ValueError as exc:
             raise ValueError(f"role {name} has invalid skills: {exc}") from exc
         permissions = config.get("permissions", {})
@@ -209,11 +209,13 @@ def load_roles(path: str | Path, agents: Mapping[str, AgentProfile]) -> dict[str
             raise ValueError(f"role {name} has invalid permissions")
         if {"bash", "run_checks"} & set(tools) and not permissions.get("shell"):
             raise ValueError(f"role {name} must grant shell permission for bash or run_checks")
-        if {"git_clone", "download_file"} & set(tools) and not permissions.get("internet"):
+        if ({"git_clone", "download_file"} | WEB_TOOLS) & set(tools) and not permissions.get("internet"):
             raise ValueError(f"role {name} must grant internet permission")
         if permissions.get("shell") and not permissions.get("internet"):
             raise ValueError(f"role {name} must grant internet permission for shell")
-        if {"bash", "run_checks", "read_file", "write_file", "git_clone", "download_file"} & set(tools) \
+        if "bash" in tools and "workspace" not in permissions:
+            raise ValueError(f"role {name} needs a persistent workspace or explicit temporary shell")
+        if {"run_checks", "read_file", "write_file", "git_clone", "download_file"} & set(tools) \
                 and permissions.get("workspace") != "persistent":
             raise ValueError(f"role {name} needs a persistent workspace")
         if type(config.get('project_diagnostics', True)) is not bool:

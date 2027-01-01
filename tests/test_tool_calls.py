@@ -112,6 +112,7 @@ def test_tool_review_mcp_requires_scope():
 def test_tool_call_local_network_recovery_and_checkout_write():
     call = ToolCall(name='pr_readiness', call_id='c1', arguments={'repository': 'o/r'})
     session = SimpleNamespace(run_context={'network_recovery': True}, allowed=['pr_readiness'], requirements=None,
+                              assessment_stage=False,
                               tool_seconds=lambda: 10, child_recovery_errors={})
     batch = ToolBatch(session, 1, None, None, {})
     with patch.object(tool_calls.tools, 'execute_tool', return_value='ok') as execute:

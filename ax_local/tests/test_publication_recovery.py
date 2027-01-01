@@ -365,9 +365,12 @@ def test_terminal_wait_then_continue_against_private_socket_and_local_git(tmp_pa
             assert follow(sid, result['inputRunId'], io.StringIO('0\n'), send) == 2
             assert not git('--git-dir', str(remote), 'branch', '--list', 'feature')
             requests.clear()
-            assert follow(sid, None, io.StringIO('1\n'), send) == 1  # separate QA remains
+            assert follow(sid, None, io.StringIO('1\n0\n'), send) == 2  # approve push, pause before QA
             assert git('--git-dir', str(remote), 'rev-parse', 'feature') == sha
-            item, = send(sid)['publications']
+            card = send(sid)
+            assert card['canContinue']
+            assert card['remaining'] == ['QA']
+            item, = card['publications']
             assert item['state'] == 'confirmed'
             assert any('approved_publications' in msg.get('content', '') and sha in msg['content']
                        for msg in requests[0] if msg['role'] == 'system')
@@ -635,6 +638,7 @@ def test_terminal_resume_after_initial_network_outage(tmp_path, monkeypatch):
         assert card['rows'][0]['status'] == 'completed'
         assert card['resumedFrom'] == meta['run_id']
         assert task in requests[0][-1]['content']
+        assert 'Pending CI is unfinished work' not in json.dumps(requests[0])
         assert cards.dispatch(sid, resume=meta['run_id'])[0] == 409
 
 

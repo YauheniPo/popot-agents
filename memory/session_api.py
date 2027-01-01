@@ -4,6 +4,7 @@ Upstream exposes session traces over HTTP, but lifecycle completion and external
 model usage only through Python. Extend its app without changing vendor files.
 """
 import asyncio
+import json
 import os
 import logging
 import re
@@ -133,6 +134,17 @@ async def _record_lifecycle(sm, payload, user, tool_errors, memory_errors, memor
             'cost_note': 'provider-reported' if payload.cost_reported else 'not reported by provider'})
 
 
+async def _retain_result(payload, user, tool_errors, memory_errors):
+    """Keep enough evidence for the dashboard after the seven-day trace expires."""
+    from cognee.infrastructure.databases.cache.get_cache_engine import get_cache_engine
+
+    record = {'outcome': payload.outcome or payload.status, 'role': payload.role,
+              'reason': payload.reason if re.fullmatch('[a-z_]{1,80}', payload.reason) else '',
+              'memory_error': bool(memory_errors), 'tool_error': bool(set(tool_errors) - set(memory_errors))}
+    await get_cache_engine().set_value(f'popot-result:{user.id}:{payload.session_id}',
+                                       json.dumps(record), ttl=90 * 86400)
+
+
 async def _finish_session(payload, tasks, user, dataset_id, sm):
     is_turn = re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id) is not None
     if user.email == DEFAULT_USER_EMAIL and is_turn:
@@ -173,6 +185,11 @@ async def session_event(payload: SessionEvent, tasks: BackgroundTasks, user: Use
     await _record_lifecycle(sm, payload, user, tool_errors, memory_errors, memory_tools)
     if payload.status != 'running':
         await _finish_session(payload, tasks, user, dataset_id, sm)
+        if user.email == DEFAULT_USER_EMAIL and re.fullmatch(r'popot-[a-f0-9]{16}-[a-f0-9]{16}', payload.session_id):
+            try:
+                await _retain_result(payload, user, tool_errors, memory_errors)
+            except Exception as exc:
+                logging.getLogger(__name__).warning('AX status retention failed (%s)', type(exc).__name__)
     return {'status': payload.status, 'session_id': payload.session_id}
 
 

@@ -40,6 +40,9 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
     with sqlite3.connect(tmp_path / 'cognee_db') as db, sqlite3.connect(tmp_path / 'cache.db') as cache:
         db.execute('create table session_records(session_id, user_id, started_at, last_activity_at, status)')
         cache.execute('create table cache_trace_entries(seq integer primary key, user_id, session_id, payload, expires_at)')
+        cache.execute('create table cache_kv(key text primary key, value text, expires_at)')
+        db.execute("insert into session_records values ('non-ax',?,datetime('now'),datetime('now'),'completed')",
+                   (user.hex,))
         for i, (outcome, reason) in enumerate([
             ('completed', ''), ('blocked', 'publication_approval_required'),
             ('blocked', 'user_input_required'), ('failed', 'execution_error'),
@@ -58,6 +61,7 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
 
     def workflow(request):
         assert request['worker'] == 'turns'
+        assert len(request['at']) == 10
         return 200, [dict(scope='a' if i in (0, 4, 5) else str(i), task='running', confirmed=approval)
                      for i, (_, _, approval) in enumerate(request['at'])]
 
@@ -72,6 +76,60 @@ def test_turn_history_preserves_checkpoints_and_isolates_users_and_tasks(tmp_pat
     degraded = summary(tmp_path, user, 'all', Mock(return_value=(500, [])))
     assert [row['status'] for row in degraded['turns'].values()] == [
         'completed', 'waiting approval', 'waiting user', 'failed', 'partial', 'partial', 'blocked', 'completed']
+
+
+@pytest.mark.parametrize('reason, source', [('network_wait_expired', 'infrastructure'),
+                                          ('non_retryable_tool_input', 'tools'), ('model_rate_limited', 'model')])
+def test_issue_sources_use_recorded_codes_without_reading_error_text(reason, source):
+    from memory.turn_status import _issues
+    assert _issues({'reason': reason, 'errors': ['memory unavailable']}) == [source]
+
+
+def test_tool_error_and_tool_failure_reason_count_as_one_issue():
+    from memory.turn_status import _issues
+    assert _issues({'tool_error': True, 'reason': 'non_retryable_tool_input'}) == ['tools']
+
+
+def test_task_groups_survive_trace_expiry_without_inventing_turn_results(tmp_path):
+    import json
+    import sqlite3
+    from uuid import uuid4
+
+    from memory.turn_status import summary
+
+    user = uuid4()
+    ids = [f'popot-{worker*16}-{i:016x}' for i, worker in enumerate('abbca')]
+    with sqlite3.connect(tmp_path / 'cognee_db') as db, sqlite3.connect(tmp_path / 'cache.db') as cache:
+        db.execute('create table session_records(session_id, user_id, started_at, last_activity_at, status)')
+        cache.execute('create table cache_trace_entries(seq integer primary key, user_id, session_id, payload, expires_at)')
+        cache.execute('create table cache_kv(key text primary key, value text, expires_at)')
+        for i, sid in enumerate(ids):
+            db.execute("insert into session_records values (?,?,datetime('now',?),datetime('now',?),?)",
+                       (sid, user.hex, f'-{8+i} days', f'-{8+i} days', 'completed' if i < 2 else 'failed'))
+            record = {'outcome': 'completed' if i < 2 else 'failed', 'reason': 'model_http_error' if i == 2 else '',
+                      'role': 'planner', 'memory_error': i == 1, 'tool_error': i == 2}
+            cache.execute("insert into cache_kv values (?,?,datetime('now',?))",
+                          (f'popot-result:{user}:{sid}', json.dumps(record), '-1 day' if i == 3 else '+1 day'))
+        cache.execute("insert into cache_kv values (?,?,null)",
+                      (f'popot-result:{uuid4()}:{ids[3]}', json.dumps(record)))
+
+    def workflow(request):
+        return 200, [dict(scope='first', task='completed') for _ in range(3)] + [
+            dict(scope='second', task='blocked'), None]
+
+    result = summary(tmp_path, user, '30d', workflow)
+    assert [g['status'] for g in result['tasks']] == ['completed', 'blocked']
+    assert [t['id'] for t in result['tasks'][0]['turns']] == ids[:3]
+    assert result['tasks'][1]['turns'][0]['id'] == ids[3]
+    assert ids[3] not in result['turns']
+    assert result['turns'][ids[2]]['status'] == 'recovered'
+    assert set(result['turns'][ids[2]]['issues']) == {'model', 'tools'}
+    assert result['turns'][ids[1]]['issues'] == ['memory']
+    assert result['turns'][ids[4]]['status'] == 'failed'
+    assert result['unlinked'] == 1
+    assert not summary(tmp_path, user, '7d', workflow)['tasks']
+    assert not summary(tmp_path, uuid4(), 'all', workflow)['turns']
+    assert not summary(tmp_path, user, 'all', Mock(side_effect=TimeoutError))['tasks']
 
 
 @pytest.mark.parametrize('reason, status', [('publication_approval_required', 'OK'),

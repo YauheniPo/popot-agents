@@ -114,7 +114,15 @@ def test_label_on_issue_and_optional_same_repo_ci_and_reviews():
     data = event_data()
     data['issue'].pop('pull_request')
     labeled = {**data, 'action': 'labeled', 'label': {'name': 'agent:run'}}
-    assert webhook.task('issues', labeled, REPO, {'owner'}, False)[2].endswith('/issues/12')
+    role, request, url = webhook.task('issues', labeled, REPO, {'owner'}, False)
+    assert role == 'planner'
+    assert url.endswith('/issues/12')
+    assert url in request
+    assert 'publication approval' in request
+    assert 'backend' not in request
+    assert 'Delegate' not in request
+    assert 'fork PRs' in request
+    assert 'Do not merge or deploy' in request
     pr = {'number': 12, 'head': {'sha': SHA, 'repo': {'id': 42}}}
     run = {'id': 123, 'conclusion': 'failure', 'event': 'pull_request', 'head_repository': {'id': 42},
            'pull_requests': [pr], 'head_sha': SHA}

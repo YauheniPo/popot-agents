@@ -203,23 +203,29 @@ def test_pr_readiness_delegation_without_session_reuses_pending_child():
     assert state['await_tasks']['session_ids'] == [sid]
 
 
-def test_pr_readiness_delegation_with_repository_path_skips_pending_lookup():
+def test_repository_review_can_be_retried_as_a_subtask_after_a_status_only_request():
     from ax_local.worker.delegation import make_tools
+    role = {'tools': ['bash'], 'permissions': {'shell': True, 'workspace': 'persistent'}}
     tools = make_tools({'AX_DELEGATION_URL': 'http://fake', 'AX_DELEGATION_TOKEN': 'test',
+                        'HARNESS_ROLE_JSON': json.dumps(role),
                         'AX_DELEGATION_ROLES': json.dumps(['code_reviewer'])})
     sid = 'b' * 16
     delegate = Mock(return_value=json.dumps({
         'sessionId': sid, 'role': 'code_reviewer', 'pending': True, 'state': 'TASK_STATE_WORKING'}))
     tools['delegate_task']['call'] = delegate
-    requirements = {'repository': 'yauhenipo/popot-agents', 'pullRequest': 102,
+    requirements = {'repository': 'team/repo', 'pullRequest': 42,
                     'coverage_scope': 'patch', 'minimum_coverage': 100,
                     'issues': True, 'repair': True}
     context = {'pr_requirements': requirements,
-               'authorization': ['Prepare https://github.com/YauheniPo/popot-agents/pull/102']}
-    assess = {'tool_calls': [_tool('assess', 'delegate_task', {
-        'role': 'code_reviewer', 'stage': 'pr_readiness', 'task': 'Assess PR 102',
-        'repository_path': '/workspace/repo'})]}
+               'authorization': ['Review https://github.com/team/repo/pull/42']}
+    work = {'role': 'code_reviewer', 'task': 'Review the patch', 'repository_path': '/workspace/repo'}
+    assess = {'tool_calls': [_tool('assess', 'delegate_task', {**work, 'stage': 'pr_readiness'})]}
+    review = {'tool_calls': [_tool('review', 'delegate_task', {**work, 'stage': 'subtask'})]}
     wait = {'tool_calls': [_tool('wait', 'await_tasks', {'session_ids': [sid]})]}
-    _, state, _ = _run([assess, wait], extra_tools=tools, run_context=context)
+    _, state, bodies = _run([assess, review, wait], role=role, extra_tools=tools, run_context=context)
+    assert any('stage=subtask' in m['content'] for m in bodies[1]['messages'] if m['role'] == 'tool')
     delegate.assert_called_once()
+    submitted = delegate.call_args.args[0]
+    assert not submitted.get('_pr_assessment')
+    assert submitted['repository_path'] == work['repository_path']
     assert state['await_tasks']['session_ids'] == [sid]

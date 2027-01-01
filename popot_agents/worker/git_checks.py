@@ -218,7 +218,7 @@ class GitChecks:
         return info
 
     def describe(self, checkout):
-        """Show applicable checks before the first PR repair turn without executing repository code."""
+        """Describe applicable checks for a checkout without executing repository code."""
         if not self.profiles:
             return {}
         directory = tools.workspace_path(checkout, allow_root=True)

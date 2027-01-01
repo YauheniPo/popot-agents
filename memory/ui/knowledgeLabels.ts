@@ -80,3 +80,43 @@ export function knowledgeLabels<T extends { nodes: Node[] }>(graph: T): T {
     return source ? { ...labeled, source_node_set: source } : labeled;
   }) };
 }
+
+export type GraphView = 'Knowledge' | 'Code' | 'All';
+
+export function codeNode(node: Node): boolean {
+  const type = typeof node.type === 'string' ? node.type : '';
+  return type.startsWith('Code') || ['ExternalDependency', 'ApiEndpoint', 'StorageResource'].includes(type);
+}
+
+// Keep the original payload for the inspector and the unfiltered view.
+export function graphView<T extends { nodes: Node[]; links: Link[] }>(graph: T, view: GraphView): T {
+  if (view === 'All' || !graph.nodes.some(codeNode)) return graph;
+  if (view === 'Knowledge' && graph.nodes.some(n => !codeNode(n))) {
+    const nodes = graph.nodes.filter(n => !codeNode(n));
+    const ids = new Set(nodes.map(n => n.id));
+    return { ...graph, nodes, links: graph.links.filter(e => ids.has(e.source) && ids.has(e.target)) };
+  }
+
+  // Collapse symbol-level calls to file edges where the index provides a file node.
+  const files = new Map(graph.nodes.filter(n => n.type === 'CodeFileReference' && n.file_path)
+    .map(n => [n.file_path, n.id]));
+  const ids = new Map<string, string>();
+  const nodes = graph.nodes.filter(n => {
+    if (!codeNode(n) || n.type === 'ExternalDependency' || n.type === 'CodeExtractionAccount') return false;
+    const id = n.type === 'CodeSymbol' ? files.get(n.file_path) ?? n.id : n.id;
+    ids.set(n.id, id);
+    return id === n.id;
+  });
+  const seen = new Set<string>();
+  const links: Link[] = [];
+  for (const edge of graph.links) {
+    const source = ids.get(edge.source);
+    const target = ids.get(edge.target);
+    if (!source || !target || source === target) continue;
+    const key = [source, target, edge.relation].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    links.push({ ...edge, source, target });
+  }
+  return { ...graph, nodes, links };
+}

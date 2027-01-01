@@ -8,6 +8,12 @@ const { default: KnowledgePanel } = await import(new URL('../memory/ui/Knowledge
 
 const instance = { instanceId: 'instance-1' };
 
+// The test renderer is shallow. Render the selected panel with its actual props.
+function mountPanel(props) {
+  const { tree } = mount(KnowledgePanel, props);
+  return mount(tree.type, tree.props);
+}
+
 function graphPayload() {
   return {
     nodes: [
@@ -36,7 +42,7 @@ test('KnowledgePanel shows empty graph and disabled detail query', () => {
     return { data: null, isFetching: false, isError: false, refetch: () => {} };
   };
   const graph = { nodes: [], links: [] };
-  const view = mount(KnowledgePanel, { instance, datasetId: 'ds', entityId: 'entity-1', graph });
+  const view = mountPanel({ instance, datasetId: 'ds', entityId: 'entity-1', graph });
   assert.equal(options.enabled, false);
   assert.equal(options.staleTime, 30000);
   assert.equal(options.retry, false);
@@ -66,7 +72,7 @@ test('KnowledgePanel renders linked records, loading, error and hydrated details
     requests.push(args);
     return { json: async () => detailsPayload };
   };
-  const view = mount(KnowledgePanel, { instance, datasetId: 'ds', entityId: 'entity-1', graph });
+  const view = mountPanel({ instance, datasetId: 'ds', entityId: 'entity-1', graph });
   assert.equal(options.enabled, true);
   assert.match(text(view.tree), /Loading source text/);
   assert.match(text(view.tree), /source\.md/);
@@ -115,9 +121,61 @@ test('KnowledgePanel shows ingested timestamps and safely renders non-link sourc
       { source: 'entity-1', target: 'chunk-5' }],
   };
   globalThis.__UI_TEST_STUBS__.useQuery = () => ({ data: null, isFetching: false, isError: false, refetch: () => {} });
-  const view = mount(KnowledgePanel, { instance, datasetId: 'ds', entityId: 'entity-1', graph });
+  const view = mountPanel({ instance, datasetId: 'ds', entityId: 'entity-1', graph });
   assert.match(text(view.tree), /Source document/);
   assert.match(text(view.tree), /Source:/);
   assert.match(text(view.tree), /not-a-url/);
   assert.match(text(view.tree), /Ingested:/);
+});
+
+test('KnowledgePanel fetches the selected file and renders its static dependencies', async () => {
+  const graph = { nodes: [{ id: 'file', type: 'CodeFileReference' }], links: [] };
+  const details = {
+    path: 'src/queue.py', purpose: 'Schedule work.', indexed_at: 1700000000,
+    symbols: ['queue.run · src/queue.py:4'], imports: ['asyncio'],
+    outgoing: ['calls worker.run · src/worker.py:6'], incoming: ['calls from cli.main · src/cli.py:11'],
+    totals: { symbols: 4, imports: 1, incoming: 1, outgoing: 1 },
+  };
+  let options;
+  let state = {};
+  globalThis.__UI_TEST_STUBS__.useQuery = query => {
+    options = query;
+    return state;
+  };
+  const signal = new AbortController().signal;
+  const client = {
+    ...instance,
+    fetch: async (url, init) => {
+      assert.equal(url, '/v1/popot/code-graph?dataset_id=ds&node_id=file');
+      assert.equal(init.signal, signal);
+      return { ok: true, json: async () => details };
+    },
+  };
+  const view = mountPanel({ instance: client, datasetId: 'ds', entityId: 'file', graph });
+  assert.match(text(view.tree), /Reading code graph/);
+  assert.deepEqual(options.queryKey, ['code-details', instance.instanceId, 'ds', 'file']);
+  state = { data: await options.queryFn({ signal }) };
+  view.render();
+  const rendered = text(view.tree);
+  for (const value of ['Schedule work.', 'Definitions · 4', 'asyncio', 'worker.run', 'cli.main', 'Showing the first 1']) {
+    assert.ok(rendered.includes(value), value);
+  }
+  assert.doesNotMatch(rendered, /Saved knowledge/);
+  state = { data: { ...details, purpose: null } };
+  view.render();
+  assert.match(text(view.tree), /Defines queue.run/);
+  state = { data: { ...details, symbols: [], purpose: null, indexed_at: null, totals: { ...details.totals, symbols: 0 } } };
+  view.render();
+  assert.match(text(view.tree), /No module description available/);
+  assert.ok(view.findAll('p').some(p => text(p) === 'Static analysis'));
+  state = { data: { matches: [] } };
+  view.render();
+  assert.match(text(view.tree), /No source file/);
+  client.fetch = async () => ({ ok: false });
+  await assert.rejects(options.queryFn({ signal }), /Cannot load dependencies/);
+  let retried = false;
+  state = { isError: true, refetch: () => { retried = true; } };
+  view.render();
+  view.findAll('button')[0].props.onClick();
+  assert.equal(retried, true);
 });

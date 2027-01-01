@@ -412,3 +412,56 @@ def test_invalid_verification_status_is_rejected():
     result = json.loads(reliability.AgentReliabilityTests.result()['content'])
     with pytest.raises(ValueError, match='invalid_verification_status'):
         parse_result(json.dumps({**result, 'verification_status': 'maybe'}))
+
+
+def _assess_delegated_change(*, roles=(), observations=(), verdict='passed'):
+    helper = reliability.AgentReliabilityTests()
+    work = 'Update the parser and verify the result'
+    sid = 'b' * 16
+    children = {sid: {'sessionId': sid, 'role': 'backend_engineer', 'observations': list(observations),
+        'outcome': {'status': 'completed', 'implementation_possible': True,
+                    'revision': REVISION, 'evidence': ['Parser updated']}}}
+    for index, (role, revision) in enumerate(roles):
+        child_id = str(index) * 16
+        children[child_id] = {'sessionId': child_id, 'role': role, 'outcome': {
+            'status': 'completed', 'revision': revision, 'evidence': ['Inspected parser'],
+            'verification_status': 'passed', 'findings': []}}
+    result = {**json.loads(helper.result()['content']), 'revision': REVISION, 'verification_status': verdict}
+    _, state, _ = helper.run_sequence([{'content': json.dumps(result)}],
+        state={'run_id': 'r', 'messages': [{'role': 'user', 'content': work}],
+               'outcome': {'status': 'partial'}, 'completed_delegations': children},
+        role={'name': 'planner', '_workflow_coordinator': True, 'tools': []},
+        run_context={'run_id': 'r', 'authorization': [work]})
+    return state['outcome']
+
+
+@pytest.mark.parametrize('specialist', ['qa_engineer', 'code_reviewer', 'security_engineer'])
+def test_agent_can_choose_a_single_specialist_for_verification(specialist):
+    result = _assess_delegated_change(roles=[(specialist, REVISION)])
+    assert result['status'] == 'completed'
+    assert result['revision'] == REVISION
+    failed = _assess_delegated_change(roles=[(specialist, REVISION)], verdict='failed')
+    assert failed['status'] == 'partial'
+    assert failed['verification_status'] == 'failed'
+
+
+def test_agent_can_accept_real_checks_without_starting_optional_specialists():
+    receipt = {'kind': 'checks', 'source': 'tool_result', 'tool': 'run_checks',
+               'sourceSessionId': 'b' * 16, 'status': 'passed', 'revision': REVISION,
+               'suiteKey': 'parser', 'workingTreeClean': True, 'exitCode': 0,
+               'runId': 'r', 'observedAt': '2026-01-03T08:30:00Z'}
+    result = _assess_delegated_change(observations=[receipt])
+    assert result['status'] == 'completed'
+    assert result['checks'] == [receipt]
+    for change in ({'revision': 'd' * 40}, {'workingTreeClean': False}, {'status': 'failed'},
+                   {'sourceSessionId': 'c' * 16}, {'runId': 'other'}, {'tool': 'bash'}):
+        invalid = _assess_delegated_change(observations=[{**receipt, **change}])
+        assert invalid['reason'] == 'workflow_validation_missing', change
+        assert 'verification_status' not in invalid
+    assert _assess_delegated_change(observations=[receipt], verdict='failed')['status'] == 'partial'
+    failed = dict(receipt, status='failed', exitCode=1, observedAt='2026-01-03T08:31:00Z')
+    assert _assess_delegated_change(observations=[failed, receipt])['status'] == 'partial'
+    assert _assess_delegated_change(observations=[receipt, dict(failed, observedAt='2026-01-03T08:29:00Z')])['status'] == 'completed'
+    stale = _assess_delegated_change(observations=[receipt], roles=[('qa_engineer', 'e' * 40)])
+    assert stale['reason'] == 'workflow_validation_missing'
+    assert 'qa_engineer' in stale['remaining_work'][0]

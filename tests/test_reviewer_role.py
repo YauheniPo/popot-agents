@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from popot_agents.orchestrator.main import load_agents, load_roles
-from popot_agents.prompts import render_prompt
 from popot_agents.worker.pi_session import run_session
 from popot_agents.worker.mcp_client import MCPToolError
 
@@ -19,8 +18,10 @@ class ReviewerRoleTests(unittest.TestCase):
     def test_reviewer_can_read_and_comment_but_cannot_edit_or_merge(self):
         roles = load_roles(ROOT / 'config/roles', load_agents(ROOT / 'config/agents.json'))
         reviewer = roles['code_reviewer']
-        self.assertIn('method=submit_pending and event=COMMENT', reviewer['instructions'])
-        self.assertNotIn('method=submit and', reviewer['instructions'])
+        self.assertIn('engineering/ax-workflow', reviewer['skills'])
+        guide = (ROOT / 'skills/engineering/ax-workflow/review.md').read_text()
+        self.assertIn('method=submit_pending and event=COMMENT', guide)
+        self.assertNotIn('method=submit and', guide)
         self.assertIn('engineering/code-review', reviewer['skills'])
         self.assertIn('engineering/diagnosing-bugs', reviewer['skills'])
         self.assertTrue({'bash', 'read_file', 'write_file', 'git_clone'} <= set(reviewer['tools']))
@@ -36,15 +37,15 @@ class ReviewerRoleTests(unittest.TestCase):
         for name in ('tech_lead', 'backend_engineer', 'frontend_engineer'):
             self.assertIn('code_reviewer', roles[name]['allowed_roles'])
         for name in ('backend_engineer', 'frontend_engineer'):
-            self.assertIn('code_reviewer', roles[name]['instructions'])
+            self.assertNotIn('call delegate_task with role code_reviewer', roles[name]['instructions'])
         for config in roles.values():
             self.assertTrue(config['description'].strip())
 
-    def test_reviewer_delegates_authorized_code_fixes_to_backend_engineer(self):
-        prompt = render_prompt('delegation/reviewer')
-        self.assertIn('delegate implementation to backend_engineer', prompt)
-        self.assertIn('Do not implement or commit in the reviewer session', prompt)
-        self.assertIn('then review the final revision', prompt)
+    def test_reviewer_can_choose_authorized_help_without_prescribing_a_route(self):
+        role = load_roles(ROOT / 'config/roles', load_agents(ROOT / 'config/agents.json'))['code_reviewer']
+        self.assertIn('backend_engineer', role['allowed_roles'])
+        self.assertIn('Keep reviewed source unchanged', role['instructions'])
+        self.assertNotIn('delegate implementation to backend_engineer', role['instructions'])
 
     def test_review_scope_has_stopping_rule_and_explicit_thread_authorization(self):
         roles = load_roles(ROOT / 'config/roles', load_agents(ROOT / 'config/agents.json'))

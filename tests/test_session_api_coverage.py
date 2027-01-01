@@ -154,6 +154,35 @@ def _turn_payload(**overrides):
     return SimpleNamespace(**values)
 
 
+def test_retention_omits_error_text_and_private_content(session_env):
+    module, deps, _ = session_env
+    user = SimpleNamespace(id='owner', email=module.DEFAULT_USER_EMAIL)
+    payload = _turn_payload(status='failed', outcome='blocked', reason='network_wait_expired',
+                            errors=['private details'], tools=[SimpleNamespace(name='memory.capture',
+                                status='error', phase='save', output_chars=0, recall_outcome=None, error_type=None)])
+    asyncio.run(module.session_event(payload, Mock(), user))
+    (key, value), options = deps.cache.set_value.call_args
+    assert key == 'popot-result:owner:' + payload.session_id
+    assert options == {'ttl': 90 * 86400}
+    assert json.loads(value) == dict(outcome='blocked', reason='network_wait_expired', role='agent',
+                                     tool_error=False, memory_error=True)
+    deps.cache.set_value.reset_mock()
+    user.email = 'another@example.com'
+    asyncio.run(module.session_event(payload, Mock(), user))
+    deps.cache.set_value.assert_not_called()
+
+
+def test_result_cache_failure_preserves_completion_and_logs_only_error_type(session_env, caplog):
+    module, deps, _ = session_env
+    user = SimpleNamespace(id='owner', email=module.DEFAULT_USER_EMAIL)
+    payload = _turn_payload()
+    deps.cache.set_value.side_effect = RuntimeError('private cache details')
+    result = asyncio.run(module.session_event(payload, Mock(), user))
+    assert result == {'status': 'completed', 'session_id': payload.session_id}
+    assert 'AX status retention failed (RuntimeError)' in caplog.messages
+    assert 'private cache details' not in caplog.text
+
+
 def test_finish_session_metrics_and_feedback_branches(session_env):
     module, deps, _ = session_env
     user = SimpleNamespace(id='u1', email=module.DEFAULT_USER_EMAIL)

@@ -69,6 +69,53 @@ class BackendRoleTests(unittest.TestCase):
         self.assertIn('/usr/bin', env['PATH'].split(os.pathsep))
         self.assertEqual(env['NPM_CONFIG_PREFIX'], '/workspace/.local')
 
+    def test_operator_secrets_only_reach_their_service_clients(self):
+        from popot_agents.worker import mcp_client
+        names = ['COGNEE_API_URL', 'COGNEE_PASSWORD', 'PHOENIX_API_KEY']
+        with patch.dict(os.environ, {'HARNESS_TOOL_ENV_NAMES_JSON': json.dumps(names),
+                                     **{name: 'test-value' for name in names}}, clear=True):
+            self.assertFalse(set(names) & harness_tools.command_env().keys())
+            cognee = Path(harness_tools.__file__).parent / 'worker' / 'cognee_memory.py'
+            evals = Path(harness_tools.__file__).parents[1] / 'evals' / 'operator_tools.py'
+            for command, expected in ((['python', str(evals)], {'PHOENIX_API_KEY'}),
+                                      (['python', str(cognee)], {'COGNEE_PASSWORD', 'COGNEE_API_URL'}),
+                                      (['python', 'other.py'], set())):
+                self.assertEqual(set(names) & mcp_client._stdio_env(command).keys(), expected)
+            self.assertEqual(mcp_client._bearer_token({'bearer_token_env': 'PHOENIX_API_KEY'}), 'test-value')
+
+    def test_temporary_shell_requires_isolation(self):
+        with patch.object(harness_tools.os, 'geteuid', return_value=10001), patch('subprocess.Popen') as popen:
+            with self.assertRaisesRegex(harness_tools.ToolExecutionError, 'isolation'):
+                execute_tool('bash', {'command': 'pwd'}, ['bash'], temporary_shell=True)
+            popen.assert_not_called()
+
+    def test_temporary_shell_directory_is_private_to_the_script_user(self):
+        with patch.object(harness_tools.os, 'geteuid', return_value=0), \
+                patch.object(harness_tools.os, 'chown') as chown:
+            directory = Path(harness_tools._script_directory.__wrapped__())
+            self.addCleanup(directory.rmdir)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            chown.assert_called_once_with(str(directory), 10002, 10002)
+
+    def test_temporary_shell_uses_separate_uid_and_clean_environment(self):
+        with patch.dict(os.environ, {'PHOENIX_API_KEY': 'private',
+                                     'HARNESS_TOOL_ENV_NAMES_JSON': '["PHOENIX_API_KEY"]'}), \
+                patch.object(harness_tools, '_script_directory', return_value='/tmp/scratch'), \
+                patch.object(harness_tools, '_file_action', return_value='.tool-results/temp.txt'), \
+                patch('subprocess.Popen') as popen:
+            with self.assertRaisesRegex(harness_tools.ToolInputError, 'Omit directory'):
+                execute_tool('bash', {'command': 'pwd', 'directory': '/workspace'}, ['bash'], temporary_shell=True)
+            popen.assert_not_called()
+            popen.return_value.__enter__.return_value.returncode = 0
+            result = execute_tool('bash', {'command': 'python3 -c "print(2+2)"'}, ['bash'], temporary_shell=True)
+            options = popen.call_args.kwargs
+            self.assertIn('exit_code=0', result)
+            self.assertEqual(options['cwd'], '/')
+            self.assertEqual((options['user'], options['group'], options['extra_groups']), (10002, 10002, []))
+            self.assertEqual(options['env']['HOME'], '/tmp/scratch')
+            self.assertTrue(popen.call_args.args[0][-1].startswith('cd -- "$HOME" || exit 1\n'))
+            self.assertEqual(set(options['env']), {'LANG', 'HOME', 'PATH'})
+
     def test_role_env_is_forwarded_to_tools_without_other_credentials(self):
         with patch.dict(os.environ, {"HARNESS_TOOL_ENV_NAMES_JSON": '["GITHUB_TOKEN"]',
                  "GITHUB_TOKEN": "selected-secret",

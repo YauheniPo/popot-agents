@@ -218,14 +218,13 @@ class PrometheusHistoryPatchCoverageTests(unittest.TestCase):
 
     def test_cli_entrypoint_prints_archive_count(self):
         self.cluster.run.return_value = "BLOCK ULID MIN TIME MAX TIME SIZE\n"
-        lock = MagicMock()
+        script = self.directory / "cluster" / "prometheus_history.py"
         with patch("ax_local.cluster.resource_monitoring.Cluster", return_value=self.cluster), \
-             patch.object(Path, "mkdir"), \
-             patch.object(Path, "open", return_value=lock), \
-             patch("fcntl.flock"), \
+             patch.object(Path, "resolve", return_value=script), \
              redirect_stdout(io.StringIO()) as output:
             runpy.run_path(prometheus_history.__file__, run_name="__main__")
         self.assertIn("Archived 0 Prometheus blocks", output.getvalue())
+        self.assertTrue((self.directory / ".local/prometheus-history/lock").is_file())
 
 
 class ResourceMonitoringPatchCoverageTests(unittest.TestCase):

@@ -7,7 +7,6 @@ from popot_agents.tools import ToolInputError
 
 
 NAME = 'review_checkpoint'
-INTERVAL = 6
 FIELD_EXAMPLES = {'covered_files': 'tests/test_api.py', 'decisions': 'Keep the existing API',
                  'remaining_work': 'Verify CI'}
 FIELDS = tuple(FIELD_EXAMPLES)
@@ -61,11 +60,6 @@ def _decode_covered_files(value):
 class ReviewProgress:
     def __init__(self, previous=None):
         self.snapshot = previous
-        self.rounds = 0
-
-    @property
-    def due(self):
-        return self.rounds > 0 and self.rounds % INTERVAL == 0
 
     def record(self, arguments, *, timeout_seconds, call_id):
         covered_files = arguments.get('covered_files')
@@ -81,10 +75,5 @@ class ReviewProgress:
         self.snapshot = {key: list(dict.fromkeys([
             *(previous.get(key, []) if key != 'remaining_work' else []),
             *(item.strip() for item in arguments[key])])) for key in FIELDS}
-        self.rounds = 0
         return json.dumps({'reported_progress': self.snapshot,
                            'notice': 'Model-reported progress, not independent proof of completion.'})
-
-    def focus(self):
-        return (render_prompt('review/focus') + '\n'
-                + json.dumps(self.snapshot, ensure_ascii=False))

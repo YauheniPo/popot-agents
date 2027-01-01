@@ -1,12 +1,6 @@
 {
   "delegation/scope": {
-    "sha256": "979cdcaca17268273a5b88388698470b366e207e60cd9d7642d1c2461e78d411"
-  },
-  "tools/shell": {
-    "sha256": "98ec226910dd6341d5092b20d9bbefac3671a65279dfe699c5733e3c7cc14744",
-    "values": {
-      "guide": "/app/config/prompts/tools/inspection.md"
-    }
+    "sha256": "a3c579cd5ce2b76eb80d3cf5abd1c20f77ee273789170652c2d86bac1ebf31e7"
   },
   "reporting/runtime_evals": {
     "sha256": "8ce520bee862afb895a1521403dc33b1a3cc60c3af08cd6f0d611489dd98c8d0",
@@ -14,16 +8,8 @@
       "observations": "[measurements]"
     }
   },
-  "reporting/standalone": {
-    "sha256": "6a2b84bccc9a28b9523a1b67fee69cc2fd6cbb38dc2717f40bfbc770d77c11b9",
-    "values": {
-      "artifact_count_limit": 16,
-      "artifact_byte_limit": 24000,
-      "artifact_total_byte_limit": 1000000
-    }
-  },
   "reporting/result_contract": {
-    "sha256": "3fda1e55908b54a13b32ee2d0b326da445b3ac220f46c915a1cd88d48175f31b",
+    "sha256": "b65ac612921a6a16486299d7eb7341df83b92c7e580e8df0e51a0ecbc1c4a773",
     "values": {
       "artifact_count_limit": 16,
       "artifact_byte_limit": 24000,
@@ -31,31 +17,22 @@
     }
   },
   "memory/lifecycle": {
-    "sha256": "369857db6bf99959722ccf9c5242c06f2b392d145bc45c46e774fede17a025c1"
+    "sha256": "3d185cc8bbaf76df9b2cba9e363a37f9f024d2e375b6f635ddddb50b1cb97467"
   },
   "memory/unknown_project": {
     "sha256": "9f104e149e0319d3338bb8cb8cef6b28bcbb62d293460d564f0e415ad2c39bd1"
   },
-  "review/source_and_publication": {
-    "sha256": "4bb10b13d0164d8f2f600c77041235cfb59a863e1349d2cf2e5596ca81a570a8"
-  },
-  "review/checkpoint_instructions": {
-    "sha256": "b0a36f82a20461d2d92e4ea0adfc1dd1bd56a89b1e74bdfcd4146656056db7c0"
-  },
   "memory/retry": {
     "sha256": "97cc9cf0f89127e23eae0e10834f0f0be50edd60d873105b6b2c673805623909"
   },
-  "review/checkpoint_request": {
-    "sha256": "1a4ca3bde87f0c5386a89f785b1499434db9ce64d9707f15c48ee9d295f33520"
-  },
   "delegation/incomplete_result": {
-    "sha256": "15b2acbc88312b8aeb8abfac04c2f914559b918c161ec004b5278822e68077f8"
+    "sha256": "72eaa4c875861e95b586f5210b70d65f50667ecd986242bc8557d70d5530d208"
   },
   "delegation/previous_attempt": {
     "sha256": "fbf1781dbd31cf3b235ada2c8d53f5d52894796127e2acefeddca3ee8e962498"
   },
   "reporting/final": {
-    "sha256": "33af662f7fdbd75be5280633646881403c0cde17f01bd9e6367d62ead4dfcd11",
+    "sha256": "349ece87834c48307edbd57394bb501017f3ade710b65b07166e6f2faae38478",
     "values": {
       "result_contract": "CONTRACT"
     }
@@ -67,34 +44,24 @@
       "result_contract": "CONTRACT"
     }
   },
-  "delegation/reviewer": {
-    "sha256": "5840b25089aa29973cb8100e54c5bad936c63f29eae4e46498ccd2dc642c7c66"
-  },
-  "delegation/review_routing": {
-    "sha256": "675c26e2a2853c1c3d6c8ed7726c71994e70e393556d5052b59f00533ae9d71e"
-  },
   "delegation/instructions": {
-    "sha256": "d460453a4d5db4078dc9946d69849fe11ff9fa2db8565c9766e38037b097527f",
+    "sha256": "b59c074eeb423ea7f46b693d092f36904a338ebc4946b665657be68e11c06d43",
     "values": {
-      "role": "engineer",
-      "review_routing": "ROUTING "
+      "role": "engineer"
     }
   },
   "delegation/latest_request": {
     "sha256": "1be35145eb04228225e8ad0a7e7c5ba8f206fa920341d80b954d2b8b66e7bb9b"
   },
   "delegation/handoff": {
-    "sha256": "d721b10dfac87f919c26e1141f41226e398bf0ef04b0ab169d158368b7a58489",
+    "sha256": "2b824a5bae2f01d188bc4f044edee716ae53bae4399df8339209e02b9e4375f8",
     "values": {
       "handoff": "TASK",
       "context": "CONTEXT"
     }
   },
   "review/tool": {
-    "sha256": "a52ae08f865700a153af79cc80a8009e3e2d029f5be5a6e9123a01d84f2ab456"
-  },
-  "review/focus": {
-    "sha256": "f858b8c91330fc7703475fd15fa1021e6d3b4351ec8fff203d548c0f24940c22"
+    "sha256": "02497ec6a8e5219535448cf1c8b4d0b29c67bfbd72a826e04a0440eee47b84ac"
   },
   "memory/context": {
     "sha256": "ba4a5532ba77b121ef50fda37198b4a5a7eeedf477636f0af9bd435308b9b4de"
@@ -106,16 +73,22 @@
     }
   },
   "skills/references": {
-    "sha256": "d1598267c6c1ca320246c73ebb04addf3ec218b654b5fe72551ba5073cbf7199"
+    "sha256": "91881a26b09ecab12dd6e098ef9c4c55faa1345a12bdbf1bfd91e52cb6bdef4f"
   },
   "delegation/tool": {
-    "sha256": "eca5b24eb07e8dae5da233e6e5a14cd8a2b84e33264fb5fac0791dcf57b78816"
+    "sha256": "c822745484749148f0a5ade33b046a4baf3eddf5c0a177542fbe87181735601d"
   },
   "harness2/addendum": {
     "sha256": "2147be410baf221294e3d1b015b2bcce4a8b2a6e02464bfa964fab0569b10956"
   },
+  "harness2/depth": {
+    "sha256": "c2ab47c75221acaa5ae6bc12efbb98747449d5cc7c0a1e5222cc3e4e9a2d614a"
+  },
   "harness2/planning": {
-    "sha256": "1fb2cf1836acdbfa617d5bb2d12e3f7d2723fe82799b63a18e58e777a4af2c81"
+    "sha256": "803d07638fb302ab9f7ec0717b1507ee7619912c0c5ab5f8093af2810945e181",
+    "values": {
+      "tools": "calculate, read_file"
+    }
   },
   "harness2/proposal_tool": {
     "sha256": "33717eccf381f2ff1b3214fabfbe828bd981a181ffa56c5e926615873b537f77"
@@ -132,9 +105,6 @@
   "harness2/selection_checks": {
     "sha256": "8994a4b7d146a564183f25c35952ab88bc452f8145d54215bbd46e4eff6361d7"
   },
-  "harness2/planning_guidance": {
-    "sha256": "e78f280913da742b5cee6f5e681d1ec61a7ae5a6c8a11e7197fb420fc93a437f"
-  },
   "harness2/retry": {
     "sha256": "0fc88d2e6bd1b411008bc93930d364bbe4f4b04c7aff6ec45d90667a9e636af5"
   },
@@ -142,7 +112,7 @@
     "sha256": "0d73aa08107af9c17861ec5d1284350e2c14554ac741b66e9546ef281c107121"
   },
   "harness2/experience": {
-    "sha256": "f28fc86679fdbc166945703656c9b04d1368f46f78ad157263147c7f0e6a0484"
+    "sha256": "3bec2724f341d40264d8e1519858bd247854bf0983fb8a55a563137eabde6aff"
   },
   "harness2/selection": {
     "sha256": "20104b88025312b1b751694963caa69e1d03624b20bad6ec9643531977c75c44",
@@ -157,7 +127,7 @@
     "sha256": "4833dda9adfc1e251ffe37f573d2d2c1c2455dedd3e8b15d3746c71a40379b40"
   },
   "harness2/improver": {
-    "sha256": "1266f743c59753e268140d24ef4758b0e3092b04f8e647258ff5ebce31b0c4e7",
+    "sha256": "dff9160a3ed13c9a23f0c8631b7584d5ca9150bbd3907cab2d0df01309b33581",
     "values": {
       "comparison": "Compare planning behavior; actual task correctness has not been measured."
     }
@@ -168,26 +138,21 @@
   "holmes/final_report": {
     "sha256": "f0c58a99bdfcba37bad8fa03769f66ccebca22cc90ff7dd3120f91d41d9be4f5"
   },
-  "workflow/coordinator": {
-    "sha256": "240af0764974eb1f582398cc65a01abeeec08b676176db66d2c136d4df301726"
-  },
-  "tools/inspection": {
-    "sha256": "130396271cfa37f97bf76d6e3d5d767f37b797859767a116beee20a5159a125a"
-  },
   "workflow/budget": {
-    "sha256": "459c1e8637cb056f912cd0e7d0e59a39c28e4b4c8b4bbeefa4718ec01ddc7acc",
+    "sha256": "5e59e4a492e5bdbcd682b66cf0121d711b180b93ebeaf75c5fbb0178bde7e34d",
     "values": {
       "budget": "{}"
     }
   },
   "workflow/continuation": {
-    "sha256": "a64692f38ee3457dfc3a6cdea3d93ae080599ade8c50754b9c662099b3e37bfe"
-  },
-  "workflow/repair_turn": {
-    "sha256": "d53e9b8fee42f81907e0e45b1b1d8f460b4a85aae3d4c163b6055b211b7a3fbb"
+    "sha256": "d0ac6fc3548ccf4b83a97df6d592f6d26e46a67c9fbbeba9303b5cc795ce0f31",
+    "values": {
+      "unchanged": 1,
+      "limit": 2
+    }
   },
   "workflow/saved_results": {
-    "sha256": "bba1dd04572b12196bd47f1dcc9505d1a05e1db5ea0dbd485d880e9fd20d9519"
+    "sha256": "6488ee2ab6847c1e86c549b3cb2f5d470f08c27259bd227220087a4b340577a9"
   },
   "memory/cleanup": {
     "sha256": "38e53bca79b0cdf995336e533450448f46bce4e234a3b00f6995956c4256874d"
@@ -195,24 +160,21 @@
   "memory/curation": {
     "sha256": "c260f935b2c4d0580622e228e1da83c27fdf0341a626723d8fd0cd9097d2702a"
   },
-  "workflow/standalone": {
-    "sha256": "1994f92d2c411557782c3c3ea20523b4b4b5dcd039715de499d73f2a8f28f113"
-  },
   "workflow/publication_owner": {
-    "sha256": "ff4f78625a78faf4204def01a2df2d556ea28436ca4c5403b1ce0ecae386db9d",
+    "sha256": "9954421feb679ed4123c8a777f104b73a838d172410c3d3f6acdbc60e83522d3",
     "values": {
       "owner": "owner",
       "session_id": "session"
     }
   },
   "workflow/verification_owner": {
-    "sha256": "72a3aea3e7f577cd443f5715bd70233a299465431f15b9b0255e390239e014fa",
+    "sha256": "4f4f4254b9021526fff4ed452b6d685fb32dd75686e3e38f3d5b63ffee4525ea",
     "values": {
       "owner": "owner"
     }
   },
   "workflow/verification_contributor": {
-    "sha256": "e57fb2f95d18d27f47d0d6be6a7e0f7fac2f83abddfc7557b47cd8d4be228ba2",
+    "sha256": "c980be51c089b72f8ae8d8485d62a13a5e40e85dfb8867c059df83707a5a9567",
     "values": {
       "owner": "owner"
     }
@@ -232,16 +194,58 @@
   "memory/limitations": {
     "sha256": "24f371e97810885c8597c9f279aa922ea97dea8451ae763b7570b7f227e11497"
   },
-  "delegation/selection": {
-    "sha256": "a365487d851433b53420260b63adb1f6d08a50def03fe9b5214d6efdb53901cb"
-  },
   "harness2/probe": {
-    "sha256": "52d255773304437c63493b155f824032eeb81b58fe794fc0ed481ede3a29aa9e"
+    "sha256": "d7206f447ce517ca2b1d47f5c3ae8c232f66fbdb0180679f200c2c8f6dae8745"
   },
   "delegation/disabled": {
-    "sha256": "297b7e4e728d262a8dcb6bae5988c1435101577f5166100b845d1ec417257875"
+    "sha256": "4056b43e7b96665b87d7dde69702632d4e83ea05fba1346c09cd45a36bf6dff4"
   },
   "delegation/reconcile": {
     "sha256": "d74637be16d3456de58b75631220a3e3d27689add54c300c4e5a1bbf48f338ea"
+  },
+  "skills/catalog": {
+    "sha256": "8aeb6efb1b4e804a305f2b4af1a844d75f57e2e127c06801ff6749f3f9893897"
+  },
+  "tools/inspection_progress": {
+    "sha256": "69d02e63f02a0a0bf0e3a74ae2555ae4f54644920cd5d5cd922c77d3a33bec64"
+  },
+  "tools/pr_checkout": {
+    "sha256": "e8e176408d0a0bd5bd058c46fb6ed7008de03d87f43711f0d5c7a442b9cc997a",
+    "values": {
+      "checkout": "{}"
+    }
+  },
+  "tools/unavailable": {
+    "sha256": "36141821980b2b485c2a1c341c8d3f0a283de83fec78e96b4002776040eafa39"
+  },
+  "workflow/child_checks": {
+    "sha256": "ccb8bdc2416dcee155896b4e63dd353512c15d95cf9e888fd437523f16bc35cc",
+    "values": {
+      "checks": "[]"
+    }
+  },
+  "workflow/github_run": {
+    "sha256": "1bbef4621c1951c7a23b2076f21ff5e396133bd0fe94e021206d53864b410358",
+    "values": {
+      "url": "https://github.com/team/project/issues/7"
+    }
+  },
+  "workflow/published_pr": {
+    "sha256": "e41880f8eba0d0647e1f9c4e3d61b8e384f6b5b7e8d327f1e0cb06cb8b5ebbff",
+    "values": {
+      "observation": "{}"
+    }
+  },
+  "workflow/push_policy": {
+    "sha256": "75197a3e843943e2e89321c8ebdf2389ca6353e8ae0359cb330ead216027f5a6"
+  },
+  "workflow/scope": {
+    "sha256": "a04b9e38d8330811103d3c1739ea5c1f351e1a705b27b6f21a86ba0e1a96a2d6",
+    "values": {
+      "scope": "{}"
+    }
+  },
+  "workflow/ci": {
+    "sha256": "37954f6ae2dfd8e14af98e91c11a322b026207334e410bc5d010120695bcb583"
   }
 }

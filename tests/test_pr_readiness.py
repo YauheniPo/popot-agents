@@ -762,22 +762,25 @@ def criteria(texts, mode='assess', scope='project'):
 INCIDENT_CONTEXT = {'authorization': [INCIDENT], **criteria([INCIDENT], 'repair')}
 
 
-def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(remote):
+def test_readiness_only_planner_selects_assessment_and_interprets_verified_results(remote):
     from unittest.mock import Mock
     from tests.test_agent_reliability import AgentReliabilityTests
     from tests.test_async_delegation import pending
     helper = AgentReliabilityTests()
     remote['pr']['base'] = {'sha': 'b' * 40}
     requirements = {'mode':'repair', 'coverage_scope':'patch', 'minimum_coverage':100,
-                    'issues':True, 'readiness_only':True, 'assessment_role':'qa_engineer'}
+                    'issues':True, 'readiness_only':True}
     context = {'authorization':[INCIDENT], 'run_id':'run', 'root_session_id':'root', 'session_id':'root',
-               'can_delegate':True, **interpret([INCIDENT], lambda _:json.dumps({'pr':requirements,'artifacts':[]}),
-                                                   assessment_roles=('code_reviewer', 'qa_engineer'))}
+               'can_delegate':True, **interpret([INCIDENT], lambda _:json.dumps({'pr':requirements,'artifacts':[]}))}
     role = {'_ax_role':'planner', 'tools':['calculate']}
     delegate = Mock(return_value=pending())
-    _, checkpoint, bodies = helper.run_sequence([], role=role, run_context=context, delegate=delegate,
+    from tests.test_async_delegation import call
+    request = call('delegate_task', {'role': 'qa_engineer', 'stage': 'pr_readiness',
+                                     'task': 'Check current readiness'}, 'delegate')
+    join = call('await_tasks', {'session_ids': ['a' * 16]}, 'join')
+    _, checkpoint, bodies = helper.run_sequence([request, join], role=role, run_context=context, delegate=delegate,
         delegation_roles=('code_reviewer', 'qa_engineer'))
-    assert not bodies
+    assert bodies
     assert checkpoint['outcome']['reason'] == 'child_pending'
     assert delegate.call_count == 1
     assert delegate.call_args.args[0]['_pr_assessment']
@@ -789,14 +792,17 @@ def test_readiness_only_planner_uses_one_native_check_and_no_model_on_success(re
     checkpoint['failed_delegations'] = []
     checkpoint['completed_delegations'] = {sid: {'sessionId':sid, 'role':'qa_engineer', 'stage':'pr_readiness',
         'observations':[receipt], 'outcome':{'status':'completed', 'revision':SHA}}}
-    _, state, bodies = helper.run_sequence([], role=role, state=checkpoint, run_context=context, delegate=delegate)
-    assert not bodies
+    answer, state, bodies = helper.run_sequence([helper.result(answer='Ready after inspection')], role=role,
+                                                 state=checkpoint, run_context=context, delegate=delegate)
+    assert bodies
     assert delegate.call_count == 1
+    assert 'Ready after inspection' in answer
     assert state['outcome']['status'] == 'completed'
     assert state['outcome']['revision'] == SHA
     assert state['outcome']['verification_status'] == 'passed'
     assert 'sonar_open_issues=0' in state['outcome']['evidence'][0]
-    # A missing or unavailable choice returns control to the planner, with no silent substitution.
+    assert 'sonar_open_issues=0' in str(bodies[0]['messages'])
+    # An old routing hint in a saved assignment never triggers an extra delegation.
     for role_choice in (None, 'code_reviewer'):
         context['pr_requirements']['assessment_role'] = role_choice
         _, _, bodies = helper.run_sequence([helper.result('partial', remaining=['Choose next step'])],
@@ -1048,7 +1054,7 @@ def test_original_request_cannot_finish_with_basic_assessment(remote):
 
 
 @pytest.mark.parametrize('measured,expected', [(99.99, 'failed'), (None, 'unknown'), (100, 'passed')])
-def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, measured, expected):
+def test_scoped_assessment_uses_model_and_binds_final_verdict_to_receipt(remote, measured, expected):
     from ax_local.api.delegation import _revision_observations
     from popot_agents.worker.verification import verified_roles
     from tests.test_agent_reliability import AgentReliabilityTests
@@ -1060,9 +1066,11 @@ def test_scoped_assessment_delivers_native_verdict_without_model_final(remote, m
     with patch.object(pr, 'coverage', return_value=measurement):
         report = check('project')
     with patch('popot_agents.tools.execute_tool', return_value=json.dumps(report)):
-        _, child, bodies = helper.run_sequence([], role={'name': 'qa_engineer', 'tools': ['pr_readiness']},
-                                               run_context=ctx)
-    assert not bodies
+        from tests.test_async_delegation import call
+        _, child, bodies = helper.run_sequence([call('pr_readiness', {}, 'inspect'), helper.result()],
+            role={'name': 'qa_engineer', 'tools': ['pr_readiness', 'bash', 'write_file']}, run_context=ctx)
+    assert len(bodies) == 2
+    assert {t['function']['name'] for t in bodies[0]['tools']} == {'pr_readiness'}
     assert child['outcome']['reason'] == 'pr_assessed'
     receipts = _revision_observations({'sessionId': 'child', 'roleConfig': {
         '_ax_delegation': {'run_id': 'run'}, '_work_evidence': child['tool_evidence']}})
@@ -1450,7 +1458,8 @@ def test_delayed_actions_return_immediately_and_reach_the_coordinator(remote):
 
 
 @pytest.mark.parametrize('stamp', [None, 'invalid', '2999-01-01T00:00:00Z'])
-def test_queue_watch_has_a_bound_without_a_reliable_timestamp(remote, stamp):
+@pytest.mark.parametrize('budget', [60, 600])
+def test_queue_watch_has_a_bound_without_a_reliable_timestamp(remote, stamp, budget):
     remote['runs'][1] = _action(started_at=stamp)
     now = [1000]
 
@@ -1459,9 +1468,11 @@ def test_queue_watch_has_a_bound_without_a_reliable_timestamp(remote, stamp):
         assert now[0] <= 1060
 
     with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'monotonic', side_effect=lambda: now[0]), \
             patch.object(pr.time, 'sleep', side_effect=advance):
-        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+        result = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=budget)
     assert result['criteria']['ci']['queue_seconds'] == 60
+    assert 'CI start delayed' in result['criteria']['ci']['value']
     assert not result['ready']
 
 
@@ -1473,6 +1484,43 @@ def test_fresh_queue_is_identified_without_declaring_a_failure(remote):
     assert 'queued' in ci['value']
     assert 'delayed' not in ci['value']
     assert not report['ready']
+
+
+def test_replacement_job_does_not_inherit_the_previous_queue_time(remote):
+    remote['runs'][1] = dict(_action(started_at='1970-01-01T00:00:00Z'), id=1)
+    now = [55]
+
+    def advance(seconds):
+        now[0] += seconds
+        if remote['runs'][1]['id'] == 1:
+            remote['runs'][1] = dict(_action(), id=2)
+        else:
+            remote['runs'][1].update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        report = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=600)
+    assert report['ready']
+    assert 'queue_seconds' not in report['criteria']['ci']
+
+
+@pytest.mark.parametrize('budget', [59, 60])
+def test_queue_watch_uses_the_final_result_at_the_deadline(remote, budget):
+    remote['runs'][1] = _action()
+    now = [0]
+
+    def advance(seconds):
+        now[0] += seconds
+        assert now[0] <= budget
+        if now[0] == budget:
+            remote['runs'][1].update(status='completed', conclusion='success')
+
+    with patch.object(pr.time, 'time', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'monotonic', side_effect=lambda: now[0]), \
+            patch.object(pr.time, 'sleep', side_effect=advance):
+        report = pr.readiness('team/repo', 74, '', 'none', 0, wait_ci_seconds=budget)
+    assert report['ready']
+    assert 'queue_seconds' not in report['criteria']['ci']
 
 
 @pytest.mark.parametrize('other', ['in_progress', 'failure', 'success'])
@@ -1510,6 +1558,24 @@ def test_ci_watch_handles_delayed_registration_and_missing_results(remote):
     assert pause.call_count == 2
     assert result['criteria']['ci']['state'] == 'unknown'
     assert not result['ready']
+
+
+def test_assigned_assessment_rejects_another_head_even_with_successful_checks(remote):
+    from tests.test_agent_reliability import AgentReliabilityTests
+    from tests.test_async_delegation import call
+
+    helper = AgentReliabilityTests()
+    ctx = {'run_id': 'verify', **INCIDENT_CONTEXT, 'session_id': 'child',
+           'root_session_id': 'parent', 'stage': 'pr_readiness', 'target_revision': 'f' * 40}
+    with patch.object(pr, 'coverage', return_value={'percent': 100}):
+        report = check('project')
+    assert report['ready']
+    with patch('popot_agents.tools.execute_tool', return_value=json.dumps(report)):
+        _, state, _ = helper.run_sequence([call('pr_readiness', {}), helper.result()],
+            role={'name': 'qa_engineer', 'tools': ['pr_readiness']}, run_context=ctx)
+    assert state['outcome']['status'] == 'partial'
+    assert state['outcome']['reason'] == 'pr_assessment_unavailable'
+    assert 'verification_status' not in state['outcome']
 
 
 @pytest.mark.parametrize('missing', ['authority', 'scope', 'tool'])
@@ -1555,8 +1621,10 @@ def test_repair_assessment_watches_ci_without_blocking_a_planner_turn(remote, mo
 
     with patch.object(tools.subprocess, 'run', side_effect=execute), \
             patch.object(pr.time, 'sleep', side_effect=lambda _: remote['runs'][1].update(conclusion='failure')):
-        _, child, _ = AgentReliabilityTests().run_sequence([], role={'name': 'qa_engineer', 'tools': ['pr_readiness']},
-                                                          run_context=ctx)
+        from tests.test_async_delegation import call
+        helper = AgentReliabilityTests()
+        _, child, _ = helper.run_sequence([call('pr_readiness', {'wait_for_ci': True}, 'watch'), helper.result()],
+                                         role={'name': 'qa_engineer', 'tools': ['pr_readiness']}, run_context=ctx)
     assert child['outcome']['reason'] == 'pr_assessed'
     assert child['outcome']['verification_status'] == 'failed'
     assert 'CI failures' in child['outcome']['evidence'][0]

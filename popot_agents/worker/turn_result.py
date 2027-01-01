@@ -25,6 +25,7 @@ from popot_agents.work_evidence import (
 from popot_agents.workflow_config import INPUT_REASONS
 
 from . import child_tasks, model_transport
+from .delegation_policy import STATUS_ONLY
 from .context import upsert_context
 from .final_result import parse_result, retained_receipts
 from .contracts import AgentOutcome, WorkflowCheckpoint
@@ -32,13 +33,13 @@ from .sonar_report import report_artifact
 from .turn_memory import parse_summary
 from .verification import (
     acceptance_revision,
+    implementation_verification_gap,
     latest_verification,
     observed_revision,
+    recent_assessment,
     requires_implementation_checks,
-    reusable_assessment,
     unresolved_findings,
     verification_failed,
-    verified_roles,
 )
 
 _GITHUB_HOSTS = {'github.com', 'www.github.com'}
@@ -294,19 +295,6 @@ def _checkpoint(session, answer: str, outcome: AgentOutcome, *, network_pause=No
     session.state.update(checkpoint)
 
 
-def verified_readiness(session):
-    children = session.child_results
-    if children.failed or any(c.get('stage') != 'pr_readiness' for c in children.completed.values()):
-        return None
-    evidence = reusable_assessment(session, session.current_revision())
-    if not evidence or evidence.get('sourceSessionId') not in children.completed:
-        return None
-    detail = f"{evidence['repository']}#{evidence['pullRequest']} at {evidence['revision']}: {evidence['summary']}"
-    return save_result(session, detail, 'completed', 'pr_readiness_verified', {
-        'revision': evidence['revision'], 'evidence': [detail], 'verification_status': 'passed',
-        'errors': [], 'remaining_work': []})
-
-
 def _closed_pr_evidence(session):
     context = session.run_context or {}
     if not session.requirements or not session.requirements.get('repair'):
@@ -351,10 +339,25 @@ def closed_pr_repair(session):
         'revision': evidence['revision'], 'evidence': [detail], 'errors': [], 'remaining_work': [action]})
 
 
+def _assessment_action(requirements, evidence):
+    if requirements['coverage_scope'] == 'unspecified':
+        return 'Clarify the requested percentage and coverage scope before reporting readiness.'
+    if not evidence:
+        return ('Read or delegate pr_readiness for the current head and requested scope: '
+                + json.dumps(requirements, ensure_ascii=False))
+    action = 'Inspect the reported criteria on ' + evidence['revision'] + ': ' + evidence['summary']
+    if requirements['repair']:
+        action += '. Assign observed failures for repair and reassess the resulting head. Resolve missing evidence at its source.'
+    return action
+
+
 def _assess_requirements(session, target, report, *, published):
     receipts = [*session.tool_evidence, *session.child_results.observations()]
-    scope = session.requirements['coverage_scope']
     evidence = session.scoped_assessment(receipts, target)
+    if (session.requirements.get('readiness_only') and session.run_id
+            and recent_assessment(evidence, session.run_id, session.requirements)):
+        report.setdefault('verification_status', 'passed')
+        report['evidence'] = [evidence['summary'], *report.get('evidence', [])]
     if (evidence and evidence.get('revisionSource') == 'pr_assessment'
             and evidence.get('pullRequestState') == 'merged' and evidence.get('mergedChecksPassed') is True
             and evidence.get('runId') == session.run_id and not published):
@@ -365,16 +368,7 @@ def _assess_requirements(session, target, report, *, published):
                            and evidence and evidence.get('revisionSource') == 'pr_assessment'
                            and evidence['status'] == 'failed')
     if not evidence or (evidence['status'] != 'passed' and not negative_assessment):
-        if scope == 'unspecified':
-            action = 'Clarify the requested percentage and coverage scope before reporting readiness.'
-        elif evidence:
-            action = 'Inspect the reported criteria on ' + evidence['revision'] + ': ' + evidence['summary']
-            if session.requirements['repair']:
-                action += '. Assign observed failures for repair and reassess the resulting head. Resolve missing evidence at its source.'
-        else:
-            action = ('Read or delegate pr_readiness for the current head and requested scope: '
-                      + json.dumps(session.requirements, ensure_ascii=False))
-        report['remaining_work'].append(action)
+        report['remaining_work'].append(_assessment_action(session.requirements, evidence))
         if report.get('verification_status') == 'passed':
             report.pop('verification_status')
         return False
@@ -407,11 +401,21 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
     revision = observed_revision(report, session.tool_evidence, pinned_revision)
     pull_request = session.pull_request()
     # A scoped assessment stays bound to its assignment when the PR moves.
-    # The verification owner still requires review and QA of the current head.
+    # Each assigned check must cover the current head.
     target = pinned_revision or session.current_revision()
     publication = session.publication_state(pull_request)
     if session.assessment_stage and status == 'completed':
-        revision = target = report['revision']
+        evidence = session.scoped_assessment(session.tool_evidence, session.run_context.get('target_revision'))
+        if (not evidence or evidence.get('revisionSource') != 'pr_assessment'
+                or evidence.get('runId') != session.run_id or report.get('revision') not in (None, evidence['revision'])):
+            status, reason = 'partial', 'pr_assessment_unavailable'
+            report.pop('verification_status', None)
+            report['remaining_work'].append('Verify the assigned PR head and scope with pr_readiness.')
+        else:
+            revision = target = evidence['revision']
+            reason = 'pr_assessed'
+            report['verification_status'] = evidence['status']
+            report['evidence'] = [evidence['summary'], *report.get('evidence', [])]
     published_checks = None
     if publication and not pinned_revision:
         _, published_head, checks = publication
@@ -489,18 +493,17 @@ def _outcome(session, status, reason, report):  # NOSONAR (S3776)
                           'Acknowledge the negative verification from ' + ', '.join(rejected) +
                           '; resolve its findings if implementation is in the assigned scope')
         if delegated_implementation:
-            verified = verified_roles(children, target, require_findings=bool(session.run_id))
-            if (role_name == 'code_reviewer'
-                    and target and revision == target and report.get('evidence')
-                    and report.get('verification_status') != 'failed'):
-                verified.add('code_reviewer')
-            missing = sorted({'code_reviewer', 'qa_engineer'} - verified)
-            if missing:
-                status, reason = 'partial', ('workflow_validation_failed' if rejected else 'workflow_validation_missing')
-                remaining = ('Resolve findings from ' + ', '.join(rejected) +
-                             ' and obtain passing verification of the corrected revision' if rejected else
-                             'Obtain independent verification receipts for the current revision from ' + ', '.join(missing))
-                report['remaining_work'].append(remaining)
+            verdict = report.get('verification_status')
+            if rejected or verdict == 'failed':
+                status, reason = 'partial', 'workflow_validation_failed'
+                source = ' from ' + ', '.join(rejected) if rejected else ''
+                report['remaining_work'].append(
+                    'Resolve findings' + source + ' and verify the corrected revision')
+            elif gap := implementation_verification_gap(children, target, session.run_id, verdict,
+                                                        [*session.tool_evidence, *session.child_checks()]):
+                status, reason = 'partial', 'workflow_validation_missing'
+                report.pop('verification_status', None)
+                report['remaining_work'].append(gap)
             if not target and _mentions_github_url(session.user_context):
                 status, reason = 'partial','verification_revision_missing'
                 report['remaining_work'].append(
@@ -562,6 +565,9 @@ def save_result(session, answer, status, reason, report=None):
     claimed_completed = status == 'completed'
     outcome = _outcome(session, status, reason, report)
     status = outcome['status']
+    if session.assessment_stage and status in {'blocked', 'partial'} and reason not in {
+            'user_input_required', 'publication_approval_required', 'child_pending'}:
+        outcome['remaining_work'].append(STATUS_ONLY)
     if status != 'completed' and not outcome['remaining_work']:
         outcome['remaining_work'] = ['Task completeness is unverified']
     if claimed_completed and status != 'completed':
@@ -574,7 +580,7 @@ def save_result(session, answer, status, reason, report=None):
         answer = _check_eval_summary(session.eval_summary, answer)
     if session.state is not None:
         _checkpoint(session, answer, outcome)
-    if not session.assessment_stage and reason not in {'child_pending', 'user_input_required', 'pr_readiness_verified'}:
+    if not session.assessment_stage and reason not in {'child_pending', 'user_input_required'}:
         capture_memory(session, answer, status)
     session.memory.outcome = outcome
     if session.memory.warnings:

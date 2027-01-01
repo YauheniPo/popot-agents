@@ -106,7 +106,7 @@ _RESUMABLE_READS = {
         'get_file_coverage_details', 'get_component_measures', 'search_sonar_issues_in_projects',
         'get_project_quality_gate_status', 'show_security_hotspot',
     },
-    'cognee': {'memory_status', 'recall'},
+    'cognee': {'memory_status', 'recall', 'code_dependencies'},
 }
 
 
@@ -146,10 +146,16 @@ def _bearer_token(config):
 
 
 def _stdio_env(command):
-    adapter = Path(__file__).with_name('cognee_memory.py')
-    if len(command) == 2 and command[0] in ('python', sys.executable) and Path(command[1]) == adapter:
-        return safe_tool_env()
-    return command_env()
+    env = command_env()
+    if len(command) == 2 and command[0] in ('python', sys.executable):
+        credentials = {
+            Path(__file__).with_name('cognee_memory.py'): ('COGNEE_API_URL', 'COGNEE_PASSWORD'),
+            Path(__file__).parents[2] / 'evals' / 'operator_tools.py': ('PHOENIX_API_KEY',),
+        }.get(Path(command[1]), ())
+        if credentials:
+            selected = safe_tool_env()
+            env.update({key: selected[key] for key in credentials if key in selected})
+    return env
 
 
 def _parameters(config: dict):
