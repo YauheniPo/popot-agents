@@ -295,8 +295,7 @@ def _checkpoint(session, answer: str, outcome: AgentOutcome, *, network_pause=No
     session.state.update(checkpoint)
 
 
-def closed_pr_repair(session):
-    """A closed PR cannot be repaired by assigning another worker to its head."""
+def _closed_pr_evidence(session):
     context = session.run_context or {}
     if not session.requirements or not session.requirements.get('repair'):
         return None
@@ -311,6 +310,15 @@ def closed_pr_repair(session):
     state = evidence.get('pullRequestState')
     if state not in ('merged', 'closed'):
         return None
+    return evidence
+
+
+def closed_pr_repair(session):
+    """A closed PR cannot be repaired by assigning another worker to its head."""
+    evidence = _closed_pr_evidence(session)
+    if not evidence:
+        return None
+    state = evidence['pullRequestState']
     detail = f"{evidence['repository']}#{evidence['pullRequest']} at {evidence['revision']}: {evidence['summary']}"
     only_readiness = (session.requirements.get('readiness_only') and not session.user_updates
                       and not session.artifact_requirements and not session.child_results.failed
@@ -331,9 +339,20 @@ def closed_pr_repair(session):
         'revision': evidence['revision'], 'evidence': [detail], 'errors': [], 'remaining_work': [action]})
 
 
+def _assessment_action(requirements, evidence):
+    if requirements['coverage_scope'] == 'unspecified':
+        return 'Clarify the requested percentage and coverage scope before reporting readiness.'
+    if not evidence:
+        return ('Read or delegate pr_readiness for the current head and requested scope: '
+                + json.dumps(requirements, ensure_ascii=False))
+    action = 'Inspect the reported criteria on ' + evidence['revision'] + ': ' + evidence['summary']
+    if requirements['repair']:
+        action += '. Assign observed failures for repair and reassess the resulting head. Resolve missing evidence at its source.'
+    return action
+
+
 def _assess_requirements(session, target, report, *, published):
     receipts = [*session.tool_evidence, *session.child_results.observations()]
-    scope = session.requirements['coverage_scope']
     evidence = session.scoped_assessment(receipts, target)
     if (session.requirements.get('readiness_only') and session.run_id
             and recent_assessment(evidence, session.run_id, session.requirements)):
@@ -349,16 +368,7 @@ def _assess_requirements(session, target, report, *, published):
                            and evidence and evidence.get('revisionSource') == 'pr_assessment'
                            and evidence['status'] == 'failed')
     if not evidence or (evidence['status'] != 'passed' and not negative_assessment):
-        if scope == 'unspecified':
-            action = 'Clarify the requested percentage and coverage scope before reporting readiness.'
-        elif evidence:
-            action = 'Inspect the reported criteria on ' + evidence['revision'] + ': ' + evidence['summary']
-            if session.requirements['repair']:
-                action += '. Assign observed failures for repair and reassess the resulting head. Resolve missing evidence at its source.'
-        else:
-            action = ('Read or delegate pr_readiness for the current head and requested scope: '
-                      + json.dumps(session.requirements, ensure_ascii=False))
-        report['remaining_work'].append(action)
+        report['remaining_work'].append(_assessment_action(session.requirements, evidence))
         if report.get('verification_status') == 'passed':
             report.pop('verification_status')
         return False

@@ -84,7 +84,7 @@ export function knowledgeLabels<T extends { nodes: Node[] }>(graph: T): T {
 export type GraphView = 'Knowledge' | 'Code' | 'All';
 
 export function codeNode(node: Node): boolean {
-  const type = String(node.type ?? '');
+  const type = typeof node.type === 'string' ? node.type : '';
   return type.startsWith('Code') || ['ExternalDependency', 'ApiEndpoint', 'StorageResource'].includes(type);
 }
 

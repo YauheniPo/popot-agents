@@ -99,6 +99,17 @@ class RuntimeMonitorTests(unittest.TestCase):
         self.assertEqual(result['alerts'][0]['affected'], 20)
         self.assertEqual(report(collect(self.db, NOW, {}), NOW, model='b')['count'], 0)
 
+    def test_token_warning_requires_a_positive_historical_baseline(self):
+        for i in range(40):
+            end, tokens = (NOW-90000, 0) if i < 20 else (NOW-1000, 100000)
+            span(self.db, i, end=end)
+            span(self.db, i, 'LLM', parent='root', end=end, llm={'token_count': {'total': tokens}})
+        result = report(collect(self.db, NOW, {}), NOW)
+        self.assertEqual(result['metrics']['tokens']['baseline']['p95'], 0)
+        self.assertEqual(result['metrics']['tokens']['n'], 20)
+        self.assertEqual(result['alerts'], [])
+        self.assertEqual(result['affected'], 0)
+
     def test_no_population_alert_for_one_task_or_too_little_history(self):
         span(self.db, 1)
         for i in range(51):

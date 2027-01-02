@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from contextlib import nullcontext
 
 from popot_agents.orchestrator.main import load_agents, load_roles
@@ -132,6 +132,33 @@ class Harness2RoleTests(unittest.TestCase):
             self.assertEqual(list((Path(directory) / 'harness2').iterdir()),
                              [Path(directory) / 'harness2/reviewer'])
             self.assertEqual(list(Path(directory).glob('.harness2-*')), [])
+
+    def test_recall_skips_empty_lessons_and_uses_the_next_verified_hit(self):
+        from popot_agents.worker.harness2 import lesson_dataset, recall_lesson
+
+        memory = Mock(enabled=True, dataset='project', task='Review pagination', role='reviewer')
+        record = {'project': lesson_dataset(memory.dataset), 'agent_role': memory.role,
+                  'fingerprint': 'd' * 64, 'task_status': 'completed', 'revision': 'a' * 40,
+                  'outputSha256': 'b' * 64, 'cue': 'Pagination'}
+        memory.client.recall.return_value = {'hits': [
+            {'raw': {'external_metadata': {'popot_memory': {'record': {**record, 'lesson': lesson}}}}}
+            for lesson in ('', 'Check the last page.')]}
+        self.assertEqual(recall_lesson(memory, record['fingerprint']),
+                         {'cue': 'Pagination', 'lesson': 'Check the last page.'})
+
+    def test_recall_charges_planning_budget_and_preserves_prior_lesson_without_memory(self):
+        from popot_agents.worker.harness2 import _recall_experience
+
+        payload = {'budget_seconds': 10, 'experience': {'lesson': 'Verify inputs.'}}
+        role = {'mcpServers': {'cognee': {'tools': ['recall']}}}
+        with patch('popot_agents.worker.harness2.time.monotonic', return_value=103):
+            _recall_experience(payload, role, None, 'scope', 100)
+        self.assertEqual(payload['budget_seconds'], 7)
+        self.assertEqual(payload['experience'], {'lesson': 'Verify inputs.'})
+
+        with patch('popot_agents.worker.harness2.time.monotonic', return_value=110):
+            with self.assertRaisesRegex(TimeoutError, 'after recall'):
+                _recall_experience(payload, role, None, 'scope', 103)
 
     def test_timeout_or_invalid_candidate_keeps_original_role(self):
         from popot_agents.worker.harness2 import refine_role
@@ -409,6 +436,35 @@ class PlanningClientTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('harness2'), 'Harness2 requires the Python 3.12 worker environment')
 class Harness2NativeTests(unittest.TestCase):
+    def test_plain_text_proposal_cannot_replace_the_prompt(self):
+        from harness2.core.spec import ChannelSpec
+        from popot_agents.worker.harness2 import planning_proposer
+
+        chat = Mock(return_value={'content': 'Replace the prompt.'})
+        proposer = planning_proposer({'instructions': 'Review.'}, chat, ChannelSpec('opencode', 'popot/model'), None)
+        with tempfile.TemporaryDirectory() as work:
+            reply = proposer.call('Review.', Path(work), 'attempt', harvest='context/harness')
+            self.assertFalse(reply.ok)
+            self.assertIn('Missing propose_prompt', reply.text)
+            self.assertIsNone(reply.workspace)
+            self.assertEqual(list(Path(work).iterdir()), [])
+
+    def test_failed_plan_is_retried_once_and_not_replayed_for_the_same_prompt(self):
+        from harness2.core.spec import ChannelSpec
+        from popot_agents.worker.harness2 import planning_adapter
+
+        with tempfile.TemporaryDirectory() as work:
+            payload = {'directory': work, 'instructions': 'Check evidence.', 'tools': [], 'messages': []}
+            chat = Mock(return_value={'content': ''})
+            adapter = planning_adapter(payload, chat, None, ChannelSpec('opencode', 'popot/model'), [])
+            base = adapter.base_harness()
+            base.mkdir()
+            (base / 'systemprompt.md').write_text('Check the input.')
+            for run in ('first', 'repeat'):
+                with self.assertRaisesRegex(ValueError, 'No complete planning answer'):
+                    adapter.execute('task', base, run)
+                self.assertEqual(chat.call_count, 2)
+
     def test_exhausted_proposal_is_not_returned_to_the_sdk_as_an_edit_to_repair(self):
         from harness2.core.proposer import ProposerError
         from harness2.core.spec import ChannelSpec

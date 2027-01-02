@@ -14,12 +14,16 @@ from popot_agents.progress import redact_text
 
 
 def _public_page(url):
-    if not isinstance(url, str) or not url or len(url) > 2000 or re.search(r'[\s\\\x00-\x1f]', url):
+    if not isinstance(url, str) or not url or len(url) > 2000:
+        return False
+    if any(ch.isspace() or ch == '\\' or ord(ch) < 32 for ch in url):
         return False
     parsed = urlsplit(url)
     host = (parsed.hostname or '').rstrip('.').lower()
+    labels = host.split('.')
     if (parsed.scheme != 'https' or parsed.username is not None or parsed.port not in (443, None)
-            or not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,63}', host)
+            or len(labels) < 2 or not re.fullmatch(r'[a-z]{2,63}', labels[-1])
+            or not all(re.fullmatch(r'[a-z0-9-]{1,63}', label) for label in labels[:-1])
             or host.endswith(('.internal', '.local', '.localhost', '.home.arpa', '.lan'))):
         return False
     addresses = getaddrinfo(host, 443)

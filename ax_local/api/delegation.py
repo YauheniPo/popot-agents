@@ -299,21 +299,24 @@ class Run:
                     item['status'] = 'failed'
                 self.pr_observations.append((meta['parent_session_id'], item))
                 continue
-            if not isinstance(item.get('suiteKey'), str) or not item['suiteKey'] or item.get('tool') != 'run_checks':
-                continue
-            key = meta['parent_session_id'], item['revision'], item['suiteKey']
-            if self.suites.get(key, {}).get('observedAt', '') > item['observedAt']:
-                continue
-            self.suites.pop(key, None)
-            if (outcome.get('status') == 'completed' and outcome.get('revision') == item['revision']
-                    and item.get('status') == 'passed' and item.get('workingTreeClean') is True
-                    and item.get('exitCode') == 0 and item.get('summary')):
-                fields = ('revision', 'suiteKey', 'runId', 'observedAt', 'sourceSessionId', 'tool',
-                          'kind', 'status', 'source', 'workingTreeClean', 'exitCode')
-                self.suites[key] = {k: item[k] for k in fields}
-                self.suites[key]['summary'] = 'Full pytest passed on the same clean revision.'
-            if len(self.suites) > MAX_RECEIPTS:
-                self.suites.pop(next(iter(self.suites)))
+            self._remember_check(meta['parent_session_id'], outcome, item)
+
+    def _remember_check(self, parent, outcome, item):
+        if not isinstance(item.get('suiteKey'), str) or not item['suiteKey'] or item.get('tool') != 'run_checks':
+            return
+        key = parent, item['revision'], item['suiteKey']
+        if self.suites.get(key, {}).get('observedAt', '') > item['observedAt']:
+            return
+        self.suites.pop(key, None)
+        if (outcome.get('status') == 'completed' and outcome.get('revision') == item['revision']
+                and item.get('status') == 'passed' and item.get('workingTreeClean') is True
+                and item.get('exitCode') == 0 and item.get('summary')):
+            fields = ('revision', 'suiteKey', 'runId', 'observedAt', 'sourceSessionId', 'tool',
+                      'kind', 'status', 'source', 'workingTreeClean', 'exitCode')
+            self.suites[key] = {k: item[k] for k in fields}
+            self.suites[key]['summary'] = 'Full pytest passed on the same clean revision.'
+        if len(self.suites) > MAX_RECEIPTS:
+            self.suites.pop(next(iter(self.suites)))
 
     def checks_for(self, job):
         if not job or 'run_checks' not in job.config.get('tools', []):
@@ -806,6 +809,19 @@ class DelegationService:
                                                 self.policy["turn_timeout_seconds"])
         return config
 
+    def _probe_environment(self, role, grant):
+        environment = {'AX_HARNESS2_URL': self.base_url, 'AX_HARNESS2_TOKEN': grant.probe_token,
+                       'AX_HARNESS2_ROLE': role}
+        runner = self.runners[self.roles[role]['agent']]
+        pool = getattr(runner, 'worker_pool', None)
+        queue = getattr(runner, 'worker_queue', None)
+        if pool and queue and pool.has_spare_capacity(2):
+            capacity = queue.status()
+            if not capacity['queued'] and capacity['active'] + 2 <= capacity['limit']:
+                grant.probe_width = 2
+                environment['AX_HARNESS2_WIDTH'] = '2'
+        return environment
+
     def worker_environment(self, session_id: str, config: dict) -> dict[str, str]:
         if config.get('_ax_harness2_probe'):
             return {}
@@ -831,16 +847,7 @@ class DelegationService:
             if not config.get('_disable_delegation') and settings.get('enabled') and settings.get('mode') == 'execution' \
                     and config.get('harness2', {}).get('enabled') \
                     and config.get('harness2', {}).get('mode') == 'execution':
-                environment = {'AX_HARNESS2_URL': self.base_url, 'AX_HARNESS2_TOKEN': grant.probe_token,
-                               'AX_HARNESS2_ROLE': role}
-                runner = self.runners[self.roles[role]['agent']]
-                pool = getattr(runner, 'worker_pool', None)
-                queue = getattr(runner, 'worker_queue', None)
-                if pool and queue and pool.has_spare_capacity(2):
-                    capacity = queue.status()
-                    if not capacity['queued'] and capacity['active'] + 2 <= capacity['limit']:
-                        grant.probe_width = 2
-                        environment['AX_HARNESS2_WIDTH'] = '2'
+                environment = self._probe_environment(role, grant)
             allowed = [target for target in self.roles[role].get("allowed_roles", [])
                        if target not in grant.lineage]
             verification_owner = config.get('_ax_delegation', {}).get('verification_owner')
@@ -1188,10 +1195,13 @@ class DelegationService:
                 not grant.run.persistent or is_probe or extra.get('stage', 'subtask') != 'subtask'
                 or role not in {'backend_engineer', 'frontend_engineer'}):
             raise A2AError('integration_owner requires a durable backend or frontend subtask')
+        stage = 'consultation' if consultation else ''
+        if assessment:
+            stage = 'pr_readiness'
         fingerprint = hashlib.sha256((role + '\n' + (session_id or '') + '\n' + task +
             (json.dumps(probe, sort_keys=True) if is_probe else '') + assignment + (revision or '') +
             (repository_bundle['sha256'] if repository_bundle else '') + json.dumps(sorted(dependencies)) +
-            ('pr_readiness' if assessment else 'consultation' if consultation else '') +
+            stage +
             ('integration_owner' if claim_owner else '')).encode()).hexdigest()
         with self.lock:
             self._authorized(token, role)

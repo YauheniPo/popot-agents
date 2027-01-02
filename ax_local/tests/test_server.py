@@ -595,6 +595,36 @@ def test_model_route_listener_is_started_and_closed_with_ax(monkeypatch):
             listener.server_close.assert_called_once()
 
 
+def test_server_starts_and_stops_provider_feedback(monkeypatch, tmp_path):
+    monkeypatch.setenv('AX_WORKER_LEASE_DIR', str(tmp_path))
+    monkeypatch.setenv('COGNEE_API_URL', 'http://memory.test')
+    monkeypatch.setenv('COGNEE_PASSWORD', 'fixture')
+    server = FakeServer()
+    runner, = server.worker_managers
+    runner.model_provider = 'fixture'
+    runner.harness2_environment = {'HARNESS2_IMPROVER_MODEL': 'ax-free'}
+    server_module._start_worker_services(server.worker_managers, None, None)
+    try:
+        queue = runner.harness2_feedback
+        assert queue.directory == tmp_path / 'harness2' / runner.model_provider
+        assert queue.thread.is_alive()
+    finally:
+        server_module._close_server_components(server, None, None, None)
+    assert not queue.thread.is_alive()
+
+
+def test_invalid_memory_configuration_keeps_worker_services_available(monkeypatch, capsys):
+    monkeypatch.setenv('COGNEE_API_URL', 'invalid')
+    monkeypatch.setenv('COGNEE_PASSWORD', 'fixture')
+    runner = SimpleNamespace(harness2_environment={'HARNESS2_IMPROVER_MODEL': 'ax-free'})
+    pool = Mock()
+    server_module._start_worker_services([runner], pool, SimpleNamespace(token='grant'))
+    assert runner.worker_pool is pool
+    assert runner.web_token == 'grant'
+    assert not hasattr(runner, 'harness2_feedback')
+    assert capsys.readouterr().out.strip() == 'Harness2 reflection unavailable: ValueError'
+
+
 def test_github_webhook_is_closed_with_the_api():
     server = FakeServer()
     server.github_webhook = Mock()

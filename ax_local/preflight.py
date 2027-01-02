@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def report(name: str, ok: bool, *, optional: bool = False) -> bool:
-    status = 'OK' if ok else 'WARN' if optional else 'FAIL'
+    status = 'WARN' if optional else 'FAIL'
+    if ok:
+        status = 'OK'
     print(f'[{status}] {name}', flush=True)
     return ok or optional
 

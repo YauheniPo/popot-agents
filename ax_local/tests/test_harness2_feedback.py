@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -99,14 +100,52 @@ class FeedbackTests(unittest.TestCase):
         self.assertNotIn('harness2_feedback', chat.send('[project:project] Run checks.'))
         self.assertEqual(len(list(self.directory.glob('*.json'))), 1)
 
+    def test_saved_reflection_never_logs_untrusted_job_fields(self):
+        queue = ReflectionQueue(self.directory, self.runner, self.client)
+        path = self.directory / 'job.json'
+        path.write_text(json.dumps({'role': 'engineer\nforged entry', 'dataset': 'project'}))
+        with patch.object(queue, '_reflect', return_value={'lesson': 'test'}), \
+                self.assertLogs('ax_local.api.harness2_feedback', 'INFO') as logs:
+            queue._process(path)
+        self.assertEqual([record.getMessage() for record in logs.records], ['harness2_reflection_saved'])
+
     def test_uncertain_cognee_write_is_not_replayed(self):
         queue = ReflectionQueue(self.directory, self.runner, self.client)
         queue.submit(verified_trial(self.session, self.trial, self.outcome), self.role, 'project')
         self.client.remember.side_effect = TimeoutError()
+        pending = next(self.directory.glob('*.json'))
         with patch.object(queue, '_reflect', return_value={'lesson': 'test'}), self.assertRaises(TimeoutError):
-            queue._process(next(self.directory.glob('*.json')))
+            queue._process(pending)
         self.assertFalse(list(self.directory.glob('*.json')))
         self.assertEqual(len(list(self.directory.glob('*.sending'))), 1)
+
+    def test_consumer_expires_old_jobs_and_leaves_rejected_writes_unconfirmed(self):
+        queue = ReflectionQueue(self.directory, self.runner, self.client)
+        expired = self.directory / 'expired.json'
+        expired.touch()
+        os.utime(expired, (0, 0))
+        pending = self.directory / 'pending.json'
+        pending.write_text(json.dumps({'dataset': 'project'}))
+        deferred = self.directory / 'deferred.json'
+        deferred.write_text(pending.read_text())
+        self.client.remember.return_value = {'status': 'failed'}
+
+        def entries():
+            yield expired
+            yield pending
+            yield pending.with_suffix('.sending')
+            queue.close()
+            yield deferred
+
+        with patch.object(Path, 'iterdir', return_value=entries()), \
+                patch.object(queue, '_reflect', return_value={'lesson': 'test'}), \
+                self.assertLogs('ax_local.api.harness2_feedback', 'WARNING') as logs:
+            queue._run()
+        self.assertFalse(expired.exists())
+        self.assertTrue(pending.with_suffix('.sending').exists())
+        self.assertTrue(deferred.exists())
+        self.client.remember.assert_called_once()
+        self.assertEqual(logs.records[0].getMessage(), 'harness2_reflection_failed error_type=RuntimeError')
 
     def test_latest_failed_check_and_an_inconsistent_final_revision_prevent_learning(self):
         self.session.tool_evidence.append({**self.receipt, 'status': 'failed', 'observedAt': '2026-01-02'})

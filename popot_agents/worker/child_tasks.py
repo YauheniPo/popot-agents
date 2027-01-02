@@ -202,7 +202,7 @@ def _await_tasks(session, call):
     return output
 
 
-def _select_child(session, call, assessment_key):  # NOSONAR (S3776)
+def _select_child(session, call):  # NOSONAR (S3776)
     if not verification_allows_role(call.arguments.get('role'), session.owns_verification):
         raise ToolInputError('Review and QA belong to verification owner ' + session.verification_owner)
     if (session.run_context or {}).get('can_delegate') is False:
@@ -347,7 +347,7 @@ def _delegate(session, call):  # NOSONAR (S3776)
                              'pending': True, 'state': 'TASK_STATE_WORKING', 'executed': False,
                              'next_step': 'Use await_tasks with this sessionId. No new instructions '
                                           'were sent. Reconcile any remaining work after the result.'})
-    assignment, session_id = _select_child(session, call, assessment_key)
+    assignment, session_id = _select_child(session, call)
     if (assessment_key and not session_id and call.delegation_scope == 'subtask'
             and not {'depends_on', 'replaces_session_id'} & call.arguments.keys()
             and (prior := reusable_assessment(session, call.revision))

@@ -938,8 +938,9 @@ def test_code_graph_requires_access_and_scopes_file_descriptions_to_owner(health
     module.install(app)
     route = app.routes['get', '/api/v1/popot/code-graph']
     for query, code in [(' ', 422), ('core.py', 404)]:
+        request = route(dataset, query, user=user)
         with pytest.raises(HTTPException) as caught:
-            asyncio.run(route(dataset, query, user=user))
+            asyncio.run(request)
         assert caught.value.status_code == code
     read.assert_not_called()
     module.get_default_user.return_value = user
@@ -948,6 +949,8 @@ def test_code_graph_requires_access_and_scopes_file_descriptions_to_owner(health
     result = asyncio.run(route(dataset, 'core.py', user=user))
     assert result.content['purpose'] == 'Purpose'
     read.assert_awaited_once_with(dataset, user)
+    missing = asyncio.run(route(dataset, 'missing.py', user=user))
+    assert missing.content == {'matches': [], 'total': 0, 'indexed_at': 1}
     assert 'purpose' not in asyncio.run(route(dataset, 'core.py', user=SimpleNamespace(id=UUID(int=3)))).content
     deps.session._local_dashboard.return_value = True
     module.store = SimpleNamespace(archived=Mock(return_value=[]))

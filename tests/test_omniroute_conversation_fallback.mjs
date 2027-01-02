@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {createRequire} from 'node:module';
 import {runInNewContext} from 'node:vm';
 import {test} from 'node:test';
-import {patchConversationRoute, installConversationFallback, loggingEnvironment} from '../ax_local/omniroute_conversation_fallback.mjs';
+import {patchConversationRoute, installConversationFallback, loggingEnvironment, spacedToolJson} from '../ax_local/omniroute_conversation_fallback.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/omniroute-3.8.51-turn-resolver.cjs', import.meta.url), 'utf8');
 test('logging limits come from validated repository configuration', () => {
@@ -65,6 +65,14 @@ test('keeps native pipeline content and handles omitted bodies without invented 
     'i(b,h(g(j?.clientRawRequest)?.body))',
     'i(b,h(g(j?.clientRawRequest)?.body)),i(b,h(c?.requestBody))')), /unsupported/);
 });
+test('tool receipt spacing handles arrays, escapes and invalid JSON', () => {
+  for (const value of [null, 42, 'false', 'plain text', '{broken', '[unclosed']) {
+    assert.equal(spacedToolJson(value), null);
+  }
+  assert.equal(spacedToolJson(' \n [1, {"nested":[true,false]} ]'), '[1, {"nested": [true, false]}]');
+  assert.equal(spacedToolJson('{"key":"a, b:\\"c\\""}'), '{"key": "a, b:\\"c\\""}');
+});
+
 test('resolves Python-spaced JSON tool receipts from compacted artifacts without changing strings', () => {
   const compact='{"answer":"a,b: c\\" d","items":[1,{"ok":true}]}';
   const spaced='{"answer": "a,b: c\\" d", "items": [1, {"ok": true}]}';

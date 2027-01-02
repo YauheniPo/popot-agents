@@ -55,6 +55,15 @@ def evidence_transcript(messages, context=(), *, budget_chars=None, observations
     return _bounded_transcript(transcript, context, messages, budget_chars, recorded)
 
 
+def _append_fitting(entries, items, available):
+    for item in items:
+        size = len(json.dumps(item, ensure_ascii=False)) + 2
+        if size <= available:
+            entries.append(item)
+            available -= size
+    return available
+
+
 def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()):
     """Return scope entries plus the newest receipts that fit the character budget."""
     scope = context or [message for message in messages if message.get('role') in {'user', 'assigning_agent'}]
@@ -63,11 +72,7 @@ def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()
     required.append({'source': 'runtime_notice',
                      'content': 'This transcript includes excerpts of recent tool results. The full history is retained.'})
     available = budget_chars - len(json.dumps(required, ensure_ascii=False))
-    for item in reversed(recorded):
-        size = len(json.dumps(item, ensure_ascii=False)) + 2
-        if size <= available:
-            required.append(item)
-            available -= size
+    available = _append_fitting(required, reversed(recorded), available)
     recent = []
     references = []
     for item in reversed(transcript):
@@ -86,11 +91,7 @@ def _bounded_transcript(transcript, context, messages, budget_chars, recorded=()
         recent.append(entry)
         available -= size
     # Reference material can use the space left after actual execution results.
-    for item in references:
-        size = len(json.dumps(item, ensure_ascii=False)) + 2
-        if size <= available:
-            required.append(item)
-            available -= size
+    _append_fitting(required, references, available)
     return [*required, *reversed(recent)]
 
 
@@ -104,10 +105,11 @@ def _transcript_item(message, context, names):
                 'tool_calls': [_report_tool_call(call) for call in message['tool_calls']]}
     if role == 'tool':
         name = names.get(message.get('tool_call_id'), 'unknown')
-        source = ('skill_reference' if name == 'read_skill' else
-                  'model_reported_progress' if name == 'review_checkpoint' else
-                  'historical_memory' if name.startswith('mcp__cognee__') else
-                  'delegated_report' if name == 'delegate_task' else 'tool_result')
+        if name.startswith('mcp__cognee__'):
+            source = 'historical_memory'
+        else:
+            source = {'read_skill': 'skill_reference', 'review_checkpoint': 'model_reported_progress',
+                      'delegate_task': 'delegated_report'}.get(name, 'tool_result')
         return {'source': source, 'tool': name, 'call_id': message.get('tool_call_id'),
                 'content': message.get('content')}
     return {'source': 'scope_or_context_not_execution_evidence',

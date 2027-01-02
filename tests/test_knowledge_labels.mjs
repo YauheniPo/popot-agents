@@ -74,7 +74,8 @@ const mixed = { nodes: [
   { id: 'm', type: 'Entity' }, { id: 'f', type: 'CodeFileReference' },
   { id: 's', type: 'CodeSymbol' }, { id: 'd', type: 'ExternalDependency' }, { id: 'flow', type: 'CodeFlow' },
 ], links: [{ source: 'm', target: 's' }, { source: 'f', target: 's' }, { source: 's', target: 'd' }] };
-const { graphView } = await import('../memory/ui/knowledgeLabels.ts');
+const { codeNode, graphView } = await import('../memory/ui/knowledgeLabels.ts');
+assert.equal(codeNode({ id: 'm', type: ['CodeSymbol'] }), false);
 assert.deepEqual(graphView(mixed, 'Knowledge').nodes.map(n => n.id), ['m']);
 assert.deepEqual(graphView(mixed, 'Knowledge').links, []);
 assert.deepEqual(graphView(mixed, 'Code').nodes.map(n => n.id), ['f', 's', 'flow']);

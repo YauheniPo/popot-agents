@@ -98,7 +98,7 @@ class ReflectionQueue:
         if isinstance(response, dict) and response.get('status') in ('failed', 'errored'):
             raise RuntimeError('Cognee rejected reflection')
         sending.unlink()
-        log.info('harness2_reflection_saved role=%s', job['role'])
+        log.info('harness2_reflection_saved')
 
     def _reflect(self, job):
         env = self.runner.harness2_environment

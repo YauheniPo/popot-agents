@@ -561,7 +561,8 @@ class HealthStore:
             for row in self._current(db, owner, dataset).values():
                 if row['status'] in ('verified', 'corrected'):
                     key = _digest(row['replacement']) if row['replacement'] else row['signature'].split('.')[0]
-                    factors[key] = max(factors.get(key, 1), 1.6)
+                    if factors.get(key, 1) >= 1:
+                        factors[key] = max(factors.get(key, 1), 1.6)
         return factors
 
     def filter(self, owner, dataset, hits):  # NOSONAR (S3776)

@@ -141,6 +141,8 @@ class TurnMemoryTests(unittest.TestCase):
                 session.include_interventions()
             self.assertFalse(session.memory.enabled)
             self.assertFalse(session.recall_context)
+            self.assertEqual(session.memory.datasets_for('recall'), [])
+            self.assertEqual(session.memory.datasets_for('code_dependencies'), [])
 
     def test_only_primary_evidence_can_establish_facts(self):
         with patch.dict(os.environ, ENV, clear=True):

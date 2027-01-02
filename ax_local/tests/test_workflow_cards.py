@@ -100,7 +100,8 @@ def test_model_clarifies_before_work_and_interprets_the_answer(api, planner, tas
         payload = json.loads(request.data)
         assert payload['tool_choice'] == 'none'
         data = json.loads(payload['messages'][1]['content'])
-        assert data['can_clarify'] and data['instructions'] == [task]
+        assert data['can_clarify']
+        assert data['instructions'] == [task]
         requests.append(data)
         if not data['answers']:
             decision = {'status': 'clarification_required', 'questions': [{'question': question, 'options': options}]}
@@ -148,8 +149,10 @@ def test_first_worker_action_can_ask_without_a_separate_model_round(planner):
 
     def worker(_name, payload, **kwargs):
         context = payload['run_context']
-        assert context['interactive'] and context['authorization'] == [task]
-        assert context['pr_requirements'] is None and not context['artifact_requirements']
+        assert context['interactive']
+        assert context['authorization'] == [task]
+        assert context['pr_requirements'] is None
+        assert not context['artifact_requirements']
         state = {}
         answer = run_session(payload['message'], {'_ax_role': 'planner', 'tools': ['calculate']},
                              state=state, run_context=context)
@@ -524,7 +527,8 @@ def test_invalid_contract_is_corrected_before_any_worker_action(planner):
     with planner.runner.delegation.workflow(ROOT, flow.deadline, max_turns=4, metadata=flow.meta), \
             patch('urllib.request.urlopen', side_effect=respond):
         planner.send(task)
-    assert len(requests) == 2 and requests[1][:2] == requests[0]
+    assert len(requests) == 2
+    assert requests[1][:2] == requests[0]
     assert 'JSON' in requests[1][-1]['content']
     planner.runner.remote.assert_called_once()
 
@@ -558,10 +562,12 @@ def test_agent_reported_block_shows_the_report_and_resumes_only_by_explicit_choi
     monkeypatch.chdir(tmp_path)
     with WorkflowCards('terminal.sock', api) as cards:
         status, card = cards.dispatch(ROOT)
-        assert status == 200 and 'Dependency unavailable' in card['answer']
+        assert status == 200
+        assert 'Dependency unavailable' in card['answer']
         assert 'sensitive' not in card['answer']
         assert 'answer' not in lookup(api, ROOT, AT)
-        assert card['canContinue'] and cards.dispatch('pending')[1][0]['root'] == ROOT
+        assert card['canContinue']
+        assert cards.dispatch('pending')[1][0]['root'] == ROOT
         assert cards.dispatch(ROOT, resume='stale')[0] == 409
         assert cards.dispatch(ROOT, resume=RUN, answers={'q': 'Changed'})[0] == 409
         send = Mock(return_value=card)

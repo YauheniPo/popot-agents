@@ -47,6 +47,8 @@ test('MemoryHealth covers loading, report rendering, refresh and recheck control
 
   const calls = [];
   const reports = [report({ scheduled: 0 }), report({ scheduled: 1700003600 })];
+  Object.assign(reports[0].projects[0], { notes: 2, nodes: 42 });
+  Object.assign(reports[0].projects[1], { notes: 3, nodes: null });
   tenantRuntime.cogniInstance = {
     fetch: async (url, init) => {
       calls.push({ url, init });
@@ -59,6 +61,7 @@ test('MemoryHealth covers loading, report rendering, refresh and recheck control
   view.render();
   assert.equal(calls[0].url, '/v1/popot/memory-health');
   assert.match(text(view.tree), /Memory Health/);
+  assert.match(text(view.tree), /5 AX notes · — indexed nodes/);
   assert.match(text(view.tree), /Pending/);
   assert.match(text(view.tree), /Graph review · complete/);
   assert.match(text(view.tree), /Sent to AX · new text/);

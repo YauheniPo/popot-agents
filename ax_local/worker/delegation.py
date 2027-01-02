@@ -107,6 +107,13 @@ def await_tasks(arguments, **_options):
     return json.dumps({'await_tasks':{'session_ids':ids,'wait_for':arguments.get('wait_for','all')}})
 
 
+def _validate_child_session(arguments, probe):
+    if 'session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
+            or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id'])):
+        raise ToolInputError('session_id must be a returned child sessionId (16 lowercase hexadecimal characters). '
+                             'Omit session_id entirely for a new task; never use placeholders.')
+
+
 def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_interval, probe):
     started = time.monotonic()
     arguments = dict(arguments) if isinstance(arguments, dict) else arguments
@@ -123,10 +130,7 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
             or len(arguments["task"]) > RUNTIME["limits"]["message_chars"]:
         return json.dumps({"isError": True,
                            "error": "delegate_task requires an allowed role and a nonempty task"})
-    if 'session_id' in arguments and (probe is not None or not isinstance(arguments['session_id'], str)
-            or not re.fullmatch(r'[0-9a-f]{16}', arguments['session_id'])):
-        raise ToolInputError('session_id must be a returned child sessionId (16 lowercase hexadecimal characters). '
-                             'Omit session_id entirely for a new task; never use placeholders.')
+    _validate_child_session(arguments, probe)
     bundle = None
     if 'repository_path' in arguments:
         config = json.loads(os.getenv('HARNESS_ROLE_JSON', '{}'))
@@ -142,7 +146,8 @@ def delegate(arguments, *, timeout_seconds, call_id, url, token, allowed, poll_i
         raise TimeoutError('Repository handoff exhausted delegation budget; no child submitted')
     invocation = DelegationRequest(arguments, url, token, poll_interval, probe, remaining, call_id)
     invocation.scope_assignment, invocation.revision = scope_assignment, revision
-    invocation.stage = 'pr_readiness' if assessment else 'consultation' if consultation else None
+    stage = 'consultation' if consultation else None
+    invocation.stage = 'pr_readiness' if assessment else stage
     invocation.repository_bundle = bundle
     return asyncio.run(invocation.execute())
 

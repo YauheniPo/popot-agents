@@ -51,17 +51,21 @@ def load_git_checks(names: list[str]) -> dict:
     return {name: profiles[name] for name in names}
 
 
-def _validate_git_check(name, profile):
-    stages = {'before_commit', 'before_push'}
-    if (not isinstance(profile, dict) or not stages.intersection(profile)
-            or set(profile) - stages - {'files', 'npm_ci'}):
-        raise ValueError(f'Invalid git_checks profile {name}')
+def _validate_check_paths(name, profile):
     for field in ('files', 'npm_ci'):
         paths = profile.get(field, [] if field == 'npm_ci' else None)
         if not isinstance(paths, list) or (field == 'files' and not paths) or any(
                 not isinstance(path, str) or not path or Path(path).is_absolute()
                 or '..' in Path(path).parts or '\0' in path for path in paths):
             raise ValueError(f'Invalid git_checks {field} for {name}')
+
+
+def _validate_git_check(name, profile):
+    stages = {'before_commit', 'before_push'}
+    if (not isinstance(profile, dict) or not stages.intersection(profile)
+            or set(profile) - stages - {'files', 'npm_ci'}):
+        raise ValueError(f'Invalid git_checks profile {name}')
+    _validate_check_paths(name, profile)
     for stage in stages.intersection(profile):
         options = profile[stage]
         argv = options.get('command') if isinstance(options, dict) else None

@@ -141,7 +141,8 @@ def test_new_pr_requires_readback_and_ci_even_without_a_link_in_task(conclusion,
             return '[]'
         if name == 'create_pull_request':
             return '{"number":42,"html_url":"https://github.com/o/r/pull/42"}'
-        assert name == 'pull_request_read' and args['pullNumber'] == 42
+        assert name == 'pull_request_read'
+        assert args['pullNumber'] == 42
         if args['method'] == 'get':
             return json.dumps({'head': {'sha': 'd' * 40}})
         return json.dumps({'check_runs': [{'name': 'CI', 'conclusion': conclusion, 'head_sha': 'd' * 40}]})
@@ -204,4 +205,5 @@ def test_agent_sees_current_ci_after_work_between_checks():
         assert '"check_runs": "' + status + '"' in current
         system = '\n'.join(m['content'] for m in body['messages'] if m['role'] == 'system')
         assert system.count('Pending CI is unfinished work') == 1
-        assert 'wait_for_ci=true' not in system and 'background=true' not in system
+        assert 'wait_for_ci=true' not in system
+        assert 'background=true' not in system

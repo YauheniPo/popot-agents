@@ -41,14 +41,16 @@ def test_web_grant_is_private_and_missing_credentials_hide_tools():
         assert not set(role['tools']) & set(launch(role)[1])
         runner.web_token = 'private-web-grant'
         env, offered = launch(role)
-        assert env['AX_WEB_TOKEN'] == runner.web_token and set(role['tools']) <= set(offered)
+        assert env['AX_WEB_TOKEN'] == runner.web_token
+        assert set(role['tools']) <= set(offered)
         assert runner.web_token not in json.dumps(runner.task_manifest('a' * 16, role))
         for restricted in ({'tools': []}, {'tools': [], 'permissions': {'internet': True}},
                            {**role, 'permissions': {}}, {**role, '_ax_harness2_probe': True},
                            {**role, '_ax_delegation': {'consultation': True}},
                            {**role, '_ax_delegation': {'stage': 'pr_readiness'}}):
             env, offered = launch(restricted)
-            assert 'AX_WEB_TOKEN' not in env and not set(role['tools']) & set(offered)
+            assert 'AX_WEB_TOKEN' not in env
+            assert not set(role['tools']) & set(offered)
     finally:
         runner.shutdown_worker_queue()
 
@@ -67,7 +69,8 @@ def test_web_tools_use_only_the_api_grant_and_fixed_upstream(web):
     assert kwargs['headers']['Authorization'] == 'Bearer private-provider-key'
     response.read.return_value = json.dumps({'title': 'Status', 'content': 'start ' + 'x' * 50000, 'links': []}).encode()
     first = json.loads(execute_tool('web_fetch', {'url': page}, ['web_fetch']))
-    assert first['url'] == page and first['content'].startswith('start ')
+    assert first['url'] == page
+    assert first['content'].startswith('start ')
     assert first['next_offset'] == len(first['content'])
     last = json.loads(execute_tool('web_fetch', {'url': page, 'offset': first['next_offset']}, ['web_fetch']))
     assert first['content'] + last['content'] == 'start ' + 'x' * 50000
@@ -92,20 +95,51 @@ def test_web_rejects_private_targets_secret_input_and_wrong_grants(web, monkeypa
                  {'query': 'q', 'url': 'https://public.example'}, {'query': ''}):
         with pytest.raises(ToolInputError):
             execute_tool('web_search', args, ['web_search'])
+    with pytest.raises(ToolExecutionError, match='413'):
+        execute_tool('web_search', {'query': 'x' * 8192}, ['web_search'])
     monkeypatch.setenv('AX_WEB_TOKEN', 'unrelated-worker')
     with pytest.raises(ToolExecutionError, match='401'):
         execute_tool('web_search', {'query': 'health'}, ['web_search'])
     connect.assert_not_called()
 
 
+@pytest.mark.parametrize('host', ['a..example.org', 'a' * 64 + '.org', 'docs.example.c', 'example.' + 'a' * 64])
+def test_web_rejects_invalid_host_labels_before_dns(host):
+    with patch('ax_local.api.web_access.getaddrinfo', return_value=[]) as lookup:
+        body = json.dumps({'url': 'https://' + host}).encode()
+        assert WebAccess('provider-only-key').request('web_fetch', body) == (400, b'{}')
+        lookup.assert_not_called()
+
+
 def test_api_validates_requests_even_without_worker_checks(monkeypatch):
     monkeypatch.setenv('OLLAMA_API_KEY', 'provider-only-key')
     access = WebAccess('provider-only-key')
     with patch('ax_local.api.web_access.HTTPSConnection') as connect:
-        for tool, body in (('other', b'{}'), ('web_fetch', b'[]'), ('web_search', b'x' * 8193),
+        for tool, body in (('other', b'{}'), ('web_fetch', b'[]'), ('web_fetch', b'{"url":null}'),
+                           ('web_search', b'x' * 8193),
                            ('web_search', b'{"query":"provider%2Donly%2Dkey"}')):
             assert access.request(tool, body) == (400, b'{}')
         connect.assert_not_called()
+
+
+@pytest.mark.parametrize('missing', ['HARNESS_BASE_URL', 'AX_WEB_TOKEN'])
+def test_worker_requires_both_endpoint_and_grant(monkeypatch, missing):
+    monkeypatch.setenv('HARNESS_BASE_URL', 'http://proxy/v1')
+    monkeypatch.setenv('AX_WEB_TOKEN', 'worker-grant')
+    monkeypatch.delenv(missing)
+    with patch('popot_agents.tools.request.urlopen') as send:
+        with pytest.raises(ToolExecutionError, match='Public web access is unavailable'):
+            execute_tool('web_search', {'query': 'health'}, ['web_search'])
+        send.assert_not_called()
+
+
+def test_worker_reports_proxy_timeout_without_transport_details(monkeypatch):
+    monkeypatch.setenv('HARNESS_BASE_URL', 'http://proxy/v1')
+    monkeypatch.setenv('AX_WEB_TOKEN', 'worker-grant')
+    with patch('popot_agents.tools.request.urlopen', side_effect=TimeoutError('private endpoint')):
+        with pytest.raises(ToolExecutionError) as error:
+            execute_tool('web_search', {'query': 'health'}, ['web_search'])
+    assert str(error.value) == 'web_search could not reach the AX web service.'
 
 
 def test_web_provider_failures_are_safe_to_report(web):

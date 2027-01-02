@@ -21,6 +21,9 @@ from ax_local.omniroute import Api, NoRedirect, contains, resolve_combo
 from ax_local.resource_config import SERVICES, load_monitoring, validate_resources
 from popot_agents.progress import redact_text, trace_event
 
+INCIDENT_LABEL = 'popot.dev/incident'
+
+
 ROOT = Path(__file__).resolve().parents[2]
 COMBOS_PATH = '/api/combos'
 
@@ -301,19 +304,21 @@ class ProjectOperations:
                 spec['metadata']['labels'] = {'popot.dev/operator-session': actor,
                                               'popot.dev/operator-request': label}
                 if trigger:
-                    spec['metadata']['labels']['popot.dev/incident'] = trigger
+                    spec['metadata']['labels'][INCIDENT_LABEL] = trigger
                     spec['metadata']['generateName'] = 'holmes-ax-' + trigger + '-'
                 job = json.loads(self._kube('create','-f','-','-o','json',payload=spec))['metadata']['name']
         return job
 
     def incident_history(self):
         rows = json.loads(self._kube('-n', 'ax-diagnostics', 'get', 'jobs',
-                                     '-l', 'popot.dev/incident', '-o', 'json'))['items']
+                                     '-l', INCIDENT_LABEL, '-o', 'json'))['items']
         incidents = []
         for row in rows:
             meta, status = row['metadata'], row.get('status', {})
-            state = 'succeeded' if status.get('succeeded') else 'failed' if status.get('failed') else 'active'
-            incidents.append({'job': meta['name'], 'trigger': meta['labels']['popot.dev/incident'],
+            state = 'failed' if status.get('failed') else 'active'
+            if status.get('succeeded'):
+                state = 'succeeded'
+            incidents.append({'job': meta['name'], 'trigger': meta['labels'][INCIDENT_LABEL],
                               'created': meta['creationTimestamp'], 'state': state})
         return sorted(incidents, key=lambda item: item['created'], reverse=True)
 

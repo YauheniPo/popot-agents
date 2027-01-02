@@ -110,7 +110,7 @@ TOOL_SCHEMAS.update({
                         "work. The result replaces the pending response when ready. To join, repeat the same arguments "
                         "with wait_for_ci=true and omit background."},
          "wait_for_ci": {"type": "boolean", "description": "Wait for pending CI on the current head before assessment. "
-                         "Use instead of shell sleeps when independent work is finished."}},
+                         "Reports a delayed GitHub Actions start when jobs stay queued for a minute."}},
         ["repository", "number", "sonar_project", "coverage_scope", "minimum_coverage"]),
     "run_checks": _tool("run_checks", "Run an argv array in a checkout without provider or service credentials. "
         "Returns revision, dirty state, exit code, timeout, summary and saved log. "
@@ -230,8 +230,7 @@ def _script_directory() -> str:
     if os.geteuid() != 0:
         raise ToolExecutionError('Temporary shell isolation requires the AX supervisor.')
     directory = tempfile.mkdtemp(prefix='ax-scripts-', dir='/tmp')
-    os.chmod(directory, 0o710)
-    os.chown(directory, 10002, 0)
+    os.chown(directory, 10002, 10002)
     return directory
 
 
@@ -271,7 +270,7 @@ def _run_command(command: list[str],
                    "start_new_session": True}
         if temporary_shell:
             scratch = _script_directory()
-            options.update(cwd=scratch, user=10002, group=10002, extra_groups=[],
+            options.update(cwd='/', user=10002, group=10002, extra_groups=[],
                            env={'HOME': scratch, 'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8'})
         elif os.geteuid() == 0:
             options.update(user=10001, group=10001)
@@ -822,7 +821,9 @@ def execute_tool(name: str, arguments: dict, allowed: list[str],
         if temporary_shell:
             if {'directory', 'workdir'} & arguments.keys():
                 raise ToolInputError('Temporary scripts run in their own directory. Omit directory and workdir.')
-            return _run_command(['/bin/bash', '--noprofile', '--norc', '-c', arguments['command']],
+            # Popen changes cwd before dropping privileges. Only the script UID can enter HOME.
+            script = 'cd -- "$HOME" || exit 1\n' + arguments['command']
+            return _run_command(['/bin/bash', '--noprofile', '--norc', '-c', script],
                                 timeout=_command_timeout(name, arguments, timeout_seconds),
                                 temporary_shell=True, save_output=True)
         directories = [workspace_path(arguments[key], allow_root=True)
