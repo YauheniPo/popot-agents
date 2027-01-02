@@ -1,6 +1,6 @@
 ---
 name: runtime-evals
-description: Run and analyze Phoenix runtime evaluations, audit trace completeness and interpret Grafana eval dashboards and harness baselines. Use for evals, dashboard comparisons, trace quality, agent latency/token errors, or before/after harness comparisons.
+description: Run and analyze Phoenix runtime evaluations, audit trace completeness and compare experiments and harness baselines. Use for evals, experiment comparisons, trace quality, agent latency/token errors, or before/after harness comparisons.
 ---
 
 # Runtime evaluations
@@ -97,11 +97,6 @@ Score lower/upper bounds represent missing contributions, not a statistical CI.
 Wilson intervals and pass^2 apply to repeated verified tasks, never to span
 counts. A session can contain several workflow runs; the evaluator separates
 known run IDs and retains ambiguous trace attribution as a limitation.
-The separate trace dashboard is `http://127.0.0.1:3002/d/popot-trace-evals`.
-Its `popot_eval_trace_workflow`, `popot_eval_trace_cohort` and
-`popot_eval_trace_info` gauges are published by the host's runtime command with
---publish-metrics or by run-all.sh; writing Phoenix annotations alone does not
-publish Prometheus gauges. Keep these receipts separate.
 
 ## Quality baselines and other diagnostics
 
@@ -121,70 +116,29 @@ You can compare different dates using the same cases and repetitions. To isolate
 a model change, keep the harness, budgets and judge fixed; to isolate a harness
 change, keep the model and its parameters fixed. Report other changed variables.
 
-## Grafana experiment comparisons
+## Phoenix experiment comparisons
 
-The user dashboard is `http://127.0.0.1:3002/d/popot-evals`. Analyze its data
-through `project_inspect(kind=metrics, parameters={query:...})`; the tool reaches
-Prometheus inside the cluster. The browser's loopback URL is for the user,
-not the worker. Dashboard analysis uses these metric reads rather than starting
-a new evaluation or Holmes job.
-The collapsible sections are Обзор запуска, Качество результата, Оценки judge и
-агента, Токены, Время выполнения, Действия harness, Ошибки и повторы, Параметры и
-ссылки. Each metric's raw value and normalized improvement are side by side.
-
-1. Identify the requested `series`, `experiment` and `baseline` from the URL or
-   question. If absent, discover recent series with
-   `last_over_time(popot_eval_progress{metric="completed_runs"}[7d])`, then scope
-   subsequent queries to one exact series. Query `popot_eval_info` for the
-   experiment names, model, parameters, revision and Phoenix links.
-   Its `display_name` matches Phoenix and includes the model, reasoning, run ID
-   and Phoenix experiment number. Standard runs use `-evals-` and regraded
-   copies use `-judge-v2-`. Use the corresponding `experiment` key in PromQL selectors
-   and baseline filters. Historical keys retain the old name. Use the latest
-   `display_name_updated_at_seconds` when multiple display names exist for a key.
-   Before Phoenix import, a running capture has a provisional execution ID.
-2. Read `last_over_time(popot_eval_progress{series="<id>"}[7d])` and
-   `last_over_time(popot_eval_comparison{series="<id>",baseline="<name>"}[7d])`.
-   Require complete planned/completed counts and comparable=1 before ranking.
-   `verdict`: -1 worse, 0 same, 1 better, 2 tradeoff, 3 insufficient data.
-   Use a lookback covering both experiment timestamps within retention, adjusted
-   to the user's requested time range. The 7d queries are examples. Historical gauges require
-   `last_over_time`; an empty instant sample does not establish a missing run.
-   Missing Prometheus history does not establish loss of Phoenix experiments and saved reports.
-   Check the requested time window first, then native Phoenix experiments/runs,
-   their annotations and any supplied frozen config/report files. These sources
-   have separate retention. If needed files are on the deployment host, name
-   that access boundary. Declare comparison impossible only when the required
-   evidence is unavailable from all accessible sources, not from an empty panel.
-   Pairs from different matrix runs are not published automatically. If the
-   requested pair has no comparison series, report that missing calculation;
-   raw metrics can still be inspected. The deployment host can calculate and
-   publish it with `python3 -m evals.compare <baseline-dir> <candidate-dir> --publish`.
-   This host command is outside your worker's tools; preserve the requested
-   baseline rather than substituting an available comparison.
-3. Read matching `popot_eval_value` and `popot_eval_improvement` with exact
-   series/experiment/baseline selectors and the same lookback. Raw quality,
-   functional success and judge scores improve upward; tokens, elapsed time,
-   steps, requests, tools, retries and errors improve downward. Improvement Δ
-   already normalizes direction: `experiment − baseline` for quality and
-   `baseline − experiment` for costs/errors. Positive Δ is better; do not invert
-   it again. These are absolute differences; percentage scores use percentage
-   points. `self_score` is a separate self-report, with no improvement verdict.
-4. Report quality and efficiency separately; fewer tool calls or tokens can
-   accompany a failed task. Missing values remain unknown. In Phoenix verify
-   case/repetition coverage, model pin, worker image, suite hash and
-   `judge_fingerprint` before comparing judge scores. Judge v1 omitted the
-   follow-up phase of session_resume: use its judge-v2 regraded copy; preserved
-   historical self-assessments retain their original rubric. A changed judge
-   makes judge_score and judge_tokens noncomparable; other independently measured metrics
-   remain comparable when their own evidence and matching-case checks pass.
-   Different tasks do not establish a model ranking. Inspect experiment metadata,
-   including telemetry_verification notes, for historical import limitations.
-   Corroborate a child's failure with saved execution-state/failure receipts;
-   successful root recovery does not turn the failed child attempt into success.
-
-Finish with the dashboard/Phoenix links, selected scope and time window,
-metric queries and values, improvements, regressions, and missing evidence.
+1. Open Datasets → Experiments → Compare for the requested dataset. Preserve
+   the requested baseline. Check the same cases and repetitions, model pin,
+   suite hash, worker image and `environment_sha256`. For different matrix runs
+   the deployment host can also run
+   `python3 -m evals.compare <baseline-dir> <candidate-dir>` on saved reports.
+   Phoenix experiments and saved reports have separate retention. Check both
+   when accessible and report missing evidence or host access limits.
+2. Start with functional success and `false_completion`. Check
+   `judge_fingerprint` before comparing independent judge results. A changed
+   judge makes `judge_score` and judge tokens noncomparable. Compare
+   other independently measured metrics where their own evidence matches.
+   For session_resume use the judge-v2 copy covering the follow-up phase.
+   Keep the agent's `self_score` separate from independent evidence.
+3. Follow the run to its trace. Check `tool_errors` and inspect
+   `popot.tool_selection`, `popot.tool_invocation` and
+   `popot.tool_response_handling` when available. Corroborate child failures
+   with execution receipts even if the root recovered. Check historical
+   imports for `telemetry_verification` limitations. Missing values are unknown.
+4. Link the compared experiments and traces. Report scope, coverage, regressions,
+   improvements and missing evidence. Report duration, tokens and cost separately
+   from quality. A failed task can use fewer tokens.
 
 Use native Phoenix schema/query tools for further bounded trace/annotation
 queries. Corroborate current execution with `project_inspect(kind=sessions)`,

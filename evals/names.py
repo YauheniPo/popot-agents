@@ -1,7 +1,6 @@
 """Human-readable experiment names with a shared execution identifier."""
 import re
 import base64
-from datetime import datetime, timezone
 
 
 def experiment_name(model, parameters, kind, run_id):
@@ -27,10 +26,3 @@ def rename(api, config, experiment_id):
     if (result.get('node') or {}).get('name') != name:
         raise RuntimeError('Phoenix experiment rename was not confirmed')
     return name
-
-
-def dataset_label(api, dataset_id):
-    dataset = api.query('query($id:ID!){node(id:$id){... on Dataset{name createdAt}}}',
-                        {'id': dataset_id})['node']
-    created = datetime.fromisoformat(dataset['createdAt']).astimezone(timezone.utc)
-    return dataset['name'] + ' · ' + created.strftime('%Y-%m-%d %H:%M:%S UTC')

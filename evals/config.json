@@ -1,7 +1,7 @@
 {
   "x-scoring": {
     "self_assessment": true,
-    "judge": {"enabled": true, "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"}
+    "judge": {"model": "ollama-local/qwen4:latest", "evaluator": "popot-workflow-v1"}
   },
   "x-evals": {
     "baseline": "qwen4-35b-a3b-sophea",

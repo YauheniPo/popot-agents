@@ -14,7 +14,6 @@
     }
   },
   "grafana": {
-    "usage_warnings": {"tokens": 100000, "usd": 1.0},
     "environment": {
       "GF_AUTH_ANONYMOUS_ENABLED": "true",
       "GF_AUTH_ANONYMOUS_ORG_ROLE": "Viewer",

@@ -1,4 +1,4 @@
-"""Run frozen model/parameter variants with bounded parallelism and publish paired comparisons."""
+"""Run frozen model/parameter variants with bounded parallelism and save paired comparisons."""
 import argparse
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -18,7 +18,8 @@ from evals.names import experiment_name
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_models=None, rating_reference=None):
+def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_models=None, rating_reference=None,
+        judge=None, evaluator=None, dataset=None, dataset_id=None, set_baseline=True, objective=None):
     config = dict(config)
     if repetitions is not None:
         config['repetitions'] = repetitions
@@ -30,7 +31,15 @@ def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_mo
     slots = concurrency * (AX_CONFIG['delegation']['max_depth'] + 1) + AX_CONFIG['warm_workers']
     if concurrency > 1 and slots > AX_CONFIG['max_workers']:
         raise ValueError(f'Parallel evals need {slots} worker slots including reserve; max_workers={AX_CONFIG["max_workers"]}')
-    all_cases = json.loads((ROOT / 'evals/cases.json').read_text())
+    if resume:
+        source = output / '.launcher/evals/dataset.json'
+        dataset = json.loads(source.read_text()) if source.exists() else None
+        if dataset_id and (not dataset or dataset['dataset_id'] != dataset_id):
+            raise ValueError('Resume dataset must match the saved matrix')
+    elif dataset is None and (judge or dataset_id):
+        from evals.dataset import load as load_dataset
+        dataset = load_dataset(dataset_id)
+    all_cases = dataset['cases'] if dataset else json.loads((ROOT / 'evals/cases.json').read_text())
     known = {c['id'] for c in all_cases}
     if set(cases) - known:
         raise ValueError('Unknown case')
@@ -47,7 +56,8 @@ def run(output, config, *, cases=(), repetitions=None, resume=False, parallel_mo
     if not resume:
         output.mkdir(parents=True, exist_ok=False)
     with exclusive(output / '.matrix.lock'):
-        return _run(output, config, cases=cases, resume=resume, rating_reference=rating_reference)
+        return _run(output, config, cases=cases, resume=resume, rating_reference=rating_reference,
+                    judge=judge, evaluator=evaluator, dataset=dataset, set_baseline=set_baseline, objective=objective)
 
 
 def _launch(job):
@@ -69,7 +79,7 @@ def _cancel(jobs):
     return errors
 
 
-def _run(output, config, *, cases, resume, rating_reference=None):
+def _run(output, config, *, cases, resume, rating_reference, judge, evaluator, dataset, set_baseline, objective):
     if resume:
         manifest = json.loads((output / 'matrix.json').read_text())
         previous = {**manifest['configuration'], 'parallel_models': manifest['configuration'].get('parallel_models', 1)}
@@ -83,6 +93,10 @@ def _run(output, config, *, cases, resume, rating_reference=None):
         if previous != requested or manifest.get('cases', []) != list(cases):
             raise ValueError('Resume configuration must match the saved matrix')
         run_id = manifest['run_id']
+        set_baseline = manifest.get('set_baseline', True)
+        if 'phoenix_dataset' in manifest and (not dataset or manifest['phoenix_dataset'] != {
+                key: dataset[key] for key in ('dataset_id', 'version_id')}):
+            raise ValueError('Missing or mismatched frozen dataset')
     else:
         run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + os.urandom(3).hex()
         manifest = {'configuration': config, 'started_at': datetime.now(timezone.utc).isoformat(),
@@ -94,6 +108,30 @@ def _run(output, config, *, cases, resume, rating_reference=None):
         settings = json.loads(settings_path.read_text())
         settings['x-evals'] = config
         save(settings_path, settings)
+        manifest['set_baseline'] = set_baseline
+        if dataset:
+            save(snapshot / 'dataset.json', dataset)
+            manifest['phoenix_dataset'] = {key: dataset[key] for key in ('dataset_id', 'version_id')}
+    if judge:
+        from evals.worker import launch
+        selected = snapshot / 'judging/selection.json'
+        arguments = ['--judge', judge, '--evaluator', evaluator]
+        if dataset:
+            from evals.bindings import OBJECTIVE
+            objective = objective or OBJECTIVE
+            arguments += ['--dataset', dataset['dataset_id'], '--objective', objective]
+        if not selected.exists() and not resume:
+            launch('evals.judges', selected.parent, arguments, api_key_env='PHOENIX_ADMIN_SECRET')
+        if selected.exists():
+            frozen = json.loads(selected.read_text())
+            if (judge, evaluator) != (frozen['model'], frozen['evaluator']['name']):
+                raise ValueError('Resume judge must match the saved matrix')
+            if dataset and (frozen['evaluator'].get('dataset_id') != dataset['dataset_id']
+                            or frozen.get('objective', {}).get('name') != objective):
+                raise ValueError('Resume requires the same frozen dataset evaluators')
+            manifest['judge'] = frozen
+        elif 'judge' in manifest:
+            raise ValueError('Missing frozen Phoenix selection')
     manifest.update(status='running', failures={}, active_variants=[])
     for key in ('failed_variant', 'exit_code', 'error_type', 'failed_at', 'active_variant', 'finished_at'):
         manifest.pop(key, None)
@@ -134,12 +172,12 @@ def _run(output, config, *, cases, resume, rating_reference=None):
                 save(output / 'matrix.json', manifest)
                 raise exc
             command = ['bash', str(snapshot / 'publish.sh'), str(directory)]
-            if name == config['baseline']:
+            if set_baseline and name == config['baseline']:
                 command.append('--baseline')
         env = {**os.environ, 'POPOT_EVAL_REPO_ROOT': str(ROOT),
                'POPOT_EVAL_MATRIX_RUN': '1',
                'POPOT_EVAL_LAUNCHER_ROOT': str(snapshot), 'POPOT_EVAL_OUTPUT': str(output / name), 'POPOT_EVAL_SKIP_RUNTIME': '1',
-               'POPOT_EVAL_BASELINE': '1' if name == config['baseline'] else '0'}
+               'POPOT_EVAL_BASELINE': '1' if set_baseline and name == config['baseline'] else '0'}
         jobs.append({'name': name, 'command': command, 'env': env, 'cancel_file': cancel,
                      'log': output / (name + '.log')})
 
@@ -155,26 +193,18 @@ def _run(output, config, *, cases, resume, rating_reference=None):
                 reference = load(output / config['baseline'] / 'baseline')
                 candidate = load(output / name / 'baseline')
                 result = compare(reference, candidate)
-                from evals.metrics import publish_comparison
-                result['monitoring'] = publish_comparison(result, reference['config'], candidate['config'])
                 save(output / name / 'baseline/comparison.json', result)
                 (output / name / 'baseline/comparison.md').write_text(render(result))
-                if not result['monitoring']['ok']:
-                    raise RuntimeError('Eval comparison publication failed; saved measurements can be resumed')
                 manifest['comparisons'][name] = result
             except Exception as exc:
                 failed(name, exc)
         try:
             from evals.rating import write_ratings, policy
             save(output / 'matrix.json', manifest)
-            baseline = load(output / config['baseline'] / 'baseline')
             rated = write_ratings(output, reference=rating_reference,
-                                  rules=policy(snapshot / 'rating-policy.json') if (snapshot / 'rating-policy.json').exists() else policy(),
-                                  publish_metrics=baseline['config'].get('monitoring_enabled') is True)
+                                  rules=policy(snapshot / 'rating-policy.json') if (snapshot / 'rating-policy.json').exists() else policy())
             manifest['ratings'] = {name: {k: row[k] for k in ('score', 'lower', 'upper', 'provisional', 'recommendation')}
                                    for name, row in rated.items()}
-            if any(r.get('monitoring', {}).get('ok') is False for r in rated.values()):
-                raise RuntimeError('Rating publication failed; saved measurements can be resumed')
         except Exception as exc:
             failed('rating', exc)
 
@@ -236,11 +266,20 @@ def _run(output, config, *, cases, resume, rating_reference=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--dataset', help='Phoenix dataset ID (default: Popot AX)')
     parser.add_argument('--variant', action='append', help='Select configured variants; include the baseline')
     parser.add_argument('--baseline', help='Override the configured baseline variant')
     parser.add_argument('--rating-reference', type=Path, help='Frozen rating-reference.json to reuse across matrices')
     parser.add_argument('--case', action='append', default=[])
-    parser.add_argument('--repetitions', type=positive_count)
+    from evals.scoring import settings
+    defaults = settings()['judge']
+    parser.add_argument('--judge', default=defaults['model'])
+    parser.add_argument('--evaluator', default=defaults['evaluator'])
+    parser.add_argument('--objective', help='Name of the dataset code evaluator')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--quick', action='store_const', dest='repetitions', const=1)
+    mode.add_argument('--repetitions', type=positive_count)
+    parser.set_defaults(repetitions=5)
     parser.add_argument('--parallel-models', type=int, choices=range(1, 6), help='Maximum simultaneously measured model variants')
     parser.add_argument('--resume', action='store_true', help='Resume saved publication; never repeat an incomplete capture')
     args = parser.parse_args()
@@ -252,7 +291,8 @@ def main():
     if args.baseline:
         config['baseline'] = args.baseline
     run(args.output.resolve(), config, cases=args.case, repetitions=args.repetitions, resume=args.resume,
-        parallel_models=args.parallel_models, rating_reference=args.rating_reference)
+        parallel_models=args.parallel_models, rating_reference=args.rating_reference,
+        judge=args.judge, evaluator=args.evaluator, objective=args.objective, dataset_id=args.dataset)
 
 
 if __name__ == '__main__':

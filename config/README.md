@@ -294,6 +294,8 @@ bash "$(git rev-parse --show-toplevel)/evals/up.sh"
 
 `ax_local/up.sh` вызывает этот запуск автоматически. После готовности Phoenix
 bootstrap создаёт или обновляет подключения из `evals/config.json → x-providers`.
+Также инициализируется [запуск AX из Phoenix](../evals/README.md#запуск-ax-из-phoenix).
+Модели агентов берутся из `x-evals.variants`, внешние судьи из `x-providers`.
 Ключи читаются из `.env` только контейнером `phoenix-init`; сохраняются штатным
 API Phoenix в зашифрованном виде. Пустой ключ пропускает соответствующее
 подключение; ранее сохранённое подключение автоматически не удаляется.
@@ -325,10 +327,9 @@ cd "$(git rev-parse --show-toplevel)" && python3 -m ax_local.cluster.resource_mo
 
 Установщик сначала применяет изменённые ресурсы Prometheus и ждёт его готовности,
 чтобы восстановить pod после OOM. Затем проверяет конфигурацию через `promtool`, обновляет
-ConfigMap/deployment и дожидается готовности Grafana, Prometheus и
-kube-state-metrics и Collector. После готовности сервисов установщик восстанавливает
-последние опубликованные метрики из постоянной базы Prometheus, без файлов
-`reports/evals/` и повторных вызовов моделей. История хранится на PVC
+ConfigMap/deployment и дожидается готовности Grafana, Prometheus,
+kube-state-metrics и Collector. Устанавливаются панели ресурсов и памяти.
+История хранится на PVC
 `prometheus-resource-data`. Для блоков TSDB действуют два предела хранения, 14 дней и 5 GB.
 При быстром росте объёма история может быть короче. Раскатка сохраняет PVC.
 В локальном Jaeger хранятся до 10 000 трассировок в оперативной памяти

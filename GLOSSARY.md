@@ -84,3 +84,23 @@ _Avoid_: session, sandbox.
 A runtime-managed execution resource hosting a worker and its sandbox. One session
 can use successive AX Tasks over its lifetime.
 _Avoid_: task, session.
+
+### Evaluating agent work
+
+**Evaluation**:
+A finding about one aspect of an agent's work, with an explanation and the
+evidence supporting it. An evaluation can be unknown when evidence is missing.
+_Avoid_: rating, self-assessment.
+
+**Evaluator**:
+A versioned criterion and the method used to apply it to evidence.
+_Avoid_: judge model, metric.
+
+**Experiment**:
+A set of trials of a fixed agent configuration on a defined set of tasks.
+The same trials can be evaluated again under different criteria.
+_Avoid_: workflow run, matrix.
+
+**Trial**:
+One execution of one task for one repetition in an experiment.
+_Avoid_: model request, evaluation, coordination turn.

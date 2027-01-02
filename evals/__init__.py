@@ -3,6 +3,8 @@ import json
 from contextlib import contextmanager
 import fcntl
 
+EVAL_PROJECT = 'popot-evals'
+
 
 @contextmanager
 def exclusive(path):

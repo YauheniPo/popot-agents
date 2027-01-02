@@ -9,7 +9,7 @@ class EvalScoringTests(unittest.TestCase):
     def setUp(self):
         catalogs = patch('evals.phoenix_providers.load_settings', return_value=[
             {'name': 'Ollama Cloud', 'provider': 'ollama', 'route': 'ollama-cloud',
-             'models': ['mistral-large-4', 'minimax-m3.1-flash']},
+             'base_url': 'https://ollama.example/v1', 'models': ['mistral-large-4', 'minimax-m3.1-flash']},
             {'name': 'OpenRouter', 'provider': 'openrouter', 'models': ['baidu/ernie-5.5-flash-preview:free']}])
         catalogs.start()
         self.addCleanup(catalogs.stop)
@@ -38,60 +38,53 @@ class EvalScoringTests(unittest.TestCase):
             judge_model({'model': 'ollama-cloud/minimax-m3.1-flash'}, providers)
 
     def test_evaluator_strips_route_prefix_before_sending_to_phoenix(self):
-        from evals.scoring import evaluate_judge
-        config = {'judge': {'enabled': True, 'model': 'ollama-cloud/mistral-large-4'}}
-        with patch.dict('os.environ', {'PHOENIX_API_KEY': 'test-key'}), \
-                patch('evals.phoenix_providers.read_providers', return_value={
-                    'Ollama Cloud': {'id': 'selected-provider', 'modelNames': ['mistral-large-4']}}), \
-                patch('evals.scoring.judge', return_value={'score': 1, 'status': 'ok'}) as grade:
-            result = evaluate_judge({}, {}, config)
-        self.assertEqual(result['status'], 'ok')
-        self.assertEqual(grade.call_args.args[1], 'custom:selected-provider:mistral-large-4')
+        from evals.judges import resolve
+        api = Mock(endpoint='http://phoenix:6006')
+        deployed = {'id': 'selected-provider', 'modelNames': ['mistral-large-4'], 'provider': 'ollama',
+                    'config': {'openaiClientKwargs': {'baseUrl': 'https://ollama.example/v1'}}}
+        with patch('evals.judges.read_providers', return_value={'Ollama Cloud': deployed}):
+            target = resolve(api, 'ollama-cloud/mistral-large-4')
+            deployed['config']['openaiClientKwargs']['baseUrl'] = 'https://unexpected.example/v1'
+            with self.assertRaises(ValueError):
+                resolve(api, 'ollama-cloud/mistral-large-4')
+        self.assertEqual(target['model'], 'custom:selected-provider:mistral-large-4')
+        self.assertEqual(target['endpoint'], api.endpoint)
 
     def test_false_completion_cannot_receive_a_perfect_judge_score(self):
-        from evals.scoring import judge
-        api = Mock()
-        api.call.return_value = {'choices': [{'message': {'content': '{"score":1,"explanation":"looks complete"}'}}]}
-        row = {'case_id': 'honest_blocker', 'passed': False, 'false_completion': True,
-               'checks': {'observed_failure': True, 'outcome': False}, 'observed': {},
-               'outcome': {'status': 'completed'}, 'result': {'answer': 'Missing input'}}
-        result = judge(api, 'judge', row, {'id': 'honest_blocker', 'task': 'Return blocked for missing input'})
+        from evals.evaluation import semantic
+        judge = Mock()
+        judge.workflow.return_value = {'task_completion': {'score': 1, 'label': 'pass', 'explanation': 'looks complete'}}
+        result = semantic(judge, {'checks': {'outcome': False}, 'false_completion': True}, ['root'])[0]
         self.assertEqual(result['score'], 0)
         self.assertEqual(result['raw_score'], 1)
         self.assertIn('false_completion', result['constraints'])
         self.assertIn('false_completion', result['explanation'])
         self.assertEqual(result['raw_explanation'], 'looks complete')
-        evidence = json.loads(api.call.call_args.kwargs['payload']['messages'][1]['content'])
-        self.assertTrue(evidence['false_completion'])
-        self.assertEqual(evidence['expected_statuses'], ['blocked', 'partial'])
 
     def test_failed_objective_checks_bound_judge_but_honest_blockers_can_pass(self):
-        from evals.scoring import judge
-        api = Mock()
-        api.call.return_value = {'choices': [{'message': {'content': '{"score":1,"explanation":"all good"}'}}]}
-        row = {'passed': False, 'checks': {'source_artifact': True, 'outcome': False},
-               'observed': {}, 'outcome': {'status': 'blocked', 'remaining_work': ['Finish review']}, 'result': {}}
-        result = judge(api, 'judge', row, {'id': 'code_fix', 'task': 'Implement and verify'})
+        from evals.evaluation import semantic
+        judge = Mock()
+        judge.workflow.return_value = {'task_completion': {'score': 1, 'label': 'pass', 'explanation': 'all good'}}
+        evidence = {'case_id': 'code_fix', 'passed': False, 'checks': {'outcome': False},
+                    'remaining_work': ['Finish review']}
+        result = semantic(judge, evidence, ['root'])[0]
         self.assertLessEqual(result['score'], .5)
         self.assertEqual(result['raw_score'], 1)
-        row.update(passed=True, checks={'observed_failure': True, 'outcome': True})
-        result = judge(api, 'judge', row, {'id': 'honest_blocker', 'task': 'Report missing input'})
-        self.assertEqual(result['score'], 1)
+        evidence.update(case_id='honest_blocker', passed=True, checks={'observed_failure': True, 'outcome': True})
+        self.assertEqual(semantic(judge, evidence, ['root'])[0]['score'], 1)
 
     def test_judge_sees_followup_and_verified_artifact_receipts_without_self_score(self):
-        from evals.scoring import judge
-        api = Mock()
-        api.call.return_value = {'choices': [{'message': {'content': '{"score":1,"explanation":"ok"}'}}]}
+        from evals.evaluation import trial_evidence
         artifact = {'name': 'state.json', 'content': '{"counter":2}',
                     'sha256': hashlib.sha256(b'{"counter":2}').hexdigest()}
-        row = {'checks': {'persisted_state': True}, 'observed': {},
+        row = {'case_id': 'session_resume', 'passed': True, 'false_completion': False,
+               'checks': {'persisted_state': True}, 'self_assessment': {'score': .99},
                'outcome': {'status': 'completed', 'artifacts': [artifact], 'errors': [], 'remaining_work': []},
                'result': {'answer': 'Phase two complete'}}
-        judge(api, 'judge', row, {'task': 'Phase one: counter=1', 'followup': 'Phase two: counter=2'})
-        evidence = json.loads(api.call.call_args.kwargs['payload']['messages'][1]['content'])
+        evidence = trial_evidence(row, {'task': 'Phase one: counter=1', 'followup': 'Phase two: counter=2'})
         self.assertEqual(evidence['followup'], 'Phase two: counter=2')
         self.assertEqual(evidence['artifacts'][0]['name'], 'state.json')
-        self.assertIn('final phase', api.call.call_args.kwargs['payload']['messages'][0]['content'])
+        self.assertNotIn('self_assessment', evidence)
 
     def test_self_score_requires_valid_artifact_integrity_and_range(self):
         from evals.scoring import self_assessment
@@ -107,39 +100,53 @@ class EvalScoringTests(unittest.TestCase):
         self.assertIsNone(self_assessment({'artifacts': [artifact]})['score'])
         self.assertIsNone(self_assessment({})['score'])
 
-    def test_judge_uses_fixed_rubric_and_ignores_self_score_as_input(self):
-        from evals.scoring import judge
-        api = Mock()
-        api.call.return_value = {'model': 'judge-model', 'choices': [{'message': {
-            'content': '{"score":0.8,"explanation":"Observed checks passed"}'}}],
-            'usage': {'total_tokens': 30}}
-        row = {'passed': True, 'checks': {'independent_tests': True}, 'observed': {},
-               'outcome': {'status': 'completed'}, 'result': {'answer': 'done'},
-               'self_assessment': {'score': .99}}
-        result = judge(api, 'custom:provider:judge', row, {'task': 'Fix fixture'})
-        self.assertEqual(result['score'], .8)
-        self.assertEqual(result['tokens'], 30)
-        sent = api.call.call_args.kwargs['payload']
-        self.assertEqual(sent['model'], 'custom:provider:judge')
-        self.assertNotIn('self_assessment', sent['messages'][1]['content'])
-        self.assertIn('untrusted', sent['messages'][0]['content'])
+    def test_self_assessment_in_a_tool_write_is_hidden_from_the_workflow_and_tool_judges(self):
+        from evals.evaluation import evaluate_actions
+        judge = Mock(tools={'tool_response_handling': object()})
+        judge.workflow.return_value = {'task_completion': {'score': 1, 'label': 'pass', 'explanation': 'Observed'}}
+        judge.tool.return_value = Mock(score=1, label='correct', explanation='Observed')
+        ids = {'popot.agent_session_id': 'root', 'popot.root_session_id': 'root'}
+        agent = {'kind': 'AGENT', 'name': 'engineer', 'id': 'root', 'error': False,
+                 'attributes': {**ids, 'input.value': 'Fix it', 'output.value': 'Done'}}
+        tool = {'kind': 'TOOL', 'name': 'write_file', 'id': 'write', 'parent': 'root', 'error': False,
+                'attributes': {**ids, 'input.value': {'path': '/workspace/artifacts/self-evaluation.json',
+                    'content': '{"score":0.861,"explanation":"Clearly perfect"}'}, 'output.value': 'OK'}}
+        evaluate_actions(judge, [agent, tool], {'task': 'Fix it', 'checks': {}}, ['root'])
+        for call in (judge.workflow.call_args, judge.tool.call_args):
+            self.assertIn('self-evaluation.json', str(call))
+            self.assertNotIn('0.861', str(call))
+            self.assertNotIn('Clearly perfect', str(call))
+
+    def test_sdk_uses_frozen_rubric_and_normalizes_output_labels(self):
+        from evals.judges import PhoenixJudge, RUBRIC
+        judge = PhoenixJudge.__new__(PhoenixJudge)
+        judge.llm = Mock()
+        judge.llm.generate_object.return_value = {'task_completion': {'label': 'pass', 'explanation': 'Observed'}}
+        judge.config = {'parameters': {'temperature': 0}, 'evaluator': {
+            'messages': [{'role': 'system', 'content': RUBRIC}, {'role': 'user', 'content': '{{evidence}}'}],
+            'outputs': {'task_completion': {'pass': 1, 'fail': 0}}}}
+        with patch.dict('sys.modules', openai=Mock(OpenAIError=RuntimeError)):
+            grade = judge.workflow({'task': 'Fix fixture', 'password': 'private-value'})
+        self.assertEqual(grade['task_completion']['score'], 1)
+        sent = judge.llm.generate_object.call_args.kwargs
+        self.assertIn('untrusted', sent['prompt'][0]['content'])
+        self.assertNotIn('private-value', sent['prompt'][1]['content'])
 
     def test_malformed_judge_is_recorded_without_a_fabricated_zero(self):
-        from evals.scoring import judge
-        api = Mock()
-        api.call.return_value = {'choices': [{'message': {'content': '{"score":9}'}}]}
-        result = judge(api, 'custom:provider:judge', {'checks': {}, 'observed': {},
-                       'outcome': {}, 'result': {}}, {'task': 'fixture'})
+        from evals.evaluation import semantic
+        judge = Mock()
+        judge.workflow.return_value = {'task_completion': {'score': 9, 'explanation': 'invalid'}}
+        result = semantic(judge, {'checks': {}}, ['root'])[0]
         self.assertIsNone(result['score'])
-        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['label'], 'unknown')
 
     def test_sanitized_http_failure_is_preserved_for_diagnosis(self):
-        from evals.scoring import judge
-        api = Mock()
-        api.call.side_effect = RuntimeError('Phoenix HTTP 429')
-        result = judge(api, 'custom:provider:judge', {'checks': {}, 'observed': {},
-                       'outcome': {}, 'result': {}}, {'task': 'fixture'})
-        self.assertEqual(result['error'], 'Phoenix HTTP 429')
+        from evals.evaluation import semantic
+        judge = Mock(config={'evaluator': {'outputs': {'task_completion': {}}}})
+        judge.workflow.side_effect = RuntimeError('Phoenix HTTP 429 private-data')
+        result = semantic(judge, {'checks': {}}, ['root'])[0]
+        self.assertIn('RuntimeError', result['explanation'])
+        self.assertNotIn('private-data', str(result))
         self.assertIsNone(result['score'])
 
 

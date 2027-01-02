@@ -19,7 +19,6 @@ import subprocess
 import sys
 import time
 from urllib import request
-from urllib.parse import urlencode
 
 if __package__:
     from .resource_dashboard import dashboard
@@ -79,9 +78,6 @@ def extend_prometheus_config(original: str, node: str, address: str, *, scrape_i
     metrics_path: /internal/popot-memory-metrics
     static_configs:
       - targets: ['popot-memory-cognee-1:8000']
-  - job_name: popot-evals
-    static_configs:
-      - targets: ['opentelemetry-collector.otel-system.svc:8890']
 {END}
 '''
 
@@ -104,62 +100,16 @@ def without_collector_debug(original: str) -> str:
     return re.sub(r'(?m)^ {2}debug: *\n(?: {4}[^\n]*\n|[ \t]*\n)*', debug, updated)
 
 
-def with_eval_retention(original):
-    """Keep saved eval gauges scrapeable for seven days; leave runtime expiry alone."""
-    config = re.sub(r'(?ms)^( +)# popot-evals begin\n.*?^\1# popot-evals end\n', '', original)
-    for section, block in {
-        'processors': '''  filter/popot-runtime:
-    error_mode: propagate
-    metric_conditions:
-      - IsMatch(metric.name, "^popot[.]eval[.]")
-  filter/popot-evals:
-    error_mode: propagate
-    metric_conditions:
-      - not IsMatch(metric.name, "^popot[.]eval[.]")
-''',
-        'exporters': '''  prometheus/evals:
-    endpoint: 0.0.0.0:8890
-    metric_expiration: 168h
-''',
-    }.items():
-        config, count = re.subn('(?m)^' + section + ':\n', section + ':\n  # popot-evals begin\n' +
-                                block + '  # popot-evals end\n', config, count=1)
-        if count != 1:
-            raise RuntimeError(f'Collector config is missing {section}')
-
-    def runtime_processors(match):
-        names = [name.strip() for name in match[2].split(',')
-                 if name.strip() and name.strip() != 'filter/popot-runtime']
-        return match[1] + ' [filter/popot-runtime' + ''.join(', ' + name for name in names) + ']'
-
-    config, count = re.subn(r'(?m)^(    metrics:\n(?:      [^\n]*\n)*?      processors:) *\[([^\]\n]*)\]',
-                            runtime_processors, config, count=1)
-    if count != 1:
-        raise RuntimeError('Unexpected Collector metrics pipeline; cannot configure eval retention')
-    return config.replace('  pipelines:\n', '''  pipelines:
-    # popot-evals begin
-    metrics/evals:
-      receivers: [otlp]
-      processors: [filter/popot-evals]
-      exporters: [prometheus/evals]
-    # popot-evals end
-''', 1)
-
-
 def configure_collector(cluster, resources):
     collector = cluster.get('deployment', 'opentelemetry-collector')['spec']['template']['spec']
     name, key = 'opentelemetry-collector-config', 'otel-collector-config.yaml'
     original = cluster.get('configmap', name)['data'][key]
-    config = with_eval_retention(without_collector_debug(original))
+    config = without_collector_debug(original)
     # Validate with the installed Collector before changing its running config.
     cluster.run('-n', NS, 'exec', '-i', 'deployment/opentelemetry-collector', '--',
                 '/otelcol-contrib', 'validate', '--config=/dev/stdin', input=config)
     if config != original:
         cluster.patch('configmap', name, {'data': {key: config}})
-    ports = cluster.get('service', 'opentelemetry-collector')['spec']['ports']
-    if not any(port['port'] == 8890 for port in ports):
-        cluster.patch('service', 'opentelemetry-collector', {'spec': {'ports': [*ports,
-            {'name': 'eval-metrics', 'port': 8890, 'targetPort': 8890}]}})
     if resources is not None:
         collector['containers'][0]['resources'] = resources
     cluster.patch('deployment', 'opentelemetry-collector', {'spec': {'template': {
@@ -366,65 +316,36 @@ def install():
     cluster.run('-n', NS, 'exec', 'deployment/prometheus', '--', 'promtool', 'check', 'config',
                 '/etc/prometheus/prometheus.yml')
     ensure_forward()
-    restore_evals()
     print('Resource dashboard: http://127.0.0.1:3002/d/popot-resources')
 
 
 def configure_grafana(cluster, settings):
     from ax_local.cluster.memory_dashboard import dashboard as memory_dashboard
-    from ax_local.cluster.eval_dashboard import dashboard as eval_dashboard
-    from ax_local.cluster.trace_eval_dashboard import dashboard as trace_dashboard
 
     provision = settings['grafana']['datasources']
     providers = settings['grafana']['dashboard_providers']
     data = {'datasources.yaml': json.dumps(provision), 'dashboards.yaml': json.dumps(providers),
-            'resources.json': json.dumps(dashboard())}
-    eval_data = {'evals.json': json.dumps(eval_dashboard(), ensure_ascii=False, separators=(',', ':'))}
-    trace_data = {'trace-evals.json': json.dumps(trace_dashboard(settings['grafana'].get('usage_warnings'))),
-                  'memory.json': json.dumps(memory_dashboard())}
+            'resources.json': json.dumps(dashboard()), 'memory.json': json.dumps(memory_dashboard())}
     grafana = deployment('grafana', 'grafana/grafana:' + BUILD_VERSIONS['GRAFANA_VERSION'], uid=472,
         resources=settings['grafana']['resources'],
         ports=[{'name': 'web', 'containerPort': 3000}],
         env=[{'name': k, 'value': v} for k, v in settings['grafana']['environment'].items()],
         volumes=[{'name': 'data', 'persistentVolumeClaim': {'claimName': 'grafana-resource-data'}},
-                 {'name': 'config', 'configMap': {'name': 'popot-grafana-config'}},
-                 {'name': 'eval-config', 'configMap': {'name': 'popot-eval-dashboard'}},
-                 {'name': 'trace-config', 'configMap': {'name': 'popot-trace-dashboard'}}],
+                 {'name': 'config', 'configMap': {'name': 'popot-grafana-config'}}],
         mounts=[{'name': 'data', 'mountPath': '/var/lib/grafana'},
                 *[{'name': 'config', 'mountPath': path, 'subPath': key, 'readOnly': True} for key, path in [
                   ('datasources.yaml', '/etc/grafana/provisioning/datasources/prometheus.yaml'),
                   ('dashboards.yaml', '/etc/grafana/provisioning/dashboards/popot.yaml'),
-                  ('resources.json', '/var/lib/grafana/dashboards/resources.json')]],
-                {'name': 'eval-config', 'mountPath': '/var/lib/grafana/dashboards/evals.json',
-                 'subPath': 'evals.json', 'readOnly': True},
-                {'name': 'trace-config', 'mountPath': '/var/lib/grafana/dashboards/traces',
-                 'readOnly': True}])
+                  ('resources.json', '/var/lib/grafana/dashboards/resources.json'),
+                  ('memory.json', '/var/lib/grafana/dashboards/memory.json')]]])
     grafana['spec']['template']['metadata']['annotations'] = {
-        'popot.dev/resource-config': hashlib.sha256(json.dumps([data, eval_data, trace_data], sort_keys=True).encode()).hexdigest()}
+        'popot.dev/resource-config': hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()}
     grafana['spec']['template']['spec']['containers'][0]['readinessProbe'] = {
         'httpGet': {'path': '/api/health', 'port': 3000}, 'initialDelaySeconds': 10}
     cluster.apply([obj('ConfigMap', 'popot-grafana-config', data=data),
-                   obj('ConfigMap', 'popot-eval-dashboard', data=eval_data),
-                   obj('ConfigMap', 'popot-trace-dashboard', data=trace_data), grafana,
+                   grafana,
                    obj('Service', 'grafana', spec={'selector': {'app': 'grafana'},
                        'ports': [{'port': 3000, 'targetPort': 3000}]})])
-
-
-def install_evals():
-    install()
-    print('Eval dashboard: http://127.0.0.1:3002/d/popot-evals')
-
-
-def restore_evals():
-    from evals.restore_metrics import restore_prometheus
-
-    lookback = load_monitoring(ROOT)['prometheus']['retention_time']
-    query = 'last_over_time({__name__=~"popot_eval_.*"}[' + lookback + '])'
-    url = '/api/v1/namespaces/' + NS + '/services/prometheus:9090/proxy/api/v1/query?' + urlencode({'query': query})
-    data = json.loads(Cluster().run('get', '--raw', url))
-    if data.get('status') != 'success':
-        raise RuntimeError('Cannot restore eval history from Prometheus: ' + data.get('errorType', 'unknown'))
-    print('Restored eval metrics from Prometheus: ' + json.dumps(restore_prometheus(data['data']['result'])), flush=True)
 
 
 def grafana_healthy():
@@ -506,10 +427,10 @@ def forward():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['install', 'install-evals', 'forward', 'ensure-forward'])
+    parser.add_argument('command', choices=['install', 'forward', 'ensure-forward'])
     command = parser.parse_args().command
     try:
-        {'install': install, 'install-evals': install_evals, 'forward': forward, 'ensure-forward': ensure_forward}[command]()
+        {'install': install, 'forward': forward, 'ensure-forward': ensure_forward}[command]()
     except (subprocess.CalledProcessError, RuntimeError) as error:
         print(getattr(error, 'stderr', None) or str(error), file=sys.stderr)
         raise SystemExit(1)

@@ -20,9 +20,17 @@ services:
       PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD: ${PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD:?Generate private Phoenix environment first}
     volumes:
       - phoenix-data:/data
+      - ../ax_local/.local/phoenix-ax:/ax-launch
       - .:/opt/popot/evals:ro
       - ../popot_agents/telemetry.py:/opt/popot/popot_agents/telemetry.py:ro
       - ../popot_agents/progress.py:/opt/popot/popot_agents/progress.py:ro
+      - ../popot_agents/artifacts.py:/opt/popot/popot_agents/artifacts.py:ro
+      - ../popot_agents/workflow_config.py:/opt/popot/popot_agents/workflow_config.py:ro
+      - ../popot_agents/runtime_config.py:/opt/popot/popot_agents/runtime_config.py:ro
+      - ../popot_agents/role_env.py:/opt/popot/popot_agents/role_env.py:ro
+      - ../config/runtime.json:/opt/popot/config/runtime.json:ro
+      - ../config/agents.json:/opt/popot/config/agents.json:ro
+      - ../memory/config.json:/opt/popot/memory/config.json:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6006/healthz', timeout=3).close()"]
       interval: 5s
@@ -37,11 +45,20 @@ services:
     working_dir: /opt/popot
     mem_limit: 1g
     environment:
+      POPOT_PHOENIX_WORKER: "1"
+      PHOENIX_API_KEY: ${PHOENIX_API_KEY:-}
       PHOENIX_ADMIN_SECRET: ${PHOENIX_ADMIN_SECRET:?Generate private Phoenix environment first}
     volumes:
       - .:/opt/popot/evals:ro
       - ../popot_agents/telemetry.py:/opt/popot/popot_agents/telemetry.py:ro
       - ../popot_agents/progress.py:/opt/popot/popot_agents/progress.py:ro
+      - ../popot_agents/artifacts.py:/opt/popot/popot_agents/artifacts.py:ro
+      - ../popot_agents/workflow_config.py:/opt/popot/popot_agents/workflow_config.py:ro
+      - ../popot_agents/runtime_config.py:/opt/popot/popot_agents/runtime_config.py:ro
+      - ../popot_agents/role_env.py:/opt/popot/popot_agents/role_env.py:ro
+      - ../config/runtime.json:/opt/popot/config/runtime.json:ro
+      - ../config/agents.json:/opt/popot/config/agents.json:ro
+      - ../memory/config.json:/opt/popot/memory/config.json:ro
 
   phoenix-init:
     logging: *bounded-logs

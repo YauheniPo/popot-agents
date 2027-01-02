@@ -11,5 +11,8 @@ from evals.phoenix_retention import install_retention_guard
 if __name__ == '__main__':
     install_runtime(load_settings())
     install_retention_guard()
+    if Path('/ax-launch').is_dir():
+        from evals.phoenix_ui import install
+        install(Path('/ax-launch'))
     sys.argv = ['phoenix', 'serve']
     runpy.run_module('phoenix.server.main', run_name='__main__')

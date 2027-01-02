@@ -18,27 +18,6 @@ from ax_local.cluster.resource_monitoring import (
 
 
 class ResourceMonitoringTests(unittest.TestCase):
-    def test_rollout_recovers_history_from_prometheus_without_host_reports(self):
-        from urllib.parse import parse_qs, urlparse
-        sample = {'metric': {'__name__': 'popot_eval_value', 'experiment': 'saved', 'metric': 'objective_score'},
-                  'value': [100, '1']}
-        cluster = MagicMock()
-        cluster.run.return_value = json.dumps({'status': 'success', 'data': {'result': [sample]}})
-        with patch.object(monitoring, 'Cluster', return_value=cluster), \
-                patch('evals.restore_metrics.restore_prometheus', return_value={'series': 1}, create=True) as restore:
-            monitoring.restore_evals()
-        restore.assert_called_once_with([sample])
-        args = cluster.run.call_args.args
-        self.assertEqual(args[:2], ('get', '--raw'))
-        self.assertIn('/namespaces/otel-system/services/prometheus:9090/proxy/', args[-1])
-        query = parse_qs(urlparse(args[-1]).query)['query'][0]
-        self.assertIn('popot_eval_', query)
-        self.assertIn('[14d]', query)
-        cluster.run.return_value = json.dumps({'status': 'error', 'errorType': 'timeout'})
-        with patch.object(monitoring, 'Cluster', return_value=cluster), \
-                self.assertRaisesRegex(RuntimeError, 'Prometheus'):
-            monitoring.restore_evals()
-
     def test_local_history_is_bounded_by_age_and_size(self):
         from ax_local.resource_config import load_monitoring
         settings = load_monitoring(monitoring.ROOT)['prometheus']
@@ -60,94 +39,64 @@ class ResourceMonitoringTests(unittest.TestCase):
         monitoring.configure_jaeger(cluster)
         cluster.patch.assert_called_once()
 
-    def test_eval_retention_is_separate_from_short_lived_process_metrics(self):
-        original = ('receivers:\n  otlp: {}\nprocessors:\n  batch: {}\n'
-                    'exporters:\n  prometheus:\n    endpoint: 0.0.0.0:8889\n'
-                    '  otlp/jaeger: {}\nservice:\n  pipelines:\n'
-                    '    metrics:\n      receivers: [otlp]\n      processors: [batch]\n'
-                    '      exporters: [prometheus]\n    traces:\n      receivers: [otlp]\n'
-                    '      exporters: [otlp/jaeger]\n')
-        updated = monitoring.with_eval_retention(original)
-        self.assertEqual(updated, monitoring.with_eval_retention(updated))
-        self.assertIn('metric_expiration: 168h', updated)
-        self.assertIn('processors: [filter/popot-runtime, batch]', updated)
-        self.assertIn('processors: [filter/popot-evals]', updated)
-        self.assertIn('exporters: [prometheus/evals]', updated)
-        self.assertIn('exporters: [otlp/jaeger]', updated)
-        self.assertIn('prometheus:\n    endpoint: 0.0.0.0:8889\n', updated)
-        self.assertIn('not IsMatch(metric.name, "^popot[.]eval[.]")', updated)
-        self.assertIn('- IsMatch(metric.name, "^popot[.]eval[.]")', updated)
-        config = extend_prometheus_config('scrape_configs:\n', 'node', '127.0.0.1')
-        self.assertIn('opentelemetry-collector.otel-system.svc:8890', config)
-
-    def test_collector_applies_eval_retention_and_exposes_the_scrape_port(self):
+    def test_collector_preserves_upstream_metrics_and_resources(self):
         cluster = MagicMock()
+        original = 'service:\n  pipelines:\n    metrics:\n      exporters: [prometheus]\n'
+        resources = {'limits': {'memory': '512Mi'}}
         cluster.get.side_effect = [
-            {'spec': {'template': {'spec': {'containers': [{'resources': {'limits': {'memory': '512Mi'}}}]}}}},
-            {'data': {'otel-collector-config.yaml': 'upstream'}},
-            {'spec': {'ports': [{'name': 'otlp', 'port': 4317}]}},
+            {'spec': {'template': {'spec': {'containers': [{'resources': resources}]}}}},
+            {'data': {'otel-collector-config.yaml': original}},
         ]
-        with patch.object(monitoring, 'with_eval_retention', return_value='retained'):
-            monitoring.configure_collector(cluster, None)
-        self.assertEqual(cluster.run.call_args.kwargs['input'], 'retained')
-        patches = {(c.args[0], c.args[1]): c.args[2] for c in cluster.patch.call_args_list}
-        self.assertEqual(patches[('configmap', 'opentelemetry-collector-config')]['data']['otel-collector-config.yaml'], 'retained')
-        ports = patches[('service', 'opentelemetry-collector')]['spec']['ports']
-        self.assertIn({'name': 'otlp', 'port': 4317}, ports)
-        self.assertTrue(any(p['port'] == 8890 for p in ports))
-        self.assertEqual(patches[('deployment', 'opentelemetry-collector')]['spec']['template']['spec']
-                         ['containers'][0]['resources'], {'limits': {'memory': '512Mi'}})
+        monitoring.configure_collector(cluster, None)
+        self.assertEqual(cluster.run.call_args.kwargs['input'], original)
+        cluster.patch.assert_called_once()
+        spec = cluster.patch.call_args.args[2]['spec']['template']['spec']
+        self.assertEqual(spec['containers'][0]['resources'], resources)
+        self.assertNotIn('8890', extend_prometheus_config('scrape_configs:\n', 'node', '127.0.0.1'))
 
-    def test_both_install_paths_restore_evals_after_services_are_ready(self):
+    def test_install_waits_for_monitoring_before_forwarding(self):
         from ax_local.resource_config import load_monitoring
         settings = load_monitoring(monitoring.ROOT)
-        for install in (monitoring.install, monitoring.install_evals):
-            with self.subTest(install=install.__name__):
-                cluster = MagicMock(context='kind-test')
-                cluster.get.side_effect = lambda kind, name: (
-                    {'spec': {'template': {'spec': {'containers': [{'name': 'jaeger'}]}}}} if name == 'jaeger' else
-                    {'data': {'prometheus.yml': 'scrape_configs:\n'}} if kind == 'configmap' else
-                    {'spec': {'template': {'spec': {
-                        'containers': [{'args': [], 'volumeMounts': [], 'resources': settings['prometheus']['resources']}],
-                        'volumes': []}}}})
-                cluster.run.return_value = json.dumps({'items': [{'metadata': {'name': 'test-control-plane'},
-                    'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]})
+        cluster = MagicMock(context='kind-test')
+        cluster.get.side_effect = lambda kind, name: (
+            {'spec': {'template': {'spec': {'containers': [{'name': 'jaeger'}]}}}} if name == 'jaeger' else
+            {'data': {'prometheus.yml': 'scrape_configs:\n'}} if kind == 'configmap' else
+            {'spec': {'template': {'spec': {
+                'containers': [{'args': [], 'volumeMounts': [], 'resources': settings['prometheus']['resources']}],
+                'volumes': []}}}})
+        cluster.run.return_value = json.dumps({'items': [{'metadata': {'name': 'test-control-plane'},
+            'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]})
 
-                def after_rollout():
-                    ready = [c.args for c in cluster.run.call_args_list if 'rollout' in c.args]
-                    self.assertTrue(any('deployment/grafana' in c for c in ready))
-                    if install is monitoring.install:
-                        self.assertTrue(any('deployment/opentelemetry-collector' in c for c in ready))
+        def after_rollout():
+            ready = [c.args for c in cluster.run.call_args_list if 'rollout' in c.args]
+            self.assertTrue(any('deployment/grafana' in c for c in ready))
+            self.assertTrue(any('deployment/opentelemetry-collector' in c for c in ready))
 
-                def fail_rollout(*args, **kwargs):
-                    if 'rollout' in args and 'deployment/grafana' in args:
-                        raise subprocess.CalledProcessError(1, 'kubectl')
-                    return cluster.run.return_value
+        def fail_rollout(*args, **kwargs):
+            if 'rollout' in args and 'deployment/grafana' in args:
+                raise subprocess.CalledProcessError(1, 'kubectl')
+            return cluster.run.return_value
 
-                with patch.object(monitoring, 'Cluster', return_value=cluster), \
-                        patch.object(monitoring, 'configure_grafana'), \
-                        patch.object(monitoring, 'configure_collector'), \
-                        patch.object(monitoring, 'migrate_prometheus_storage'), \
-                        patch.object(monitoring, 'ensure_forward', side_effect=after_rollout) as forward, \
-                        patch.object(monitoring.subprocess, 'run', return_value=MagicMock(stdout='certificate')), \
-                        patch.object(monitoring, 'restore_evals', side_effect=after_rollout) as replay:
-                    install()
-                    forward.assert_called_once_with()
-                    replay.assert_called_once_with()
-                    prom = next(c.args[2] for c in cluster.patch.call_args_list
-                                if c.args[:2] == ('deployment', 'prometheus'))
-                    spec = prom['spec']['template']['spec']
-                    args = spec['containers'][0]['args']
-                    self.assertEqual(args.count('--web.enable-otlp-receiver'), 1)
-                    self.assertIn('--storage.tsdb.retention.time=14d', args)
-                    self.assertIn('--storage.tsdb.retention.size=5GB', args)
-                    forward.reset_mock()
-                    replay.reset_mock()
-                    cluster.run.side_effect = fail_rollout
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        install()
-                    forward.assert_not_called()
-                    replay.assert_not_called()
+        with patch.object(monitoring, 'Cluster', return_value=cluster), \
+                patch.object(monitoring, 'configure_grafana'), \
+                patch.object(monitoring, 'configure_collector'), \
+                patch.object(monitoring, 'migrate_prometheus_storage'), \
+                patch.object(monitoring, 'ensure_forward', side_effect=after_rollout) as forward, \
+                patch.object(monitoring.subprocess, 'run', return_value=MagicMock(stdout='certificate')):
+            monitoring.install()
+            forward.assert_called_once_with()
+            prom = next(c.args[2] for c in cluster.patch.call_args_list
+                        if c.args[:2] == ('deployment', 'prometheus'))
+            spec = prom['spec']['template']['spec']
+            args = spec['containers'][0]['args']
+            self.assertEqual(args.count('--web.enable-otlp-receiver'), 1)
+            self.assertIn('--storage.tsdb.retention.time=14d', args)
+            self.assertIn('--storage.tsdb.retention.size=5GB', args)
+            forward.reset_mock()
+            cluster.run.side_effect = fail_rollout
+            with self.assertRaises(subprocess.CalledProcessError):
+                monitoring.install()
+            forward.assert_not_called()
 
 
     def test_install_recovers_memory_before_using_promtool_in_a_crashed_container(self):
@@ -205,18 +154,18 @@ class ResourceMonitoringTests(unittest.TestCase):
         with patch.object(monitoring, 'load_monitoring', return_value=settings), \
                 patch.object(monitoring, 'Cluster', return_value=cluster), \
                 patch.object(monitoring.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'certificate')), \
-                patch.object(monitoring, 'configure_collector') as collector, patch.object(monitoring, 'restore_evals'), \
+                patch.object(monitoring, 'configure_collector') as collector, \
                 patch.object(monitoring, 'ensure_forward') as forward:
             monitoring.install()
         manifests = [obj for call in cluster.apply.call_args_list for obj in call.args[0]]
-        grafana = next(obj for obj in manifests if obj['metadata']['name'] == 'popot-eval-dashboard')
-        self.assertEqual(json.loads(grafana['data']['evals.json'])['uid'], 'popot-evals')
+        grafana = next(obj for obj in manifests if obj['metadata']['name'] == 'popot-grafana-config')
+        self.assertEqual(json.loads(grafana['data']['resources.json'])['uid'], 'popot-resources')
         collector.assert_called_once_with(cluster, settings['opentelemetry-collector'].get('resources'))
         forward.assert_called_once_with()
         cluster.run.assert_any_call('-n', monitoring.NS, 'exec', 'deployment/prometheus', '--', 'promtool',
                                     'check', 'config', '/etc/prometheus/prometheus.yml')
 
-    def test_cli_install_evals_returns_failure_if_kubectl_cannot_apply(self):
+    def test_cli_install_returns_failure_if_kubectl_cannot_apply(self):
         import runpy
         import sys
         script = Path(monitoring.__file__)
@@ -227,7 +176,7 @@ class ResourceMonitoringTests(unittest.TestCase):
                             'status': {'addresses': [{'type': 'InternalIP', 'address': '127.0.0.1'}]}}]}
         responses = [subprocess.CompletedProcess([], 0, json.dumps(nodes)),
                      subprocess.CompletedProcess([], 0, 'fixture-certificate'), failed]
-        with patch.object(sys, 'argv', [str(script), 'install-evals']), \
+        with patch.object(sys, 'argv', [str(script), 'install']), \
                 patch.object(sys, 'path', [str(script.parent), *sys.path]), \
                 patch('subprocess.run', side_effect=responses) as run, self.assertRaises(SystemExit) as caught:
             runpy.run_path(script_name, run_name='__main__')
@@ -246,14 +195,15 @@ class ResourceMonitoringTests(unittest.TestCase):
         monitoring.configure_grafana(cluster, load_monitoring(monitoring.ROOT))
         objects = cluster.apply.call_args.args[0]
         config = next(o for o in objects if o['kind'] == 'ConfigMap' and 'resources.json' in o['data'])
-        evals = next(o for o in objects if o['kind'] == 'ConfigMap' and 'evals.json' in o['data'])
-        self.assertEqual(json.loads(evals['data']['evals.json'])['uid'], 'popot-evals')
-        self.assertNotIn('resources.json', evals['data'])
-        self.assertIn('resources.json', config['data'])
+        panels = {json.loads(v)['uid'] for o in objects if o['kind'] == 'ConfigMap'
+                  for k, v in o['data'].items() if k.endswith('.json')}
+        self.assertEqual(panels, {'popot-resources', 'popot-memory'})
+        self.assertLess(len(json.dumps(config)), 256 * 1024)
         grafana = next(o for o in objects if o['kind'] == 'Deployment')
         spec = grafana['spec']['template']['spec']
         self.assertIn({'name': 'data', 'persistentVolumeClaim': {'claimName': 'grafana-resource-data'}}, spec['volumes'])
-        self.assertTrue(any(m.get('subPath') == 'evals.json' for m in spec['containers'][0]['volumeMounts']))
+        mounted = {m.get('subPath') for m in spec['containers'][0]['volumeMounts']}
+        self.assertLessEqual({'resources.json', 'memory.json'}, mounted)
 
     def test_collector_debug_removal_preserves_metrics_traces_and_is_idempotent(self):
         original = ('receivers:\n  otlp: {}\nexporters:\n  debug:\n    verbosity: detailed\n'
@@ -277,13 +227,13 @@ class ResourceMonitoringTests(unittest.TestCase):
                     '    logs:\n      receivers: [otlp]\n      processors: [batch]\n'
                     '      exporters: [debug]\n'
                     '    logs/count:\n      receivers: [otlp]\n      exporters: [count]\n')
-        result = monitoring.with_eval_retention(monitoring.without_collector_debug(original))
+        result = monitoring.without_collector_debug(original)
         self.assertIn('      exporters: [debug]\n    logs/count:', result)
         self.assertIn('  debug:\n    verbosity: basic\n', result)
         self.assertNotIn('detailed', result)
         self.assertIn('exporters: [count]', result)
         self.assertIn('exporters: [prometheus]', result)
-        self.assertEqual(result, monitoring.with_eval_retention(monitoring.without_collector_debug(result)))
+        self.assertEqual(result, monitoring.without_collector_debug(result))
 
     def test_collector_handles_block_exporter_lists(self):
         original = ('exporters:\n  debug:\n    verbosity: detailed\n  otlp/jaeger: {}\n'

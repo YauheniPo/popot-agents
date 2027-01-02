@@ -3,7 +3,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import time
 
 from evals import exclusive, save
 from evals.compare import compare, load
@@ -28,6 +27,7 @@ def cohort(config):
         return None
     settings = config.get('evals', config.get('baseline', {}))
     return digest({**{k: config[k] for k in keys}, 'workflow': settings.get('workflow'),
+                   'tool_mode': config.get('tool_mode', 'configured'), 'judge': config.get('judge_fingerprint'),
                    'parallel_models': settings.get('parallel_models', 1)})
 
 
@@ -214,30 +214,6 @@ def rate(candidate, reference, *, history=(), rules=None):
             'missing': sorted(missing), 'risks': risks, 'explanation': explanation, 'diagnostics': diagnostics}
 
 
-def publish(result, config, *, phoenix_url=''):
-    from evals.metrics import emit, labels
-    identity = {**labels(config), 'policy': result['policy'], 'policy_hash': result['policy_sha256'][:12],
-                'reference': result['reference'][:16], 'baseline': result['baseline']}
-    values = {name: result[name] for name in ('score', 'lower', 'upper', 'completeness', 'telemetry_completeness',
-                                            'minimum_critical_samples', 'false_completions')}
-    values.update(provisional=int(result['provisional']),
-                  recommendation={'not_recommended_autonomous': 0, 'requires_supervision': 1,
-                                  'recommended_autonomous': 2, 'insufficient_data': 3}[result['recommendation']])
-    for name, group in result['groups'].items():
-        values[name + '_points'] = group['points_lower'] if group['score'] is not None else None
-        values[name + '_lower'] = group['points_lower']
-        values[name + '_upper'] = group['points_upper']
-    values['improvement'] = result.get('improvement')
-    first = emit(identity, values, kind='rating')
-    display = f'{result["lower"]:.2f}' if result['score'] is not None else f'{result["lower"]:.2f}–{result["upper"]:.2f}'
-    second = emit({**identity, 'summary': ' '.join(result['explanation'])[:1600], 'rating': display,
-                   'provisional': 'Предварительный' if result['provisional'] else 'Достаточный объём проверок',
-                   'missing': ', '.join(result['missing'])[:800], 'phoenix_url': phoenix_url,
-                   'status': RECOMMENDATIONS[result['recommendation']]},
-                  {'summary': result['lower'], 'updated_at_seconds': time.time()}, kind='rating_info')
-    return {'ok': first['ok'] and second['ok']}
-
-
 def render(result):
     value = f'{result["score"]:.2f}' if result['score'] is not None else f'{result["lower"]:.2f}–{result["upper"]:.2f}'
     lines = [f'# Рейтинг: {value}/100', '', f'Политика: `{result["policy"]}`; baseline: `{result["baseline"]}`.',
@@ -250,7 +226,7 @@ def render(result):
     return '\n'.join(lines)
 
 
-def write_ratings(directory, *, reference=None, history=(), publish_metrics=False, rules=None):
+def write_ratings(directory, *, reference=None, history=(), rules=None):
     directory = Path(directory)
     matrix_file = directory / 'matrix.json'
     if matrix_file.exists():
@@ -265,6 +241,8 @@ def write_ratings(directory, *, reference=None, history=(), publish_metrics=Fals
         reference_file = directory / 'rating-reference.json'
     captures = {name: load(path) for name, path in paths.items()}
     baseline = captures[baseline_name]
+    if any(case.get('contract') == 'custom' for case in baseline['config'].get('cases', [])):
+        return {}
     supplied = json.loads(Path(reference).read_text()) if reference else None
     if reference_file.exists():
         frozen = json.loads(reference_file.read_text())
@@ -295,10 +273,6 @@ def write_ratings(directory, *, reference=None, history=(), publish_metrics=Fals
                 f'{GROUP_LABELS[group]} {change:+.2f} балла' for group, change in result['changes'].items()) + '.')
         result['history_ignored'] = [h['config'].get('experiment_name', 'unknown') for h in histories
                                      if cohort(h['config']) != cohort(captures[name]['config'])]
-        if publish_metrics:
-            journal = paths[name] / 'phoenix.json'
-            url = json.loads(journal.read_text()).get('url', '') if journal.exists() else ''
-            result['monitoring'] = publish(result, captures[name]['config'], phoenix_url=url)
         save(paths[name] / 'rating.json', result)
         (paths[name] / 'rating.md').write_text(render(result))
     save(directory / 'ratings.json', results)
@@ -310,15 +284,12 @@ def main():
     parser.add_argument('directory', type=Path, help='Saved matrix directory or standalone baseline directory')
     parser.add_argument('--reference', type=Path, help='Reuse an immutable rating-reference.json from another compatible run')
     parser.add_argument('--history', type=Path, action='append', default=[], help='Additional saved baseline directory; only matching cohorts are pooled')
-    parser.add_argument('--publish', action='store_true', help='Publish gauges to existing local Grafana/Prometheus; no model calls')
     args = parser.parse_args()
     lock = '.matrix.lock' if (args.directory / 'matrix.json').exists() else '.rating.lock'
     with exclusive(args.directory / lock):
-        result = write_ratings(args.directory, reference=args.reference, history=args.history, publish_metrics=args.publish)
+        result = write_ratings(args.directory, reference=args.reference, history=args.history)
     print(json.dumps({name: {k: row[k] for k in ('score', 'lower', 'upper', 'provisional', 'recommendation')}
                       for name, row in result.items()}, ensure_ascii=False))
-    if any(r.get('monitoring', {}).get('ok') is False for r in result.values()):
-        raise SystemExit('Rating gauges failed to publish; saved ratings can be retried without agents')
 
 
 if __name__ == '__main__':

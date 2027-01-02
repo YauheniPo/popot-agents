@@ -169,9 +169,11 @@ class RuntimeEvalTests(unittest.TestCase):
         self.assertFalse(any(a['name'] == 'harness.tokens_total' for a in payload['data']))
 
     def test_capture_expands_a_session_outside_the_selection_window(self):
-        from evals.runtime import fetch_spans
+        from evals.runtime import build_report, fetch_spans
         api = Mock()
         child, root = span('TOOL', 'child'), span('AGENT', 'root')
+        for s in (child, root):
+            s['attributes']['session.id'] = 'runtime:root'
         child['parent_id'] = 'root'
         api.call.side_effect = [
             {'data': [child], 'next_cursor': None},
@@ -182,7 +184,8 @@ class RuntimeEvalTests(unittest.TestCase):
         self.assertEqual({s['context']['span_id'] for s in rows}, {'child', 'root'})
         _, index, continuation, expanded = api.call.call_args_list
         self.assertTrue(index.args[0].endswith('/traces'))
-        self.assertEqual(index.kwargs['params']['session_identifier'], ['root'])
+        self.assertEqual(index.kwargs['params']['session_identifier'], ['runtime:root'])
+        self.assertEqual(build_report(rows, {})['audit']['session_link_mismatch'], 0)
         self.assertEqual(continuation.kwargs['params']['cursor'], 'more')
         self.assertEqual(expanded.kwargs['params']['span_id'], ['root'])
 
