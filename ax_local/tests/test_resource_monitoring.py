@@ -203,7 +203,7 @@ class ResourceMonitoringTests(unittest.TestCase):
         spec = grafana['spec']['template']['spec']
         self.assertIn({'name': 'data', 'persistentVolumeClaim': {'claimName': 'grafana-resource-data'}}, spec['volumes'])
         mounted = {m.get('subPath') for m in spec['containers'][0]['volumeMounts']}
-        self.assertTrue({'resources.json', 'memory.json'} <= mounted)
+        self.assertLessEqual({'resources.json', 'memory.json'}, mounted)
 
     def test_collector_debug_removal_preserves_metrics_traces_and_is_idempotent(self):
         original = ('receivers:\n  otlp: {}\nexporters:\n  debug:\n    verbosity: detailed\n'

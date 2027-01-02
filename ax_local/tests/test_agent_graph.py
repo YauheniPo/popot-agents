@@ -1,9 +1,14 @@
 """AX delegation telemetry contains topology and elapsed time, never task text."""
 import json
+import subprocess
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
+import pytest
+
+from ax_local.api import agent_graph
 from ax_local.cluster.resource_dashboard import dashboard
+from ax_local.config import AX_CONFIG
 
 
 def test_graph_records_parallel_branches_and_waits_until_final_flush():
@@ -61,7 +66,6 @@ def test_graph_panels_use_same_root_and_call_filters():
 
 
 def test_agent_graph_export_errors_other_roots_and_close():
-    from ax_local.api import agent_graph
     from ax_local.api.agent_graph import AgentGraph
 
     graph = AgentGraph()
@@ -84,11 +88,16 @@ def test_agent_graph_export_errors_other_roots_and_close():
     graph.thread.join.assert_called_once_with(timeout=3)
 
 
+def test_graph_ignores_late_waits_and_can_close_before_export_starts():
+    graph = agent_graph.AgentGraph()
+    graph.wait('unknown', 'capacity')
+    assert graph.snapshot() is None
+    graph.close()
+    assert graph.stop.is_set()
+
+
 def test_agent_graph_uses_only_the_local_prometheus_otlp_endpoint():
-    from unittest.mock import MagicMock, patch
-    import pytest
     from ax_local.api.agent_graph import _post
-    from ax_local.config import AX_CONFIG
     child = MagicMock()
     child.stdout.readline.return_value = 'Starting to serve on 127.0.0.1:12345\n'
     child.poll.return_value = 0
@@ -107,3 +116,49 @@ def test_agent_graph_uses_only_the_local_prometheus_otlp_endpoint():
     url = client.open.call_args.args[0].full_url
     assert '/services/http:prometheus:9090/proxy/api/v1/otlp/v1/metrics' in url
     assert '--accept-paths=^' + url.removeprefix('http://127.0.0.1:12345') + '$' in process.call_args.args[0]
+
+
+def test_agent_graph_rejects_non_local_context_before_starting_kubectl(monkeypatch):
+    monkeypatch.setitem(AX_CONFIG, 'context', 'remote')
+    with patch.object(agent_graph.subprocess, 'Popen') as start:
+        with pytest.raises(ValueError, match='local kind cluster'):
+            agent_graph._post({})
+    start.assert_not_called()
+
+
+def test_agent_graph_uses_local_kubeconfig_and_reaps_stalled_proxy(tmp_path, monkeypatch):
+    monkeypatch.setitem(AX_CONFIG, 'context', 'kind-test')
+    monkeypatch.delenv('KUBECONFIG', raising=False)
+    monkeypatch.setattr(agent_graph, '__file__', str(tmp_path / 'api/agent_graph.py'))
+    config = tmp_path / '.local/ax04/kubeconfig'
+    config.parent.mkdir(parents=True)
+    config.touch()
+    with patch.object(agent_graph.subprocess, 'Popen') as start, \
+            patch.object(agent_graph.select, 'select', return_value=([], [], [])):
+        child = start.return_value
+        child.poll.return_value = None
+        child.communicate.side_effect = [subprocess.TimeoutExpired('kubectl', 5), ('', None)]
+        with pytest.raises(TimeoutError, match='proxy startup timeout'):
+            agent_graph._post({})
+    assert start.call_args.kwargs['env']['KUBECONFIG'] == str(config)
+    child.terminate.assert_called_once_with()
+    child.kill.assert_called_once_with()
+    assert child.communicate.call_args_list == [call(timeout=5), call()]
+
+
+def test_agent_graph_rejects_unexpected_proxy_address_without_sending_metrics(monkeypatch):
+    monkeypatch.setitem(AX_CONFIG, 'context', 'kind-test')
+    monkeypatch.setenv('KUBECONFIG', 'explicit-config')
+    with patch.object(agent_graph.subprocess, 'Popen') as start, \
+            patch.object(agent_graph.select, 'select') as ready, \
+            patch.object(agent_graph.request, 'build_opener') as opener:
+        child = start.return_value
+        ready.return_value = ([child.stdout], [], [])
+        child.stdout.readline.return_value = 'Starting to serve on 0.0.0.0:12345\n'
+        child.poll.return_value = 1
+        with pytest.raises(RuntimeError, match='did not report its port'):
+            agent_graph._post({})
+    assert start.call_args.kwargs['env']['KUBECONFIG'] == 'explicit-config'
+    opener.assert_not_called()
+    child.terminate.assert_not_called()
+    child.communicate.assert_called_once_with(timeout=5)

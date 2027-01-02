@@ -31,8 +31,9 @@ def test_custom_tasks_cannot_silently_inherit_unrelated_checks_or_privileged_rol
     def select(row):
         return snapshot({'dataset_id': 'd', 'version_id': 'v', 'examples': [row]})['cases'][0]
     for fields in [{'case_id': '../config'}, {'role': 'project_operator'}, {'role': 'missing'}]:
+        row = example(**fields)
         with pytest.raises(ValueError):
-            select(example(**fields))
+            select(row)
     custom = select(example(case_id='code_fix'))
     assert custom['contract'] == 'custom'
     built_in = next(c for c in json.loads(Path('evals/cases.json').read_text()) if c['id'] == 'delegation')
@@ -50,11 +51,12 @@ def test_pinned_phoenix_examples_are_used_instead_of_local_seed_on_edits():
             calls.append((path, params))
             return {'data': {'version_id': 'v2', 'dataset_id': 'dataset', 'examples': [example('Edited in Phoenix')]}}
 
-    saved = fetch(Phoenix(), 'dataset', 'v2')
+    client = Phoenix()
+    saved = fetch(client, 'dataset', 'v2')
     assert calls == [('/v1/datasets/dataset/examples', {'version_id': 'v2'})]
     assert saved['cases'][0]['task'] == 'Edited in Phoenix'
     with pytest.raises(ValueError):
-        fetch(Phoenix(), 'dataset', 'stale')
+        fetch(client, 'dataset', 'stale')
 
 
 def test_ax_runs_pinned_task_with_original_example_id(tmp_path, monkeypatch):
@@ -107,8 +109,9 @@ def test_launcher_rejects_untrusted_options_and_never_implicitly_uses_external_m
                    dict(examples=[example()['id']] * 2), dict(variant='nemotron-3.5-super-vl'),
                    dict(judge='not-configured/model', external=True), dict(roles={'admin': {}}),
                    dict(repetitions=True), dict(repetitions=0), dict(evaluator='--help')):
+        job = {**request(), **change}
         with pytest.raises(ValueError):
-            validate({**request(), **change})
+            validate(job)
     validate({**request(), 'variant': 'nemotron-3.5-super-vl', 'external': True})
 
 

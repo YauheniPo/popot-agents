@@ -5,7 +5,7 @@ import {datasetId, selection} from '../evals/run-ax.mjs';
 test('Run AX follows native dataset pages and excludes experiment comparisons', () => {
   assert.equal(datasetId('/datasets/RGF0YXNldDoxNA%3D%3D/experiments'), 'RGF0YXNldDoxNA==');
   assert.equal(datasetId('/datasets/RGF0YXNldDoxNA=='), 'RGF0YXNldDoxNA==');
-  for (const path of ['/datasets', '/datasets/d/compare', '/projects/d', '/datasets/%cr']) {
+  for (const path of ['/datasets', '/datasets/d/compare', '/projects/d', '/datasets/%cr', '/datasets/not%20an%20id']) {
     assert.equal(datasetId(path), null);
   }
 });
